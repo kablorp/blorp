@@ -1,0 +1,271 @@
+---
+Parsing of `with` scope-flattening blocks: single-line, multi-item,
+parenthesized multi-line with trailing comma and block-bodied `else` lambdas,
+discard binders, `?=`, loop controls, and Principle 7 parse diagnostics.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(WithExpression),
+        ParsedBinder(DiscardBinder, NamedBinder),
+        ParsedBody(ParsedValueBody),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(BindingStatement, ExpressionStatement)
+    ./parse_rejection: parse_rejects, parsed
+
+
+pure test func with_blocks_parse_in_all_legal_positions() -> Result[Void, TestFailure]:
+    source: String =
+        |func work() -> Result[Int, String]:
+        |    with open_a() as a, open_b(a) as _ else WrapErr:
+        |        use(a)
+        |    b = with (
+        |        open_a() as x else pure func(e):
+        |            WrapErr(e)
+        |        ,
+        |        (db).transaction(cfg) as tx,
+        |    ):
+        |        v ?= step(x, tx)
+        |        Ok(v)
+        |    c ?= with open_a() as a:
+        |        Ok(a)
+        |    (d, e) = with open_a() as a:
+        |        (c, 2)
+        |    if True:
+        |        with open_a() as a:
+        |            Ok(d + e)
+        |    else:
+        |        match b:
+        |            _:
+        |                with open_a() as a:
+        |                    Ok(0)
+        |
+        |func tail_with() -> Int:
+        |    with open_a() as a:
+        |        42
+        |
+
+    module ?= parsed(source)
+    functions = module_contents(module).functions
+
+    match functions:
+        [FreeFunction(work), FreeFunction(tail_with)]:
+            match work.statements.get(0):
+                Some(ExpressionStatement(value)):
+                    match value.base:
+                        WithExpression(block):
+                            assert block.items.length() == 2
+                            assert testing.expect_none(block.close_paren)
+
+                            match block.items:
+                                [first, second]:
+                                    match first.binder:
+                                        NamedBinder(_): void
+                                        _: assert False, "expected named binder"
+
+                                    match second.binder:
+                                        DiscardBinder(_): void
+                                        _: assert False, "expected discard binder"
+
+                                    assert second.error_mapper.is_some()
+                                _:
+                                    assert False, "expected 2 items"
+                        _:
+                            assert False, "expected WithExpression"
+                _:
+                    assert False, "expected ExpressionStatement"
+
+            match work.statements.get(1):
+                Some(BindingStatement(binding)):
+                    match binding.initializer.base:
+                        WithExpression(block):
+                            assert block.items.length() == 2
+                            assert block.close_paren.is_some()
+                        _:
+                            assert False, "expected WithExpression initializer"
+                _:
+                    assert False, "expected BindingStatement"
+
+            match tail_with.body:
+                ParsedValueBody(value):
+                    match value.base:
+                        WithExpression(block): assert block.items.length() == 1
+                        _: assert False, "expected tail WithExpression"
+                _:
+                    assert False, "expected ParsedValueBody"
+        _:
+            assert False, "expected 2 functions"
+
+    Ok(void)
+
+
+pure test "with blocks parse in all legal positions":
+    assert with_blocks_parse_in_all_legal_positions()
+
+
+pure test "with propagation and loop-control parse contexts":
+    -- `?=` allowed at top of `with`, inside nested `allow`/`mock`, and in value `with` inside `test`.
+    valid =
+        |func ok() -> Result[Int, String]:
+        |    with open() as x:
+        |        allow Network:
+        |            v ?= step(x)
+        |            Ok(v)
+        |    for i in 0..2:
+        |        with open() as x:
+        |            for j in 0..2:
+        |                break
+        |    Ok(0)
+        |
+        |test "value with allows ?=":
+        |    res = with open() as x:
+        |        v ?= step(x)
+        |        Ok(v)
+        |    assert res.is_ok()
+        |
+
+    assert parsed(valid).is_ok()
+
+    -- Bite 4: `break`/`continue` cannot cross `with` into an enclosing loop.
+    break_cross =
+        |func f() -> Void:
+        |    while True:
+        |        with open() as x:
+        |            [[break]]
+        |
+
+    assert parse_rejects(
+        break_cross,
+        "`break` cannot leave a `with` block",
+        "put the whole loop inside the `with` block, or move `break` outside it"
+    )
+
+    continue_cross =
+        |func f() -> Void:
+        |    for i in 0..3:
+        |        with open() as x:
+        |            [[continue]]
+        |
+
+    assert parse_rejects(
+        continue_cross,
+        "`continue` cannot leave a `with` block",
+        "put the whole loop inside the `with` block, or move `continue` outside it"
+    )
+
+    -- Statement-position `with` inside `test` rejects `?=`.
+    test_prop =
+        |test "no ?=":
+        |    with open() as x:
+        |        v [[?=]] step(x)
+        |
+
+    assert parse_rejects(
+        test_prop,
+        "a test cannot use `?=`",
+        "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
+    )
+
+    -- `?=` inside `if` inside `with` stays rejected.
+    if_prop =
+        |func f() -> Result[Int, String]:
+        |    with open() as x:
+        |        if True:
+        |            v [[?=]] step(x)
+        |        Ok(0)
+        |
+
+    assert parse_rejects(
+        if_prop,
+        "`?=` cannot be used inside an `if` or `match` block",
+        "match on the Result or Option in place, or move the block into its own function and use `?=` at its top"
+    )
+
+
+pure test "with first-time-user parse diagnostics":
+    -- Principle 7 #1: unparenthesized multi-line header.
+    ml_no_comma = "func f() -> Void:\n    with open_a() as a[[\n]]        open_b() as b:\n        use(a, b)\n"
+
+    assert parse_rejects(
+        ml_no_comma,
+        "multi-line `with` headers must be wrapped in parentheses",
+        "wrap the items in parentheses: `with (open_a() as a, open_b() as b):`"
+    )
+
+    ml_comma =
+        |func f() -> Void:
+        |    with open_a() as a[[,]]
+        |        open_b() as b:
+        |        use(a, b)
+        |
+
+    assert parse_rejects(
+        ml_comma,
+        "multi-line `with` headers must be wrapped in parentheses",
+        "wrap the items in parentheses: `with (open_a() as a, open_b() as b):`"
+    )
+
+    -- Principle 7 #2: assignment syntax `=` / `?=` / `var`.
+    assert parse_rejects(
+        "func f() -> Void:\n    with x [[=]] open():\n        use(x)\n",
+        "`with` binds resources with `as`, not `=`",
+        "write `with opener(...) as name:` instead of `with name = opener():`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Void:\n    with x [[?=]] open():\n        use(x)\n",
+        "`with` binds resources with `as`, not `?=`",
+        "write `with opener(...) as name [else ErrorMapper]:` instead of `?=`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Void:\n    with [[var]] x = open():\n        use(x)\n",
+        "`with` bindings are immutable and use `as`, not `var`",
+        "write `with opener(...) as name:`"
+    )
+
+    -- Principle 7 #7: type annotation on binder (both unparenthesized and parenthesized).
+    assert parse_rejects(
+        "func f() -> Void:\n    with open() as db[[:]] Database:\n        use(db)\n",
+        "`with` binders cannot have type annotations",
+        "remove the type annotation; the binder's type is inferred from the opener"
+    )
+
+    assert parse_rejects(
+        "func f() -> Void:\n    with (open() as db[[:]] Database):\n        use(db)\n",
+        "`with` binders cannot have type annotations",
+        "remove the type annotation; the binder's type is inferred from the opener"
+    )
+
+    -- `with (` grouped-expression disambiguation.
+    assert parse_rejects(
+        "func f() -> Void:\n    with (db[[)]].tx() as tx:\n        use(tx)\n",
+        "`with (` starts a parenthesized list of `with` items, not a grouped expression",
+        "write `with ((...).method() as name):` to wrap a parenthesized opener, or remove the outer parentheses"
+    )
+
+    -- Trailing comma, multi-line `else` outside parens, and empty `with`.
+    assert parse_rejects(
+        "func f() -> Void:\n    with open() as x[[,]]:\n        use(x)\n",
+        "unparenthesized `with` does not allow a trailing comma",
+        "remove the trailing `,`, or wrap the items in parentheses: `with (...):`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Void:\n    with open() as x else [[pure func(e):\n        e]]\n    use(x)\n",
+        "multi-line `with` items must be wrapped in parentheses",
+        "wrap multi-line `with` items in parentheses: `with (...):`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Void:\n    [[with]]:\n        void\n",
+        "`with` requires at least one item",
+        "list one or more `opener(...) as name` bindings, such as `with postgres_pool(cfg) as pool:`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Void:\n    [[with]] ():\n        void\n",
+        "`with` requires at least one item",
+        "list one or more `opener(...) as name` bindings, such as `with postgres_pool(cfg) as pool:`"
+    )

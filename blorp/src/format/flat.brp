@@ -1,0 +1,980 @@
+import:
+    bool: and
+    ../common/syntax/permissions: permission_name
+    ../common/syntax/syntax:
+        ArithmeticOperator(
+            AddOperator,
+            SubtractOperator,
+            MultiplyOperator,
+            DivideOperator,
+            RemainderOperator,
+            PowerOperator
+        ),
+        ComparisonOperator(
+            EqualOperator,
+            NotEqualOperator,
+            LessOperator,
+            GreaterOperator,
+            LessEqualOperator,
+            GreaterEqualOperator
+        ),
+        ExpressionBase(
+            VoidExpression,
+            IntegerExpression,
+            FloatExpression,
+            StringExpression,
+            InterpolatedString,
+            TemplateLiteral,
+            NameExpression,
+            DirectApplication,
+            QualifiedName,
+            QualifiedApplication,
+            VariantName,
+            VariantApplication,
+            ListExpression,
+            TupleExpression,
+            RangeExpression,
+            ComparisonExpression,
+            ArithmeticExpression,
+            NegationExpression,
+            IfExpression,
+            MatchExpression,
+            FirstExpression,
+            EnsembleExpression,
+            LambdaExpression,
+            PermissionExpression,
+            MockExpression,
+            WithExpression,
+            RecordExpression,
+            RecordUpdateExpression,
+            DictExpression,
+            CompletionNameHole
+        ),
+        LambdaBody(InlineBody, BlockBody),
+        LambdaParameter,
+        ParsedBinder(NamedBinder, DiscardBinder),
+        ParsedLambda,
+        ParsedPattern(
+            PatternName,
+            PatternVariantName,
+            PatternWildcard,
+            PatternConstructor,
+            PatternOr,
+            PatternList,
+            PatternTuple,
+            PatternLiteral,
+            PatternChar
+        ),
+        ParsedLiteralPattern(ParsedExactBytes, ParsedExactInt),
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
+        ParsedQualified,
+        ParsedMockBinding,
+        ParsedMockTarget,
+        ParsedWithItem,
+        ParsedMockTargetName(
+            UnqualifiedMockTargetName,
+            QualifiedMockTargetName,
+            MockTargetNameHole,
+            MockTargetMemberHole
+        ),
+        ParsedUnionVariant,
+        ParsedRecordField,
+        ParsedTypeParameter,
+        PatternHead(BareHead, QualifiedHead, UnionVariantHead),
+        PostfixOperation(ReceiverInvocation, FieldAccess, TupleIndex, CompletionMemberHole),
+        ReceiverApplication,
+        Purity(Pure, Impure),
+        Span,
+        SpreadTarget(SpreadName, SpreadWildcard),
+        TokenKind(PipeString, StringStart),
+        StringForm(PipeStringForm, PipeTemplateForm),
+        TypeSyntax(
+            TypeParameterSyntax,
+            AtomicType,
+            AppliedType,
+            QualifiedType,
+            CallableTypeSyntax,
+            TupleTypeSyntax
+        ),
+        ValueExpression,
+        WrittenGateway,
+        WrittenName,
+        WrittenPermission
+    ./printer: SourceView, has_comment, token_at, written
+    ./trivia: LINE_FEED_BYTE, MINUS_BYTE, SPACE_BYTE, TAB_BYTE
+
+
+-- Where a value stands, which decides what its written parentheses are.
+-- Parentheses that wrap a whole value can never change its meaning, so there
+-- they are layout: the printer removes them, and adds a pair exactly when it
+-- breaks an operator chain. Both directions are needed for idempotence.
+fixed union Placement:
+    -- A binding's value, an argument, an element, a condition, a body's final
+    -- value, a record field's or Dict entry's value, or a `?=` value.
+    WholeValue
+    -- Anywhere else: every pair the author wrote is kept.
+    PartValue
+
+
+-- The fewest method calls in a chain that always breaks, one per line.
+MIN_BROKEN_CHAIN_CALLS: Int = 2
+
+
+-- Where the code that parentheses around `value` can wrap ends: its last
+-- postfix operation, or its base. A pair ending at or after it wraps the
+-- whole value; one ending before it wraps the base and the operations up to
+-- the pair's end, as in `(x.f()).g()`.
+pure func content_end(value: ValueExpression) -> Int:
+    match value.applications.last():
+        Some(application): application.application_end()
+        None: value.base_span.end
+
+
+pure func wraps_whole(pair: Span, value: ValueExpression) -> Bool:
+    pair.end >= value.content_end()
+
+
+-- The parentheses printed around `value` where it stands. Pairs around an
+-- `if`, a `match` or a block lambda stay: removing one around a function's
+-- final `match` would turn its value into a tail match, another tree.
+pure func kept_parentheses(value: ValueExpression, placement: Placement) -> List[Span]:
+    match placement:
+        PartValue:
+            value.parentheses
+        WholeValue:
+            if value.base.holds_block():
+                value.parentheses
+            else:
+                value.parentheses.filter(pure func(pair: Span) -> Bool:
+                    pair
+                        .wraps_whole(value)
+                        .not()
+                )
+
+
+-- Whether a lambda's body is printed as a block below its header. A block
+-- body always is. So is an inline body whose header writes a return type:
+-- `func(field: String) -> Json: Text(field)` runs the type into the value,
+-- so the formatter moves the value to its own line, which makes the lambda a
+-- block lambda holding that one value.
+pure func prints_block_body(lambda: ParsedLambda) -> Bool:
+    match lambda.body:
+        BlockBody(_): True
+        InlineBody(_): lambda.return_type.is_some()
+
+
+pure func holds_block(base: ExpressionBase) -> Bool:
+    match base:
+        IfExpression(_) | MatchExpression(_) | PermissionExpression(_) | FirstExpression(_) | EnsembleExpression(_) | MockExpression(_) | WithExpression(_):
+            True
+        LambdaExpression(lambda):
+            lambda.prints_block_body()
+        _:
+            False
+
+
+pure func mock_target_text(source: SourceView, target: ParsedMockTarget) -> String:
+    base = match target.name:
+        UnqualifiedMockTargetName(name): source.name_text(name)
+        QualifiedMockTargetName(qualified): source.qualified_text(qualified)
+        MockTargetNameHole(_): ""
+        MockTargetMemberHole(module, _): "${source.name_text(module)}."
+
+    if target.type_arguments.is_empty():
+        base
+    else:
+        "${base}[${source.types_text(target.type_arguments)}]"
+
+
+pure func mock_binding_text(source: SourceView, binding: ParsedMockBinding) -> Option[String]:
+    source
+        .value_text(binding.replacement, WholeValue)
+        .map(pure func(rhs: String) -> String:
+            "${source.mock_target_text(binding.target)} = ${rhs}"
+        )
+
+
+pure func with_item_text(source: SourceView, item: ParsedWithItem) -> Option[String]:
+    opener ?= source.value_text(item.opener, WholeValue)
+    head = "${opener} as ${source.binder_text(item.binder)}"
+
+    match item.error_mapper:
+        None:
+            Some(head)
+        Some(mapper):
+            source
+                .value_text(mapper, WholeValue)
+                .map(pure func(mapped: String) -> String:
+                    "${head} else ${mapped}"
+                )
+
+
+pure func permission_list_text(permissions: List[WrittenPermission]) -> String:
+    var result = ""
+    var first: Bool = True
+
+    for item in permissions:
+        name = item.permission.permission_name()
+
+        if first:
+            result = name
+            first = False
+        else:
+            result = "${result}, ${name}"
+
+    result
+
+
+-- `module/path.function` as written: its tokens are contiguous, so the source
+-- between the first segment and the function name is the gateway's name.
+pure func gateway_name_text(source: SourceView, gateway: WrittenGateway) -> String:
+    match gateway.module_path.get(0):
+        Some(first): source.written({ gateway.name.span | start = first.span.start })
+        None: source.name_text(gateway.name)
+
+
+pure func written_gateway_text(source: SourceView, gateway: WrittenGateway) -> Option[String]:
+    name = source.gateway_name_text(gateway)
+
+    match gateway.predicate:
+        Some(predicate):
+            if source.has_comment(gateway.span.start, gateway.span.end):
+                None
+            else:
+                source
+                    .value_text(predicate.check, WholeValue)
+                    .map(pure func(check: String) -> String:
+                        "${name} if ${check}"
+                    )
+        None:
+            Some(name)
+
+
+pure func permission_item_text(source: SourceView, item: ParsedPermissionItem) -> Option[String]:
+    match item:
+        CoarsePermissionItem(domain):
+            Some(domain.permission.permission_name())
+        GatewayPermissionItem(domain, gateways, parens):
+            if source.has_comment(domain.span.start, parens.end - 1):
+                None
+            else:
+                gateways
+                    .map(pure func(gw: WrittenGateway) -> Option[String]:
+                        source.written_gateway_text(gw)
+                    )
+                    .joined(", ")
+                    .map(pure func(listed: String) -> String:
+                        "${domain.permission.permission_name()}(${listed})"
+                    )
+
+
+pure func name_text(source: SourceView, name: WrittenName) -> String:
+    source.written(name.span)
+
+
+pure func qualified_text(source: SourceView, qualified: ParsedQualified) -> String:
+    "${source.name_text(qualified.module)}.${source.name_text(qualified.name)}"
+
+
+pure func variant_text(source: SourceView, variant: ParsedUnionVariant) -> String:
+    "${source.name_text(variant.union_name)}.${source.name_text(variant.variant)}"
+
+
+pure func arithmetic_text(operator: ArithmeticOperator) -> String:
+    match operator:
+        AddOperator: "+"
+        SubtractOperator: "-"
+        MultiplyOperator: "*"
+        DivideOperator: "/"
+        RemainderOperator: "%"
+        PowerOperator: "^"
+
+
+pure func comparison_text(operator: ComparisonOperator) -> String:
+    match operator:
+        EqualOperator: "=="
+        NotEqualOperator: "!="
+        LessOperator: "<"
+        GreaterOperator: ">"
+        LessEqualOperator: "<="
+        GreaterEqualOperator: ">="
+
+
+pure func type_text(source: SourceView, written_type: TypeSyntax) -> String:
+    match written_type:
+        TypeParameterSyntax(name) | AtomicType(name):
+            source.name_text(name)
+        AppliedType(name, arguments, _):
+            "${source.name_text(name)}[${source.types_text(arguments)}]"
+        QualifiedType(qualified, arguments, _):
+            if arguments.is_empty():
+                source.qualified_text(qualified)
+            else:
+                "${source.qualified_text(qualified)}[${source.types_text(arguments)}]"
+        CallableTypeSyntax(purity, parameters, result, _):
+            "${purity.purity_text()}(${source.types_text(parameters)}) -> ${source.type_text(result)}"
+        TupleTypeSyntax(elements, _):
+            "(${source.types_text(elements)})"
+
+
+pure func types_text(source: SourceView, types: List[TypeSyntax]) -> String:
+    types
+        .map(pure func(written_type: TypeSyntax) -> String:
+            source.type_text(written_type)
+        )
+        .join(", ")
+
+
+private pure func type_parameter_text(source: SourceView, parameter: ParsedTypeParameter) -> String:
+    if parameter.bounds.is_empty():
+        source.name_text(parameter.name)
+    else:
+        bounds = parameter.bounds
+            .map(pure func(bound: TypeSyntax) -> String:
+                source.type_text(bound)
+            )
+            .join(" + ")
+
+        "${source.name_text(parameter.name)}: ${bounds}"
+
+
+-- `[T: Bound, U]`, or nothing when there are none.
+pure func type_parameters_text(source: SourceView, parameters: List[ParsedTypeParameter]) -> String:
+    if parameters.is_empty():
+        ""
+    else:
+        "[${parameters.map(pure func(parameter: ParsedTypeParameter) -> String: source.type_parameter_text(parameter)).join(", ")}]"
+
+
+pure func binder_text(source: SourceView, binder: ParsedBinder) -> String:
+    match binder:
+        NamedBinder(name): source.name_text(name)
+        DiscardBinder(_): "_"
+
+
+pure func lambda_parameter_text(source: SourceView, parameter: LambdaParameter) -> String:
+    match parameter.annotation:
+        Some(annotation): "${source.binder_text(parameter.binder)}: ${source.type_text(annotation)}"
+        None: source.binder_text(parameter.binder)
+
+
+-- The name a constructor pattern starts with.
+pure func pattern_head_text(source: SourceView, head: PatternHead) -> String:
+    match head:
+        BareHead(name): source.name_text(name)
+        QualifiedHead(qualified): source.qualified_text(qualified)
+        UnionVariantHead(variant): source.variant_text(variant)
+
+
+pure func pattern_text(source: SourceView, pattern: ParsedPattern) -> String:
+    match pattern:
+        PatternName(name):
+            source.name_text(name)
+        PatternVariantName(name):
+            source.name_text(name)
+        PatternWildcard(_):
+            "_"
+        -- A bare head with no fields keeps its parentheses: `Empty` alone is
+        -- a name pattern, a different tree from `Empty()`.
+        PatternConstructor(head, fields, _):
+            named = source.pattern_head_text(head)
+
+            match head:
+                BareHead(_):
+                    "${named}(${source.patterns_text(fields)})"
+                QualifiedHead(_) | UnionVariantHead(_):
+                    if fields.is_empty():
+                        named
+                    else:
+                        "${named}(${source.patterns_text(fields)})"
+        PatternOr(alternatives, _):
+            alternatives
+                .map(pure func(alternative: ParsedPattern) -> String:
+                    source.pattern_text(alternative)
+                )
+                .join(" | ")
+        PatternList(elements, spread, _):
+            rest = match spread:
+                Some(SpreadName(name)): "...${source.name_text(name)}"
+                Some(SpreadWildcard(_)): "..._"
+                None: ""
+
+            listed = if and(
+                elements
+                    .is_empty()
+                    .not(),
+                rest.length() > 0
+            ):
+                "${source.patterns_text(elements)}, ${rest}"
+            else:
+                source.patterns_text(elements) + rest
+
+            "[${listed}]"
+        PatternTuple(elements, _):
+            "(${source.patterns_text(elements)})"
+        -- Literals print as written; a negative Int loses the spaces after its
+        -- minus, as in a value.
+        PatternLiteral(ParsedExactBytes(_), span):
+            source.written(span)
+        PatternLiteral(ParsedExactInt(_), span):
+            source.number_text(span)
+        PatternChar(span):
+            source.written(span)
+
+
+private pure func patterns_text(source: SourceView, patterns: List[ParsedPattern]) -> String:
+    patterns
+        .map(pure func(pattern: ParsedPattern) -> String:
+            source.pattern_text(pattern)
+        )
+        .join(", ")
+
+
+-- Whether a String literal at `span` is written on marker lines: a pipe
+-- String, a raw block or a multi-line template literal.
+pure func is_pipe_string(source: SourceView, span: Span) -> Bool:
+    match source.token_at(span.start):
+        Some(token):
+            match token.kind:
+                PipeString(_, _): True
+                StringStart(PipeStringForm | PipeTemplateForm(_)): True
+                _: False
+        None:
+            False
+
+
+-- Whether a String literal at `span` is a raw block, which starts with the
+-- word `raw` rather than a `|`.
+pure func is_raw_block(source: SourceView, span: Span) -> Bool:
+    match source.token_at(span.start):
+        Some(token):
+            match token.kind:
+                -- The flag says `raw` opened the block.
+                PipeString(_, True): True
+                _: False
+        None:
+            False
+
+
+-- A numeric literal as written; a folded minus loses the spaces after it.
+private pure func number_text(source: SourceView, span: Span) -> String:
+    text = source.written(span)
+
+    if text.byte_at(0) == Some(MINUS_BYTE):
+        var digits = 1
+
+        while (
+            text
+                .byte_at(digits)
+                .map(pure func(byte: UInt8) -> Bool:
+                    [SPACE_BYTE, TAB_BYTE, LINE_FEED_BYTE].contains(byte)
+                )
+                .get_or(False)
+        ):
+            digits = digits + 1
+
+        (
+            "-"
+            + text
+                .byte_slice(digits, text.byte_length())
+                .get_or("")
+        )
+    else:
+        text
+
+
+-- Each text, joined by `separator`, or None when any has no flat form.
+pure func joined(texts: List[Option[String]], separator: String) -> Option[String]:
+    var parts: List[String] = []
+    var missing: Bool = False
+
+    for flat in texts:
+        match flat:
+            Some(part):
+                parts = parts.append(part)
+            None:
+                missing = True
+                break
+
+    if missing:
+        None
+    else:
+        Some(parts.join(separator))
+
+
+pure func values_text(
+    source: SourceView,
+    values: List[ValueExpression],
+    placement: Placement
+) -> Option[String]:
+    values
+        .map(pure func(value: ValueExpression) -> Option[String]:
+            source.value_text(value, placement)
+        )
+        .joined(", ")
+
+
+pure func purity_text(purity: Purity) -> String:
+    match purity:
+        Pure: "pure "
+        Impure: ""
+
+
+-- ` -> Type`, or nothing for an omitted result.
+pure func returned_text(source: SourceView, return_type: Option[TypeSyntax]) -> String:
+    match return_type:
+        Some(written_type): " -> ${source.type_text(written_type)}"
+        None: ""
+
+
+pure func lambda_header_text(source: SourceView, lambda: ParsedLambda) -> String:
+    parameters = lambda.parameters
+        .map(pure func(parameter: LambdaParameter) -> String:
+            source.lambda_parameter_text(parameter)
+        )
+        .join(", ")
+
+    "${lambda.purity.purity_text()}func(${parameters})${source.returned_text(lambda.return_type)}:"
+
+
+-- A prefix minus before a value that starts with one keeps a space, since
+-- `--` would start a comment.
+pure func negation_prefix(operand: String) -> String:
+    if operand.byte_at(0) == Some(MINUS_BYTE):
+        "- "
+    else:
+        "-"
+
+
+pure func negated_text(operand: String) -> String:
+    "${operand.negation_prefix()}${operand}"
+
+
+-- The one-line form of a sum or product chain. Its left spine is walked in a
+-- loop: a 2,000-term sum nests 2,000 deep.
+private pure func arithmetic_text_of(source: SourceView, base: ExpressionBase) -> Option[String]:
+    var rights: List[Option[String]] = []
+    var current = base
+    -- The loop below always replaces this: `base` is a sum or product.
+    var leftmost: Option[String] = None
+    var walking: Bool = True
+
+    while walking:
+        walking = False
+
+        match current:
+            ArithmeticExpression(operator, _, left, right):
+                rights = rights.append(
+                    source
+                        .value_text(right, PartValue)
+                        .map(pure func(text: String) -> String:
+                            "${operator.arithmetic_text()} ${text}"
+                        )
+                )
+
+                if left.continues_chain():
+                    current = left.base
+                    walking = True
+                else:
+                    leftmost = source.value_text(left, PartValue)
+            _:
+                void
+
+    [leftmost]
+        .concat(rights.reverse())
+        .joined(" ")
+
+
+-- Whether a left operand is the next link of an unparenthesized sum or
+-- product chain.
+pure func continues_chain(left: ValueExpression) -> Bool:
+    match left.base:
+        ArithmeticExpression(_, _, _, _):
+            and(left.applications.is_empty(), left.parentheses.is_empty())
+        _:
+            False
+
+
+pure func base_text(source: SourceView, base: ExpressionBase, span: Span) -> Option[String]:
+    match base:
+        VoidExpression:
+            Some("void")
+        IntegerExpression(_) | FloatExpression(_):
+            Some(source.number_text(span))
+        StringExpression(_) | InterpolatedString(_) | TemplateLiteral(_, _):
+            if source.is_pipe_string(span):
+                None
+            else:
+                Some(source.written(span))
+        NameExpression(name):
+            Some(source.name_text(name))
+        -- The formatter lexes without a hole, so none reaches it: the arm only
+        -- completes the match, as the two below do.
+        CompletionNameHole(hole):
+            Some(source.written(hole))
+        DirectApplication(callee, arguments):
+            source
+                .values_text(arguments, WholeValue)
+                .map(pure func(listed: String) -> String:
+                    "${source.name_text(callee)}(${listed})"
+                )
+        QualifiedName(qualified):
+            Some(source.qualified_text(qualified))
+        QualifiedApplication(qualified, arguments):
+            source
+                .values_text(arguments, WholeValue)
+                .map(pure func(listed: String) -> String:
+                    "${source.qualified_text(qualified)}(${listed})"
+                )
+        VariantName(variant):
+            Some(source.variant_text(variant))
+        VariantApplication(variant, arguments):
+            source
+                .values_text(arguments, WholeValue)
+                .map(pure func(listed: String) -> String:
+                    "${source.variant_text(variant)}(${listed})"
+                )
+        ListExpression(elements):
+            source
+                .values_text(elements, WholeValue)
+                .map(pure func(listed: String) -> String:
+                    "[${listed}]"
+                )
+        TupleExpression(elements):
+            source
+                .values_text(elements, WholeValue)
+                .map(pure func(listed: String) -> String:
+                    "(${listed})"
+                )
+        RangeExpression(low, high):
+            [source.value_text(low, PartValue), source.value_text(high, PartValue)].joined("..")
+        ComparisonExpression(operator, _, left, right):
+            [source.value_text(left, PartValue), source.value_text(right, PartValue)].joined(
+                " ${operator.comparison_text()} "
+            )
+        ArithmeticExpression(_, _, _, _):
+            source.arithmetic_text_of(base)
+        NegationExpression(_, operand):
+            source
+                .value_text(operand, PartValue)
+                .map(negated_text)
+        IfExpression(_) | MatchExpression(_) | PermissionExpression(_) | FirstExpression(_) | EnsembleExpression(_) | MockExpression(_) | WithExpression(_):
+            None
+        LambdaExpression(lambda):
+            match lambda.body:
+                InlineBody(value):
+                    if lambda.prints_block_body():
+                        None
+                    else:
+                        source
+                            .value_text(value, WholeValue)
+                            .map(pure func(body: String) -> String:
+                                "${source.lambda_header_text(lambda)} ${body}"
+                            )
+                BlockBody(_):
+                    None
+        RecordExpression(fields):
+            fields
+                .map(pure func(field: ParsedRecordField) -> Option[String]:
+                    source.field_text(field)
+                )
+                .joined(", ")
+                .map(pure func(listed: String) -> String:
+                    "{ ${listed} }"
+                )
+        RecordUpdateExpression(updated, fields):
+            replaced = fields
+                .map(pure func(field: ParsedRecordField) -> Option[String]:
+                    source.field_text(field)
+                )
+                .joined(", ")
+
+            [source.value_text(updated, PartValue), replaced]
+                .joined(" | ")
+                .map(pure func(inside: String) -> String:
+                    "{ ${inside} }"
+                )
+        DictExpression(entries):
+            if entries.is_empty():
+                Some("{}")
+            else:
+                entries
+                    .map(pure func(entry) -> Option[String]:
+                        [
+                            source.value_text(entry.key, PartValue),
+                            source.value_text(entry.value, WholeValue)
+                        ].joined(" => ")
+                    )
+                    .joined(", ")
+                    .map(pure func(listed: String) -> String:
+                        "{ ${listed} }"
+                    )
+
+
+pure func field_text(source: SourceView, field: ParsedRecordField) -> Option[String]:
+    source
+        .value_text(field.value, WholeValue)
+        .map(pure func(value: String) -> String:
+            "${source.name_text(field.name)} = ${value}"
+        )
+
+
+pure func application_end(application: PostfixOperation) -> Int:
+    match application:
+        ReceiverInvocation(call): call.span.end
+        FieldAccess(field): field.span.end
+        TupleIndex(_, span): span.end
+        CompletionMemberHole(hole): hole.end
+
+
+pure func application_text(source: SourceView, application: PostfixOperation) -> Option[String]:
+    match application:
+        ReceiverInvocation(call):
+            source
+                .values_text(call.arguments, WholeValue)
+                .map(pure func(listed: String) -> String:
+                    ".${source.name_text(call.callee)}(${listed})"
+                )
+        FieldAccess(field):
+            Some(".${source.name_text(field)}")
+        CompletionMemberHole(hole):
+            Some(".${source.written(hole)}")
+        TupleIndex(index, _):
+            source
+                .value_text(index, PartValue)
+                .map(pure func(inner: String) -> String:
+                    "[${inner}]"
+                )
+
+
+-- How many of the `open` innermost pairs of `pairs` close before the part of
+-- a value that ends at `next_end`: those that end before it, since a pair
+-- that wraps a part ends after it.
+pure func closing_count(pairs: List[Span], open: Int, next_end: Int) -> Int:
+    var still_open = open
+    var closing: Bool = True
+
+    while and(closing, still_open > 0):
+        closing = False
+
+        match pairs.get(still_open - 1):
+            Some(pair):
+                if pair.end < next_end:
+                    still_open = still_open - 1
+                    closing = True
+            None:
+                void
+
+    open - still_open
+
+
+-- Whether any of `pairs` wraps the whole of `value`.
+pure func has_whole_pair(value: ValueExpression, pairs: List[Span]) -> Bool:
+    pairs.any_match(pure func(pair: Span) -> Bool:
+        pair.wraps_whole(value)
+    )
+
+
+-- The pairs that wrap `value` short of its whole, outermost first.
+pure func partial_pairs(value: ValueExpression, pairs: List[Span]) -> List[Span]:
+    pairs.filter(pure func(pair: Span) -> Bool:
+        pair
+            .wraps_whole(value)
+            .not()
+    )
+
+
+-- Where the first token of `value` is, inside any written parentheses that
+-- wrap part of it.
+pure func content_start(value: ValueExpression) -> Int:
+    var start = value.base_span.start
+
+    for pair in value.parentheses:
+        start = start.min(pair.start)
+
+    start
+
+
+-- One link of a method chain: a call, and the field reads and indexes after it.
+record ChainLink {
+    call: ReceiverApplication,
+    rest: List[PostfixOperation]
+}
+
+
+-- A value's postfix operations split into its head and its links. The head
+-- is what precedes the first call outside the written parentheses: the base,
+-- the field reads before that call, and everything a pair wraps short of the
+-- whole value, as `(x.f()).g()` has the head `(x.f())` and one link. A link
+-- is a call with the field reads after it.
+record ChainSplit {
+    head: List[PostfixOperation],
+    head_end: Int,
+    links: List[ChainLink]
+}
+
+
+-- The one place that counts a chain's calls: both the flat form and the
+-- layout read the links from here.
+pure func chain_split(value: ValueExpression, pairs: List[Span]) -> ChainSplit:
+    var head_end = value.base_span.end
+
+    for pair in value.partial_pairs(pairs):
+        head_end = head_end.max(pair.end)
+
+    var head: List[PostfixOperation] = []
+    var links: List[ChainLink] = []
+
+    for application in value.applications:
+        match application:
+            ReceiverInvocation(call):
+                if and(links.is_empty(), application.application_end() <= head_end):
+                    head = head.append(application)
+                else:
+                    links = links.append({ call = call, rest = [] })
+            FieldAccess(_) | TupleIndex(_, _) | CompletionMemberHole(_):
+                match links.last():
+                    Some(link):
+                        links = links
+                            .take(links.length() - 1)
+                            .append({ link | rest = link.rest.append(application) })
+                    None:
+                        head = head.append(application)
+
+    { head = head, head_end = head_end, links = links }
+
+
+-- Whether the links of `value` are a chain that always breaks.
+pure func has_broken_links(value: ValueExpression, pairs: List[Span]) -> Bool:
+    (
+        value
+            .chain_split(pairs).links
+            .length()
+        >= MIN_BROKEN_CHAIN_CALLS
+    )
+
+
+-- What the outermost of `pairs` wraps: the base and the operations up to the
+-- pair's end, with the pairs inside it. None when there are no pairs.
+pure func outer_pair_contents(
+    value: ValueExpression,
+    pairs: List[Span]
+) -> Option[(Span, ValueExpression)]:
+    match pairs.get(0):
+        Some(outer):
+            Some(
+                (
+                    outer,
+                    { value |
+                        applications = value.applications.filter(
+                            pure func(application: PostfixOperation) -> Bool:
+                                application.application_end() <= outer.end
+                        ),
+                        parentheses = pairs.drop(1),
+                        span = { value.span | end = outer.end }
+                    }
+                )
+            )
+        None:
+            None
+
+
+-- Whether `value` holds a chain that always breaks anywhere in it that is not
+-- inside another value: in its links, within written parentheses, or in an
+-- operator operand. Walks the left spine in a
+-- loop so deep left-nested sums use constant stack.
+pure func holds_broken_chain(value: ValueExpression, pairs: List[Span]) -> Bool:
+    var current = value
+    var current_pairs = pairs
+    var found: Bool = False
+    var walking: Bool = True
+
+    while walking:
+        walking = False
+
+        if current.applications.length() >= MIN_BROKEN_CHAIN_CALLS:
+            if current.has_broken_links(current_pairs):
+                found = True
+
+        if found.not():
+            match current.outer_pair_contents(current_pairs):
+                Some((_, contents)):
+                    current = contents
+                    current_pairs = contents.parentheses
+                    walking = True
+                None:
+                    if current.applications.is_empty():
+                        match current.base:
+                            ArithmeticExpression(_, _, left, right) | ComparisonExpression(_, _, left, right):
+                                if right.holds_broken_chain(right.kept_parentheses(PartValue)):
+                                    found = True
+                                else:
+                                    current = left
+                                    current_pairs = left.kept_parentheses(PartValue)
+                                    walking = True
+                            NegationExpression(_, operand):
+                                current = operand
+                                current_pairs = operand.kept_parentheses(PartValue)
+                                walking = True
+                            RangeExpression(low, high):
+                                if high.holds_broken_chain(high.kept_parentheses(PartValue)):
+                                    found = True
+                                else:
+                                    current = low
+                                    current_pairs = low.kept_parentheses(PartValue)
+                                    walking = True
+                            _:
+                                void
+
+    found
+
+
+-- `value` on one line where it stands, or None when it has none. Comments are
+-- the caller's to check: a construct holding one is broken however short.
+pure func value_text(
+    source: SourceView,
+    value: ValueExpression,
+    placement: Placement
+) -> Option[String]:
+    pairs = value.kept_parentheses(placement)
+
+    if value.holds_broken_chain(pairs):
+        None
+    else:
+        source.flat_text(value, pairs)
+
+
+-- `value` on one line, once `value_text` has found no chain that must break.
+private pure func flat_text(
+    source: SourceView,
+    value: ValueExpression,
+    pairs: List[Span]
+) -> Option[String]:
+    var parts: List[Option[String]] = [
+        Some("(".repeated(pairs.length())),
+        source.base_text(value.base, value.base_span)
+    ]
+
+    var open = pairs.length()
+
+    for application in value.applications:
+        closing = closing_count(pairs, open, application.application_end())
+
+        parts = parts
+            .append(Some(")".repeated(closing)))
+            .append(source.application_text(application))
+
+        open = open - closing
+
+    parts
+        .append(Some(")".repeated(open)))
+        .joined("")
+
+
+pure func repeated(text: String, count: Int) -> String:
+    var result = ""
+
+    for _ in 0..count:
+        result = result + text
+
+    result

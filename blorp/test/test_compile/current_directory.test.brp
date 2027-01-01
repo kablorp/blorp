@@ -1,0 +1,240 @@
+---
+Native cases for the environment operations (current directory and
+environment variables): programs that read them, whose results and Strings
+keep their ownership, and programs that call only system.current_directory or
+system.environment_variable and so must emit valid C under -Werror with
+exactly their helper. Each program compiles once within its ceiling, then
+runs with exact stdout, status and strict allocation counts.
+---
+import:
+    testing: TestFailure
+    ../driver/e2e: E2eContext, check_in_context, check_program
+    ../driver/harness:
+        CCompiler,
+        CompileCeiling,
+        CompileInput(SingleSource),
+        NativeRun,
+        StrictReport(BalancedAllocations),
+        fixture_program,
+        isolated,
+        prints,
+        run_expecting,
+        verify_program
+
+
+private NATIVE_INPUTS: String = "blorp/test/test_compile/native_inputs/"
+private NATIVE_LIBRARY: String = "blorp/test/test_compile/native_inputs/library"
+
+
+private SHELL: String = "/bin/sh"
+private SHELL_TIMEOUT_MS: Int = 10000
+
+
+-- Runs one POSIX shell script with positional arguments and returns its stdout.
+-- The shell reports the physical directory (`pwd -P`) independently of the
+-- system call under test.
+private func shell(
+    label: String,
+    script: String,
+    arguments: List[String]
+) -> Result[String, String]:
+    invocation ?= isolated(SHELL, ["-c", script, "sh"].concat(arguments))
+    ran ?= run_expecting(label, invocation, SHELL_TIMEOUT_MS, 0)
+
+    if ran.stderr == "":
+        Ok(ran.stdout)
+    else:
+        Err("${label}: shell wrote to stderr: ${ran.stderr}")
+
+
+private pure func run_in(
+    directory: String,
+    label: String,
+    stdout: String,
+    allocations: Int
+) -> NativeRun:
+    {
+        label = Some(label),
+        arguments = [],
+        directory = Some(directory),
+        descriptor_limit = None,
+        environment = {},
+        status = 0,
+        stdout = stdout,
+        stderr = "",
+        report = BalancedAllocations(allocations)
+    }
+
+
+-- The physical directory, as `pwd -P` reports it, with a trailing newline.
+private func verify_directory_runs(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    allocations: Int
+) -> Result[Void, String]:
+    physical ?= shell(name + "-physical", "cd \"$1\" && pwd -P", [work_directory])
+
+    verify_program(
+        compiler,
+        c_compiler,
+        work_directory,
+        fixture_program(name, fixture, ceiling, [
+            run_in("/", "root", "/\n", allocations),
+            run_in(work_directory, "temporary", physical, allocations)
+        ])
+    )
+
+
+private func in_two_directories(
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    allocations: Int
+) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_directory_runs(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            name,
+            fixture,
+            ceiling,
+            allocations
+        )
+    )
+
+
+test "native Result reaches real main in two CWDs":
+    assert in_two_directories(
+        "current_directory_basic",
+        "current_directory/basic",
+        { allocations = 182703 },
+        2
+    )
+
+
+test "ignored Result and escaping String keep ownership":
+    assert in_two_directories(
+        "current_directory_ownership",
+        "current_directory/ownership",
+        { allocations = 183016 },
+        4
+    )
+
+
+test "a program that calls only system.current_directory is valid C under -Werror":
+    assert check_program(
+        { prints(
+            "system_native_current_directory",
+            "current_directory/natives_current_directory",
+            { allocations = 125268 },
+            "/\n",
+            3
+        ) |
+            input = SingleSource("${NATIVE_INPUTS}current_directory/natives_current_directory.brp"),
+            library_root = NATIVE_LIBRARY
+        }
+    )
+
+
+-- Measured compile cost: 8689 allocations (+15% = 9993).
+test "a program that calls only system.environment_variable is valid C under -Werror":
+    assert check_program(
+        { fixture_program(
+            "system_native_environment_variable",
+            "current_directory/natives_environment_variable",
+            { allocations = 9993 },
+            [
+                {
+                    label = None,
+                    arguments = [],
+                    directory = None,
+                    descriptor_limit = None,
+                    environment = { "BLORP_NATIVE_ENV" => Some("hello") },
+                    status = 0,
+                    stdout = "hello\n",
+                    stderr = "",
+                    report = BalancedAllocations(1)
+                }
+            ]
+        ) |
+            input = SingleSource(
+                "${NATIVE_INPUTS}current_directory/natives_environment_variable.brp"
+            ),
+            library_root = NATIVE_LIBRARY
+        }
+    )
+
+
+-- Measured compile cost: 69739 allocations (+15% = 80200).
+test "environment/variables.get_variable reads set, empty, unset, invalid, and concurrent lookups":
+    assert check_program(
+        fixture_program(
+            "environment_variable_basic",
+            "current_directory/environment_variable",
+            { allocations = 80200 },
+            [
+                {
+                    label = None,
+                    arguments = [],
+                    directory = None,
+                    descriptor_limit = None,
+                    environment = {
+                        "BLORP_TEST_SET" => Some("blorp-value"),
+                        "BLORP_TEST_EMPTY" => Some(""),
+                        "BLORP_TEST_UNSET" => None
+                    },
+                    status = 0,
+                    stdout = "set=some(blorp-value)\nempty=some()\nunset=none\nblank=err(invalid environment variable name; a name is nonempty and has no = or NUL)\nequals=err(invalid environment variable name; a name is nonempty and has no = or NUL)\nconcurrent=some(blorp-value)|none\n",
+                    stderr = "",
+                    report = BalancedAllocations(15)
+                }
+            ]
+        )
+    )
+
+
+-- fixtures/current_directory/dotenv.brp writes its files into a directory it
+-- makes, so the case needs no prepared tree. BLORP_TEST_SET is in both the
+-- environment and the file, and the environment's value is the one read.
+private DOTENV_OUTPUT: String =
+    |settings=ok(2)
+    |malformed=err(line 2: a $ is not expanded; to keep it, put the value in single quotes or write \$ inside double quotes; otherwise write the full value here)
+    |absent=err(no such file)
+    |directory=err(is a directory)
+    |guarded settings=ok(2)
+    |guarded malformed=err(permission denied)
+    |both=some(blorp-value)
+    |file only=some(only in the file)
+    |empty in the environment=some()
+    |neither=none
+    |invalid=err(invalid environment variable name; a name is nonempty and has no = or NUL)
+    |
+
+
+-- Measured compile cost: 251197 allocations (+15% = 288900).
+test "dotenv.load reads a file, and get_variable_with_fallback reads the environment first":
+    assert check_program(
+        fixture_program("dotenv_load", "current_directory/dotenv", { allocations = 288900 }, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {
+                    "BLORP_TEST_SET" => Some("blorp-value"),
+                    "BLORP_TEST_EMPTY" => Some(""),
+                    "BLORP_TEST_UNSET" => None,
+                    "BLORP_TEST_NEITHER" => None
+                },
+                status = 0,
+                stdout = DOTENV_OUTPUT,
+                stderr = "",
+                report = BalancedAllocations(147)
+            }
+        ])
+    )

@@ -1,0 +1,168 @@
+---
+How Check stores each union (rule 8). A union with one variant and one
+payload is stored as that payload when the payload never reaches the union
+again by any path: type arguments, phantom ones included, records, Lists,
+callables and erased unions. The walk is conservative: it declines a union
+that would be safe to erase, such as a rose tree, but never erases one that
+is not. Any other union is on the heap when it contains itself, and is a
+tagged value otherwise.
+---
+import:
+    ../../../../src/common/analysis/check/check: check, checked_functions
+    ../../../../src/common/analysis/check/model:
+        UnionStorage(StoredAsPayload, StoredByValue, StoredOnHeap)
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../support/module_input: parse_modules
+
+
+private ENTRY: String =
+    |func main() -> Int:
+    |    0
+    |
+
+
+-- How each union the program declares is stored, in declaration order, when
+-- the program is accepted; the foundation's unions are left out.
+private pure func stored(declarations: String) -> Option[List[UnionStorage]]:
+    match parse_modules([{ source = declarations + ENTRY, targets = [] }]):
+        Err(_):
+            None
+        Ok(parsed):
+            match check(parsed):
+                Err(_):
+                    None
+                Ok(accepted):
+                    var storages: List[UnionStorage] = []
+
+                    for declaration in checked_functions(accepted).unions:
+                        if declaration.name.span.source == module_source(ROOT_MODULE_ID):
+                            storages = storages.append(declaration.storage)
+
+                    Some(storages)
+
+
+pure test "a plain payload is stored as itself":
+    program: String =
+        |union Meters:
+        |    Underlying(Int)
+        |
+
+    assert stored(program) == Some([StoredAsPayload])
+
+
+pure test "a generic payload is stored as itself":
+    program: String =
+        |union Id[t]:
+        |    private Underlying(Int)
+        |union Wrapper[t]:
+        |    Underlying(t)
+        |
+
+    assert stored(program) == Some([StoredAsPayload, StoredAsPayload])
+
+
+-- An erased union holding another is still erased: Outer is Inner is Int.
+pure test "a payload of another erased union is stored as itself":
+    program: String =
+        |union Inner:
+        |    Underlying(Int)
+        |union Outer:
+        |    Underlying(Inner)
+        |
+
+    assert stored(program) == Some([StoredAsPayload, StoredAsPayload])
+
+
+pure test "a union that contains itself is on the heap":
+    program: String =
+        |union Chain:
+        |    Again(Option[Chain])
+        |
+
+    assert stored(program) == Some([StoredOnHeap])
+
+
+-- A List is a pointer, so the tree does not contain itself, but its payload
+-- reaches it, so it is not erased.
+pure test "a rose tree is a tagged value":
+    program: String =
+        |union Tree:
+        |    Node(List[Tree])
+        |
+
+    assert stored(program) == Some([StoredByValue])
+
+
+-- `Tag[Node]` stores an Int, but its phantom argument names Node.
+pure test "a phantom argument cycle is a tagged value":
+    program: String =
+        |union Tag[t]:
+        |    Underlying(Int)
+        |union Node:
+        |    Underlying(Tag[Node])
+        |
+
+    assert stored(program) == Some([StoredAsPayload, StoredByValue])
+
+
+pure test "a cycle through a callable is a tagged value":
+    program: String =
+        |union Step:
+        |    Then((Int) -> Step)
+        |
+
+    assert stored(program) == Some([StoredByValue])
+
+
+-- The record reaches the union only through a List, so neither contains
+-- itself, and the walk follows the record to that List.
+pure test "a cycle through a record is a tagged value":
+    program: String =
+        |record Holder {
+        |    held: List[Held],
+        |}
+        |union Held:
+        |    Underlying(Holder)
+        |
+
+    assert stored(program) == Some([StoredByValue])
+
+
+-- The erased union stores its argument by value, which is the union.
+pure test "a cycle through an erased union is on the heap":
+    program: String =
+        |union Box[v]:
+        |    Underlying(v)
+        |union Hidden:
+        |    Underlying(Box[Hidden])
+        |
+
+    assert stored(program) == Some([StoredAsPayload, StoredOnHeap])
+
+
+pure test "a union with two variants is a tagged value":
+    program: String =
+        |union Pick:
+        |    Left(Int)
+        |    Right(Int)
+        |
+
+    assert stored(program) == Some([StoredByValue])
+
+
+pure test "a union with two payloads is a tagged value":
+    program: String =
+        |union Pair:
+        |    Underlying(Int, Int)
+        |
+
+    assert stored(program) == Some([StoredByValue])
+
+
+pure test "a variant without a payload is a tagged value":
+    program: String =
+        |union Unit:
+        |    Only
+        |
+
+    assert stored(program) == Some([StoredByValue])

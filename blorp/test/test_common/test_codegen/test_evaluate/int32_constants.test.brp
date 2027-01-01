@@ -1,0 +1,179 @@
+---
+Int32 constant evaluation: literals, arithmetic, wrapping, division guards,
+comparisons, formatting, width conversions, and literal patterns all compute
+natively in `evaluate` using the compiler's own Int32 runtime.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: ParsedProgram
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../../../src/common/codegen/evaluate/evaluate:
+        ConstantValue(
+            Float32Constant,
+            FloatConstant,
+            Int32Constant,
+            Int64Constant,
+            StringConstant,
+            UInt8Constant
+        ),
+        LANGUAGE_LIMITS,
+        constant_values,
+        evaluate
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/specialize/specialize: specialize
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/mock_fs: empty_fs, add_standard_library_at, load_program_with_sources_in_fs
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private ROOT: String = "build/int32-constants/main.brp"
+
+
+private test func loaded_program(source: String) -> Result[ParsedProgram, String]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(_): Err("the program does not load")
+        Ok(loaded): Ok(loaded.program)
+
+
+-- The values of every constant of `source`, or why there are none.
+private test func computed_values(source: String) -> Result[List[ConstantValue], String]:
+    program ?= loaded_program(source)
+
+    match check(program):
+        Err(failure):
+            Err("check: ${render_failure(failure).first.message}")
+        Ok(checked):
+            match (
+                specialize(checked)
+                    .and_then(lower)
+                    .and_then(own)
+                    .and_then(verify)
+            ):
+                Err(error):
+                    Err("lower to verify: ${error.message}")
+                Ok(verified):
+                    match verified.evaluate(LANGUAGE_LIMITS):
+                        Ok(table): Ok(table.constant_values())
+                        Err(_): Err("evaluation failed")
+
+
+-- A literal and a read of another constant compute exact Int32 values.
+test func an_int32_literal_and_a_read_of_it_are_hosted() -> Result[Void, TestFailure]:
+    source: String =
+        |ONE: Int32 = 1
+        |LOW: Int32 = -2147483648
+        |SAME: Int32 = LOW
+        |func main() -> Int:
+        |    0
+        |
+
+    values ?= computed_values(source)
+
+    match values:
+        [Int32Constant(one), Int32Constant(low), Int32Constant(same)]:
+            assert one == 1
+            assert low == -2147483648
+            assert same == low
+        _:
+            assert False, "expected three Int32 constants, not ${debug.to_string(values)}"
+
+    Ok(void)
+
+
+-- Arithmetic, wrapping, division guards, comparisons, formatting, and
+-- conversions all delegate to the host Int32 runtime.
+test func int32_operations_and_conversions_are_hosted() -> Result[Void, TestFailure]:
+    source: String =
+        raw
+            |import:
+            |    int32: INT32_MAX, INT32_MIN
+            |SUM: Int32 = INT32_MAX + 1
+            |QUOTIENT: Int32 = INT32_MIN / -1
+            |ZERO_DIV: Int32 = INT32_MAX / 0
+            |TWO: Int32 = 2
+            |POWER: Int32 = TWO ^ 31
+            |WIDE: Int = INT32_MIN.to_int()
+            |NARROWED: Int32 = (4294967297).wrapped_to_int32()
+            |BYTE: UInt8 = 200
+            |FROM_BYTE: Int32 = BYTE.to_int32()
+            |TO_BYTE: UInt8 = INT32_MAX.wrapped_to_uint8()
+            |AS_FLOAT: Float = INT32_MAX.to_float()
+            |ODD: Int32 = 16777219
+            |AS_FLOAT32: Float32 = ODD.to_float32()
+            |TEXT: String = "${SUM} ${QUOTIENT} ${POWER} ${INT32_MIN < INT32_MAX}"
+            |func main() -> Int:
+            |    0
+            |
+
+    values ?= computed_values(source)
+
+    assert values.contains(Int32Constant(-2147483648)), "SUM, QUOTIENT and POWER wrap to INT32_MIN"
+
+    assert values.contains(Int32Constant(0)), "ZERO_DIV is 0"
+
+    assert values.contains(Int32Constant(1)), "NARROWED wraps to 1"
+
+    assert values.contains(Int32Constant(200)), "FROM_BYTE keeps 200"
+
+    assert values.contains(Int64Constant(-2147483648)), "WIDE widens INT32_MIN"
+
+    assert values.contains(UInt8Constant(255)), "TO_BYTE wraps to 255"
+
+    assert values.contains(FloatConstant(2147483647.0)), "AS_FLOAT is exact"
+
+    assert values.contains(Float32Constant(16777220.0)), "AS_FLOAT32 rounds 16777219 to 16777220"
+
+    assert values.contains(
+        StringConstant("-2147483648 -2147483648 -2147483648 True")
+    ), "TEXT shows the wrapped values"
+
+    Ok(void)
+
+
+-- The literal pattern tests the Int32 constant directly.
+test func a_literal_pattern_tests_an_int32_constant() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func describe(value: Int32) -> Int:
+        |    match value:
+        |        -2147483648: 1
+        |        0: 2
+        |        _: 3
+        |LOW: Int32 = -2147483648
+        |ZERO: Int32 = 0
+        |OTHER: Int32 = 5
+        |FIRST: Int = describe(LOW)
+        |SECOND: Int = describe(ZERO)
+        |THIRD: Int = describe(OTHER)
+        |func main() -> Int:
+        |    0
+        |
+
+    values ?= computed_values(source)
+
+    assert values.contains(Int64Constant(1)), "FIRST matches the INT32_MIN arm"
+    assert values.contains(Int64Constant(2)), "SECOND matches the 0 arm"
+    assert values.contains(Int64Constant(3)), "THIRD falls to the wildcard"
+    Ok(void)
+
+
+test "an Int32 literal and a read of it are hosted":
+    assert an_int32_literal_and_a_read_of_it_are_hosted()
+
+
+test "Int32 operations and conversions are hosted":
+    assert int32_operations_and_conversions_are_hosted()
+
+
+test "a literal pattern tests an Int32 constant":
+    assert a_literal_pattern_tests_an_int32_constant()

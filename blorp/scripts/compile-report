@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Report what one program costs to build: blorp's compile, the C compiler, and the C by module.
+
+  blorp/scripts/compile-report INPUT.brp [--compiler PATH] [--library-root DIRECTORY] [--cc PATH]
+                               [--rounds N] [--top N] [--output DIRECTORY] [-- CC_ARGUMENT ...]
+
+It compiles INPUT.brp to C --rounds times and keeps the fastest run, then links
+that C at -O0, as `blorp run` does, and at -O2, as `blorp run --release` does,
+each --rounds times. It then charges every byte of the C to the module whose
+function it is in. The compiler labels each function it emits with a
+`/* module.function */` comment at the start of its line; the C before the
+first label is the runtime, the type declarations and the helpers generated
+for them, which no label divides. The equality functions and debug formats
+the compiler derives belong to no module and share a row of their own. A
+label names a module by its file's name alone, so two files of one name in
+different folders share a row, and a constructor the compiler derives is
+labelled `Union.Variant`, so it is listed under its union's name.
+
+Times are wall-clock and vary with the host's load. Retired instructions do
+not; they are printed where the host can count them (/usr/bin/time -l on
+macOS, perf on Linux). The C compiler's instructions are not counted, since it
+does its work in a child process the counter does not follow.
+
+Arguments after `--` go to the C compiler, for a program whose link needs
+more than the flags below. The C and both programs are kept under --output,
+by default a temporary directory that is removed. Python 3 standard library
+only.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+
+# What `blorp run` passes the C compiler after the paths: link_flags and
+# platform_link_arguments in blorp/src/common/launch/launch.brp, copied by
+# hand, so a change there must be made here. A program that needs more
+# (blorp/src/common/codegen/links.brp) takes it after `--`.
+LINK_FLAGS = ["-std=c11", "-w", "-DBLORP_MEMORY_DIAGNOSTICS=0", "-lm", "-lpthread"]
+STACK_PROBE_FLAG = "-fstack-check" if sys.platform == "darwin" else "-fstack-clash-protection"
+OPTIMIZATION_LEVELS = ["-O0", "-O2"]
+# A function's label, as label_text in blorp/src/common/syntax/source.brp
+# writes it and emit places it, at the start of the function's line. A
+# declared function's is its module's file stem, a dot, then its name, which
+# may hold spaces ("count lambda"). The derived ones are matched first: the
+# debug format's label has the declared shape but names no module.
+DERIVED_LABEL = re.compile(rb"^/\* (equality for [^*]*|debug\.to_string[^*]*) \*/ ")
+FUNCTION_LABEL = re.compile(rb"^/\* ([^.*\s]+)\.[^*]* \*/ ")
+UNLABELLED = "(runtime, types and generated helpers)"
+DERIVED = "(derived equality and debug formats)"
+MACOS_INSTRUCTIONS = re.compile(r"(\d+)\s+instructions retired")
+PERF_INSTRUCTIONS = re.compile(r"^(\d+),,instructions", re.MULTILINE)
+
+
+def fail(message):
+    sys.exit("error: compile-report: " + message)
+
+
+def instruction_counter():
+    """The command prefix and output pattern of this host's counter, or None."""
+    if sys.platform == "darwin" and os.access("/usr/bin/time", os.X_OK):
+        return ["/usr/bin/time", "-l"], MACOS_INSTRUCTIONS
+    if shutil.which("perf"):
+        return ["perf", "stat", "-x,", "-e", "instructions:u"], PERF_INSTRUCTIONS
+    return None
+
+
+def fastest(command, rounds, what, counter=None):
+    """Runs `command` `rounds` times; returns its least seconds and least instructions (or None)."""
+    prefix, pattern = counter if counter else ([], None)
+    seconds, instructions = [], []
+    for _ in range(rounds):
+        start = time.monotonic()
+        result = subprocess.run([*prefix, *command], capture_output=True, text=True)
+        seconds.append(time.monotonic() - start)
+        if result.returncode != 0:
+            fail("%s failed (%d):\n%s" % (what, result.returncode, result.stderr.rstrip()))
+        found = pattern.search(result.stderr) if pattern else None
+        if found:
+            instructions.append(int(found.group(1)))
+    return min(seconds), min(instructions) if instructions else None
+
+
+def bytes_by_module(c_path):
+    """Charges each line of the C to the module of the labelled function it follows.
+
+    Returns each module's bytes and functions, the unlabelled bytes first under UNLABELLED."""
+    sizes, functions = Counter(), Counter()
+    module = UNLABELLED
+    with open(c_path, "rb") as source:
+        for line in source:
+            if DERIVED_LABEL.match(line):
+                module = DERIVED
+                functions[module] += 1
+            else:
+                label = FUNCTION_LABEL.match(line)
+                if label:
+                    module = label.group(1).decode()
+                    functions[module] += 1
+            sizes[module] += len(line)
+    return sizes, functions
+
+
+def print_modules(sizes, functions, top):
+    total = sum(sizes.values())
+    print("emitted C: %s bytes" % format(total, ","))
+    print("%12s %6s %10s  %s" % ("bytes", "%", "functions", "module"))
+    ranked = sorted(sizes.items(), key=lambda item: (-item[1], item[0]))
+    for module, size in ranked[:top]:
+        print("%12s %5.1f%% %10d  %s" % (format(size, ","), 100 * size / total, functions[module], module))
+    rest = ranked[top:]
+    if rest:
+        size = sum(item[1] for item in rest)
+        count = sum(functions[item[0]] for item in rest)
+        print("%12s %5.1f%% %10d  (%d other modules)" % (format(size, ","), 100 * size / total, count, len(rest)))
+
+
+def report(arguments, directory):
+    c_path = os.path.join(directory, "program.c")
+    compile_command = [arguments.compiler, "compile", arguments.input, "-o", c_path]
+    if arguments.library_root:
+        compile_command += ["--library-root", arguments.library_root]
+    seconds, instructions = fastest(compile_command, arguments.rounds, "blorp compile", instruction_counter())
+    counted = "" if instructions is None else "  %.3f G instructions" % (instructions / 1e9)
+    print("%-14s %8.3f s%s" % ("blorp compile", seconds, counted))
+    for level in OPTIMIZATION_LEVELS:
+        program = os.path.join(directory, "program" + level)
+        link_command = [arguments.cc, c_path, "-o", program, level, *LINK_FLAGS, STACK_PROBE_FLAG,
+                        *arguments.cc_arguments]
+        seconds, _ = fastest(link_command, arguments.rounds, "%s %s" % (arguments.cc, level))
+        print("%-14s %8.3f s  program %s bytes" % ("cc " + level, seconds, format(os.path.getsize(program), ",")))
+    print()
+    print_modules(*bytes_by_module(c_path), arguments.top)
+
+
+def main():
+    words = sys.argv[1:]
+    split = words.index("--") if "--" in words else len(words)
+    own, cc_arguments = words[:split], words[split + 1:]
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                     usage="%(prog)s INPUT.brp [options] [-- CC_ARGUMENT ...]")
+    parser.add_argument("input", metavar="INPUT.brp")
+    parser.add_argument("--compiler", default="blorp/build/blorp", help="the blorp to measure (default: %(default)s)")
+    parser.add_argument("--library-root", metavar="DIRECTORY",
+                        help="the standard library to compile against (default: the compiler's own)")
+    parser.add_argument("--cc", default="cc", help="the C compiler (default: cc on PATH)")
+    parser.add_argument("--rounds", type=int, default=3, help="runs of each step; the fastest is kept (default: 3)")
+    parser.add_argument("--top", type=int, default=12, help="modules to list (default: 12)")
+    parser.add_argument("--output", metavar="DIRECTORY", help="keep the C and both programs here")
+    arguments = parser.parse_args(own)
+    arguments.cc_arguments = cc_arguments
+    if arguments.rounds < 1 or arguments.top < 1:
+        fail("--rounds and --top must be at least 1")
+    if not os.path.isfile(arguments.input):
+        fail("no such file: " + arguments.input)
+    if arguments.output:
+        os.makedirs(arguments.output, exist_ok=True)
+        report(arguments, arguments.output)
+    else:
+        with tempfile.TemporaryDirectory(prefix="blorp-compile-report-") as directory:
+            report(arguments, directory)
+
+
+if __name__ == "__main__":
+    main()

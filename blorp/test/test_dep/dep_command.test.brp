@@ -1,0 +1,1185 @@
+---
+Integration tests for `blorp dep` (`hash`, `check`, `pack`, `vendor`, `install`)
+and whole-package `DependencyModule` checking, including `packages/postgres`.
+---
+import:
+    bytes: Bytes
+    files/create_directory: create_directories
+    files/entry: entry_kind
+    files/read: read_bytes, read_text
+    files/temporary_directory: temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    sha256: Sha256Digest, sha256
+    testing: TestFailure
+    ../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../src/common/analysis/load/manifest: PackageSpec, resolve_manifest_program_with_cache
+    ../../src/common/analysis/load/package_archive: collect_local_package
+    ../../src/common/analysis/load/package_cache: install_archive_to_cache
+    ../../src/common/cli/usage: EXIT_PATH, EXIT_REJECTED, EXIT_USAGE
+    ../../src/common/syntax/syntax: COMPILER_SPAN
+    ../../src/dep/dep_check:
+        DepFailure,
+        check_workspace_package,
+        dep_check_at,
+        dep_hash_at,
+        dep_pack_at
+    ../../src/dep/dep_install: dep_install_at, dep_vendor_at
+
+
+private STDLIB: LibrarySource = LibraryDirectory("blorp/standard_library")
+
+
+private pure func expect_true(cond: Bool, msg: String) -> Result[Void, TestFailure]:
+    if cond:
+        Ok(void)
+    else:
+        testing.fail(msg)
+
+
+private func write_fixture(
+    root: Path,
+    relative: String,
+    contents: String
+) -> Result[Void, TestFailure]:
+    rel ?= relative
+        .to_path()
+        .map_err(pure func(err) -> TestFailure:
+            { message = "bad path ${relative}: ${err}", detail = None, location = None }
+        )
+
+    full = root.join(rel)
+    segments = relative.split("/")
+
+    _: Void ?= if segments.length() <= 1:
+        root
+            .create_directories()
+            .map_err(pure func(err) -> TestFailure:
+                { message = "mkdir ${root}: ${err}", detail = None, location = None }
+            )
+    else:
+        dir_rel = segments
+            .take(segments.length() - 1)
+            .join("/")
+
+        match dir_rel.to_path():
+            Err(err):
+                Err({ message = "bad dir ${dir_rel}: ${err}", detail = None, location = None })
+            Ok(dir_path):
+                root
+                    .join(dir_path)
+                    .create_directories()
+                    .map_err(pure func(err) -> TestFailure:
+                        { message = "mkdir ${dir_rel}: ${err}", detail = None, location = None }
+                    )
+
+    full
+        .write_text(contents)
+        .map_err(pure func(err) -> TestFailure:
+            { message = "write ${relative}: ${err}", detail = None, location = None }
+        )
+
+
+private func child(root: Path, relative: String) -> Path:
+    match relative.to_path():
+        Ok(rel): root.join(rel)
+        Err(_): root
+
+
+private func with_temp_dir(body: (Path) -> Result[Void, TestFailure]) -> Result[Void, TestFailure]:
+    allow (
+        Clock,
+        Console,
+        FileRead,
+        FileWrite,
+        Environment,
+        Network(network/dns.lookup, network/tcp.connection),
+        Certificates(certificates.system_trust),
+        Random(random.random_bytes)
+    ):
+        parent ?= "/tmp"
+            .to_path()
+            .map_err(pure func(err) -> TestFailure:
+                { message = "${err}", detail = None, location = None }
+            )
+
+        temporary_directory(
+            parent,
+            "blorp-dep-cli-test-",
+            pure func(err) -> TestFailure:
+                { message = "temp dir failed: ${err}", detail = None, location = None }
+            ,
+            body
+        )
+
+
+private pure func expect_dep_ok(
+    label: String,
+    outcome: Result[List[String], DepFailure]
+) -> Result[String, TestFailure]:
+    match outcome:
+        Ok(lines):
+            Ok(lines.join("\n"))
+        Err(failure):
+            Err({
+                message = "${label}: expected Ok, got Err(status=${failure.status})",
+                detail = Some(failure.text),
+                location = None
+            })
+
+
+private pure func expect_dep_err(
+    label: String,
+    outcome: Result[List[String], DepFailure],
+    expected_status: Int,
+    needle: String
+) -> Result[Void, TestFailure]:
+    match outcome:
+        Ok(lines):
+            Err({
+                message = "${label}: expected Err(status=${expected_status}, containing `${needle}`), got Ok",
+                detail = Some(lines.join("\n")),
+                location = None
+            })
+        Err(failure):
+            if failure.status != expected_status:
+                Err({
+                    message = "${label}: expected status ${expected_status}, got ${failure.status}",
+                    detail = Some(failure.text),
+                    location = None
+                })
+            else if (
+                failure.text
+                    .contains(needle)
+                    .not()
+            ):
+                Err({
+                    message = "${label}: stderr did not contain `${needle}`",
+                    detail = Some(failure.text),
+                    location = None
+                })
+            else:
+                Ok(void)
+
+
+private pure func expect_contains(
+    label: String,
+    haystack: String,
+    needle: String
+) -> Result[Void, TestFailure]:
+    if haystack.contains(needle):
+        Ok(void)
+    else:
+        Err({
+            message = "${label}: output did not contain `${needle}`",
+            detail = Some(haystack),
+            location = None
+        })
+
+
+private func run_hash_cases(dir: Path) -> Result[Void, TestFailure]:
+    -- 1. No blorp.toml -> hashes `.`
+    standalone = child(dir, "standalone")
+    _ ?= write_fixture(standalone, "src/solo.brp", "pure func x() -> Int:\n    1\n")
+    standalone_hash ?= expect_dep_ok("standalone", dep_hash_at(standalone, { target = None }))
+
+    explicit_standalone ?= expect_dep_ok(
+        "explicit",
+        dep_hash_at(dir, { target = Some("./standalone") })
+    )
+
+    _ ?= testing.expect_equal(standalone_hash, explicit_standalone)
+
+    -- 2. Single [packages.*] -> default hashes sole package; bare name resolves it.
+    mono = child(dir, "mono")
+
+    _ ?= write_fixture(
+        mono,
+        "blorp.toml",
+        "[packages.alpha]\npath = \"pkgs/alpha\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(mono, "pkgs/alpha/src/alpha.brp", "pure func a() -> Int:\n    2\n")
+    default_mono ?= expect_dep_ok("default_mono", dep_hash_at(mono, { target = None }))
+    bare_mono ?= expect_dep_ok("bare_mono", dep_hash_at(mono, { target = Some("alpha") }))
+    dir_mono ?= expect_dep_ok("dir_mono", dep_hash_at(mono, { target = Some("pkgs/alpha") }))
+    _ ?= testing.expect_equal(default_mono, bare_mono)
+    _ ?= testing.expect_equal(default_mono, dir_mono)
+
+    -- 3. Colliding ./alpha directory causes ambiguity on bare name, resolved by ./alpha.
+    _ ?= write_fixture(mono, "alpha/src/alpha.brp", "pure func a() -> Int:\n    99\n")
+
+    _ ?= expect_dep_err(
+        "ambiguous",
+        dep_hash_at(mono, { target = Some("alpha") }),
+        EXIT_REJECTED,
+        "ambiguous target `alpha`"
+    )
+
+    disambiguated ?= expect_dep_ok("disambiguated", dep_hash_at(mono, { target = Some("./alpha") }))
+
+    _ ?= expect_true(disambiguated != default_mono, "disambiguated matched default")
+
+    -- 4. Multi-package manifest with omitted arg fails with EXIT_USAGE listing names.
+    multi = child(dir, "multi")
+
+    _ ?= write_fixture(
+        multi,
+        "blorp.toml",
+        "[packages.alpha]\npath = \"pkgs/alpha\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[packages.beta]\npath = \"pkgs/beta\"\nversion = \"0.2.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(multi, "pkgs/alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n")
+    _ ?= write_fixture(multi, "pkgs/beta/src/beta.brp", "pure func b() -> Int:\n    2\n")
+
+    expect_dep_err(
+        "multi",
+        dep_hash_at(multi, { target = None }),
+        EXIT_USAGE,
+        "multiple packages declared in blorp.toml:"
+    )
+
+
+private func run_check_rejection_cases(dir: Path) -> Result[Void, TestFailure]:
+    -- 1. Unimported broken public module
+    case1 = child(dir, "unimported_pub")
+
+    _ ?= write_fixture(
+        case1,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case1, "src/demo.brp", "pure func ok() -> Int:\n    1\n")
+    _ ?= write_fixture(case1, "src/broken.brp", "pure func bad() -> Int:\n    \"oops\"\n")
+
+    _ ?= expect_dep_err(
+        "unimported_pub",
+        dep_check_at(case1, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "broken.brp"
+    )
+
+    -- 2. Unimported broken internal (_*.brp) module
+    case2 = child(dir, "unimported_internal")
+
+    _ ?= write_fixture(
+        case2,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case2, "src/demo.brp", "pure func ok() -> Int:\n    1\n")
+    _ ?= write_fixture(case2, "src/_secret.brp", "pure func bad() -> Int:\n    \"nope\"\n")
+
+    _ ?= expect_dep_err(
+        "unimported_internal",
+        dep_check_at(case2, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "_secret.brp"
+    )
+
+    -- 3. Forbidden `allow` inside unimported module
+    case3 = child(dir, "forbidden_allow")
+
+    _ ?= write_fixture(
+        case3,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case3, "src/demo.brp", "pure func ok() -> Int:\n    1\n")
+
+    _ ?= write_fixture(
+        case3,
+        "src/sneaky.brp",
+        "func bad() -> Void:\n    allow Console:\n        print(\"hi\")\n"
+    )
+
+    _ ?= expect_dep_err(
+        "forbidden_allow",
+        dep_check_at(case3, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "allow"
+    )
+
+    -- 4. Bare self-import inside a package (must use `./...`)
+    case4 = child(dir, "self_import")
+
+    _ ?= write_fixture(
+        case4,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case4, "src/demo.brp", "pure func helper() -> Int:\n    1\n")
+
+    _ ?= write_fixture(
+        case4,
+        "src/sub.brp",
+        "import:\n    demo: helper\n\npure func use_it() -> Int:\n    helper()\n"
+    )
+
+    _ ?= expect_dep_err(
+        "self_import",
+        dep_check_at(case4, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "cannot import itself by bare name `demo`"
+    )
+
+    -- 4b. Forbidden `builtin(...)` and `test func` inside a package
+    case4b = child(dir, "forbidden_builtin")
+
+    _ ?= write_fixture(
+        case4b,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case4b, "src/demo.brp", "func raw() -> Int:\n    builtin(\"bad\")\n")
+
+    _ ?= expect_dep_err(
+        "forbidden_builtin",
+        dep_check_at(case4b, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "builtin"
+    )
+
+    case4c = child(dir, "forbidden_test_func")
+
+    _ ?= write_fixture(
+        case4c,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case4c, "src/demo.brp", "pure test func helper() -> Bool:\n    True\n")
+
+    _ ?= expect_dep_err(
+        "forbidden_test_func",
+        dep_check_at(case4c, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "test"
+    )
+
+    -- 5. Stdlib name shadowing (`[packages.string]`)
+    case5 = child(dir, "shadow_stdlib")
+
+    _ ?= write_fixture(
+        case5,
+        "blorp.toml",
+        "[packages.string]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case5, "src/string.brp", "pure func ok() -> Int:\n    1\n")
+
+    _ ?= expect_dep_err(
+        "shadow_stdlib",
+        dep_check_at(case5, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "standard library module"
+    )
+
+    -- 6. Missing entry module `src/<name>.brp`
+    case6 = child(dir, "missing_entry")
+
+    _ ?= write_fixture(
+        case6,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case6, "src/other.brp", "pure func ok() -> Int:\n    1\n")
+
+    _ ?= expect_dep_err(
+        "missing_entry",
+        dep_check_at(case6, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "missing its entry module `src/demo.brp`"
+    )
+
+    -- 7. Root `LICENSE` without `LICENSE.md` fails with actionable rename hint, passes once `LICENSE.md` added.
+    case7 = child(dir, "license_check")
+
+    _ ?= write_fixture(
+        case7,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(case7, "LICENSE", "MIT License\n")
+    _ ?= write_fixture(case7, "src/demo.brp", "pure func ok() -> Int:\n    1\n")
+
+    _ ?= expect_dep_err(
+        "license_missing_md",
+        dep_check_at(case7, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "rename `LICENSE` to `LICENSE.md`"
+    )
+
+    _ ?= write_fixture(case7, "LICENSE.md", "MIT License\n")
+
+    out7 ?= expect_dep_ok(
+        "license_fixed",
+        dep_check_at(case7, { package_name = None, library = STDLIB })
+    )
+
+    expect_contains("license_fixed", out7, "restrict_to = []")
+
+
+private func run_permission_inference_case(dir: Path) -> Result[Void, TestFailure]:
+    cache_dir = child(dir, "cache")
+
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.capdemo]\npath = \"pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(
+        dir,
+        "pkg/src/capdemo.brp",
+        "import:\n    files/read: read_text\n    path: Path\n    random: random_seed\n\nfunc make_reader() -> (Path) -> Result[String, String]:\n    func(p: Path) -> Result[String, String]:\n        match read_text(p):\n            Ok(text): Ok(text)\n            Err(_): Err(\"io\")\n\nfunc seed() -> Int:\n    random_seed()\n"
+    )
+
+    _ ?= write_fixture(
+        dir,
+        "pkg/src/unimported_const.brp",
+        "import:\n    console/output: print\n    environment/current_directory: get_current_directory\n\nCWD_FETCHER: () -> Bool = func() -> Bool:\n    get_current_directory().is_ok()\n\ntrait Shout:\n    func shout(self: Self) -> Void\n\nrecord Horn {\n    label: String\n}\n\nimplements Shout for Horn:\n    func shout(self: Horn) -> Void:\n        print(self.label)\n"
+    )
+
+    out ?= expect_dep_ok(
+        "capdemo",
+        dep_check_at(dir, { package_name = Some("capdemo"), library = STDLIB })
+    )
+
+    expected_restrict = "restrict_to = [\"Console(console/output.print)\", \"FileRead(files/read.read_text)\", \"Environment(environment/current_directory.get_current_directory)\", \"Random(random.random_seed)\"]"
+    _ ?= expect_contains("capdemo restrict_to", out, expected_restrict)
+
+    consumer_toml = "[packages.capdemo]\npath = \"pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[dependencies]\ncapdemo = { package = \"capdemo\", ${expected_restrict} }\n\n[programs.app]\nmain = \"app.brp\"\n${expected_restrict}\ndependencies = [\"capdemo\"]\n"
+    _ ?= write_fixture(dir, "blorp.toml", consumer_toml)
+    _ ?= write_fixture(dir, "app.brp", "func main() -> Void:\n    void\n")
+
+    match resolve_manifest_program_with_cache(
+        child(dir, "blorp.toml"),
+        "blorp.toml",
+        "app",
+        Some(cache_dir)
+    ):
+        Ok(_): Ok(void)
+        Err((_, diag)): testing.fail("manifest failed: ${diag.message}")
+
+
+private func run_postgres_case(dir: Path) -> Result[Void, TestFailure]:
+    repo_root = match ".".to_path():
+        Ok(p): p
+        Err(_): dir
+
+    -- 1. A multi-module public-stdlib network + random client package passes `dep check`
+    --    under 100 KB with exact `restrict_to` and deterministic `dep hash`.
+    net_dir = child(dir, "netclient")
+    _ ?= write_fixture(net_dir, "README.md", "# netclient\n")
+    _ ?= write_fixture(net_dir, "LICENSE.md", "MIT\n")
+
+    _ ?= write_fixture(
+        net_dir,
+        "src/_wire.brp",
+        "import:\n    random: random_seed\n\nfunc nonce() -> Int:\n    random_seed()\n"
+    )
+
+    _ ?= write_fixture(
+        net_dir,
+        "src/netclient.brp",
+        "import:\n    network/ip_address: LOOPBACK_IPV4\n    network/tcp: ConnectError, Connection, connection\n    time: seconds\n    ./_wire: nonce\n\nfunc ping(port: Int) -> Result[Int, ConnectError]:\n    connection(LOOPBACK_IPV4, port, seconds(1), pure func(e: ConnectError) -> ConnectError: e, func(_: Connection) -> Result[Int, ConnectError]: Ok(nonce()))\n"
+    )
+
+    net_spec: PackageSpec = {
+        name = "netclient",
+        path = "netclient",
+        version = "0.1.0",
+        license = "MIT",
+        span = COMPILER_SPAN
+    }
+
+    checked ?= check_workspace_package(dir, net_spec, STDLIB).map_err(
+        pure func(err: DepFailure) -> TestFailure:
+            {
+                message = "netclient check failed (${err.status})",
+                detail = Some(err.text),
+                location = None
+            }
+    )
+
+    _ ?= expect_true(
+        checked.archive.encoded.length() < 100_000,
+        "netclient archive was ${checked.archive.encoded.length()} bytes"
+    )
+
+    _ ?= testing.expect_equal(checked.permissions, [
+        "Network(network/tcp.connection)",
+        "Random(random.random_seed)"
+    ])
+
+    net_hash ?= expect_dep_ok("netclient hash", dep_hash_at(dir, { target = Some("netclient") }))
+
+    _ ?= testing.expect_equal(net_hash, "sha256:${checked.archive.sha256_hex}")
+
+    -- 2. `packages/postgres` uses only public standard library modules
+    --    (including public `network/tls`), so checking it as an ordinary
+    --    DependencyModule succeeds with its exact inferred `restrict_to` list.
+    pg_spec: PackageSpec = {
+        name = "postgres",
+        path = "packages/postgres",
+        version = "0.0.1",
+        license = "MIT",
+        span = COMPILER_SPAN
+    }
+
+    pg_checked ?= check_workspace_package(repo_root, pg_spec, STDLIB).map_err(
+        pure func(err: DepFailure) -> TestFailure:
+            {
+                message = "postgres check failed (${err.status})",
+                detail = Some(err.text),
+                location = None
+            }
+    )
+
+    _ ?= testing.expect_equal(pg_checked.permissions, [
+        "Network(network/tcp.connection)",
+        "Certificates(certificates.system_trust)",
+        "Clock(time.elapsed, time.now, time.sleep)",
+        "Random(random.random_bytes)"
+    ])
+
+    pg_hash1 ?= expect_dep_ok(
+        "postgres hash 1",
+        dep_hash_at(repo_root, { target = Some("packages/postgres") })
+    )
+
+    pg_hash2 ?= expect_dep_ok(
+        "postgres hash 2",
+        dep_hash_at(repo_root, { target = Some("packages/postgres") })
+    )
+
+    _ ?= testing.expect_equal(pg_hash1, "sha256:${pg_checked.archive.sha256_hex}")
+    testing.expect_equal(pg_hash1, pg_hash2)
+
+
+private func run_pack_case(dir: Path) -> Result[Void, TestFailure]:
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.demo]\npath = \"pkg\"\nversion = \"0.2.3\"\nlicense = \"MIT\"\n\n[packages.randdemo]\npath = \"randpkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(dir, "pkg/README.md", "# demo\n")
+    _ ?= write_fixture(dir, "pkg/src/demo.brp", "pure func answer() -> Int:\n    42\n")
+    _ ?= write_fixture(dir, "pkg/src/demo.test.brp", "pure test \"ignored\":\n    assert True\n")
+
+    _ ?= write_fixture(dir, "randpkg/README.md", "# randdemo\n")
+
+    _ ?= write_fixture(
+        dir,
+        "randpkg/src/randdemo.brp",
+        "import:\n    random: random_seed\n\nfunc roll() -> Int:\n    random_seed()\n"
+    )
+
+    out1 ?= expect_dep_ok(
+        "pack1",
+        dep_pack_at(dir, { package_name = Some("demo"), out_dir = "dist", library = STDLIB })
+    )
+
+    out2 ?= expect_dep_ok(
+        "pack2",
+        dep_pack_at(dir, { package_name = Some("demo"), out_dir = "dist", library = STDLIB })
+    )
+
+    _ ?= testing.expect_equal(out1, out2)
+    archive_path = child(dir, "dist/demo-0.2.3.blorpkg")
+
+    raw ?= read_bytes(archive_path).map_err(pure func(err) -> TestFailure:
+        { message = "read_bytes: ${err}", detail = None, location = None }
+    )
+
+    expected_line = "sha256:${raw.sha256().to_hex()}"
+    dir_hash ?= expect_dep_ok("dir_hash", dep_hash_at(dir, { target = Some("demo") }))
+
+    file_hash ?= expect_dep_ok(
+        "file_hash",
+        dep_hash_at(dir, { target = Some("dist/demo-0.2.3.blorpkg") })
+    )
+
+    _ ?= testing.expect_equal(dir_hash, expected_line)
+    _ ?= testing.expect_equal(file_hash, expected_line)
+    _ ?= expect_contains("pack hash", out1, "  hash: ${expected_line}")
+    _ ?= expect_contains("pack restrict_to", out1, "  restrict_to = []")
+
+    _ ?= expect_contains(
+        "pack toml",
+        out1,
+        "  demo = { from = \"<URL>/demo-0.2.3.blorpkg\", hash = \"${expected_line}\" }"
+    )
+
+    rand_out ?= expect_dep_ok(
+        "pack randdemo",
+        dep_pack_at(dir, { package_name = Some("randdemo"), out_dir = "dist", library = STDLIB })
+    )
+
+    rand_hash ?= expect_dep_ok("randdemo hash", dep_hash_at(dir, { target = Some("randdemo") }))
+
+    _ ?= expect_contains(
+        "randdemo restrict_to",
+        rand_out,
+        "  restrict_to = [\"Random(random.random_seed)\"]"
+    )
+
+    expect_contains(
+        "randdemo toml",
+        rand_out,
+        "  randdemo = { from = \"<URL>/randdemo-0.1.0.blorpkg\", hash = \"${rand_hash}\", restrict_to = [\"Random(random.random_seed)\"] }"
+    )
+
+
+private func run_install_case(dir: Path) -> Result[Void, TestFailure]:
+    cache_dir = child(dir, "cache")
+    pack_ws = child(dir, "pack_ws")
+
+    _ ?= write_fixture(
+        pack_ws,
+        "blorp.toml",
+        "[packages.demo]\npath = \"pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(pack_ws, "pkg/src/demo.brp", "pure func v() -> Int:\n    1\n")
+
+    _ ?= expect_dep_ok(
+        "pack demo",
+        dep_pack_at(pack_ws, { package_name = Some("demo"), out_dir = "out", library = STDLIB })
+    )
+
+    archive_path = child(pack_ws, "out/demo-0.1.0.blorpkg")
+
+    raw ?= read_bytes(archive_path).map_err(pure func(err) -> TestFailure:
+        { message = "read_bytes: ${err}", detail = None, location = None }
+    )
+
+    demo_hex = raw
+        .sha256()
+        .to_hex()
+
+    ws = child(dir, "ws")
+    _ ?= write_fixture(ws, "local_pkg/src/local_pkg.brp", "pure func p() -> Int:\n    10\n")
+    _ ?= write_fixture(ws, "local_dir/src/local_dir.brp", "pure func q() -> Int:\n    20\n")
+    _ ?= write_fixture(ws, "tampered-0.1.0.blorpkg", "NOT A BLORPKG AT ALL")
+
+    _ ?= write_fixture(
+        ws,
+        "blorp.toml",
+        "[packages.local_pkg]\npath = \"local_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[dependencies]\nfrom_local = { from = \"../pack_ws/out/demo-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\nws_dep = { package = \"local_pkg\" }\npath_dep = { path = \"local_dir\", entry = \"local_dir\" }\nbad_hash = { from = \"tampered-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\nremote_dep = { from = \"https://example.com/demo-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\n"
+    )
+
+    -- 1. LocalArchive installs then caches on rerun.
+    install_local_1 ?= expect_dep_ok(
+        "from_local 1",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("from_local") })
+    )
+
+    install_local_2 ?= expect_dep_ok(
+        "from_local 2",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("from_local") })
+    )
+
+    _ ?= testing.expect_equal(install_local_1, "installed from_local (sha256:${demo_hex})")
+    _ ?= testing.expect_equal(install_local_2, "cached from_local (sha256:${demo_hex})")
+
+    -- 2. Tampered LocalArchive on cache miss fails with SHA-256 mismatch (NOT decode error),
+    --    and a cache hit with mismatched entry name still rejects the missing entry module.
+    empty_cache = child(dir, "empty_cache")
+
+    _ ?= expect_dep_err(
+        "bad_hash_miss",
+        dep_install_at(ws, Some(empty_cache), { dep_alias = Some("bad_hash") }),
+        EXIT_REJECTED,
+        "SHA-256 mismatch"
+    )
+
+    _ ?= expect_dep_err(
+        "bad_hash_wrong_entry_cache_hit",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("bad_hash") }),
+        EXIT_REJECTED,
+        "missing its entry module `src/tampered.brp`"
+    )
+
+    -- 3. LocalPackage and LocalPath refresh then cache, and refresh again after edit.
+    ws_dep_1 ?= expect_dep_ok(
+        "ws_dep 1",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("ws_dep") })
+    )
+
+    ws_dep_2 ?= expect_dep_ok(
+        "ws_dep 2",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("ws_dep") })
+    )
+
+    _ ?= expect_contains("ws_dep 1", ws_dep_1, "refreshed ws_dep")
+    _ ?= expect_contains("ws_dep 2", ws_dep_2, "cached ws_dep")
+
+    path_1 ?= expect_dep_ok(
+        "path_dep 1",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("path_dep") })
+    )
+
+    _ ?= write_fixture(ws, "local_dir/src/local_dir.brp", "pure func q() -> Int:\n    21\n")
+
+    path_2 ?= expect_dep_ok(
+        "path_dep 2",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("path_dep") })
+    )
+
+    _ ?= expect_contains("path_dep 1", path_1, "refreshed path_dep")
+    _ ?= expect_contains("path_dep 2", path_2, "refreshed path_dep")
+
+    _ ?= expect_true(path_1 != path_2, "path_2 hash did not change")
+
+    -- 4. RemoteArchive cache hit succeeds offline without touching the network.
+    --    Live remote fetch, redirects, HTTP errors, and size limits are tested in dep_install_e2e.
+    remote_hit ?= expect_dep_ok(
+        "remote hit",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("remote_dep") })
+    )
+
+    testing.expect_equal(remote_hit, "cached remote_dep (sha256:${demo_hex})")
+
+
+private func run_vendor_case(dir: Path) -> Result[Void, TestFailure]:
+    cache_dir = child(dir, "cache")
+    pkg_src = child(dir, "pkg_src")
+    _ ?= write_fixture(pkg_src, "README.md", "# demo\n")
+    _ ?= write_fixture(pkg_src, "src/postgres.brp", "pure func ok() -> Int:\n    1\n")
+
+    archive ?= collect_local_package(pkg_src).map_err(pure func(_) -> TestFailure:
+        { message = "collect pkg_src failed", detail = None, location = None }
+    )
+
+    _ ?= install_archive_to_cache(cache_dir, archive).map_err(pure func(msg: String) -> TestFailure:
+        { message = "install cache: ${msg}", detail = None, location = None }
+    )
+
+    pkg_hex = archive.sha256_hex
+    ws = child(dir, "ws")
+    _ ?= write_fixture(ws, "local_pkg/src/local_pkg.brp", "pure func p() -> Int:\n    1\n")
+    _ ?= write_fixture(ws, "vendor/already/src/already.brp", "pure func a() -> Int:\n    1\n")
+
+    _ ?= write_fixture(
+        ws,
+        "blorp.toml",
+        "[packages.local_pkg]\npath = \"local_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[dependencies]\npg = { from = \"https://example.com/postgres-0.1.0.blorpkg\", hash = \"sha256:${pkg_hex}\", restrict_to = [\"Network(network/tcp.connection)\", \"Random\"] }\nws_dep = { package = \"local_pkg\" }\nalready = { path = \"vendor/already\" }\n"
+    )
+
+    -- 1. No-arg vendors `pg` only (skipping `ws_dep` and `already`) and prints aliased TOML snippet.
+    vendor_1 ?= expect_dep_ok("vendor 1", dep_vendor_at(ws, Some(cache_dir), { dep_alias = None }))
+    _ ?= expect_contains("vendor 1 header", vendor_1, "vendored vendor/pg (sha256:${pkg_hex})")
+
+    _ ?= expect_contains(
+        "vendor 1 toml",
+        vendor_1,
+        "  pg = { path = \"vendor/pg\", entry = \"postgres\", hash = \"sha256:${pkg_hex}\", restrict_to = [\"Network(network/tcp.connection)\", \"Random\"] }"
+    )
+
+    _ ?= expect_true(
+        vendor_1
+            .contains("ws_dep")
+            .not(),
+        "vendor 1 unexpectedly vendored ws_dep"
+    )
+
+    -- 2. Re-running is idempotent (`up to date`).
+    vendor_2 ?= expect_dep_ok(
+        "vendor 2",
+        dep_vendor_at(ws, Some(cache_dir), { dep_alias = Some("pg") })
+    )
+
+    _ ?= testing.expect_equal(vendor_2, "up to date vendor/pg (sha256:${pkg_hex})")
+
+    -- 3. Modifying vendor/pg/src/postgres.brp causes mismatch refusal WITHOUT overwriting.
+    modified_text = "pure func ok() -> Int:\n    999\n"
+    _ ?= write_fixture(ws, "vendor/pg/src/postgres.brp", modified_text)
+
+    _ ?= expect_dep_err(
+        "mismatch",
+        dep_vendor_at(ws, Some(cache_dir), { dep_alias = Some("pg") }),
+        EXIT_REJECTED,
+        "already exists with different contents"
+    )
+
+    after_text ?= read_text(child(ws, "vendor/pg/src/postgres.brp")).map_err(
+        pure func(err) -> TestFailure:
+            { message = "read_text: ${err}", detail = None, location = None }
+    )
+
+    _ ?= testing.expect_equal(after_text, modified_text)
+
+    -- 4. Explicit `vendor ws_dep` and `vendor already` fail cleanly.
+    _ ?= expect_dep_err(
+        "vendor ws_dep",
+        dep_vendor_at(ws, Some(cache_dir), { dep_alias = Some("ws_dep") }),
+        EXIT_REJECTED,
+        "cannot vendor workspace package dependency"
+    )
+
+    _ ?= expect_dep_err(
+        "vendor already",
+        dep_vendor_at(ws, Some(cache_dir), { dep_alias = Some("already") }),
+        EXIT_REJECTED,
+        "already points to `vendor/already`"
+    )
+
+    -- 5. Workspace with no `from` archive deps reports cleanly on no-arg vendor, and
+    --    explicit vendor of a non-self `path` dep copies into `vendor/<alias>/` without redundant `entry` or `restrict_to`.
+    no_arch = child(dir, "no_arch")
+    _ ?= write_fixture(no_arch, "ext/src/ext.brp", "pure func z() -> Int:\n    7\n")
+
+    _ ?= write_fixture(no_arch, "blorp.toml", "[dependencies]\next = { path = \"ext\" }\n")
+
+    no_arch_out ?= expect_dep_ok(
+        "no archive deps",
+        dep_vendor_at(no_arch, Some(cache_dir), { dep_alias = None })
+    )
+
+    _ ?= testing.expect_equal(no_arch_out, "no archive dependencies to vendor")
+
+    ext_vendor ?= expect_dep_ok(
+        "vendor local path",
+        dep_vendor_at(no_arch, Some(cache_dir), { dep_alias = Some("ext") })
+    )
+
+    _ ?= expect_contains("ext vendor header", ext_vendor, "vendored vendor/ext (sha256:")
+
+    _ ?= expect_contains(
+        "ext vendor toml",
+        ext_vendor,
+        "  ext = { path = \"vendor/ext\", hash = \"sha256:"
+    )
+
+    expect_true(
+        ext_vendor
+            .contains("entry =")
+            .not()
+            .and(
+                ext_vendor
+                    .contains("restrict_to =")
+                    .not()
+            ),
+        "unexpected entry or restrict_to in ${ext_vendor}"
+    )
+
+
+private func expect_forbidden_pkg(
+    dir: Path,
+    label: String,
+    body: String,
+    needle: String
+) -> Result[Void, TestFailure]:
+    ws = child(dir, "forbid_${label}")
+
+    _ ?= write_fixture(
+        ws,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(ws, "src/demo.brp", body)
+
+    expect_dep_err(
+        "forbid_${label}",
+        dep_check_at(ws, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        needle
+    )
+
+
+private func run_security_and_edge_cases(dir: Path) -> Result[Void, TestFailure]:
+    -- 1. Relative import escaping `src/` is rejected by `dep check`.
+    escape_ws = child(dir, "escape_ws")
+
+    _ ?= write_fixture(
+        escape_ws,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(
+        escape_ws,
+        "src/demo.brp",
+        "import:\n    ../outside: x\n\npure func ok() -> Int:\n    1\n"
+    )
+
+    _ ?= expect_dep_err(
+        "escape_src",
+        dep_check_at(escape_ws, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "dependency modules cannot import user modules"
+    )
+
+    -- 2. Bare self-import inside `[packages.postgres]` fails instead of resolving embedded `postgres`.
+    pg_self = child(dir, "pg_self")
+
+    _ ?= write_fixture(
+        pg_self,
+        "blorp.toml",
+        "[packages.postgres]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(pg_self, "src/postgres.brp", "pure func ok() -> Int:\n    1\n")
+
+    _ ?= write_fixture(
+        pg_self,
+        "src/sub.brp",
+        "import:\n    postgres: ok\n\npure func f() -> Int:\n    ok()\n"
+    )
+
+    _ ?= expect_dep_err(
+        "postgres_self_import",
+        dep_check_at(pg_self, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "cannot import itself by bare name `postgres`"
+    )
+
+    -- 3. Forbidden `disallow`, `mock`, `guarded by`, and `_base` internal stdlib import.
+    _ ?= expect_forbidden_pkg(
+        dir,
+        "disallow",
+        "func bad() -> Void:\n    disallow Console:\n        void\n",
+        "disallow"
+    )
+
+    _ ?= expect_forbidden_pkg(dir, "mock", "func bad() -> Void:\n    mock:\n        void\n", "mock")
+
+    _ ?= expect_forbidden_pkg(
+        dir,
+        "guarded",
+        "func bad(x: Int) -> Int:\n    guarded by Console(x) else 0\n    x\n",
+        "permission gateway"
+    )
+
+    _ ?= expect_forbidden_pkg(
+        dir,
+        "internal_stdlib",
+        "import:\n    _base: Int\n\npure func ok() -> Int:\n    1\n",
+        "_base"
+    )
+
+    -- 4. Directory named `LICENSE.md` beside `LICENSE` does NOT bypass the LICENSE.md check.
+    lic_dir_ws = child(dir, "lic_dir_ws")
+
+    _ ?= write_fixture(
+        lic_dir_ws,
+        "blorp.toml",
+        "[packages.demo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(lic_dir_ws, "src/demo.brp", "pure func ok() -> Int:\n    1\n")
+    _ ?= write_fixture(lic_dir_ws, "LICENSE", "MIT\n")
+    _ ?= write_fixture(lic_dir_ws, "LICENSE.md/dummy.txt", "not a file\n")
+
+    _ ?= expect_dep_err(
+        "license_dir_bypass",
+        dep_check_at(lic_dir_ws, { package_name = None, library = STDLIB }),
+        EXIT_REJECTED,
+        "rename `LICENSE` to `LICENSE.md`"
+    )
+
+    -- 5. Multi-gateway same-domain permissions are canonically sorted (`read_bytes` before `read_text`),
+    --    independent of declaration order, and round-trip in `blorp.toml`.
+    multi_gw = child(dir, "multi_gw")
+
+    _ ?= write_fixture(
+        multi_gw,
+        "blorp.toml",
+        "[packages.gw]\npath = \"pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(
+        multi_gw,
+        "pkg/src/gw.brp",
+        "import:\n    files/read: read_bytes, read_text\n    path: Path\n\nfunc z_text(p: Path) -> Bool:\n    read_text(p).is_ok()\n\nfunc a_bytes(p: Path) -> Bool:\n    read_bytes(p).is_ok()\n"
+    )
+
+    gw_out ?= expect_dep_ok(
+        "multi_gw",
+        dep_check_at(multi_gw, { package_name = Some("gw"), library = STDLIB })
+    )
+
+    _ ?= expect_contains(
+        "multi_gw_sorted",
+        gw_out,
+        "restrict_to = [\"FileRead(files/read.read_bytes, files/read.read_text)\"]"
+    )
+
+    -- 6. Multi-package `dep pack` validates ALL packages before writing any `.blorpkg`.
+    atomic_pack = child(dir, "atomic_pack")
+
+    _ ?= write_fixture(
+        atomic_pack,
+        "blorp.toml",
+        "[packages.good]\npath = \"good\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[packages.bad]\npath = \"bad\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"
+    )
+
+    _ ?= write_fixture(atomic_pack, "good/src/good.brp", "pure func ok() -> Int:\n    1\n")
+    _ ?= write_fixture(atomic_pack, "bad/src/bad.brp", "pure func bad() -> Int:\n    \"err\"\n")
+
+    _ ?= expect_dep_err(
+        "atomic_pack_fail",
+        dep_pack_at(atomic_pack, { package_name = None, out_dir = "dist", library = STDLIB }),
+        EXIT_REJECTED,
+        "bad.brp"
+    )
+
+    good_archive_exists = match entry_kind(child(atomic_pack, "dist/good-0.1.0.blorpkg")):
+        Ok(Some(_)): True
+        _: False
+
+    _ ?= expect_true(
+        good_archive_exists.not(),
+        "dep pack wrote good-0.1.0.blorpkg even though second package failed check"
+    )
+
+    -- 7. `dep hash` error paths: missing path (`EXIT_PATH`) and corrupt `.blorpkg` (`EXIT_REJECTED`).
+    _ ?= expect_dep_err(
+        "hash_missing",
+        dep_hash_at(dir, { target = Some("./does_not_exist") }),
+        EXIT_PATH,
+        "does not exist"
+    )
+
+    _ ?= write_fixture(dir, "corrupt.blorpkg", "GARBAGE")
+
+    _ ?= expect_dep_err(
+        "hash_corrupt",
+        dep_hash_at(dir, { target = Some("corrupt.blorpkg") }),
+        EXIT_REJECTED,
+        "invalid `.blorpkg` archive"
+    )
+
+    -- 8. Origin-specific missing-entry help + cache corruption + vendor policy detail + non-dir vendor.
+    edge_ws = child(dir, "edge_ws")
+    edge_cache = child(dir, "edge_cache")
+    _ ?= write_fixture(edge_ws, "local_src/src/actual_root.brp", "pure func ok() -> Int:\n    1\n")
+
+    src_archive ?= collect_local_package(child(edge_ws, "local_src")).map_err(
+        pure func(_) -> TestFailure:
+            { message = "collect local_src failed", detail = None, location = None }
+    )
+
+    _ ?= install_archive_to_cache(edge_cache, src_archive).map_err(
+        pure func(msg: String) -> TestFailure:
+            { message = "cache install: ${msg}", detail = None, location = None }
+    )
+
+    src_hex = src_archive.sha256_hex
+
+    _ ?= write_fixture(
+        edge_ws,
+        "blorp.toml",
+        "[dependencies]\nwrong_path = { path = \"local_src\" }\nwrong_arch = { from = \"https://example.com/other-0.1.0.blorpkg\", hash = \"sha256:${src_hex}\" }\npinned_bad = { path = \"local_src\", entry = \"actual_root\", hash = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\ngood_arch = { from = \"https://example.com/actual_root-0.1.0.blorpkg\", hash = \"sha256:${src_hex}\" }\n"
+    )
+
+    -- LocalPath suggests `entry = "actual_root"`.
+    _ ?= expect_dep_err(
+        "missing_entry_local_path",
+        dep_install_at(edge_ws, Some(edge_cache), { dep_alias = Some("wrong_path") }),
+        EXIT_REJECTED,
+        "add `entry = \"actual_root\"`"
+    )
+
+    -- Archive dep suggests matching filename (NEVER invalid `set entry`).
+    _ ?= expect_dep_err(
+        "missing_entry_archive",
+        dep_install_at(edge_ws, Some(edge_cache), { dep_alias = Some("wrong_arch") }),
+        EXIT_REJECTED,
+        "actual_root-<version>.blorpkg"
+    )
+
+    -- LocalPath hash mismatch fails with EXIT_REJECTED.
+    _ ?= expect_dep_err(
+        "local_path_hash_mismatch",
+        dep_install_at(edge_ws, Some(edge_cache), { dep_alias = Some("pinned_bad") }),
+        EXIT_REJECTED,
+        "SHA-256 mismatch"
+    )
+
+    -- Non-directory file at `vendor/good_arch` fails with EXIT_REJECTED.
+    _ ?= write_fixture(edge_ws, "vendor/good_arch", "blocking file")
+
+    _ ?= expect_dep_err(
+        "vendor_non_dir",
+        dep_vendor_at(edge_ws, Some(edge_cache), { dep_alias = Some("good_arch") }),
+        EXIT_REJECTED,
+        "is not a directory"
+    )
+
+    -- Stray `.DS_Store` inside `vendor/<alias>/` reports specific policy validation reason.
+    stray_ws = child(dir, "stray_ws")
+
+    _ ?= write_fixture(
+        stray_ws,
+        "blorp.toml",
+        "[dependencies]\ngood_arch = { from = \"https://example.com/actual_root-0.1.0.blorpkg\", hash = \"sha256:${src_hex}\" }\n"
+    )
+
+    _ ?= write_fixture(
+        stray_ws,
+        "vendor/good_arch/src/actual_root.brp",
+        "pure func ok() -> Int:\n    1\n"
+    )
+
+    _ ?= write_fixture(stray_ws, "vendor/good_arch/src/.DS_Store", "junk")
+
+    _ ?= expect_dep_err(
+        "vendor_stray_dotfile",
+        dep_vendor_at(stray_ws, Some(edge_cache), { dep_alias = Some("good_arch") }),
+        EXIT_REJECTED,
+        "failed validation:"
+    )
+
+    -- Corrupted cache entry fails with EXIT_PATH.
+    _ ?= write_fixture(edge_cache, "sha256/${src_hex}/src/actual_root.brp", "tampered!")
+
+    expect_dep_err(
+        "corrupted_cache",
+        dep_install_at(edge_ws, Some(edge_cache), { dep_alias = Some("good_arch") }),
+        EXIT_PATH,
+        "is corrupted"
+    )
+
+
+test "dep hash resolves sole package, rejects multi-package omission, handles explicit paths and ambiguity, and matches .blorpkg":
+    assert with_temp_dir(run_hash_cases)
+
+
+test "dep check catches broken unimported public and internal modules, forbidden constructs, bare self-import, stdlib shadowing, missing entry, and non-md license":
+    assert with_temp_dir(run_check_rejection_cases)
+
+
+test "dep check infers exact restrict_to across direct calls, gateways, returned closures, and constants, and output parses in blorp.toml":
+    assert with_temp_dir(run_permission_inference_case)
+
+
+test "network+random workspace package and packages/postgres both pass dep check with exact restrict_to and deterministic hash":
+    assert with_temp_dir(run_postgres_case)
+
+
+test "dep pack writes deterministic <name>-<version>.blorpkg whose raw sha256 matches dep hash":
+    assert with_temp_dir(run_pack_case)
+
+
+test "dep install verifies local archive sha256 before decode, caches local packages/paths, and hits cache for remote archives":
+    assert with_temp_dir(run_install_case)
+
+
+test "dep vendor copies verified archives with aliased entry and restrict_to, is idempotent, refuses mismatch overwrite, and skips package deps on no-arg":
+    assert with_temp_dir(run_vendor_case)
+
+
+test "dep security and edge cases: src escape, postgres self-import, forbidden constructs, LICENSE.md dir, sorted gateways, atomic multi-pack, corrupt cache, and origin-specific entry hints":
+    assert with_temp_dir(run_security_and_edge_cases)

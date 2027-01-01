@@ -1,0 +1,124 @@
+---
+Canonical formatting, idempotency, leading-`(` round-trip safety, and
+AST-meaning preservation for `with` blocks.
+---
+import:
+    testing: TestFailure
+    ../../src/format/format: first_changed_line, format_source
+    ./repository_sources: parsed_source
+    ./syntax_nodes: module_nodes, node_labels
+
+
+private pure func formats_to(
+    label: String,
+    input: String,
+    expected: String
+) -> Result[Void, TestFailure]:
+    match format_source(input):
+        Err(error):
+            testing.fail("${label}: format failed: ${error.message}")
+        Ok(formatted):
+            if formatted != expected:
+                testing.fail(
+                    "${label}: first difference at line ${first_changed_line(expected, formatted)}; got:\n${formatted}"
+                )
+            else:
+                match (parsed_source(input), parsed_source(formatted)):
+                    (Ok(before), Ok(after)):
+                        if (
+                            node_labels(before.contents.module_nodes())
+                            != node_labels(after.contents.module_nodes())
+                        ):
+                            testing.fail("${label}: syntax nodes changed after formatting")
+                        else:
+                            match format_source(formatted):
+                                Err(error):
+                                    testing.fail("${label}: second format failed: ${error.message}")
+                                Ok(again):
+                                    if again == formatted:
+                                        Ok(void)
+                                    else:
+                                        testing.fail(
+                                            "${label}: not idempotent at line ${first_changed_line(formatted, again)}; got:\n${again}"
+                                        )
+                    _:
+                        testing.fail("${label}: failed to re-parse formatted output")
+
+
+pure test "short parenthesized with collapses to single line":
+    input =
+        |func work() -> Void:
+        |    with (
+        |        postgres_pool(cfg) as pool else AppError.Db,
+        |    ):
+        |        run(pool)
+        |
+
+    expected =
+        |func work() -> Void:
+        |    with postgres_pool(cfg) as pool else AppError.Db:
+        |        run(pool)
+        |
+
+    assert formats_to("short single-item with", input, expected)
+
+
+pure test "long with wraps into parenthesized multiline and keeps block lambdas":
+    input =
+        |func work() -> Void:
+        |    with (
+        |        -- keep this comment
+        |        postgres_pool(db_settings) as pool else AppError.Db,
+        |        listener(addr, port) as server else pure func(e):
+        |            AppError.Listen(port, e)
+        |        ,
+        |        workers(32) as group,
+        |    ):
+        |        serve(pool, server, group)
+        |
+
+    expected =
+        |func work() -> Void:
+        |    with (
+        |        -- keep this comment
+        |        postgres_pool(db_settings) as pool else AppError.Db,
+        |        listener(addr, port) as server else pure func(e):
+        |            AppError.Listen(port, e)
+        |        ,
+        |        workers(32) as group
+        |    ):
+        |        serve(pool, server, group)
+        |
+
+    assert formats_to("multiline with block lambda and comment", input, expected)
+
+
+pure test "with opener starting with parenthesis stays parenthesized for round-trip":
+    input =
+        |func work() -> Void:
+        |    with ((a + b).open() as x):
+        |        use(x)
+        |
+
+    expected =
+        |func work() -> Void:
+        |    with (
+        |        (a + b).open() as x
+        |    ):
+        |        use(x)
+        |
+
+    assert formats_to("leading paren opener stays parenthesized", input, expected)
+
+
+pure test "with formatter refuses comments inside opener-as-binder span":
+    commented =
+        |func work() -> Void:
+        |    with (
+        |        open() -- inside header item
+        |        as x
+        |    ):
+        |        use(x)
+        |
+
+    assert format_source(commented).is_err()

@@ -1,0 +1,331 @@
+-- A race lends each branch its environment until every branch finishes. Its
+-- result owns exactly the winner's value, in the designated First instance.
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax: Span
+    ../../../support/race_inputs: COMMIT_SOURCE
+    ./native_call_inputs: borrows, called_instance, owned_program
+
+
+private ROOT: String = "build/races/root.brp"
+
+
+private SOURCE: String =
+    |import:
+    |    first: First(Finished, Timeout)
+    |    time: seconds
+    |
+    |func kept(value: String) -> String:
+    |    value
+    |
+    |pure func total(left: Int, right: Int) -> Int:
+    |    left + right
+    |
+    |func main() -> Int:
+    |    text = "kept"
+    |    other = Some(text)
+    |    allow Clock:
+    |        result = first:
+    |            timeout(seconds(1))
+    |            kept(text)
+    |            kept(text)
+    |        match result:
+    |            Finished(value): value.length() + total(1, 2)
+    |            Timeout: 0
+    |
+
+
+private record FoundRace {
+    race: specialized.TaskRace,
+    arguments: List[own.OwnedArgument],
+    span: Span
+}
+
+
+private pure func found_race(program: own.OwnershipProgram) -> Option[FoundRace]:
+    var found: Option[FoundRace] = None
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.RaceTasks(race), arguments):
+                            found = Some({
+                                race = race,
+                                arguments = arguments,
+                                span = definition.span
+                            })
+                        _:
+                            void
+                _:
+                    void
+
+    found
+
+
+-- A structurally matching Option[String] union from the same program, owned
+-- by a different concrete union than the race's designated First[String].
+private pure func foreign_owner(
+    program: own.OwnershipProgram
+) -> Option[specialized.UnionInstanceId]:
+    var found: Option[specialized.UnionInstanceId] = None
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.ConstructDefinition(variant, _, _):
+                            found = Some(specialized.variant_owner(variant))
+                        _:
+                            void
+                _:
+                    void
+
+    found
+
+
+private pure func refused(
+    program: own.OwnershipProgram,
+    found: FoundRace,
+    race: specialized.TaskRace,
+    arguments: List[own.OwnedArgument],
+    message: String
+) -> Bool:
+    var functions: List[own.OwnedFunction] = []
+
+    for function in program.functions:
+        var operations: List[own.OwnershipOperation] = []
+
+        for operation in function.operations:
+            next = match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.RaceTasks(_), _):
+                            own.DefineValue(
+                                { definition |
+                                    operation = own.CallDefinition(
+                                        specialized.RaceTasks(race),
+                                        arguments
+                                    )
+                                }
+                            )
+                        _:
+                            operation
+                _:
+                    operation
+
+            operations = operations.append(next)
+
+        functions = functions.append({ function | operations = operations })
+
+    match verify({ program | functions = functions }):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == "ownership verification failed: " + message).and(
+                error.span == found.span
+            )
+
+
+test func a_race_lends_its_environments_and_verifies() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned)
+    found ?= program.found_race()
+
+    for task in specialized.race_instances(found.race):
+        match program.functions.get(specialized.function_number(task)):
+            Some(function):
+                assert borrows(function)
+                assert function.return_type == specialized.StringType
+            None:
+                assert False, "expected a function for the task, not none"
+
+    _ ?= verify(program)
+    Ok(void)
+
+
+test func a_races_repeated_result_constructor_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+
+    assert program.refused(
+        found,
+        { found.race | result = { found.race.result | timeout = found.race.result.finished } },
+        found.arguments,
+        "variant field count does not match its operation"
+    )
+
+    Ok(void)
+
+
+test func a_race_with_a_foreign_result_owner_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+    other ?= program.foreign_owner()
+
+    assert program.refused(
+        found,
+        { found.race | result = { found.race.result | owner = other } },
+        found.arguments,
+        "a race's result is not its designated First"
+    )
+
+    Ok(void)
+
+
+test func a_race_with_a_missing_deadline_operand_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+
+    assert program.refused(
+        found,
+        found.race,
+        found.arguments.take(found.arguments.length() - 1),
+        "call is missing its argument"
+    )
+
+    Ok(void)
+
+
+test func a_race_with_an_extra_deadline_operand_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+
+    assert program.refused(
+        found,
+        { found.race | has_deadline = False },
+        found.arguments,
+        "call has an unexpected argument"
+    )
+
+    Ok(void)
+
+
+test func a_race_with_a_non_scalar_deadline_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+    environment ?= found.arguments.get(0)
+
+    assert program.refused(
+        found,
+        found.race,
+        found.arguments.set(found.arguments.length() - 1, environment),
+        "call argument type does not match its contract"
+    )
+
+    Ok(void)
+
+
+test func a_race_with_an_owning_task_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned)
+    found ?= program.found_race()
+
+    owning ?= program.called_instance(pure func(callee) -> Bool:
+        borrows(callee).not()
+    )
+
+    assert program.refused(
+        found,
+        { found.race | first = specialized.WorkInstance(owning) },
+        found.arguments,
+        "pinned instance has an owned parameter"
+    )
+
+    Ok(void)
+
+
+test func a_race_with_a_two_parameter_task_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+
+    two ?= program.called_instance(pure func(callee) -> Bool:
+        callee.parameters.length() == 2
+    )
+
+    assert program.refused(
+        found,
+        { found.race | first = specialized.WorkInstance(two) },
+        found.arguments,
+        "a joined task takes no argument but its environment"
+    )
+
+    Ok(void)
+
+
+test "a race lends its environments and verifies":
+    assert a_race_lends_its_environments_and_verifies()
+
+
+test "a race's repeated result constructor is rejected":
+    assert a_races_repeated_result_constructor_is_rejected()
+
+
+test "a race with a foreign result owner is rejected":
+    assert a_race_with_a_foreign_result_owner_is_rejected()
+
+
+test "a race with a missing deadline operand is rejected":
+    assert a_race_with_a_missing_deadline_operand_is_rejected()
+
+
+test "a race with an extra deadline operand is rejected":
+    assert a_race_with_an_extra_deadline_operand_is_rejected()
+
+
+test "a race with a non-scalar deadline is rejected":
+    assert a_race_with_a_non_scalar_deadline_is_rejected()
+
+
+test "a race with an owning task is rejected":
+    assert a_race_with_an_owning_task_is_rejected()
+
+
+test "a race with a two-parameter task is rejected":
+    assert a_race_with_a_two_parameter_task_is_rejected()
+
+
+-- A commit race's operands follow its work environments, and each commit's
+-- signature is its runtime operation's, wrapped. Swapping the two wraps
+-- makes the commits return Event from payloads Event's variants do not hold;
+-- dropping a wrap leaves one branch returning a bare Option.
+test func a_commit_race_verifies_and_a_misplaced_wrap_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(ROOT, COMMIT_SOURCE, own.InferredLabels)
+    found ?= program.found_race()
+    _ ?= verify(program)
+
+    commits: Option[(specialized.ConcreteCommit, specialized.ConcreteCommit)] = match (
+        found.race.first,
+        found.race.more
+    ):
+        (specialized.CommitInstance(receive), [specialized.CommitInstance(send), specialized.WorkInstance(_)]):
+            Some((receive, send))
+        _:
+            None
+
+    pair ?= commits
+    received = pair[0]
+    assert found.arguments.length() == 5
+
+    assert program.refused(
+        found,
+        { found.race | first = specialized.CommitInstance({ received | wrap = pair[1].wrap }) },
+        found.arguments,
+        "variant payload does not match its operation"
+    )
+
+    assert program.refused(
+        found,
+        { found.race | first = specialized.CommitInstance({ received | wrap = None }) },
+        found.arguments,
+        "a race's branches return different types"
+    )
+
+    Ok(void)
+
+
+test "a commit race verifies and a misplaced wrap is rejected":
+    assert a_commit_race_verifies_and_a_misplaced_wrap_is_rejected()

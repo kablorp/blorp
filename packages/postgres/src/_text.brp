@@ -1,0 +1,128 @@
+---
+How each value is written for the server. A `Uuid` and a `Json` parameter are
+declared and travel in their binary forms. Every other value travels as text,
+whose type the server infers from the statement; a scalar parameter and an
+array element are written alike.
+---
+import:
+    binary: append_uint8
+    bytes: Bytes, from_list, String methods
+    float64: is_finite, is_nan
+    hex: to_hex
+    uuid: Uuid, to_bytes
+    ./_wire:
+        INFERRED_TYPE,
+        JSONB_TYPE,
+        JSONB_VERSION,
+        UUID_ARRAY_TYPE,
+        UUID_TYPE,
+        WireParameter,
+        WireValue(WireNull, InText, InBinary)
+    ./values:
+        PgParameter(Value, NullUuid, NullJson, UuidArray),
+        PgValue(Null, Integer, Real, Text, Boolean, Binary, Uuid, Json)
+
+
+---
+`parameter` as Parse declares it and Bind carries it.
+---
+pure func wire_parameter(parameter: PgParameter) -> WireParameter:
+    match parameter:
+        Value(Uuid(id)):
+            { type_number = UUID_TYPE, value = InBinary(id.to_bytes()) }
+        Value(Json(text)):
+            {
+                type_number = JSONB_TYPE,
+                value = InBinary(from_list([]).append_uint8(JSONB_VERSION) + text.to_bytes())
+            }
+        Value(value):
+            form: WireValue = match value_text(value):
+                Some(text): InText(text)
+                None: WireNull
+
+            { type_number = INFERRED_TYPE, value = form }
+        NullUuid:
+            { type_number = UUID_TYPE, value = WireNull }
+        NullJson:
+            { type_number = JSONB_TYPE, value = WireNull }
+        UuidArray(ids):
+            elements = ids.map(pure func(id: Uuid) -> PgValue:
+                Uuid(id)
+            )
+
+            { type_number = UUID_ARRAY_TYPE, value = InText(array_text(elements)) }
+
+
+-- `value` as the server reads its text form, or None for NULL.
+private pure func value_text(value: PgValue) -> Option[String]:
+    match value:
+        Null: None
+        Integer(number): Some("${number}")
+        Real(number): Some(float_text(number))
+        Text(text): Some(text)
+        Boolean(flag): Some(bool_text(flag))
+        Binary(data): Some(bytea_text(data))
+        Uuid(id): Some("${id}")
+        Json(text): Some(text)
+
+
+---
+`elements` as one array parameter, as in `id = ANY(${ids})`. Every element
+is quoted, so a hostile one stays one element, and NULL is the bare word.
+---
+pure func array_text(elements: List[PgValue]) -> String:
+    (
+        "{"
+        + elements
+            .map(array_element)
+            .join(",")
+        + "}"
+    )
+
+
+-- Postgres documentation, 8.15.2 "Array Value Input": an element in double
+-- quotes may hold any character, with `\` before a `"` or `\` inside it. The
+-- `\` is escaped first so that the one added for `"` is not doubled, which is
+-- what keeps the Bytes element `\x00ff` as itself. An unquoted NULL is a NULL
+-- element, and a quoted "NULL" is the text.
+private pure func array_element(value: PgValue) -> String:
+    match value_text(value):
+        None:
+            "NULL"
+        Some(text):
+            (
+                "\""
+                + text
+                    .replace("\\", "\\\\")
+                    .replace("\"", "\\\"")
+                + "\""
+            )
+
+
+-- Postgres documentation, 8.6 "Boolean Type": `true` and `false` are the
+-- preferred input spellings.
+private pure func bool_text(flag: Bool) -> String:
+    if flag:
+        "true"
+    else:
+        "false"
+
+
+-- Postgres documentation, 8.4.1 "bytea Hex Format": `\x` and two hex digits
+-- for each byte.
+private pure func bytea_text(data: Bytes) -> String:
+    "\\x" + data.to_hex()
+
+
+-- Postgres documentation, 8.1.3 "Floating-Point Types": the special values
+-- are `Infinity`, `-Infinity` and `NaN`. A finite value is text that reads
+-- back to the same Float.
+private pure func float_text(number: Float) -> String:
+    if number.is_nan():
+        "NaN"
+    else if number.is_finite():
+        "${number}"
+    else if number > 0.0:
+        "Infinity"
+    else:
+        "-Infinity"

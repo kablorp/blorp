@@ -1,0 +1,453 @@
+---
+A capture environment that no instance turns into a runtime closure is sealed
+by value, as a block's task's is. A created lambda value, a callee returning
+its callable parameter, and a nested lambda capturing that parameter each turn
+it into a runtime closure, which keeps the counted cell.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/model as checked
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../support/module_input: parse_modules
+    ../../../support/race_inputs: checked_commit_races, checked_races
+
+
+private pure func specialized_source(source: String) -> Option[specialized.SpecializedContents]:
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(accepted)):
+            match specialized.specialize(accepted):
+                Ok(program): Some(specialized.specialized_contents(program))
+                Err(_): None
+        _:
+            None
+
+
+-- The layout of the one record whose only field is an Int, the environment
+-- in every source here; None when no record, or more than one, has it.
+private pure func int_environment(source: String) -> Option[specialized.ConcreteRecord]:
+    var found: Option[specialized.ConcreteRecord] = None
+    var matches = 0
+    none: List[specialized.ConcreteRecord] = []
+
+    for layout in (
+        specialized_source(source)
+            .map(pure func(contents): contents.records)
+            .get_or(none)
+    ):
+        match specialized.record_fields(layout):
+            [specialized.IntegerType(Int64Format)]:
+                matches = matches + 1
+                found = Some(layout)
+            _:
+                void
+
+    if matches == 1:
+        found
+    else:
+        None
+
+
+pure test func environment_passed_only_to_a_static_callee_is_stored_by_value() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func apply(callback: pure (Int) -> Int, value: Int) -> Int:
+        |    callback(value)
+        |func main() -> Int:
+        |    amount = 2
+        |    apply(pure func(item: Int) -> Int: amount, 40)
+        |
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.ValueFields(_): void
+        _: assert False, "expected by-value fields, not ${debug.to_string(environment)}"
+
+    Ok(void)
+
+
+pure test func created_lambda_value_keeps_a_counted_environment() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |    amount = 2
+        |    callback: pure (Int) -> Int = pure func(item: Int) -> Int: amount
+        |    callback(40)
+        |
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.CountedFields(_): void
+        _: assert False, "expected counted fields, not ${debug.to_string(environment)}"
+
+    Ok(void)
+
+
+pure test func callee_returning_its_callable_parameter_keeps_a_counted_environment() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func keep(callback: pure (Int) -> Int) -> pure (Int) -> Int:
+        |    callback
+        |func main() -> Int:
+        |    amount = 2
+        |    kept = keep(pure func(item: Int) -> Int: amount)
+        |    kept(40)
+        |
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.CountedFields(_): void
+        _: assert False, "expected counted fields, not ${debug.to_string(environment)}"
+
+    Ok(void)
+
+
+pure test func nested_capture_of_a_callable_parameter_keeps_a_counted_environment() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func wrapped(callback: pure (Int) -> Int, value: Int) -> Int:
+        |    inner = pure func(item: Int) -> Int: callback(item)
+        |    inner(value)
+        |func main() -> Int:
+        |    amount = 2
+        |    wrapped(pure func(item: Int) -> Int: amount, 40)
+        |
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.CountedFields(_): void
+        _: assert False, "expected counted fields, not ${debug.to_string(environment)}"
+
+    Ok(void)
+
+
+-- `both` forwards its parameter to `apply`, which only calls it, and to `keep`,
+-- which returns it. Forwarding keeps the environment, so `apply`'s and `keep`'s
+-- instances share the one environment type, and `keep`'s value use counts it.
+pure test func parameter_forwarded_to_a_converting_callee_keeps_a_counted_environment() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func apply(callback: pure (Int) -> Int, value: Int) -> Int:
+        |    callback(value)
+        |pure func keep(callback: pure (Int) -> Int) -> pure (Int) -> Int:
+        |    callback
+        |pure func both(callback: pure (Int) -> Int) -> Int:
+        |    first = apply(callback, 1)
+        |    kept = keep(callback)
+        |    kept(first)
+        |func main() -> Int:
+        |    amount = 40
+        |    both(pure func(item: Int) -> Int: amount)
+        |
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.CountedFields(_): void
+        _: assert False, "expected counted fields, not ${debug.to_string(environment)}"
+
+    Ok(void)
+
+
+-- `run` passes its static `callback` as an argument to the callable it calls,
+-- which needs a runtime closure: a forwarded creation.
+pure test func parameter_passed_to_a_called_callable_keeps_a_counted_environment() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func run(callback: pure (Int) -> Int, runner: pure (pure (Int) -> Int) -> Int) -> Int:
+        |    runner(callback)
+        |func main() -> Int:
+        |    amount = 40
+        |    run(pure func(item: Int) -> Int: amount, pure func(inner: pure (Int) -> Int) -> Int: inner(2))
+        |
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.CountedFields(_): void
+        _: assert False, "expected counted fields, not ${debug.to_string(environment)}"
+
+    Ok(void)
+
+
+-- A block's tasks are static: one task is called in place, its lambda's
+-- instance, and a join names its two lambdas' instances. No closure is made,
+-- so the task's environment is stored by value.
+pure test func a_blocks_tasks_are_called_directly() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |    amount = 2
+        |    concurrent:
+        |        only = amount
+        |    concurrent:
+        |        left = 1
+        |        right = 2
+        |    only
+        |
+
+    none: List[specialized.ConcreteFunction] = []
+
+    functions = specialized_source(source)
+        .map(pure func(contents): contents.functions)
+        .get_or(none)
+
+    lambda = pure func(id: specialized.FunctionInstanceId) -> Bool:
+        match functions.get(specialized.function_number(id)):
+            Some(called):
+                match called.origin:
+                    checked.LambdaBody(_): True
+                    _: False
+            None:
+                False
+
+    -- The calls main, the one declared body, makes, in order.
+    var targets: List[specialized.CallTarget] = []
+
+    for function in functions:
+        for statement in function.statements:
+            match (function.origin, statement):
+                (checked.DeclaredBody(_), specialized.InitializeBinding(_, value)):
+                    match value.form:
+                        specialized.InvokeFunction(call, _): targets = targets.append(call.target)
+                        _: void
+                _:
+                    void
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.ValueFields(_): void
+        _: assert False, "expected by-value fields, not ${debug.to_string(environment)}"
+
+    match targets:
+        [specialized.UserFunction(task), specialized.JoinTasks(tasks)]:
+            for id in [task, tasks.left, tasks.right]:
+                assert lambda(id)
+        _:
+            assert False, "expected a call of one task and a join of two, not ${debug.to_string(targets)}"
+
+    Ok(void)
+
+
+-- A block's impure tasks start as fibers and its pure one runs beside them,
+-- each its lambda's instance; the call lends only the pure task, the one that
+-- captures, its environment, sealed by value.
+pure test func a_blocks_fibers_and_beside_are_called_directly() -> Result[Void, TestFailure]:
+    source: String =
+        |func fetch() -> Int:
+        |    1
+        |func main() -> Int:
+        |    amount = 2
+        |    concurrent:
+        |        first = fetch()
+        |        doubled = amount
+        |        second = fetch()
+        |    second
+        |
+
+    none: List[specialized.ConcreteFunction] = []
+
+    functions = specialized_source(source)
+        .map(pure func(contents): contents.functions)
+        .get_or(none)
+
+    lambda = pure func(id: specialized.FunctionInstanceId) -> Bool:
+        match functions.get(specialized.function_number(id)):
+            Some(called):
+                match called.origin:
+                    checked.LambdaBody(_): True
+                    _: False
+            None:
+                False
+
+    var calls: List[(specialized.CallTarget, Int)] = []
+
+    for function in functions:
+        for statement in function.statements:
+            match (function.origin, statement):
+                (checked.DeclaredBody(_), specialized.InitializeBinding(_, value)):
+                    match value.form:
+                        specialized.InvokeFunction(call, arguments):
+                            calls = calls.append((call.target, arguments.length()))
+                        _:
+                            void
+                _:
+                    void
+
+    environment ?= int_environment(source)
+
+    match environment:
+        specialized.ValueFields(_): void
+        _: assert False, "expected by-value fields, not ${debug.to_string(environment)}"
+
+    match calls:
+        [(specialized.StartFibers(block), 1)]:
+            match (block.more, block.beside):
+                ([second], Some(specialized.OnePureCall(beside))):
+                    for id in [block.first, second, beside]:
+                        assert lambda(id)
+                _:
+                    assert False, "expected one more fiber and a pure task beside, not ${debug.to_string(block.more)} and ${debug.to_string(block.beside)}"
+        _:
+            assert False, "expected one start of fibers with one argument, not ${debug.to_string(calls)}"
+
+    Ok(void)
+
+
+-- Inspect specialization's own publication: concrete First constructors,
+-- erased Int64 deadline, static capture records and direct branch instances.
+test func races_publish_concrete_result_and_static_environments() -> Result[Void, TestFailure]:
+    program ?= checked_races().and_then(specialized.specialize)
+    assert race_layouts(specialized.specialized_contents(program))
+    Ok(void)
+
+
+private pure test func race_layouts(
+    contents: specialized.SpecializedContents
+) -> Result[Void, TestFailure]:
+    var races = 0
+    var environments = 0
+
+    for function in contents.functions:
+        match function.body:
+            specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
+                match value.form:
+                    specialized.InvokeFunction(call, arguments):
+                        match call.target:
+                            specialized.RaceTasks(race):
+                                races = races + 1
+                                assert value.value_type == specialized.UnionType(race.result.owner)
+                                assert race.result.finished != race.result.timeout
+                                assert race.has_deadline
+
+                                for argument in arguments.take(arguments.length() - 1):
+                                    match argument.value_type:
+                                        specialized.RecordType(environment):
+                                            assert (
+                                                contents.records.get(
+                                                    specialized.record_number(environment)
+                                                )
+                                                == Some(
+                                                    specialized.ValueFields([
+                                                        specialized.StringType
+                                                    ])
+                                                )
+                                            )
+
+                                            environments = environments + 1
+                                        _:
+                                            assert False, "expected a record environment, not ${debug.to_string(argument.value_type)}"
+
+                                match arguments.get(arguments.length() - 1):
+                                    Some(deadline):
+                                        assert (
+                                            deadline.value_type
+                                            == specialized.IntegerType(Int64Format)
+                                        )
+                                    None:
+                                        assert False, "expected a deadline argument, but the call has no arguments"
+                            _:
+                                void
+                    _:
+                        void
+            _:
+                void
+
+    assert races == 2
+    assert environments == 2
+    Ok(void)
+
+
+test "races publish concrete First and static environments":
+    assert races_publish_concrete_result_and_static_environments()
+
+
+pure test "an environment passed only to a static callee is stored by value":
+    assert environment_passed_only_to_a_static_callee_is_stored_by_value()
+
+
+pure test "a created lambda value keeps a counted environment":
+    assert created_lambda_value_keeps_a_counted_environment()
+
+
+pure test "a callee returning its callable parameter keeps a counted environment":
+    assert callee_returning_its_callable_parameter_keeps_a_counted_environment()
+
+
+pure test "a nested capture of a callable parameter keeps a counted environment":
+    assert nested_capture_of_a_callable_parameter_keeps_a_counted_environment()
+
+
+pure test "a parameter forwarded to a converting callee keeps a counted environment":
+    assert parameter_forwarded_to_a_converting_callee_keeps_a_counted_environment()
+
+
+pure test "a parameter passed to a called callable keeps a counted environment":
+    assert parameter_passed_to_a_called_callable_keeps_a_counted_environment()
+
+
+pure test "a block's tasks are called directly":
+    assert a_blocks_tasks_are_called_directly()
+
+
+pure test "a block's fibers and beside are called directly":
+    assert a_blocks_fibers_and_beside_are_called_directly()
+
+
+-- A commit race keeps its branches in written order, each commit with its
+-- element and wrap, and its arguments are the work branch's environment,
+-- then each commit's end and sent value, then the deadline.
+test func a_commit_race_publishes_its_commits_and_operands() -> Result[Void, TestFailure]:
+    program ?= checked_commit_races().and_then(specialized.specialize)
+    contents = specialized.specialized_contents(program)
+    var races = 0
+
+    for function in contents.functions:
+        match function.body:
+            specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
+                race: Option[specialized.TaskRace] = match value.form:
+                    specialized.InvokeFunction(call, _):
+                        match call.target:
+                            specialized.RaceTasks(found): Some(found)
+                            _: None
+                    _:
+                        None
+
+                match (race, value.form):
+                    (Some(found), specialized.InvokeFunction(_, arguments)):
+                        races = races + 1
+                        assert commit_shape(found)
+
+                        kinds: List[String] = arguments.map(pure func(argument) -> String:
+                            match argument.value_type:
+                                specialized.RecordType(_): "environment"
+                                specialized.ChannelEndType(_, specialized.StringType): "end"
+                                specialized.StringType: "value"
+                                specialized.IntegerType(Int64Format): "deadline"
+                                _: "other"
+                        )
+
+                        assert kinds == ["environment", "end", "end", "value", "deadline"]
+                    _:
+                        void
+            _:
+                void
+
+    assert races == 1
+    Ok(void)
+
+
+private pure test func commit_shape(race: specialized.TaskRace) -> Result[Void, TestFailure]:
+    match (race.first, race.more):
+        (specialized.CommitInstance(receive), [specialized.CommitInstance(send), specialized.WorkInstance(_)]):
+            assert receive.element == specialized.StringType
+            assert receive.wrap.is_some()
+            assert send.wrap.is_some()
+            assert receive.wrap != send.wrap
+        _:
+            assert False, "expected a receive, a send and a work branch, in that order"
+
+    Ok(void)
+
+
+test "a commit race publishes its commits and operands":
+    assert a_commit_race_publishes_its_commits_and_operands()

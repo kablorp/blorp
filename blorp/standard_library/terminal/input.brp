@@ -1,0 +1,381 @@
+---
+This terminal, taken for a program that reads each key as it is typed, such as a
+game.
+
+`raw_mode`, `alternate_screen` and `screen_modes` lend a Terminal, which
+`read_input` takes, as `reader` lends a Reader.
+---
+-- src/common/codegen/runtime/terminal.brp owns the C side of the screen modes,
+-- with console.brp's read_input, and TERMINAL_INPUT_PLAN.md is their design.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        Void,
+        List,
+        Bool(False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Hashable,
+        Stringable
+    _native_errors: fault, other_os_number
+    bytes: Bytes, from_list
+    dict: combine_hash
+    int64: Int methods
+    list: List methods
+    time: Duration, to_nanoseconds
+
+
+---
+A scoped handle representing ownership of the terminal while a terminal scope
+is active.
+
+A scope body cannot keep a `Terminal` past its scope, and `concurrent:` tasks
+and `WorkerGroup` `launch`/`each`/`map` callbacks cannot use it. A `first:` branch may capture a
+lent `Terminal` only for at most one direct call to `terminal/input.read_input` or
+`terminal/keys.read_events`, outside any loop, with pure surrounding evaluation.
+---
+resource union Terminal:
+    private Held(Void)
+
+
+---
+Why a terminal scope could not take control of the terminal.
+---
+fixed union TerminalError:
+    -- Standard input is a pipe or a file, not a terminal.
+    InputNotATerminal
+    -- Standard output is not a terminal. Only alternate_screen and
+    -- screen_modes give this, so raw_mode's on_error never sees it.
+    OutputNotATerminal
+    -- A scope already holds the terminal: one cannot start inside another.
+    InUse
+    -- Another task's terminal/run.run child is using the terminal.
+    ChildRunning
+    -- Any other errno, such as EIO in a process group whose shell has gone.
+    OtherOs(Int)
+
+
+---
+Mouse reporting mode for `screen_modes`, always using SGR (1006).
+
+`Off` by default, since mouse reporting takes over the terminal's text selection.
+---
+fixed union MouseMode:
+    Off
+    Clicks
+    Drags
+    Motion
+
+
+implements Hashable for MouseMode:
+    pure func hash(value: Self) -> Int:
+        match value:
+            Off: 0
+            Clicks: 1
+            Drags: 2
+            Motion: 3
+
+
+---
+Optional terminal modes enabled for a `screen_modes` scope and disabled on
+every restore path. Start from `PLAIN_SCREEN_MODES` by record update.
+---
+fixed record ScreenModes {
+    mouse: MouseMode,
+    bracketed_paste: Bool,
+    focus: Bool
+}
+
+
+implements Hashable for ScreenModes:
+    pure func hash(value: Self) -> Int:
+        value.mouse.hash() * 4 + value.bracketed_paste.hash() * 2 + value.focus.hash()
+
+
+---
+Default `ScreenModes` with mouse reporting, bracketed paste, and focus reports off.
+---
+PLAIN_SCREEN_MODES: ScreenModes = { mouse = Off, bracketed_paste = False, focus = False }
+
+
+---
+What `read_input` found.
+---
+union TerminalInput:
+    -- The bytes the terminal sent, at least one, not decoded keys: a letter
+    -- is its UTF-8, Enter is 13, and an arrow key is an escape sequence that
+    -- may be split across two results, so keep an unfinished one and put it
+    -- before the next result's bytes. Pasted text arrives as one large result.
+    Typed(Bytes)
+    -- The timeout passed with nothing typed, or the calling task was cancelled.
+    NothingYet
+    -- The program was stopped and continued, and the screen may be blank:
+    -- redraw everything. It carries no bytes; keys come with the next call.
+    Resumed
+    -- The terminal window changed size: read terminal_size() again and redraw.
+    -- Carries no bytes; Resumed absorbs a resize pending alongside it.
+    Resized
+    -- The terminal has gone, as when its window closed.
+    EndOfInput
+
+
+---
+A terminal window's dimensions in character cells.
+---
+fixed record TerminalSize {
+    columns: Int,
+    rows: Int
+}
+
+
+implements Hashable for TerminalSize:
+    pure func hash(value: Self) -> Int:
+        combine_hash(combine_hash(0, value.columns.hash()), value.rows.hash())
+
+
+private func native_enter_raw_mode() -> Result[Void, Int]:
+    builtin("terminal.enter_raw_mode")
+
+
+private func native_enter_alternate_screen() -> Result[Void, Int]:
+    builtin("terminal.enter_alternate_screen")
+
+
+private func native_enter_screen_modes(modes: Int) -> Result[Void, Int]:
+    builtin("terminal.enter_screen_modes")
+
+
+private func native_leave() -> Result[Void, Int]:
+    builtin("terminal.leave")
+
+
+-- The bytes typed, then one tag byte.
+private func native_read_input(nanoseconds: Int) -> Result[List[UInt8], Int]:
+    builtin("terminal.read_input")
+
+
+-- Columns times SIZE_SPAN plus rows.
+private func native_terminal_size() -> Result[Int, Int]:
+    builtin("terminal.size")
+
+
+-- The codes of runtime/terminal.brp's and runtime/console.brp's enums, which
+-- agree with these only by the tests: an entry's own error tags, the screen
+-- mode bits, read_input's tag byte, and the size's span.
+private INPUT_NOT_A_TERMINAL_TAG: Int = 1
+private IN_USE_TAG: Int = 2
+private OUTPUT_NOT_A_TERMINAL_TAG: Int = 3
+private CHILD_RUNNING_TAG: Int = 4
+private MOUSE_CLICKS_BIT: Int = 2
+private MOUSE_DRAGS_BIT: Int = 4
+private MOUSE_MOTION_BIT: Int = 8
+private BRACKETED_PASTE_BIT: Int = 16
+private FOCUS_REPORTS_BIT: Int = 32
+private TYPED_TAG: UInt8 = 0
+private NOTHING_YET_TAG: UInt8 = 1
+private RESUMED_TAG: UInt8 = 2
+private END_OF_INPUT_TAG: UInt8 = 3
+private RESIZED_TAG: UInt8 = 4
+private SIZE_SPAN: Int = 65536
+
+
+-- The encoders and decoders are public so that their test binds them to literal
+-- native codes; they are not API for programs.
+pure func encode_screen_modes(modes: ScreenModes) -> Int:
+    mouse = match modes.mouse:
+        Off: 0
+        Clicks: MOUSE_CLICKS_BIT
+        Drags: MOUSE_DRAGS_BIT
+        Motion: MOUSE_MOTION_BIT
+
+    paste = if modes.bracketed_paste:
+        BRACKETED_PASTE_BIT
+    else:
+        0
+
+    focus = if modes.focus:
+        FOCUS_REPORTS_BIT
+    else:
+        0
+
+    mouse + paste + focus
+
+
+-- An entry's error is one of its own tags, or an errno negated. Any other code
+-- stays visible as OtherOs, as _native_errors keeps an unsupported kind.
+pure func decode_terminal_error(code: Int) -> TerminalError:
+    if code == INPUT_NOT_A_TERMINAL_TAG:
+        InputNotATerminal
+    else if code == IN_USE_TAG:
+        InUse
+    else if code == OUTPUT_NOT_A_TERMINAL_TAG:
+        OutputNotATerminal
+    else if code == CHILD_RUNNING_TAG:
+        ChildRunning
+    else:
+        OtherOs(other_os_number(code))
+
+
+-- read_input's reply, the bytes typed and then one tag byte. Only Typed has
+-- bytes, at least one; None is anything else, which the caller faults.
+pure func decode_input(reply: List[UInt8]) -> Option[TerminalInput]:
+    typed = reply.length() - 1
+
+    match reply.get(typed):
+        None:
+            None
+        Some(tag):
+            if typed > 0:
+                if tag == TYPED_TAG:
+                    Some(Typed(from_list(reply.take(typed))))
+                else:
+                    None
+            else if tag == NOTHING_YET_TAG:
+                Some(NothingYet)
+            else if tag == RESUMED_TAG:
+                Some(Resumed)
+            else if tag == END_OF_INPUT_TAG:
+                Some(EndOfInput)
+            else if tag == RESIZED_TAG:
+                Some(Resized)
+            else:
+                None
+
+
+-- A size of zero is a terminal that does not know its size.
+pure func decode_terminal_size(code: Int) -> Option[TerminalSize]:
+    columns = code / SIZE_SPAN
+    rows = code % SIZE_SPAN
+
+    if (columns > 0).and(rows > 0):
+        Some({ columns = columns, rows = rows })
+    else:
+        None
+
+
+implements Stringable for TerminalError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InputNotATerminal:
+                "standard input is not a terminal; run the program directly in a terminal, not with a pipe or a file as its input"
+            OutputNotATerminal:
+                "standard output is not a terminal; run the program without redirecting its output"
+            InUse:
+                "a terminal scope already holds the terminal; use one terminal scope, since one cannot start inside another"
+            ChildRunning:
+                "a child started with terminal/run.run is using the terminal; wait for it to finish before entering a terminal scope"
+            OtherOs(number):
+                "operating system error ${number} while taking the terminal"
+
+
+---
+Takes the terminal in raw mode for `body`: keys arrive immediately without echo
+while Ctrl-C, Ctrl-\ and Ctrl-Z still work.
+
+The terminal is restored when `body` returns and on every exit except `SIGKILL`
+and `SIGSTOP` (after which `reset` restores it). Leaving discards unread input.
+Started in the background (`./game &`) or continued with `bg`, the process
+stops until `fg`. Cannot nest inside another terminal scope (`InUse`), fails
+with `ChildRunning` while another task's `terminal/run.run` child is running, and
+`terminal/run.run` fails with `TerminalHeld` while active.
+---
+@with_compatible
+func raw_mode(
+    on_error: pure (TerminalError) -> e,
+    body: scoped (Terminal) -> Result[t, e]
+) -> Result[t, e]:
+    guarded by Terminal
+
+    native_enter_raw_mode().run_held(body, on_error)
+
+
+---
+Enters raw mode on the alternate screen with the cursor hidden and auto-wrap
+disabled for `body`.
+
+Restores the main screen, auto-wrap, cursor, and terminal modes on every exit
+and across Ctrl-Z/`fg`. Fails with `OutputNotATerminal` if stdout is redirected,
+and follows the same scope and `TerminalError` rules as `raw_mode`.
+---
+@with_compatible
+func alternate_screen(
+    on_error: pure (TerminalError) -> e,
+    body: scoped (Terminal) -> Result[t, e]
+) -> Result[t, e]:
+    guarded by Terminal
+
+    native_enter_alternate_screen().run_held(body, on_error)
+
+
+---
+Enters `alternate_screen` with optional SGR mouse reporting, bracketed
+paste, and focus reports from `modes`.
+
+Every enabled mode is disabled on every restore path and re-enabled after
+Ctrl-Z/`fg`. On normal exit with mouse or focus reporting enabled, waits for
+50 ms of quiet input so in-flight reports do not leak to the shell.
+---
+@with_compatible
+func screen_modes(
+    modes: ScreenModes,
+    on_error: pure (TerminalError) -> e,
+    body: scoped (Terminal) -> Result[t, e]
+) -> Result[t, e]:
+    guarded by Terminal
+
+    native_enter_screen_modes(encode_screen_modes(modes)).run_held(body, on_error)
+
+
+-- All three scopes, from their entry's reply: body runs only once entry has
+-- taken the terminal, and the leave follows it whatever it returns.
+private func run_held(
+    entered: Result[Void, Int],
+    body: scoped (Terminal) -> Result[t, e],
+    on_error: pure (TerminalError) -> e
+) -> Result[t, e]:
+    held ?= entered
+        .map_err(decode_terminal_error)
+        .map_err(on_error)
+
+    outcome = body(Terminal.Held(held))
+    -- Bound because only a Void call can stand alone; a failure leaves nothing to do.
+    left = native_leave()
+    outcome
+
+
+---
+Waits up to `timeout` for raw terminal input.
+
+A zero `Duration` polls without blocking. Flushes stdout before waiting so
+drawn frames appear first, and shares the stdin buffer with `read_line` and
+`read_exact`. Enter arrives as byte 13; `Resumed` arrives first after Ctrl-Z/`fg`.
+If the calling task is cancelled, returns `NothingYet` without losing pending
+bytes or `Resumed`/`Resized` events. May run directly as the single
+lent-resource call in a `first:` branch (serialized by console admission).
+---
+func read_input(terminal: Terminal, timeout: Duration) -> TerminalInput:
+    match native_read_input(timeout.to_nanoseconds()):
+        Ok(reply):
+            match reply.decode_input():
+                Some(input):
+                    input
+                None:
+                    fault("terminal.read_input replied with ${reply.length()} bytes it cannot send")
+        Err(code):
+            fault(
+                "reading the terminal failed with error ${other_os_number(code)}, which a held terminal does not report"
+            )
+
+
+---
+Returns stdout's current terminal window size in cells, or None when stdout is
+not a terminal or its size is unknown.
+---
+func terminal_size() -> Option[TerminalSize]:
+    guarded by Terminal
+
+    match native_terminal_size():
+        Ok(code): decode_terminal_size(code)
+        Err(_): None

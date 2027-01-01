@@ -1,0 +1,187 @@
+-- What a TCP program finds with no peer but its own listeners: invalid ports,
+-- a port in use, a refused connect, an IPv6 listener that IPv4 cannot reach,
+-- and the descriptors each scope closes, whether its body succeeds or fails.
+-- A connect to a listener of its own completes, since the system accepts it
+-- into the listener's backlog. It also looks `localhost` up, alone and from two
+-- tasks at once: the system's answer is its own, so the program says only
+-- whether it is loopback addresses, each once.
+import:
+    console/output: print
+    files/list: list_directory
+    list: List methods
+    network/dns: LookupError, lookup
+    network/ip_address: ANY_IPV6, IpAddress, LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        Listener,
+        ListenError,
+        local_port,
+        connection,
+        listener,
+        listener_on_any_port
+    non_empty_list: NonEmptyList, to_list
+    path: to_path
+    time: Duration, seconds
+
+
+private PATIENCE: Duration = seconds(5)
+
+
+-- The descriptors this process holds, from /dev/fd. The listing's own
+-- descriptor is among them each time.
+func open_descriptors() -> Int:
+    match "/dev/fd".to_path():
+        Ok(path):
+            match list_directory(path):
+                Ok(entries): entries.length()
+                Err(_): -1
+        Err(_):
+            -1
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+pure func connect_text(error: ConnectError) -> String:
+    "${error}"
+
+
+pure func outcome_text(outcome: Result[String, String]) -> String:
+    match outcome:
+        Ok(text): text
+        Err(text): "failed: ${text}"
+
+
+-- `localhost` is 127.0.0.1, ::1 or both, in either order, and each address is
+-- there once. An answer of another shape, or an error, is shown as it is.
+pure func localhost_text(found: Result[NonEmptyList[IpAddress], LookupError]) -> String:
+    match found:
+        Ok(addresses):
+            texts = addresses
+                .to_list()
+                .map(pure func(address: IpAddress) -> String:
+                    "${address}"
+                )
+
+            loopback = [["127.0.0.1"], ["::1"], ["127.0.0.1", "::1"], ["::1", "127.0.0.1"]]
+
+            if loopback.contains(texts):
+                "loopback addresses, each once"
+            else:
+                "addresses: ${texts.join(" ")}"
+        Err(error):
+            "failed: ${error}"
+
+
+func looked_up_together() -> String:
+    concurrent:
+        first = lookup("localhost", PATIENCE)
+        second = lookup("localhost", PATIENCE)
+
+    "${first.localhost_text()}; ${second.localhost_text()}"
+
+
+func listen_on(port: Int) -> String:
+    listened = listener(
+        LOOPBACK_IPV4,
+        port,
+        listen_text,
+        func(server: Listener) -> Result[String, String]:
+            Ok("listening")
+    )
+
+    "listen on ${port}: ${listened.outcome_text()}"
+
+
+func connect_to(port: Int) -> Result[String, String]:
+    connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        connect_text,
+        func(conn: Connection) -> Result[String, String]:
+            Ok("connected")
+    )
+
+
+func listen_again(server: Listener) -> Result[String, String]:
+    listener(
+        LOOPBACK_IPV4,
+        server.local_port(),
+        listen_text,
+        func(again: Listener) -> Result[String, String]:
+            Ok("listening twice")
+    )
+
+
+-- A port no one listens on: one the system chose for a listener now closed.
+func closed_port() -> Int:
+    chosen = listener_on_any_port(
+        LOOPBACK_IPV4,
+        listen_text,
+        func(server: Listener) -> Result[Int, String]:
+            Ok(server.local_port())
+    )
+
+    chosen.get_or(0)
+
+
+func ipv4_to_ipv6(server: Listener) -> Result[String, String]:
+    connect_to(server.local_port())
+
+
+-- Opens a listener and a connection to it whose body fails, and a listener
+-- whose body fails, and reports whether the descriptors held before are held
+-- after.
+func scopes_close(before: Int) -> String:
+    connected = listener_on_any_port(
+        LOOPBACK_IPV4,
+        listen_text,
+        func(server: Listener) -> Result[String, String]:
+            connection(
+                LOOPBACK_IPV4,
+                server.local_port(),
+                PATIENCE,
+                connect_text,
+                func(conn: Connection) -> Result[String, String]:
+                    Err("the body failed")
+            )
+    )
+
+    after_connection = open_descriptors()
+
+    listened = listener_on_any_port(
+        LOOPBACK_IPV4,
+        listen_text,
+        func(server: Listener) -> Result[String, String]:
+            Err("the body failed")
+    )
+
+    after_listener = open_descriptors()
+
+    held = if (after_connection == before).and(after_listener == before):
+        "none left open"
+    else:
+        "${before}, ${after_connection}, ${after_listener}"
+
+    "${connected.outcome_text()}; ${listened.outcome_text()}; descriptors: ${held}"
+
+
+func main() -> Int:
+    allow Network, Console, FileRead:
+        print(listen_on(0))
+        print(listen_on(65536))
+        print("connect to 0: ${connect_to(0).outcome_text()}")
+        print("connect to 70000: ${connect_to(70000).outcome_text()}")
+        on_any_port = listener_on_any_port(LOOPBACK_IPV4, listen_text, listen_again)
+        print("listen on a port in use: ${on_any_port.outcome_text()}")
+        print("connect to a closed port: ${connect_to(closed_port()).outcome_text()}")
+        ipv6 = listener_on_any_port(ANY_IPV6, listen_text, ipv4_to_ipv6)
+        print("connect over IPv4 to an IPv6 listener: ${ipv6.outcome_text()}")
+        print("localhost: ${lookup("localhost", PATIENCE).localhost_text()}")
+        print("localhost from two tasks: ${looked_up_together()}")
+        print(scopes_close(open_descriptors()))
+
+    0

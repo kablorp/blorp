@@ -1,0 +1,270 @@
+-- The receive loops that `http_server` and `http_client` share: a value read from
+-- a connection's bytes, and a message's content read part by part. They take the
+-- fault as a parameter, since a request's faults and a response's differ. They take the
+-- receive too, with a state that each receive gives the next: over TLS that is what it
+-- has received and the keys that open it (_tls.brp), and a plain connection's is Void.
+import:
+    _base: Int, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    _native_errors: fault
+    bytes: Bytes, from_list
+    network/_chunk_framing: excess_after
+    network/http:
+        BodyPart(Content, End),
+        Framing(NoBody),
+        Limits,
+        MessageFault(ExcessChunkFraming),
+        ReadOutcome(Complete, Incomplete, Rejected),
+        read_body_part
+    network/tcp as tcp: Connection, ConnectionError, Received
+    result: Result methods
+    time: Duration, elapsed, to_nanoseconds
+
+
+-- What a receive loop found; `f` is the fault of the message being read.
+union Reading[t, f]:
+    -- The value, the bytes received, and where the bytes after the value start.
+    Read(t, Bytes, Int)
+    Refused(f)
+    -- The elapsed time reached the deadline before the value was whole.
+    DeadlinePassed
+    -- The peer finished before the value was whole, with the bytes received.
+    CutOff(Bytes)
+    -- The task was cancelled. Bytes buffered before the cancel were read first.
+    Cancelled
+
+
+---
+`tcp.receive` as the loops below take it.
+---
+func receive_plainly(
+    connection: Connection,
+    timeout: Duration
+) -> Result[(Void, Received), ConnectionError]:
+    tcp.receive(connection, timeout).map(pure func(received: Received) -> (Void, Received):
+        (void, received)
+    )
+
+
+---
+Receives into `received` until `step` completes or refuses at `start`, or until
+`elapsed_of(state)` reaches `deadline`.
+---
+func receive_until_read_with_clock(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    elapsed_of: scoped (s) -> Duration,
+    source: s,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    step: pure (Bytes, Int, Int) -> ReadOutcome[t, f]
+) -> Result[(s, Reading[t, f]), e]:
+    var state = source
+    var buffer = received
+    var previous = start
+    var finished: Option[Result[Reading[t, f], e]] = None
+
+    while finished.is_none():
+        match step(buffer, start, previous):
+            Complete(value, used):
+                finished = Some(Ok(Read(value, buffer, start + used)))
+            Rejected(rejection):
+                finished = Some(Ok(Refused(rejection)))
+            Incomplete:
+                previous = buffer.length()
+                left = deadline - elapsed_of(state)
+
+                if left.to_nanoseconds() == 0:
+                    finished = Some(Ok(DeadlinePassed))
+                else:
+                    match receive(state, left):
+                        Ok((next, arrival)):
+                            state = next
+
+                            match arrival:
+                                Received.Chunk(data): buffer = buffer + data
+                                Received.NothingYet: finished = Some(Ok(DeadlinePassed))
+                                Received.EndOfInput: finished = Some(Ok(CutOff(buffer)))
+                                Received.Cancelled: finished = Some(Ok(Reading.Cancelled))
+                        Err(failure):
+                            finished = Some(Err(failure))
+
+    match finished:
+        Some(Ok(reading)):
+            Ok((state, reading))
+        Some(Err(failure)):
+            Err(failure)
+        None:
+            fault(
+                "receive_until_read's loop ended with finished unset, which only a set finished ends"
+            )
+
+
+-- Delegates to `receive_until_read_with_clock` using `time.elapsed`.
+func receive_until_read(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    step: pure (Bytes, Int, Int) -> ReadOutcome[t, f]
+) -> Result[(s, Reading[t, f]), e]:
+    receive_until_read_with_clock(
+        receive,
+        func(_: s) -> Duration:
+            elapsed()
+        ,
+        source,
+        received,
+        start,
+        deadline,
+        step
+    )
+
+
+-- How far into a buffer a connection reads before it drops what it has read: 128 KiB.
+private BUFFER_TRIM_BYTES: Int = 131_072
+
+
+---
+The bytes of `buffer` from `offset`, as a buffer and the offset to read on from: the
+same buffer while `offset` is at most 128 KiB, and past that a copy of what follows
+it, so that a connection does not keep what it has read.
+---
+pure func unread_from(buffer: Bytes, offset: Int) -> (Bytes, Int):
+    if offset > BUFFER_TRIM_BYTES:
+        (buffer.slice(offset, buffer.length()), 0)
+    else:
+        (buffer, offset)
+
+
+---
+Reads a message's whole content that `framing` describes, part by part, each appended
+to the one body, within `deadline`. `received` holds the bytes after the head, and
+`start` is where the content begins. A fault in the content is `fault_of`'s.
+
+The loop leaves by `break`, so that no round carries the buffer it has already handed
+on: the buffer is then extended in place, where a loop that ends on a flag copies it
+at every part.
+---
+private EMPTY_BYTES: Bytes = from_list([])
+
+
+func read_body_with_clock(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    elapsed_of: scoped (s) -> Duration,
+    source: s,
+    framing: Framing,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    limits: Limits,
+    fault_of: pure (MessageFault) -> f
+) -> Result[(s, Reading[Bytes, f]), e]:
+    match framing:
+        NoBody:
+            Ok((source, Read(EMPTY_BYTES, received, start)))
+        _:
+            var state = source
+            var body = EMPTY_BYTES
+            var buffer = received
+            var offset = start
+            var excess = 0
+            var outcome: Option[Result[(s, Reading[Bytes, f]), e]] = None
+
+            while True:
+                content_read = body.length()
+
+                -- Keep the step lambda inline so specialize does not box it into a heap
+                -- RuntimeCallable on every chunk.
+                match receive_until_read_with_clock(
+                    receive,
+                    elapsed_of,
+                    state,
+                    buffer,
+                    offset,
+                    deadline,
+                    pure func(
+                        bytes: Bytes,
+                        part_start: Int,
+                        previous: Int
+                    ) -> ReadOutcome[BodyPart, MessageFault]:
+                        read_body_part(bytes, part_start, previous, framing, content_read, limits)
+                ):
+                    Ok((next, Read(Content(data), grown, next_offset))):
+                        state = next
+
+                        -- A `Content-Length` body's part has no framing, and adds none.
+                        framing_bytes = next_offset - offset - data.length()
+
+                        match excess_after(excess, framing_bytes, data.length()):
+                            Some(after):
+                                excess = after
+                            None:
+                                outcome = Some(Ok((next, Refused(fault_of(ExcessChunkFraming)))))
+                                break
+
+                        -- The first part is the body itself: appending it to the empty body
+                        -- would copy it.
+                        body = if body.is_empty():
+                            data
+                        else:
+                            body + data
+
+                        -- Bytes already read are dropped, so that a body that arrives in
+                        -- parts of little content cannot make the buffer outgrow the limit.
+                        -- A tuple binding cannot assign the loop's vars, so the pair is matched.
+                        match unread_from(grown, next_offset):
+                            (unread, unread_offset):
+                                buffer = unread
+                                offset = unread_offset
+                    Ok((next, Read(End(_), grown, next_offset))):
+                        outcome = Some(Ok((next, Read(body, grown, next_offset))))
+                        break
+                    Ok((next, Refused(message))):
+                        outcome = Some(Ok((next, Refused(fault_of(message)))))
+                        break
+                    Ok((next, DeadlinePassed)):
+                        outcome = Some(Ok((next, DeadlinePassed)))
+                        break
+                    Ok((next, CutOff(arrived))):
+                        outcome = Some(Ok((next, CutOff(arrived))))
+                        break
+                    Ok((next, Reading.Cancelled)):
+                        outcome = Some(Ok((next, Reading.Cancelled)))
+                        break
+                    Err(failure):
+                        outcome = Some(Err(failure))
+                        break
+
+            match outcome:
+                Some(answer):
+                    answer
+                None:
+                    fault(
+                        "read_body's loop ended without an answer, which only a break after one ends"
+                    )
+
+
+func read_body(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
+    framing: Framing,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    limits: Limits,
+    fault_of: pure (MessageFault) -> f
+) -> Result[(s, Reading[Bytes, f]), e]:
+    read_body_with_clock(
+        receive,
+        func(_: s) -> Duration:
+            elapsed()
+        ,
+        source,
+        framing,
+        received,
+        start,
+        deadline,
+        limits,
+        fault_of
+    )

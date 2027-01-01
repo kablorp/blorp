@@ -1,0 +1,134 @@
+---
+The whole pipeline from a parsed program to C: check, specialize, lower, own,
+verify, evaluate and emit.
+---
+import:
+    ../analysis/assemble: ParsedProgram, manifest_coarse_ceiling, parsed_contents
+    ../analysis/check/check: CheckedNames, check, checked_names
+    ../analysis/check/render: render_failure
+    ../syntax/permissions: PermissionSet
+    ../syntax/source: SourceInputs
+    ../syntax/syntax: Diagnostics, singleton_diagnostic
+    ./emit/emit: EmittedProgram, emit_program
+    ./evaluate/evaluate: ConstantTable, LANGUAGE_LIMITS, evaluate, render_evaluation_failure
+    ./lower/lower: lower
+    ./own/own: OwnershipProgram, own
+    ./specialize/specialize:
+        FunctionInstanceId,
+        SpecializedProgram,
+        specialize_program,
+        specialized_function_instance
+    ./verify/policy: verify_restrict_to_policy
+    ./verify/verify: VerifiedProgram, verify
+
+
+-- Source loading publishes complete syntax and identities. Every stage here is pure.
+-- A program compiled without its files, as a component test's is, has no
+-- source a deadlock report could name: an ensemble block needs its sources, so
+-- compile one with `generate_c_with_release`, which takes them.
+pure func generate_c(program: ParsedProgram) -> Result[String, Diagnostics]:
+    program.generate_c_with_release({ modules = [], manifest = None }, False)
+
+
+-- `sources` are the files the program was loaded from, which an ensemble
+-- block's deadlock report names its sites in.
+pure func generate_c_with_release(
+    program: ParsedProgram,
+    sources: SourceInputs,
+    release: Bool
+) -> Result[String, Diagnostics]:
+    program
+        .generate_program_with_release(sources, release)
+        .map(pure func(emitted: EmittedProgram) -> String:
+            emitted.c_source
+        )
+
+
+-- The phases in order. `blorp compile --timings` runs the same phases one at
+-- a time, to read the clock between them; each phase takes the product of
+-- the one before, so the types hold the two to one order.
+pure func generate_program_with_release(
+    program: ParsedProgram,
+    sources: SourceInputs,
+    release: Bool
+) -> Result[EmittedProgram, Diagnostics]:
+    checked ?= program
+        .check()
+        .map_err(render_failure)
+
+    specialized ?= checked
+        .specialize_program(release)
+        .map_err(singleton_diagnostic)
+
+    -- What a failed evaluation's message names, taken before checking's
+    -- bodies die, so that they do not live through the later phases.
+    -- Specialization builds its own from the same program for its cycle
+    -- messages: specialize takes the checked program alone, as its callers do.
+    names = checked.checked_names()
+
+    lowered ?= specialized
+        .lower()
+        .map_err(singleton_diagnostic)
+
+    owned ?= lowered
+        .own()
+        .map_err(singleton_diagnostic)
+
+    verified ?= owned.verify_within_policy(program, specialized)
+    values ?= verified.evaluate_constants(names, specialized)
+
+    verified
+        .emit_program(values, sources)
+        .map_err(singleton_diagnostic)
+
+
+-- The verify phase: ownership, then the manifest's permission ceiling, which
+-- only a program compiled from a manifest has.
+pure func verify_within_policy(
+    owned: OwnershipProgram,
+    program: ParsedProgram,
+    specialized: SpecializedProgram
+) -> Result[VerifiedProgram, Diagnostics]:
+    parsed = program.parsed_contents()
+
+    restrict_to: Option[PermissionSet] = parsed.manifest_policy.map(
+        pure func(policy): policy.restrict_to.manifest_coarse_ceiling()
+    )
+
+    harness_reporter: Option[FunctionInstanceId] = if restrict_to.is_some():
+        parsed.test_harness_reporter.and_then(
+            pure func(id): specialized.specialized_function_instance(id)
+        )
+    else:
+        None
+
+    verified ?= owned
+        .verify()
+        .map_err(singleton_diagnostic)
+
+    _: Void ?= match restrict_to:
+        None:
+            Ok(void)
+        Some(ceiling):
+            verified
+                .verify_restrict_to_policy(ceiling, harness_reporter)
+                .map_err(singleton_diagnostic)
+
+    Ok(verified)
+
+
+-- The evaluate phase: each constant computed once, from its verified
+-- initializer (CTFE_PLAN.md, K9). Its failures name declarations, which
+-- checking and specialization know.
+pure func evaluate_constants(
+    verified: VerifiedProgram,
+    names: CheckedNames,
+    specialized: SpecializedProgram
+) -> Result[ConstantTable, Diagnostics]:
+    verified
+        .evaluate(LANGUAGE_LIMITS)
+        .map_err(pure func(failure) -> Diagnostics:
+            singleton_diagnostic(
+                failure.render_evaluation_failure(LANGUAGE_LIMITS, names, specialized)
+            )
+        )

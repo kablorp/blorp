@@ -1,0 +1,113 @@
+-- The e2e program for a resource union that wraps a lent connection, as a package's
+-- protocol handle does. `session` lends a `Session` built from the lent
+-- connection, and its functions `match` the session back to the connection to send and
+-- receive. A client sends through the session to an echo server on a free port of its
+-- own, and prints whether what it received is what it sent.
+import:
+    bytes: Bytes, to_bytes
+    console/output: print
+    first: First(Finished, Timeout)
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectionError,
+        ConnectError,
+        Listener,
+        ListenError,
+        Received(Chunk, EndOfInput),
+        local_port,
+        receive,
+        send,
+        serve,
+        connection,
+        listener_on_any_port
+    time: Duration, seconds
+
+
+private PATIENCE: Duration = seconds(5)
+
+private PING: Bytes = "ping".to_bytes()
+
+
+resource union Session:
+    private Underlying(Connection)
+
+
+-- The wrapper is built from the lent connection and cannot outlive it: it is refused
+-- everywhere the connection is.
+func session(
+    address: IpAddress,
+    port: Int,
+    timeout: Duration,
+    body: scoped (Session) -> Result[t, e],
+    on_error: pure (ConnectError) -> e
+) -> Result[t, e]:
+    connection(address, port, timeout, on_error, func(conn: Connection) -> Result[t, e]:
+        body(Session.Underlying(conn))
+    )
+
+
+func ping(peer: Session, timeout: Duration) -> Result[Void, ConnectionError]:
+    match peer:
+        Underlying(conn): conn.send(PING, timeout)
+
+
+func reply(peer: Session, timeout: Duration) -> Result[Bytes, ConnectionError]:
+    match peer:
+        Underlying(conn):
+            match conn.receive(timeout):
+                Ok(Chunk(data)): Ok(data)
+                Ok(_): Ok("".to_bytes())
+                Err(error): Err(error)
+
+
+func echo(conn: Connection) -> Void:
+    match conn.receive(PATIENCE):
+        Ok(Chunk(data)):
+            sent = conn.send(data, PATIENCE)
+            void
+        _:
+            void
+
+
+pure func connect_text(error: ConnectError) -> String:
+    "connect failed: ${error}"
+
+
+pure func listen_text(error: ListenError) -> String:
+    "listen failed: ${error}"
+
+
+func converse(peer: Session) -> Result[String, String]:
+    match peer.ping(PATIENCE):
+        Ok(_):
+            match peer.reply(PATIENCE):
+                Ok(data): Ok("echoed ${data == PING}")
+                Err(error): Err("${error}")
+        Err(error):
+            Err("${error}")
+
+
+func ask(port: Int) -> Void:
+    match session(LOOPBACK_IPV4, port, PATIENCE, converse, connect_text):
+        Ok(text): print("session: ${text}")
+        Err(text): print("session failed: ${text}")
+
+
+func serve_and_ask(listener: Listener) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome = first:
+        listener.serve(1, echo)
+        ask(port)
+
+    Ok(void)
+
+
+func main() -> Int:
+    allow Network, Console:
+        match listener_on_any_port(LOOPBACK_IPV4, listen_text, serve_and_ask):
+            Ok(_): print("closed")
+            Err(text): print(text)
+
+    0

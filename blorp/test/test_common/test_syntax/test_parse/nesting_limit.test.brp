@@ -1,0 +1,184 @@
+---
+The parser bounds what may stand on one path through a module: 4096 units, of
+which a link of an operator chain costs one, and a nested construct or a `.` or
+`[index]` link 16.
+
+This suite runs the parser built without optimization, where a level of most
+forms takes far more stack than in the compiler. It holds the chain limits and
+their arithmetic; the boundary of every nested form is held end to end, against
+the built compiler, in test_main/nesting_limit.test.brp.
+---
+import:
+    bool: and
+    list: repeat
+    ./parse_rejection: parsed
+
+
+private MESSAGE: String = "this is nested too deeply"
+
+
+private HELP: String = "bind an inner part to a name, or move it into a function; at most 256 levels may nest, each `.` or `[index]` in a chain is a level, and every 16 operators in a chain count as one level"
+
+
+private BUDGET: Int = 4096
+
+
+private LEVELS: Int = 256
+
+
+private LEVEL_COST: Int = 16
+
+
+private pure func times(text: String, count: Int) -> String:
+    repeat(text, count).join("")
+
+
+private pure func accepts(source: String) -> Bool:
+    match parsed(source):
+        Ok(_): True
+        Err(_): False
+
+
+private pure func too_deep(source: String) -> Bool:
+    match parsed(source):
+        Ok(_): False
+        Err(error): and(error.message == MESSAGE, error.help == HELP)
+
+
+private LINE_START: String = "func main() -> Void:\n    x = "
+
+
+private LINE_END: String = "\n    void\n"
+
+
+private pure func line(value: String) -> String:
+    LINE_START + value + LINE_END
+
+
+-- The source is refused at `marked`, which stands between `before` and `after`.
+private pure func refused_at(before: String, marked: String, after: String) -> Bool:
+    match parsed(LINE_START + before + marked + after + LINE_END):
+        Ok(_):
+            False
+        Err(error):
+            start = (LINE_START + before).byte_length()
+
+            and(
+                and(error.span.start == start, error.span.end == start + marked.byte_length()),
+                and(error.message == MESSAGE, error.help == HELP)
+            )
+
+
+-- `first` followed by 4096 links parses, and one more is refused at its
+-- `marked` token.
+private pure func chains(
+    first: String,
+    link: String,
+    before: String,
+    marked: String,
+    after: String
+) -> Bool:
+    links = first + times(link, BUDGET)
+    and(accepts(line(links)), refused_at(links + before, marked, after))
+
+
+private pure func sum(links: Int) -> String:
+    "1" + times(" + 1", links)
+
+
+pure test "an operator chain has at most 4096 links":
+    assert chains("1", " + 1", " ", "+", " 1")
+    assert chains("1", " - 1", " ", "-", " 1")
+    assert chains("1", " * 1", " ", "*", " 1")
+    assert chains("\"a\"", " + \"a\"", " ", "+", " \"a\"")
+
+
+-- `^` groups to the right, so each one nests and costs a level.
+pure test "a power chain has at most 256 links":
+    most = "2" + times(" ^ 2", LEVELS)
+    assert accepts(line(most))
+    assert refused_at(most + " ", "^", " 2")
+    assert too_deep(line("2" + times(" ^ 2", BUDGET)))
+
+
+pure test "prefix operators nest 256 deep":
+    most = times("- ", LEVELS)
+    assert accepts(line(most + "y"))
+    assert refused_at(most, "-", " y")
+
+
+-- The links of a chain come after its first operand, which they push down.
+pure test "a later link pushes an earlier operand over":
+    almost = "(" + sum(BUDGET - LEVEL_COST - 1) + ")"
+    full = "(" + sum(BUDGET - LEVEL_COST) + ")"
+    room = "(" + sum(BUDGET - 2 * LEVEL_COST) + ")"
+
+    assert accepts(line(almost + " + 1"))
+    assert accepts(line(almost + " == 1"))
+    assert accepts(line(almost + " .. 1"))
+    assert accepts(line(room + ".a"))
+    assert accepts(line(room + "[0]"))
+    assert refused_at(almost, ".", "a")
+    assert refused_at(almost, "[", "0]")
+    assert accepts(line(full))
+    assert refused_at(full + " ", "+", " 1")
+    assert refused_at(full + " ", "*", " 1")
+    assert refused_at(full + " ", "==", " 1")
+    assert refused_at(full + " ", "..", " 1")
+
+
+-- `first` followed by 256 postfix links parses, and one more is refused at its
+-- `marked` token.
+private pure func postfix_chains(
+    first: String,
+    link: String,
+    marked: String,
+    after: String
+) -> Bool:
+    links = first + times(link, LEVELS)
+    and(accepts(line(links)), refused_at(links, marked, after))
+
+
+pure test "a method, field or index chain has at most 256 links":
+    assert postfix_chains("y", ".f()", ".", "f()")
+    assert postfix_chains("y", ".a", ".", "a")
+    assert postfix_chains("y", "[0]", "[", "0]")
+
+
+-- `levels` pairs of parentheses around a sum of `links` links.
+private pure func wrapped(levels: Int, links: Int) -> String:
+    times("(", levels) + sum(links) + times(")", levels)
+
+
+pure test "levels and links spend the same budget":
+    assert accepts(line(wrapped(40, BUDGET - 40 * LEVEL_COST)))
+    assert too_deep(line(wrapped(40, BUDGET - 40 * LEVEL_COST + 1)))
+    assert accepts(line(sum(2000) + " + " + wrapped(1, 2079)))
+    assert too_deep(line(sum(2000) + " + " + wrapped(1, 2080)))
+
+
+pure test "chains side by side do not add up":
+    long = sum(4000)
+
+    assert accepts("func main() -> Void:\n    x = ${long}\n    y = ${long}\n    void\n")
+    assert accepts(line("[" + long + ", " + long + "]"))
+    assert accepts(line("f(" + long + ", " + long + ")"))
+
+
+-- Statements are read in a loop and items and arms by recursion, which has a
+-- stack limit of its own: 500 of these would still pass the budget many times
+-- over if they added up.
+pure test "items side by side do not add up":
+    nest = "((f([(1)])))"
+
+    assert accepts("func main() -> Void:\n" + times("    x = ${nest}.a\n", 5000) + "    void\n")
+    assert accepts("func main() -> Void:\n" + times("    y.f().g\n", 5000) + "    void\n")
+    assert accepts("func main() -> Void:\n" + times("    (y).f()\n", 5000) + "    void\n")
+    assert accepts("func main() -> Void:\n" + times("    1 + 1\n", 5000) + "    void\n")
+    assert accepts("func main() -> Void:\n" + times("    x = y[0] + z.a\n", 5000) + "    void\n")
+    assert accepts(line("[" + times("${nest}, ", 500) + "1]"))
+    assert accepts(line("f(" + times("${nest} + 1, ", 500) + "1)"))
+
+    assert accepts(
+        "func main() -> Void:\n    match x:\n" + times("        Some(y): y.a + ${nest}\n", 500)
+    )

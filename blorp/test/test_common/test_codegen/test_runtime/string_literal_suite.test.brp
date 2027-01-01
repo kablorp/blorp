@@ -1,0 +1,128 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/string_concat: STRING_CONCAT_RUNTIME
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler
+    ./probe_cache: cached_probe_pair
+    ./static_probes: build_static_probe, check_static_probe
+
+
+-- The memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS.
+private STRICT_LEAK_EXIT_STATUS: Int = 99
+-- Static literals are never allocated, so a strict run has nothing to free.
+private STRICT_TOTAL: String = "blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\n"
+private UNBALANCED_LINE: String = "blorp: leak check: unbalanced static objects: 1\n"
+private TWO_UNBALANCED_LINE: String = "blorp: leak check: unbalanced static objects: 2\n"
+-- The append's copy is the one allocation.
+private COPY_TOTAL: String = "blorp: leak check: 1 allocs, 1 releases, 0 leaked, 0 bytes\n"
+
+
+private FIXTURE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/string_literal_test.c"
+
+
+-- The probe built with memory diagnostics, which count every allocation and
+-- check each literal's balance at exit, and without them.
+private func ready(c_compiler: CCompiler, directory: String) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
+        _ ?= write_file(directory + "/string_runtime.c", STRING_RUNTIME)
+        _ ?= write_file(directory + "/string_concat.c", STRING_CONCAT_RUNTIME)
+
+        diagnostic ?= build_static_probe(
+            c_compiler.path,
+            directory,
+            FIXTURE,
+            directory + "/string_literal_probe",
+            True
+        )
+
+        normal ?= build_static_probe(
+            c_compiler.path,
+            directory,
+            FIXTURE,
+            directory + "/string_literal_probe_normal",
+            False
+        )
+
+        Ok((diagnostic, normal))
+
+
+-- `mode` of the probe built with memory diagnostics.
+private func check_diagnostic(
+    mode: String,
+    strict: Bool,
+    status: Int,
+    stderr: String
+) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("string_literal", ready)
+    (diagnostic, _) = probes
+    check_static_probe(diagnostic, mode, strict, status, stderr)
+
+
+-- `mode` of the probe built without them.
+private func check_normal(
+    mode: String,
+    strict: Bool,
+    status: Int,
+    stderr: String
+) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("string_literal", ready)
+    (_, normal) = probes
+    check_static_probe(normal, mode, strict, status, stderr)
+
+
+test "balanced static literals pass the strict check without being freed":
+    assert check_diagnostic("balanced", True, 0, STRICT_TOTAL)
+
+
+test "an over-released literal fails the strict check":
+    assert check_diagnostic(
+        "over_release",
+        True,
+        STRICT_LEAK_EXIT_STATUS,
+        UNBALANCED_LINE + STRICT_TOTAL
+    )
+
+
+test "an under-released literal fails the strict check":
+    assert check_diagnostic(
+        "under_release",
+        True,
+        STRICT_LEAK_EXIT_STATUS,
+        UNBALANCED_LINE + STRICT_TOTAL
+    )
+
+
+test "without the strict check an unbalanced literal still exits 0":
+    assert check_diagnostic("under_release", False, 0, "")
+
+
+test "a leak in one literal and an over-release of another both count":
+    assert check_diagnostic(
+        "two_unbalanced",
+        True,
+        STRICT_LEAK_EXIT_STATUS,
+        TWO_UNBALANCED_LINE + STRICT_TOTAL
+    )
+
+
+test "appending to a literal copies it and leaves the literal at its base":
+    assert check_diagnostic("copies_on_append", True, 0, COPY_TOTAL)
+
+
+test "without diagnostics appending to a literal copies it":
+    assert check_normal("copies_on_append", False, 0, "")
+
+
+test "threads reading a static literal allocate nothing and leave it balanced":
+    assert check_diagnostic("threaded_reads", True, 0, STRICT_TOTAL)
+
+
+test "without diagnostics threads reading a static literal share it":
+    assert check_normal("threaded_reads", False, 0, "")
+
+
+test "without diagnostics no evaluation, retain or release writes a literal's count":
+    assert check_normal("uncounted", False, 0, "")

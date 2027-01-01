@@ -1,0 +1,103 @@
+-- The C half of standard_library/time.brp: the monotonic clock and a sleep.
+-- Each reports a failure, which supported systems do not have, as the errno
+-- negated, an OtherOs code of the fs protocol (fs.brp); the library stops the
+-- program on one.
+
+
+-- Emitted once when a program reads the clock, sleeps or waits with a
+-- deadline. The clock counts only time the host is awake: Linux's
+-- CLOCK_MONOTONIC stops during suspend, and Darwin's keeps counting, so Darwin
+-- uses CLOCK_UPTIME_RAW. Neither moves when the wall clock is set.
+--
+-- A deadline is a reading of that clock in nanoseconds: the readiness wait
+-- (readiness.brp) sleeps until one, and terminal.read_input makes one. Not
+-- every program that selects this calls both, so they have external linkage,
+-- as fs's partly used helpers do. A supported system's clock does not fail, so
+-- a failure stops the program, as time's clock functions do. A reading saturates at
+-- INT64_MAX, after 292 years of uptime; the test's `- 1` is clock_elapsed's.
+CLOCK_HELPERS_RUNTIME: String =
+    raw
+        |#include <time.h>
+        |#if defined(__APPLE__)
+        |#define BLORP_CLOCK_ID CLOCK_UPTIME_RAW
+        |#else
+        |#define BLORP_CLOCK_ID CLOCK_MONOTONIC
+        |#endif
+        |enum {BLORP_CLOCK_NANOSECONDS_PER_SECOND=1000000000};
+        |BLORP_NOINLINE int64_t blorp_clock_now(void){
+        |struct timespec now;
+        |if(clock_gettime(BLORP_CLOCK_ID,&now)!=0){
+        |fprintf(stderr,"error: cannot read the monotonic clock: %s\n",strerror(errno));
+        |abort();
+        |}
+        |const int64_t seconds=(int64_t)now.tv_sec;
+        |return seconds>=INT64_MAX/BLORP_CLOCK_NANOSECONDS_PER_SECOND-1?INT64_MAX:seconds*BLORP_CLOCK_NANOSECONDS_PER_SECOND+(int64_t)now.tv_nsec;
+        |}
+        |/* `nanoseconds` from now, saturating; 0 or less is now. */
+        |int64_t blorp_clock_deadline(int64_t nanoseconds){
+        |const int64_t now=blorp_clock_now();
+        |if(nanoseconds<=0)return now;
+        |return nanoseconds>INT64_MAX-now?INT64_MAX:now+nanoseconds;
+        |}
+        |
+
+
+-- The nanoseconds since the program started. blorp_clock_start takes the origin;
+-- the emitted main calls it before any of the program's code runs and before any
+-- thread exists, so the origin is written once and only read afterwards. Both
+-- readings are of one monotonic clock, so the difference is never negative, and
+-- it saturates at INT64_MAX, which it would reach after 292 years. The test's
+-- `- 1` keeps the sum from overflowing: INT64_MAX / 1,000,000,000 is
+-- 9,223,372,036 seconds, and 9,223,372,036 seconds plus up to 999,999,999
+-- nanoseconds is more than INT64_MAX, so saturation starts one second sooner.
+CLOCK_ELAPSED_RUNTIME: String =
+    raw
+        |static struct timespec blorp_clock_origin;
+        |static int blorp_clock_origin_errno=0;
+        |void blorp_clock_start(void){
+        |blorp_clock_origin_errno=clock_gettime(BLORP_CLOCK_ID,&blorp_clock_origin)==0?0:errno;
+        |}
+        |BLORP_NOINLINE uint8_t blorp_clock_elapsed(int64_t *nanoseconds,int64_t *error){
+        |if(blorp_clock_origin_errno!=0){*error=blorp_fs_errno_code_within(blorp_clock_origin_errno,0);return BLORP_FS_FAILED;}
+        |struct timespec now;
+        |if(clock_gettime(BLORP_CLOCK_ID,&now)!=0){*error=blorp_fs_errno_code_within(errno,0);return BLORP_FS_FAILED;}
+        |const int64_t seconds=(int64_t)(now.tv_sec-blorp_clock_origin.tv_sec);
+        |const int64_t fraction=(int64_t)now.tv_nsec-(int64_t)blorp_clock_origin.tv_nsec;
+        |*nanoseconds=seconds>=INT64_MAX/BLORP_CLOCK_NANOSECONDS_PER_SECOND-1?INT64_MAX:seconds*BLORP_CLOCK_NANOSECONDS_PER_SECOND+fraction;
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- Blocks the calling thread for at least `nanoseconds`; 0 or less returns at
+-- once. A signal that interrupts the sleep resumes it for the time that
+-- remains, so the sleep is never cut short.
+CLOCK_SLEEP_RUNTIME: String =
+    raw
+        |uint8_t blorp_clock_sleep(int64_t nanoseconds,int64_t *error){
+        |if(nanoseconds<=0){return BLORP_FS_SUCCEEDED;}
+        |struct timespec request={(time_t)(nanoseconds/BLORP_CLOCK_NANOSECONDS_PER_SECOND),(long)(nanoseconds%BLORP_CLOCK_NANOSECONDS_PER_SECOND)};
+        |struct timespec remaining;
+        |while(nanosleep(&request,&remaining)!=0){
+        |if(errno!=EINTR){*error=blorp_fs_errno_code_within(errno,0);return BLORP_FS_FAILED;}
+        |request=remaining;
+        |}
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- The date, in nanoseconds since 1970, which the machine's owner may set to anything.
+-- One Int holds them until 2262; a later reading saturates at INT64_MAX, as
+-- blorp_clock_elapsed's does, and a failure is the errno code, as its does. The
+-- library stops the program on one, since a supported system's clock does not fail.
+CLOCK_UNIX_NANOSECONDS_RUNTIME: String =
+    raw
+        |BLORP_NOINLINE uint8_t blorp_clock_unix_nanoseconds(int64_t *nanoseconds,int64_t *error){
+        |struct timespec now;
+        |if(clock_gettime(CLOCK_REALTIME,&now)!=0){*error=blorp_fs_errno_code_within(errno,0);return BLORP_FS_FAILED;}
+        |const int64_t seconds=(int64_t)now.tv_sec;
+        |*nanoseconds=seconds>=INT64_MAX/BLORP_CLOCK_NANOSECONDS_PER_SECOND-1?INT64_MAX:seconds*BLORP_CLOCK_NANOSECONDS_PER_SECOND+(int64_t)now.tv_nsec;
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |

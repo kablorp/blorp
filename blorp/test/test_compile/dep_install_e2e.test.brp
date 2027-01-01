@@ -1,0 +1,1094 @@
+---
+End-to-end loopback HTTP/TLS test suite for `blorp dep install` and offline
+`blorp compile --program`: exercises live remote fetching, SHA-256 verification
+before decode/unpack, wire-level 1 MiB response caps, HTTP 404, valid and
+disallowed redirects, redirect loop bounds, malicious `.blorpkg` archives, TLS
+handshake refusal against plain HTTP, and offline compilation after the server
+stops — all under strict leak checking.
+---
+import:
+    bytes: Bytes, from_list, to_bytes
+    environment/current_directory: get_current_directory
+    files/remove_tree: remove_directory_tree
+    first: First(Finished, Timeout)
+    list: repeat
+    network/http: DEFAULT_LIMITS, ReadOutcome(Complete), read_request_head
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ListenError,
+        Listener,
+        Received(Chunk),
+        finish_sending,
+        local_port,
+        receive,
+        send,
+        serve,
+        listener_on_any_port
+    path: Path, to_path
+    sha256: Sha256Digest, sha256
+    testing: TestFailure
+    time: Duration, seconds
+    ../../src/common/analysis/load/manifest: MANIFEST_FILENAME, PackageSpec, read_and_parse_manifest
+    ../../src/common/analysis/load/package_archive:
+        MAX_PACKAGE_ARCHIVE_BYTES,
+        PackageFile,
+        encode_package_archive
+    ../../src/common/analysis/load/package_cache: PACKAGE_CACHE_ENV
+    ../../src/common/cli/usage: EXIT_PATH, EXIT_REJECTED
+    ../../src/common/codegen/links: HostSystem(MacOS), host_system
+    ../driver/e2e: E2eContext, e2e_context, from_harness_error
+    ../driver/file_access: kind_of, make_directories, read_file, write_file
+    ../driver/harness:
+        COMPILATION_TIMEOUT_MS,
+        LIBRARY_ROOT,
+        isolated,
+        run_expecting,
+        strict_leak_check,
+        without_diagnostics
+    ../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+private SERVER_PATIENCE: Duration = seconds(5)
+private SERVER_HANDLERS: Int = 8
+private TLS_HANDSHAKE_BYTE: UInt8 = 22
+private ACCOUNTING_MARKER: String = "blorp: leak check: "
+
+
+private record FixturePayloads {
+    demo_bytes: Bytes,
+    demo_hex: String,
+    garbage_bytes: Bytes,
+    oversized_bytes: Bytes,
+    evil_traversal_bytes: Bytes,
+    evil_traversal_hex: String,
+    evil_test_bytes: Bytes,
+    evil_test_hex: String
+}
+
+
+private pure func raw_single_entry_archive(relpath: String, contents: String) -> Bytes:
+    "BLORPKG 1\n1\n${relpath}\n${contents.byte_length()}\n${contents}\n".to_bytes()
+
+
+private pure func build_fixtures() -> Result[FixturePayloads, String]:
+    files: List[PackageFile] = [
+        { relpath = "README.md", text = "# demo\n" },
+        {
+            relpath = "src/_helper.brp",
+            text = "pure func secret_add(a: Int, b: Int) -> Int:\n    a + b\n"
+        },
+        {
+            relpath = "src/demo.brp",
+            text = "import:\n    ./_helper: secret_add\n\npure func compute(x: Int) -> Int:\n    secret_add(x, 35)\n"
+        }
+    ]
+
+    archive ?= encode_package_archive(files)
+    kib = repeat("A", 1024).join("")
+    oversized_text = repeat(kib, 1024).join("") + "A"
+    oversized_bytes = oversized_text.to_bytes()
+
+    _: Void ?= if oversized_bytes.length() == MAX_PACKAGE_ARCHIVE_BYTES + 1:
+        Ok(void)
+    else:
+        Err("unexpected oversized fixture length ${oversized_bytes.length()}")
+
+    evil_traversal_bytes = raw_single_entry_archive(
+        "../escape.brp",
+        "pure func bad() -> Int:\n    1\n"
+    )
+
+    evil_test_bytes = raw_single_entry_archive(
+        "src/demo.test.brp",
+        "pure test \"bad\":\n    assert True\n"
+    )
+
+    Ok({
+        demo_bytes = archive.encoded,
+        demo_hex = archive.sha256_hex,
+        garbage_bytes = "NOT A BLORPKG ARCHIVE AT ALL\n".to_bytes(),
+        oversized_bytes = oversized_bytes,
+        evil_traversal_bytes = evil_traversal_bytes,
+        evil_traversal_hex = evil_traversal_bytes
+            .sha256()
+            .to_hex(),
+        evil_test_bytes = evil_test_bytes,
+        evil_test_hex = evil_test_bytes
+            .sha256()
+            .to_hex()
+    })
+
+
+private pure func http_bytes_response(status_line: String, body: Bytes) -> Bytes:
+    head = "HTTP/1.1 ${status_line}\r\ncontent-length: ${body.length()}\r\nconnection: close\r\n\r\n"
+    head.to_bytes() + body
+
+
+private pure func http_redirect_response(location: String) -> Bytes:
+    "HTTP/1.1 302 Found\r\nlocation: ${location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_bytes()
+
+
+private pure func response_for_path(
+    path_text: String,
+    port: Int,
+    fixtures: FixturePayloads
+) -> Bytes:
+    match path_text:
+        "/demo-0.1.0.blorpkg":
+            http_bytes_response("200 OK", fixtures.demo_bytes)
+        "/mismatch/demo-0.1.0.blorpkg":
+            http_bytes_response("200 OK", fixtures.garbage_bytes)
+        "/oversized/demo-0.1.0.blorpkg":
+            http_bytes_response("200 OK", fixtures.oversized_bytes)
+        "/missing/demo-0.1.0.blorpkg":
+            http_bytes_response("404 Not Found", "not found".to_bytes())
+        "/redir/demo-0.1.0.blorpkg":
+            http_redirect_response("/demo-0.1.0.blorpkg")
+        "/redir-10/0/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/1/demo-0.1.0.blorpkg")
+        "/redir-10/1/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/2/demo-0.1.0.blorpkg")
+        "/redir-10/2/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/3/demo-0.1.0.blorpkg")
+        "/redir-10/3/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/4/demo-0.1.0.blorpkg")
+        "/redir-10/4/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/5/demo-0.1.0.blorpkg")
+        "/redir-10/5/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/6/demo-0.1.0.blorpkg")
+        "/redir-10/6/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/7/demo-0.1.0.blorpkg")
+        "/redir-10/7/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/8/demo-0.1.0.blorpkg")
+        "/redir-10/8/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-10/9/demo-0.1.0.blorpkg")
+        "/redir-10/9/demo-0.1.0.blorpkg":
+            http_redirect_response("/demo-0.1.0.blorpkg")
+        "/redir-loop/demo-0.1.0.blorpkg":
+            http_redirect_response("/redir-loop/demo-0.1.0.blorpkg")
+        "/redir-evil/demo-0.1.0.blorpkg":
+            http_redirect_response("http://example.com/demo-0.1.0.blorpkg")
+        "/redir-userinfo/demo-0.1.0.blorpkg":
+            http_redirect_response("http://user:pass@127.0.0.1:${port}/demo-0.1.0.blorpkg")
+        "/redir-no-loc/demo-0.1.0.blorpkg":
+            "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_bytes()
+        "/redir-ftp/demo-0.1.0.blorpkg":
+            http_redirect_response("ftp://example.com/demo-0.1.0.blorpkg")
+        "/redir-scheme-rel/demo-0.1.0.blorpkg":
+            http_redirect_response("//example.com/demo-0.1.0.blorpkg")
+        "/redir-spoof/demo-0.1.0.blorpkg":
+            http_redirect_response("http://127.0.0.1.evil.com/demo-0.1.0.blorpkg")
+        "/evil-traversal/demo-0.1.0.blorpkg":
+            http_bytes_response("200 OK", fixtures.evil_traversal_bytes)
+        "/evil-test/demo-0.1.0.blorpkg":
+            http_bytes_response("200 OK", fixtures.evil_test_bytes)
+        _:
+            http_bytes_response("404 Not Found", "unknown".to_bytes())
+
+
+private func serve_connection(connection: Connection, port: Int, fixtures: FixturePayloads) -> Void:
+    head_end = "\r\n\r\n".to_bytes()
+    var received: Bytes = from_list([])
+
+    while (
+        received
+            .index_of(head_end, 0)
+            .is_none()
+    ):
+        match connection.receive(SERVER_PATIENCE):
+            Ok(Chunk(chunk)):
+                received = received + chunk
+
+                -- A TLS ClientHello starts with record type 0x16; answer
+                -- immediately with plain HTTP so the TLS client fails fast.
+                if received.get(0) == Some(TLS_HANDSHAKE_BYTE):
+                    sent_bad = connection.send(
+                        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_bytes(),
+                        SERVER_PATIENCE
+                    )
+
+                    connection.finish_sending()
+                    received = from_list([])
+                    break
+            _:
+                break
+
+    if (
+        received
+            .is_empty()
+            .not()
+    ):
+        match read_request_head(received, 0, 0, False, DEFAULT_LIMITS):
+            Complete(head, _):
+                payload = response_for_path(head.target.path, port, fixtures)
+                sent = connection.send(payload, SERVER_PATIENCE)
+                connection.finish_sending()
+            _:
+                void
+
+
+private func run_online_and_record(
+    compiler: String,
+    project: String,
+    project_path: Path,
+    port: Int,
+    fixtures: FixturePayloads,
+    status_file: String
+) -> Void:
+    recorded = match run_online_cases(compiler, project, project_path, port, fixtures):
+        Ok(_): "OK"
+        Err(msg): "ERR:" + msg
+
+    written = write_file(status_file, recorded)
+    void
+
+
+private func run_with_listener(
+    listener: Listener,
+    compiler: String,
+    project: String,
+    project_path: Path,
+    fixtures: FixturePayloads
+) -> Result[Void, String]:
+    port = local_port(listener)
+    status_file = "${project}/.online-status"
+
+    handler = func(connection: Connection) -> Void:
+        serve_connection(connection, port, fixtures)
+
+    outcome: First[Void] = first:
+        listener.serve(SERVER_HANDLERS, handler)
+        run_online_and_record(compiler, project, project_path, port, fixtures, status_file)
+
+    match outcome:
+        Timeout:
+            Err("dep_install_e2e timed out")
+        Finished(_):
+            match read_file(status_file):
+                Err(err):
+                    Err("missing online status: ${err}")
+                Ok("OK"):
+                    Ok(void)
+                Ok(text):
+                    Err(
+                        text
+                            .strip_prefix("ERR:")
+                            .get_or(text)
+                    )
+
+
+private pure func split_accounting(stderr: String) -> Result[String, String]:
+    parts ?= stderr
+        .split_once(ACCOUNTING_MARKER)
+        .to_result("missing strict allocation report in stderr: [${stderr}]")
+
+    (prefix, rest) = parts
+    report = ACCOUNTING_MARKER + rest
+
+    _ ?= verify_accounting(report, False).map_err(pure func(msg: String) -> String:
+        "leak check failed (${msg}): [${report}]"
+    )
+
+    Ok(prefix)
+
+
+private pure func expect_equal(
+    actual: String,
+    expected: String,
+    label: String
+) -> Result[Void, String]:
+    if actual == expected:
+        Ok(void)
+    else:
+        Err("${label}: expected [${expected}], got [${actual}]")
+
+
+private pure func expect_contains(
+    haystack: String,
+    needle: String,
+    label: String
+) -> Result[Void, String]:
+    if haystack.contains(needle):
+        Ok(void)
+    else:
+        Err("${label}: expected [${haystack}] to contain [${needle}]")
+
+
+private func run_dep_install_ok(
+    label: String,
+    compiler: String,
+    project_path: Path,
+    cache_dir: String,
+    dep_alias: String,
+    expected_stdout: String
+) -> Result[Void, String]:
+    cmd ?= isolated(compiler, ["dep", "install", dep_alias])
+    env = strict_leak_check().set(PACKAGE_CACHE_ENV, Some(cache_dir))
+
+    ran ?= run_expecting(
+        label,
+        { cmd | directory = Some(project_path), environment = env },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= expect_equal(ran.stdout, expected_stdout, "${label} stdout")
+    diag_stderr ?= split_accounting(ran.stderr)
+    expect_equal(diag_stderr, "", "${label} stderr")
+
+
+private func run_dep_install_err(
+    label: String,
+    compiler: String,
+    project_path: Path,
+    cache_dir: String,
+    dep_alias: String,
+    expected_status: Int,
+    expected_needle: String
+) -> Result[String, String]:
+    cmd ?= isolated(compiler, ["dep", "install", dep_alias])
+    env = strict_leak_check().set(PACKAGE_CACHE_ENV, Some(cache_dir))
+
+    ran ?= run_expecting(
+        label,
+        { cmd | directory = Some(project_path), environment = env },
+        RUN_TIMEOUT_MS,
+        expected_status
+    )
+
+    diag_stderr ?= split_accounting(ran.stderr)
+    _ ?= expect_contains(diag_stderr, expected_needle, "${label} stderr")
+    Ok(diag_stderr)
+
+
+private func expect_path_absent(path_text: String, label: String) -> Result[Void, String]:
+    found ?= kind_of(path_text)
+
+    match found:
+        None: Ok(void)
+        Some(_): Err("${label}: expected `${path_text}` not to exist")
+
+
+private func write_manifest(
+    project: String,
+    port: Int,
+    fixtures: FixturePayloads
+) -> Result[Void, String]:
+    base = "http://127.0.0.1:${port}"
+
+    manifest_text =
+        |[dependencies]
+        |good = { from = "${base}/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |mismatch = { from = "${base}/mismatch/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |oversized = { from = "${base}/oversized/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |missing = { from = "${base}/missing/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_one = { from = "${base}/redir/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_ten = { from = "${base}/redir-10/0/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_loop = { from = "${base}/redir-loop/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_evil = { from = "${base}/redir-evil/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_userinfo = { from = "${base}/redir-userinfo/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_no_loc = { from = "${base}/redir-no-loc/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_ftp = { from = "${base}/redir-ftp/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_scheme_rel = { from = "${base}/redir-scheme-rel/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |redir_spoof = { from = "${base}/redir-spoof/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |evil_traversal = { from = "${base}/evil-traversal/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.evil_traversal_hex}" }
+        |evil_test = { from = "${base}/evil-test/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.evil_test_hex}" }
+        |tls_wrong_proto = { from = "https://127.0.0.1:${port}/demo-0.1.0.blorpkg", hash = "sha256:${fixtures.demo_hex}" }
+        |
+        |[programs.app]
+        |main = "src/app.brp"
+        |restrict_to = ["Console"]
+        |dependencies = ["good"]
+        |
+
+    write_file("${project}/blorp.toml", manifest_text)
+
+
+private func run_online_cases(
+    compiler: String,
+    project: String,
+    project_path: Path,
+    port: Int,
+    fixtures: FixturePayloads
+) -> Result[Void, String]:
+    _ ?= write_manifest(project, port, fixtures)
+
+    good_cache = "${project}/cache-good"
+    err_cache = "${project}/cache-err"
+    redir_cache = "${project}/cache-redir"
+    redir10_cache = "${project}/cache-redir10"
+
+    -- 1. Valid .blorpkg installs cleanly, then hits cache on rerun.
+    _ ?= run_dep_install_ok(
+        "install good",
+        compiler,
+        project_path,
+        good_cache,
+        "good",
+        "installed good (sha256:${fixtures.demo_hex})\n"
+    )
+
+    _ ?= run_dep_install_ok(
+        "install good cached",
+        compiler,
+        project_path,
+        good_cache,
+        "good",
+        "cached good (sha256:${fixtures.demo_hex})\n"
+    )
+
+    -- 2. SHA-256 mismatch is rejected BEFORE decode/unpack and leaves cache empty.
+    mismatch_err ?= run_dep_install_err(
+        "install mismatch",
+        compiler,
+        project_path,
+        err_cache,
+        "mismatch",
+        EXIT_REJECTED,
+        "SHA-256 mismatch"
+    )
+
+    _: Void ?= if mismatch_err.contains("invalid `.blorpkg` archive"):
+        Err("SHA-256 mismatch decoded archive before hashing: [${mismatch_err}]")
+    else:
+        Ok(void)
+
+    _ ?= expect_path_absent("${err_cache}/sha256/${fixtures.demo_hex}", "mismatch cache entry")
+
+    -- 3. >1 MiB body is rejected on the wire (ResponseTooLarge).
+    _ ?= run_dep_install_err(
+        "install oversized",
+        compiler,
+        project_path,
+        err_cache,
+        "oversized",
+        EXIT_REJECTED,
+        "exceeds the 1 MiB"
+    )
+
+    -- 4. HTTP 404 fails with EXIT_PATH.
+    _ ?= run_dep_install_err(
+        "install 404",
+        compiler,
+        project_path,
+        err_cache,
+        "missing",
+        EXIT_PATH,
+        "server returned HTTP 404"
+    )
+
+    -- 5. Valid 1-hop and 10-hop loopback redirects both install cleanly.
+    _ ?= run_dep_install_ok(
+        "install redir_one",
+        compiler,
+        project_path,
+        redir_cache,
+        "redir_one",
+        "installed redir_one (sha256:${fixtures.demo_hex})\n"
+    )
+
+    _ ?= run_dep_install_ok(
+        "install redir_ten",
+        compiler,
+        project_path,
+        redir10_cache,
+        "redir_ten",
+        "installed redir_ten (sha256:${fixtures.demo_hex})\n"
+    )
+
+    -- 6. Disallowed redirects (non-loopback http:// and userinfo@) are refused before contacting target.
+    evil_redir_err ?= run_dep_install_err(
+        "install redir_evil",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_evil",
+        EXIT_REJECTED,
+        "refused redirect"
+    )
+
+    _ ?= expect_contains(
+        evil_redir_err,
+        "plaintext `http://` is allowed only for `127.0.0.1` or `[::1]`",
+        "redir_evil policy"
+    )
+
+    userinfo_err ?= run_dep_install_err(
+        "install redir_userinfo",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_userinfo",
+        EXIT_REJECTED,
+        "refused redirect"
+    )
+
+    _ ?= expect_contains(userinfo_err, "userinfo", "redir_userinfo policy")
+
+    _ ?= run_dep_install_err(
+        "install redir_no_loc",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_no_loc",
+        EXIT_REJECTED,
+        "refused redirect (HTTP 302)"
+    )
+
+    _ ?= run_dep_install_err(
+        "install redir_ftp",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_ftp",
+        EXIT_REJECTED,
+        "refused redirect (HTTP 302)"
+    )
+
+    _ ?= run_dep_install_err(
+        "install redir_scheme_rel",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_scheme_rel",
+        EXIT_REJECTED,
+        "refused redirect"
+    )
+
+    _ ?= run_dep_install_err(
+        "install redir_spoof",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_spoof",
+        EXIT_REJECTED,
+        "refused redirect"
+    )
+
+    -- 7. >10 redirects loop fails with EXIT_PATH.
+    _ ?= run_dep_install_err(
+        "install redir_loop",
+        compiler,
+        project_path,
+        err_cache,
+        "redir_loop",
+        EXIT_PATH,
+        "too many redirects (limit 10)"
+    )
+
+    -- 8. Malicious .blorpkg archives with MATCHING SHA-256 are rejected by decoder and never cached.
+    _ ?= run_dep_install_err(
+        "install evil_traversal",
+        compiler,
+        project_path,
+        err_cache,
+        "evil_traversal",
+        EXIT_REJECTED,
+        "invalid `.blorpkg` archive"
+    )
+
+    _ ?= expect_path_absent(
+        "${err_cache}/sha256/${fixtures.evil_traversal_hex}",
+        "evil_traversal cache entry"
+    )
+
+    evil_test_err ?= run_dep_install_err(
+        "install evil_test",
+        compiler,
+        project_path,
+        err_cache,
+        "evil_test",
+        EXIT_REJECTED,
+        "invalid `.blorpkg` archive"
+    )
+
+    _ ?= expect_contains(evil_test_err, ".test.brp", "evil_test message")
+
+    _ ?= expect_path_absent(
+        "${err_cache}/sha256/${fixtures.evil_test_hex}",
+        "evil_test cache entry"
+    )
+
+    -- 9. HTTPS URL against plain HTTP listener exercises the real TLS path cleanly.
+    --    macOS always has system trust anchors and reaches the TLS handshake;
+    --    minimal Linux containers without ca-certificates may stop earlier with NoRoots.
+    tls_err ?= run_dep_install_err(
+        "install tls_wrong_proto",
+        compiler,
+        project_path,
+        err_cache,
+        "tls_wrong_proto",
+        EXIT_PATH,
+        "could not fetch `tls_wrong_proto`"
+    )
+
+    _: Void ?= match host_system():
+        MacOS:
+            expect_contains(tls_err, "TLS handshake failed", "tls_wrong_proto macOS")
+        _:
+            if (
+                tls_err
+                    .contains("TLS handshake failed")
+                    .or(tls_err.contains("no list of certificate authorities"))
+            ):
+                Ok(void)
+            else:
+                Err(
+                    "tls_wrong_proto: expected TLS handshake or missing-CA message, got [${tls_err}]"
+                )
+
+    Ok(void)
+
+
+private func verify_dep_install_e2e(context: E2eContext) -> Result[Void, String]:
+    allow Clock, Console, Environment, FileRead, FileWrite, Network, Process:
+        fixtures ?= build_fixtures()
+        project = "${context.work_directory}/dep_install_e2e"
+        _ ?= make_directories("${project}/src")
+
+        _ ?= write_file(
+            "${project}/src/app.brp",
+            "import:\n    good: compute\n    int64: to_string\n\nfunc main() -> Int:\n    allow Console:\n        print(\"remote=\" + compute(7).to_string())\n    0\n"
+        )
+
+        cwd ?= get_current_directory().map_err(pure func(e) -> String:
+            "cwd: ${e}"
+        )
+
+        abs_compiler = if context.compiler.starts_with("/"):
+            context.compiler
+        else:
+            "${cwd}/${context.compiler}"
+
+        project_path ?= project
+            .to_path()
+            .map_err(pure func(e) -> String:
+                "project path: ${e}"
+            )
+
+        -- Phase A: loopback HTTP server runs only during `listener_on_any_port`.
+        _ ?= listener_on_any_port(
+            LOOPBACK_IPV4,
+            pure func(err: ListenError) -> String:
+                "could not bind loopback listener: ${err}"
+            ,
+            func(listener: Listener) -> Result[Void, String]:
+                run_with_listener(listener, abs_compiler, project, project_path, fixtures)
+        )
+
+        -- Phase B: server is now closed. Cached dep install and `compile --program app`
+        -- must both succeed strictly offline with 0 leaks.
+        good_cache = "${project}/cache-good"
+
+        _ ?= run_dep_install_ok(
+            "offline install good cached",
+            abs_compiler,
+            project_path,
+            good_cache,
+            "good",
+            "cached good (sha256:${fixtures.demo_hex})\n"
+        )
+
+        compile_cmd ?= isolated(abs_compiler, ["compile", "--program", "app", "-o", "app.c"])
+        compile_env = strict_leak_check().set(PACKAGE_CACHE_ENV, Some(good_cache))
+
+        compiled ?= run_expecting(
+            "offline compile --program app",
+            { compile_cmd | directory = Some(project_path), environment = compile_env },
+            COMPILATION_TIMEOUT_MS,
+            0
+        )
+
+        compile_diag ?= split_accounting(compiled.stderr)
+        _ ?= expect_equal(compile_diag, "", "offline compile stderr")
+
+        app_c = "${project}/app.c"
+        app_bin = "${project}/app"
+
+        link_cmd ?= isolated(context.c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            context.c_compiler.stack_probe,
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            app_c,
+            "-o",
+            app_bin,
+            "-lm",
+            "-lpthread"
+        ])
+
+        linked ?= run_expecting("offline app link", link_cmd, COMPILATION_TIMEOUT_MS, 0)
+        _ ?= expect_equal(linked.stderr, "", "offline app link stderr")
+
+        run_cmd ?= isolated(app_bin, [])
+
+        ran ?= run_expecting(
+            "offline app run",
+            { run_cmd | environment = strict_leak_check() },
+            RUN_TIMEOUT_MS,
+            0
+        )
+
+        _ ?= expect_equal(ran.stdout, "remote=42\n", "offline app stdout")
+
+        verify_accounting(ran.stderr, False).map_err(pure func(msg: String) -> String:
+            "offline app leak check: ${msg}: ${ran.stderr}"
+        )
+
+
+private func run_dep_install_suite() -> Result[Void, TestFailure]:
+    context ?= e2e_context()
+    from_harness_error(verify_dep_install_e2e(context))
+
+
+private pure func package_version_of(
+    packages: List[PackageSpec],
+    pkg_name: String
+) -> Result[String, String]:
+    packages
+        .find(pure func(spec: PackageSpec) -> Bool:
+            spec.name == pkg_name
+        )
+        .map(pure func(spec: PackageSpec) -> String:
+            spec.version
+        )
+        .to_result("missing [packages.${pkg_name}] in root blorp.toml")
+
+
+private func pack_official_package(
+    compiler: String,
+    repo_root: Path,
+    library_root: String,
+    pack_dir: String,
+    pkg_name: String,
+    version: String,
+    expected_restrict_to: String
+) -> Result[(String, String), String]:
+    pack_cmd ?= isolated(compiler, [
+        "dep",
+        "pack",
+        pkg_name,
+        "--out-dir",
+        pack_dir,
+        "--library-root",
+        library_root
+    ])
+
+    packed ?= run_expecting(
+        "dep pack ${pkg_name}",
+        { pack_cmd | directory = Some(repo_root), environment = strict_leak_check() },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    pack_diag ?= split_accounting(packed.stderr)
+    _ ?= expect_equal(pack_diag, "", "dep pack ${pkg_name} stderr")
+
+    hash_cmd ?= isolated(compiler, ["dep", "hash", pkg_name])
+
+    hashed ?= run_expecting(
+        "dep hash ${pkg_name}",
+        { hash_cmd | directory = Some(repo_root), environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    hash_diag ?= split_accounting(hashed.stderr)
+    _ ?= expect_equal(hash_diag, "", "dep hash ${pkg_name} stderr")
+    digest = hashed.stdout.trim()
+
+    archive_file = "${pack_dir}/${pkg_name}-${version}.blorpkg"
+    file_hash_cmd ?= isolated(compiler, ["dep", "hash", archive_file])
+
+    file_hashed ?= run_expecting(
+        "dep hash archive ${pkg_name}",
+        { file_hash_cmd | directory = Some(repo_root), environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    file_hash_diag ?= split_accounting(file_hashed.stderr)
+    _ ?= expect_equal(file_hash_diag, "", "dep hash archive ${pkg_name} stderr")
+    _ ?= expect_equal(file_hashed.stdout.trim(), digest, "archive hash matches ${pkg_name}")
+    _ ?= expect_contains(packed.stdout, "  hash: ${digest}\n", "pack hash ${pkg_name}")
+
+    _ ?= expect_contains(
+        packed.stdout,
+        "  restrict_to = ${expected_restrict_to}\n",
+        "pack restrict_to ${pkg_name}"
+    )
+
+    expected_toml = if expected_restrict_to == "[]":
+        "  ${pkg_name} = { from = \"<URL>/${pkg_name}-${version}.blorpkg\", hash = \"${digest}\" }\n"
+    else:
+        "  ${pkg_name} = { from = \"<URL>/${pkg_name}-${version}.blorpkg\", hash = \"${digest}\", restrict_to = ${expected_restrict_to} }\n"
+
+    _ ?= expect_contains(packed.stdout, expected_toml, "pack toml ${pkg_name}")
+    Ok((archive_file, digest))
+
+
+private func verify_standalone_official_packages_e2e(context: E2eContext) -> Result[Void, String]:
+    allow Clock, Console, Environment, FileRead, FileWrite, Process:
+        cwd ?= get_current_directory().map_err(pure func(e) -> String:
+            "cwd: ${e}"
+        )
+
+        root_manifest_path ?= MANIFEST_FILENAME
+            .to_path()
+            .map_err(pure func(e) -> String:
+                "manifest path: ${e}"
+            )
+
+        parsed_root ?= read_and_parse_manifest(root_manifest_path, MANIFEST_FILENAME).map_err(
+            pure func(err) -> String:
+                "root blorp.toml: ${err[1].message}"
+        )
+
+        (_, root_manifest) = parsed_root
+        pg_ver ?= package_version_of(root_manifest.packages, "postgres")
+        rt_ver ?= package_version_of(root_manifest.packages, "routing")
+        ym_ver ?= package_version_of(root_manifest.packages, "yaml")
+
+        abs_compiler = if context.compiler.starts_with("/"):
+            context.compiler
+        else:
+            "${cwd}/${context.compiler}"
+
+        library_root = "${cwd}/${LIBRARY_ROOT}"
+        pack_dir = "${context.work_directory}/official_packed"
+        project = "${context.work_directory}/standalone_official_project"
+        cache_dir = "${context.work_directory}/standalone_official_cache"
+
+        _ ?= make_directories(pack_dir)
+        _ ?= make_directories("${project}/src")
+
+        pg_restrict = "[\"Network(network/tcp.connection)\", \"Certificates(certificates.system_trust)\", \"Clock(time.elapsed, time.now, time.sleep)\", \"Random(random.random_bytes)\"]"
+
+        pg_packed ?= pack_official_package(
+            abs_compiler,
+            cwd,
+            library_root,
+            pack_dir,
+            "postgres",
+            pg_ver,
+            pg_restrict
+        )
+
+        (pg_archive, pg_hash) = pg_packed
+
+        rt_packed ?= pack_official_package(
+            abs_compiler,
+            cwd,
+            library_root,
+            pack_dir,
+            "routing",
+            rt_ver,
+            "[]"
+        )
+
+        (rt_archive, rt_hash) = rt_packed
+
+        ym_packed ?= pack_official_package(
+            abs_compiler,
+            cwd,
+            library_root,
+            pack_dir,
+            "yaml",
+            ym_ver,
+            "[]"
+        )
+
+        (ym_archive, ym_hash) = ym_packed
+
+        hole = "$"
+
+        main_source =
+            |import:
+            |    network/http: GET, POST
+            |    network/http_test: build, test_request
+            |    postgres: pgsql, statement
+            |    routing: Endpoint, Routed(Answered, Found), and_on, on, routed
+            |    yaml: get_field, get_text, parse
+            |
+            |
+            |union Route:
+            |    Orders
+            |    CreateOrder
+            |
+            |
+            |pure func endpoint_at(segments: List[String]) -> Option[Endpoint[Route]]:
+            |    match segments:
+            |        ["orders"]: Some(on(GET, Route.Orders).and_on(POST, Route.CreateOrder))
+            |        _: None
+            |
+            |
+            |func main() -> Int:
+            |    route_label = match test_request(GET, "/orders").build():
+            |        Ok(req):
+            |            match req.routed(endpoint_at):
+            |                Found(Route.Orders): "orders"
+            |                Found(Route.CreateOrder): "create"
+            |                Answered(_): "answered"
+            |        Err(_):
+            |            "req_err"
+            |
+            |    host = match parse("host: db.local\n"):
+            |        Ok(doc):
+            |            doc
+            |                .get_field("host")
+            |                .and_then(get_text)
+            |                .get_or("missing")
+            |        Err(_):
+            |            "parse_err"
+            |
+            |    query = pgsql"SELECT id FROM orders WHERE customer = ${hole}{host}"
+            |
+            |    sql_text = match query.statement():
+            |        Ok(stmt): stmt.code
+            |        Err(_): "sql_err"
+            |
+            |    allow Console:
+            |        print("standalone=ok route=${hole}{route_label} host=${hole}{host} sql=${hole}{sql_text}")
+            |
+            |    0
+            |
+
+        _ ?= write_file("${project}/src/main.brp", main_source)
+
+        project_path ?= project
+            .to_path()
+            .map_err(pure func(e) -> String:
+                "project path: ${e}"
+            )
+
+        -- 1. Without blorp.toml, official packages are NOT bundled and fail cleanly.
+        unbundled_cmd ?= isolated(abs_compiler, ["compile", "src/main.brp", "-o", "unbundled.c"])
+
+        unbundled ?= run_expecting(
+            "standalone without blorp.toml",
+            { unbundled_cmd | directory = Some(project_path), environment = strict_leak_check() },
+            COMPILATION_TIMEOUT_MS,
+            EXIT_REJECTED
+        )
+
+        unbundled_diag ?= split_accounting(unbundled.stderr)
+
+        _ ?= expect_contains(
+            unbundled_diag,
+            "could not read module <standard library>/postgres.brp: no such file",
+            "unbundled package rejection"
+        )
+
+        -- 2. Declare the packed official packages in blorp.toml and install into fresh cache.
+        manifest_text =
+            |[dependencies]
+            |postgres = { from = "${pg_archive}", hash = "${pg_hash}", restrict_to = ${pg_restrict} }
+            |routing = { from = "${rt_archive}", hash = "${rt_hash}" }
+            |yaml = { from = "${ym_archive}", hash = "${ym_hash}" }
+            |
+            |[programs.app]
+            |main = "src/main.brp"
+            |dependencies = ["postgres", "routing", "yaml"]
+            |restrict_to = ["Console", "Network(network/tcp.connection)", "Certificates(certificates.system_trust)", "Clock(time.elapsed, time.now, time.sleep)", "Random(random.random_bytes)"]
+            |
+
+        _ ?= write_file("${project}/blorp.toml", manifest_text)
+
+        install_cmd ?= isolated(abs_compiler, ["dep", "install"])
+        install_env = strict_leak_check().set(PACKAGE_CACHE_ENV, Some(cache_dir))
+
+        installed ?= run_expecting(
+            "standalone dep install",
+            { install_cmd | directory = Some(project_path), environment = install_env },
+            RUN_TIMEOUT_MS,
+            0
+        )
+
+        install_diag ?= split_accounting(installed.stderr)
+        _ ?= expect_equal(install_diag, "", "standalone dep install stderr")
+
+        _ ?= expect_contains(
+            installed.stdout,
+            "installed postgres (${pg_hash})\n",
+            "installed postgres"
+        )
+
+        _ ?= expect_contains(
+            installed.stdout,
+            "installed routing (${rt_hash})\n",
+            "installed routing"
+        )
+
+        _ ?= expect_contains(installed.stdout, "installed yaml (${ym_hash})\n", "installed yaml")
+
+        -- 3. Remove the source .blorpkg directory so compilation & running must work
+        --    strictly offline from the verified package cache.
+        pack_path ?= pack_dir
+            .to_path()
+            .map_err(pure func(e) -> String:
+                "pack_dir path: ${e}"
+            )
+
+        _ ?= remove_directory_tree(pack_path).map_err(pure func(e) -> String:
+            "remove pack_dir: ${e}"
+        )
+
+        -- 4. Compile offline (strict leak check on compiler) and run offline via `blorp run`.
+        compile_cmd ?= isolated(abs_compiler, ["compile", "--program", "app", "-o", "app.c"])
+        compile_env = strict_leak_check().set(PACKAGE_CACHE_ENV, Some(cache_dir))
+
+        compiled ?= run_expecting(
+            "standalone offline compile",
+            { compile_cmd | directory = Some(project_path), environment = compile_env },
+            COMPILATION_TIMEOUT_MS,
+            0
+        )
+
+        compile_diag ?= split_accounting(compiled.stderr)
+        _ ?= expect_equal(compile_diag, "", "standalone offline compile stderr")
+
+        run_cmd ?= isolated(abs_compiler, [
+            "run",
+            "--cc",
+            context.c_compiler.path,
+            "--program",
+            "app"
+        ])
+
+        run_env = without_diagnostics().set(PACKAGE_CACHE_ENV, Some(cache_dir))
+
+        ran ?= run_expecting(
+            "standalone offline blorp run",
+            { run_cmd | directory = Some(project_path), environment = run_env },
+            COMPILATION_TIMEOUT_MS,
+            0
+        )
+
+        _ ?= expect_equal(
+            ran.stdout,
+            "standalone=ok route=orders host=db.local sql=SELECT id FROM orders WHERE customer = $1\n",
+            "standalone run stdout"
+        )
+
+        expect_equal(ran.stderr, "", "standalone run stderr")
+
+
+private func run_standalone_official_packages_suite() -> Result[Void, TestFailure]:
+    context ?= e2e_context()
+    from_harness_error(verify_standalone_official_packages_e2e(context))
+
+
+test "blorp dep install fetches over loopback HTTP, verifies sha256/size/redirects/archives/TLS, and compiles offline after server stops with 0 leaks":
+    assert run_dep_install_suite()
+
+
+test "standalone project outside the repo fails without blorp.toml and runs official packed postgres, routing, and yaml packages offline":
+    assert run_standalone_official_packages_suite()

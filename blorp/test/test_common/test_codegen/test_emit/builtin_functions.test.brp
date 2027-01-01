@@ -1,0 +1,964 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
+    ../../../../src/common/analysis/check/check: CheckedProgram, check, checked_functions
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/ids: function_number, inventory_functions
+    ../../../../src/common/analysis/namespace/builtins as builtins:
+        PrimitiveType(BuiltinInt),
+        RuntimeOperation(PlainCall),
+        RuntimeResult(ValueResult),
+        BuiltinTypeErrorKind(FoundationFunctions),
+        check_builtin_types,
+        runtime_contract
+    ../../../../src/common/codegen/emit/emit:
+        FUNCTION_BODIES_BEGIN,
+        FUNCTION_BODIES_END,
+        INTEGER_ADD_RUNTIME
+    ../../../../src/common/codegen/lower/lower: lower, value_number
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: module_id, module_source
+    ../../../../src/common/syntax/syntax:
+        PlainOperation(IntegerAdd, IntegerToString, StringByteLength),
+        IntegerFormat(Int64Format),
+        Entrypoint(NoArguments),
+        EntryResult(IntegerExitStatus),
+        Diagnostic,
+        ParsedBody(ParsedBuiltinBody),
+        ParsedFunction,
+        ParsedRuntimeOperation(PlainBuiltin)
+    ../../../support/input: elaborated_bodies, setup_diagnostic
+    ../../../support/list_update_inputs: placeholder_label
+    ../../../support/module_input:
+        LIBRARY_BASE_IMPORT,
+        ModuleInput,
+        TestOperations,
+        primitive_base,
+        test_base,
+        parse_modules,
+        parse_modules_with_base,
+        parse_modules_with_libraries,
+        parse_modules_with_operations
+    ../../../support/ownership_inputs: InputIds, input_ids, span
+    ../../../support/string_integer_inputs: STRING_INTEGER_MAIN, STRING_INTEGER_OPERATIONS
+    ../../../support/text_search: has_text, occurrences
+    ../test_verify/selection_inputs as selection_inputs
+    ./emission: emitted_library_sources, emitted_sources_with, owned_library_sources
+    ./without_constants: emit_without_constants
+
+
+private ROOT: String =
+    |import:
+    |    ./int: add
+    |func main() -> Int:
+    |    add(20, 22)
+    |
+
+
+private ADD: String =
+    |pure func add(first: Int, second: Int) -> Int:
+    |    builtin("int.add")
+    |
+
+
+-- `root` over `helper`, a library module that names the base after both.
+private pure func over_helper(root: String, helper: String) -> List[ModuleInput]:
+    [{ source = root, targets = [1] }, { source = LIBRARY_BASE_IMPORT + helper, targets = [2] }]
+
+
+private pure func parse_over_helper(
+    root: String,
+    helper: String
+) -> Result[ParsedProgram, Diagnostic]:
+    parse_modules_with_libraries(over_helper(root, helper), 1, test_base())
+
+
+private pure func checked_add(helper: String) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= parse_over_helper(ROOT, helper)
+    check(parsed).map_err(setup_diagnostic)
+
+
+pure test func module_builtin_add_is_accepted() -> Result[Void, TestFailure]:
+    parsed ?= parse_over_helper(ROOT, ADD)
+    _ ?= check(parsed).map_err(setup_diagnostic)
+    Ok(void)
+
+
+pure test func parser_publishes_typed_builtin_and_source_span() -> Result[Void, TestFailure]:
+    program ?= parse_modules([{ source = ADD, targets = [] }])
+    module ?= module_id(0)
+
+    functions = inventory_functions(parsed_contents(program).declarations).map(
+        pure func(row) -> ParsedFunction:
+            row.declaration
+    )
+
+    match functions:
+        [function]:
+            match function.body:
+                ParsedBuiltinBody(parsed_builtin):
+                    occurrence = parsed_builtin.label
+                    start = "pure func add(first: Int, second: Int) -> Int:\n    builtin(".byte_length()
+
+                    assert parsed_builtin.operation == PlainBuiltin(IntegerAdd(Int64Format))
+                    assert occurrence.source == module_source(module)
+                    assert occurrence.start == start
+                    assert occurrence.end == start + "\"int.add\"".byte_length()
+                    assert function.statements.is_empty()
+                _:
+                    assert False, "expected a builtin body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+private pure func int_result(result: builtins.RuntimeResult[Void, specialized.TypeRef]) -> Bool:
+    match result:
+        ValueResult(builtins.PrimitiveRuntimeType(BuiltinInt)): True
+        _: False
+
+
+private pure func int_pair(
+    parameters: List[builtins.RuntimeType[Void, specialized.TypeRef]]
+) -> Bool:
+    match parameters:
+        [builtins.PrimitiveRuntimeType(BuiltinInt), builtins.PrimitiveRuntimeType(BuiltinInt)]: True
+        _: False
+
+
+pure test func foundation_builtin_function_uses_ordinary_parser_and_rejects_at_role_boundary() -> Result[Void, TestFailure]:
+    root: String =
+        |func main() -> Int:
+        |    0
+        |
+
+    program ?= parse_modules_with_base(
+        [{ source = root, targets = [] }],
+        { test_base() | types = test_base().types + ADD }
+    )
+
+    parsed = parsed_contents(program)
+    row ?= inventory_functions(parsed.declarations).get(1)
+    function: ParsedFunction = row.declaration
+
+    error ?= testing.expect_err(
+        check_builtin_types(program).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    match (function.body, error.kind):
+        (ParsedBuiltinBody(parsed_builtin), FoundationFunctions):
+            assert parsed_builtin.operation == PlainBuiltin(IntegerAdd(Int64Format))
+            assert parsed_builtin.label.source == module_source(parsed.foundation.types)
+            assert error.span.start == test_base().types.byte_length() + "pure func ".byte_length()
+        (body, kind):
+            assert False, "expected a builtin body and a foundation function error, not ${debug.to_string(body)} and ${debug.to_string(kind)}"
+
+    Ok(void)
+
+
+pure test func unknown_builtin_label_is_rejected_before_checking() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func add(first: Int, second: Int) -> Int:
+        |    builtin("int.unknown")
+        |
+
+    start = "pure func add(first: Int, second: Int) -> Int:\n    builtin(".byte_length()
+
+    error ?= testing.expect_err(
+        parse_modules([{ source = source, targets = [] }]).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert error.span.start == start
+    assert error.span.end == start + "\"int.unknown\"".byte_length()
+    assert error.message == "unknown builtin operation"
+
+    assert (
+        error.help
+        == "only the standard library declares builtin operations; call the standard library function that provides it"
+    )
+
+    Ok(void)
+
+
+pure test func builtin_body_cannot_have_a_trailing_expression() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func add(first: Int, second: Int) -> Int:
+        |    builtin("int.add").length()
+        |
+
+    start = "pure func add(first: Int, second: Int) -> Int:\n    builtin(\"int.add\")".byte_length()
+
+    error ?= testing.expect_err(
+        parse_modules([{ source = source, targets = [] }]).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert error.span.start == start
+    assert error.span.end == start + 1
+    assert error.message == "expected a newline after the return expression"
+    assert error.help == "put each declaration on a new line"
+    Ok(void)
+
+
+pure test func builtin_rejects_prefix_bindings() -> Result[Void, TestFailure]:
+    helper: String =
+        |pure func add(first: Int, second: Int) -> Int:
+        |    local = first
+        |    builtin("int.add")
+        |
+
+    start = "pure func add(first: Int, second: Int) -> Int:\n    local = first\n    ".byte_length()
+
+    error ?= testing.expect_err(
+        parse_modules([{ source = helper, targets = [] }]).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert error.span.start == start
+    assert error.span.end == start + "builtin".byte_length()
+    assert error.message == "builtin must be the entire function body"
+
+    assert (
+        error.help
+        == (
+            "use builtin as the entire function body; put other work in an ordinary wrapper "
+            + "function"
+        )
+    )
+
+    Ok(void)
+
+
+pure test func checked_builtin_reads_its_ordered_parameter_identities() -> Result[Void, TestFailure]:
+    program ?= checked_add(ADD)
+    function ?= elaborated_bodies(checked_functions(program).functions).get(1)
+
+    match function.body:
+        model.CheckedValueBody(model.ReturnExpression(value)):
+            match value.form:
+                model.InvokeFunction(call):
+                    match call.operands:
+                        [model.ValueOperand(first), model.ValueOperand(second)]:
+                            match (call.target, first.form, second.form):
+                                (model.RuntimeFunction(builtins.PlainCall(IntegerAdd(Int64Format))), model.ReadBinding(first_id), model.ReadBinding(second_id)):
+                                    assert model.binding_number(first_id) == 0
+                                    assert model.binding_number(second_id) == 1
+                                    assert function.bindings.length() == 2
+                                    assert function.statements.is_empty()
+                                    assert value.value_type == model.IntegerType(Int64Format)
+                                _:
+                                    assert False, "expected the runtime add of two bindings, not ${debug.to_string(call.target)}"
+                        _:
+                            assert False, "expected two value operands, not ${call.operands.length()} operands"
+                _:
+                    assert False, "expected a call, not ${debug.to_string(value.form)}"
+        _:
+            assert False, "expected a returned value, not ${debug.to_string(function.body)}"
+
+    Ok(void)
+
+
+-- `add(20, 22)` runs the operation in the caller, so the contract is checked
+-- against the call's own argument types.
+pure test func specialization_keeps_binary_runtime_contract() -> Result[Void, TestFailure]:
+    contract = specialized.runtime_signature(builtins.PlainCall(IntegerAdd(Int64Format)))
+    program ?= checked_add(ADD).and_then(specialized.specialize)
+    function ?= specialized.specialized_contents(program).functions.get(0)
+
+    match function.body:
+        specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
+            match value.form:
+                specialized.InvokeFunction(call, [first, second]):
+                    match (call.target, contract.parameters):
+                        (specialized.RuntimeFunction(builtins.PlainCall(IntegerAdd(Int64Format))), [specialized.IntegerType(Int64Format), specialized.IntegerType(Int64Format)]):
+                            assert first.value_type == specialized.IntegerType(Int64Format)
+                            assert second.value_type == specialized.IntegerType(Int64Format)
+                            assert contract.return_type == specialized.IntegerType(Int64Format)
+                        (target, parameters):
+                            assert False, "expected the runtime add over two Ints, not ${debug.to_string(target)} over ${debug.to_string(parameters)}"
+                _:
+                    assert False, "expected a call with two operands, not ${debug.to_string(value.form)}"
+        _:
+            assert False, "expected a returned value, not ${debug.to_string(function.body)}"
+
+    Ok(void)
+
+
+private pure func owned_add(
+    ids: InputIds,
+    arguments: List[own.OwnedArgument]
+) -> own.OwnershipProgram:
+    {
+        records = [],
+        unions = [],
+        constants = [],
+        evaluation_order = [],
+        mocked_functions = [],
+        mocked_services = [],
+        guard_tests = [],
+        entrypoint = NoArguments(ids.entrypoint, IntegerExitStatus),
+        functions = [
+            {
+                label = placeholder_label("main"),
+                parameters = [],
+                return_type = specialized.IntegerType(Int64Format),
+                operations = [
+                    own.DefineValue({
+                        id = ids.first,
+                        value_type = specialized.IntegerType(Int64Format),
+                        operation = own.IntegerDefinition(Int64Format, 20),
+                        result = own.UnmanagedResult,
+                        span = span(10)
+                    }),
+                    own.DefineValue({
+                        id = ids.second,
+                        value_type = specialized.IntegerType(Int64Format),
+                        operation = own.IntegerDefinition(Int64Format, 22),
+                        result = own.UnmanagedResult,
+                        span = span(20)
+                    }),
+                    own.DefineValue({
+                        id = ids.third,
+                        value_type = specialized.IntegerType(Int64Format),
+                        operation = own.CallDefinition(
+                            specialized.RuntimeFunction(
+                                builtins.PlainCall(IntegerAdd(Int64Format))
+                            ),
+                            arguments
+                        ),
+                        result = own.UnmanagedResult,
+                        span = span(30)
+                    })
+                ],
+                result = own.UnmanagedReturn(ids.third),
+                owners = []
+            }
+        ]
+    }
+
+
+pure test func verifier_accepts_two_unmanaged_runtime_arguments() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    _ ?= verify(
+        owned_add(ids, [own.UnmanagedArgument(ids.first), own.UnmanagedArgument(ids.second)])
+    )
+
+    Ok(void)
+
+
+pure test func verifier_rejects_a_missing_runtime_argument() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    error ?= testing.expect_err(
+        verify(owned_add(ids, [own.UnmanagedArgument(ids.first)])).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert error.span.start == 30
+    assert error.span.end == 31
+    assert error.message == "ownership verification failed: call is missing its argument"
+    assert error.help == "report this compiler error with the input program"
+    Ok(void)
+
+
+pure test func emitter_includes_the_addition_helper_only_for_runtime_calls() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    code ?= verify(
+        owned_add(ids, [own.UnmanagedArgument(ids.first), own.UnmanagedArgument(ids.second)])
+    ).and_then(emit_without_constants)
+
+    assert has_text(code, INTEGER_ADD_RUNTIME)
+    assert has_text(code, "blorp_int_add(blorp_vl_0,blorp_vl_1)")
+    assert has_text(code, "blorp_int_to_string") == False
+    Ok(void)
+
+
+pure test func label_selects_operation_for_a_renamed_local_function() -> Result[Void, TestFailure]:
+    declarations: String =
+        |pure func combine(first: Int, second: Int) -> Int:
+        |    builtin("int.add")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    combine(20, 22)
+        |
+
+    parsed ?= parse_modules_with_operations([{ source = source, targets = [] }], test_base(), {
+        declarations = declarations,
+        selection = ["combine"]
+    })
+
+    program ?= check(parsed).map_err(setup_diagnostic)
+    function ?= elaborated_bodies(checked_functions(program).functions).get(1)
+
+    match function.body:
+        model.CheckedValueBody(model.ReturnExpression(value)):
+            match value.form:
+                model.InvokeFunction(call):
+                    match call.operands:
+                        [model.ValueOperand(_), model.ValueOperand(_)]:
+                            assert (
+                                call.target
+                                == model.RuntimeFunction(
+                                    builtins.PlainCall(IntegerAdd(Int64Format))
+                                )
+                            )
+                        _:
+                            assert False, "expected two value operands, not ${call.operands.length()} operands"
+                _:
+                    assert False, "expected a call, not ${debug.to_string(value.form)}"
+        _:
+            assert False, "expected a returned value, not ${debug.to_string(function.body)}"
+
+    Ok(void)
+
+
+pure test func imported_builtin_uses_normal_ufcs() -> Result[Void, TestFailure]:
+    root: String =
+        |import:
+        |    ./int: add
+        |func main() -> Int:
+        |    20.add(22)
+        |
+
+    parsed ?= parse_over_helper(root, ADD)
+    _ ?= check(parsed).map_err(setup_diagnostic)
+    Ok(void)
+
+
+pure test func verifier_checks_second_runtime_argument_type() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    original = owned_add(ids, [own.UnmanagedArgument(ids.first), own.UnmanagedArgument(ids.second)])
+
+    assert original.functions.length() == 1
+    function ?= original.functions.get(0)
+
+    wrong = { function |
+        label = placeholder_label("worker"),
+        parameters = [own.ManagedParameter({ value_type = specialized.StringType, owned = False })],
+        return_type = specialized.IntegerType(Int64Format),
+        operations = [
+            own.DefineValue({
+                id = ids.first,
+                value_type = specialized.IntegerType(Int64Format),
+                operation = own.IntegerDefinition(Int64Format, 20),
+                result = own.UnmanagedResult,
+                span = span(10)
+            }),
+            own.DefineValue({
+                id = ids.second,
+                value_type = specialized.StringType,
+                operation = own.ParameterDefinition(0),
+                result = own.BorrowedResult(own.ParameterBorrow(ids.second)),
+                span = span(20)
+            }),
+            own.DefineValue({
+                id = ids.third,
+                value_type = specialized.IntegerType(Int64Format),
+                operation = own.CallDefinition(
+                    specialized.RuntimeFunction(builtins.PlainCall(IntegerAdd(Int64Format))),
+                    [
+                        own.UnmanagedArgument(ids.first),
+                        own.BorrowedArgument({
+                            value = ids.second,
+                            source = own.ParameterBorrow(ids.second)
+                        })
+                    ]
+                ),
+                result = own.UnmanagedResult,
+                span = span(30)
+            })
+        ]
+    }
+
+    error ?= testing.expect_err(
+        verify({ original | functions = [function, wrong] }).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert error.span.start == 30
+    assert error.span.end == 31
+
+    assert (
+        error.message
+        == "ownership verification failed: call argument type does not match its contract"
+    )
+
+    assert error.help == "report this compiler error with the input program"
+    Ok(void)
+
+
+private UNARY_ROOT: String =
+    |import:
+    |    ./string: count, to_string
+    |func main() -> Int:
+    |    count(42.to_string())
+    |
+
+
+private UNARY_HELPER: String =
+    |pure func count(value: String) -> Int:
+    |    builtin("string.byte_length")
+    |pure func to_string(value: Int) -> String:
+    |    builtin("int.to_string")
+    |
+
+
+-- The call borrows the String that `to_string` made, which the caller still
+-- owns and drops after the call.
+private pure func borrows_owned_argument(function: own.OwnedFunction) -> Bool:
+    match function.operations:
+        [own.DefineValue(_), own.DefineValue(text), own.DefineValue(result), own.DropOwner(dropped, _)]:
+            match (text.result, result.operation, result.result):
+                (own.OwnedResult(owner), own.CallDefinition(call, [own.BorrowedArgument(argument)]), own.UnmanagedResult):
+                    match (call, argument.source):
+                        (specialized.RuntimeFunction(builtins.PlainCall(StringByteLength)), own.OwnerBorrow(borrowed)):
+                            (value_number(argument.value) == value_number(text.id))
+                                .and(own.owner_number(borrowed) == own.owner_number(owner))
+                                .and(own.owner_number(dropped) == own.owner_number(owner))
+                                .and(text.value_type == specialized.StringType)
+                                .and(result.value_type == specialized.IntegerType(Int64Format))
+                        _:
+                            False
+                _:
+                    False
+        _:
+            False
+
+
+pure test func unary_module_builtin_borrows_the_caller_owned_argument() -> Result[Void, TestFailure]:
+    program ?= owned_library_sources(over_helper(UNARY_ROOT, UNARY_HELPER))
+
+    _ ?= verify(program)
+
+    match program.functions:
+        [caller]: assert borrows_owned_argument(caller)
+        _: assert False, "expected one function, not ${program.functions.length()}"
+
+    Ok(void)
+
+
+pure test func unary_module_builtin_emits_caller_cleanup() -> Result[Void, TestFailure]:
+    code ?= emitted_library_sources(over_helper(UNARY_ROOT, UNARY_HELPER))
+
+    assert has_text(code, "blorp_string_byte_length(blorp_vl_1)")
+    assert has_text(code, "blorp_string_release(blorp_vl_1);")
+    assert has_text(code, "blorp_int_add") == False
+    Ok(void)
+
+
+pure test func module_builtin_fresh_string_result_is_owned_and_dropped_by_its_caller() -> Result[Void, TestFailure]:
+    root: String =
+        |import:
+        |    ./int: format, length
+        |func main() -> Int:
+        |    format(42).length()
+        |
+
+    helper: String =
+        |pure func format(value: Int) -> String:
+        |    builtin("int.to_string")
+        |pure func length(value: String) -> Int:
+        |    builtin("string.byte_length")
+        |
+
+    sources: List[ModuleInput] = over_helper(root, helper)
+
+    checked ?= parse_modules_with_libraries(sources, 1, test_base()).and_then(
+        pure func(parsed) -> Result[CheckedProgram, Diagnostic]:
+            check(parsed).map_err(setup_diagnostic)
+    )
+
+    function ?= elaborated_bodies(checked_functions(checked).functions).get(1)
+
+    match function.body:
+        model.CheckedValueBody(model.ReturnExpression(value)):
+            match value.form:
+                model.InvokeFunction(call):
+                    match call.operands:
+                        [model.ValueOperand(argument)]:
+                            match (call.target, argument.form):
+                                (model.RuntimeFunction(builtins.PlainCall(IntegerToString(Int64Format))), model.ReadBinding(parameter)):
+                                    assert value.value_type == model.StringType
+                                    assert argument.value_type == model.IntegerType(Int64Format)
+                                    assert model.binding_number(parameter) == 0
+                                _:
+                                    assert False, "expected the runtime int to_string of a binding, not ${debug.to_string(call.target)}"
+                        _:
+                            assert False, "expected one value operand, not ${call.operands.length()} operands"
+                _:
+                    assert False, "expected a call, not ${debug.to_string(value.form)}"
+        _:
+            assert False, "expected a returned value, not ${debug.to_string(function.body)}"
+
+    program ?= owned_library_sources(sources)
+    _ ?= verify(program)
+
+    match program.functions:
+        [caller]:
+            match caller.operations:
+                [own.DefineValue(number), own.DefineValue(formatted), own.DefineValue(_), own.DropOwner(dropped, _)]:
+                    match (number.operation, formatted.operation, formatted.result):
+                        (own.IntegerDefinition(_, _), own.CallDefinition(call, [own.UnmanagedArgument(argument)]), own.OwnedResult(created)):
+                            match call:
+                                specialized.RuntimeFunction(builtins.PlainCall(IntegerToString(Int64Format))):
+                                    assert formatted.value_type == specialized.StringType
+                                    assert value_number(argument) == value_number(number.id)
+                                    assert own.owner_number(created) == own.owner_number(dropped)
+                                _:
+                                    assert False, "expected the runtime int to_string, not ${debug.to_string(call)}"
+                        (number_operation, formatted_operation, formatted_result):
+                            assert False, "expected an Int, then a call that takes it and owns its String, not ${debug.to_string(number_operation)}, ${debug.to_string(formatted_operation)} and ${debug.to_string(formatted_result)}"
+                _:
+                    assert False, "expected a number, a String, a result and a drop, not ${caller.operations.length()} operations"
+        _:
+            assert False, "expected one function, not ${program.functions.length()}"
+
+    Ok(void)
+
+
+pure test func imported_builtin_call_keeps_ordinary_declaration_identity() -> Result[Void, TestFailure]:
+    program ?= checked_add(ADD)
+    caller ?= checked_functions(program).functions.get(0)
+
+    match model.function_uses(caller).calls:
+        [call]:
+            ordinary = call.operands.all_match(pure func(operand):
+                match operand:
+                    model.ValueOperand(_): True
+                    model.CallableOperand(_, _, _): False
+            )
+
+            assert ordinary
+
+            match call.target:
+                model.UserFunction(id, []):
+                    assert function_number(id) == 1
+                _:
+                    assert False, "expected a user function without arguments, not ${debug.to_string(call.target)}"
+        _:
+            assert False, "expected one call, not ${model.function_uses(caller).calls.length()}"
+
+    Ok(void)
+
+
+pure test func addition_helper_is_absent_without_runtime_calls() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |    42
+        |
+
+    -- Exact minimal output requires only primitive types, with no nominal catalog.
+    code ?= parse_modules_with_base([{ source = source, targets = [] }], primitive_base())
+        .and_then(pure func(parsed) -> Result[CheckedProgram, Diagnostic]:
+            check(parsed).map_err(setup_diagnostic)
+        )
+        .and_then(specialized.specialize)
+        .and_then(lower)
+        .and_then(own.own)
+        .and_then(verify)
+        .and_then(emit_without_constants)
+
+    expected = (
+        MEMORY_RUNTIME
+        + "#include <stdint.h>\nint64_t blorp_f_0(void);\n"
+        + FUNCTION_BODIES_BEGIN
+        + "/* module_0.main */ int64_t blorp_f_0(void){\nconst int64_t blorp_vl_0=INT64_C(42);\nreturn blorp_vl_0;\n}\n"
+        + FUNCTION_BODIES_END
+        + "static int blorp_program_finish(int status){return blorp_memory_finish(status);}\nint main(void){blorp_memory_start();return blorp_program_finish((int)blorp_f_0());}\n"
+    )
+
+    assert code == expected
+
+    Ok(void)
+
+
+pure test func emitter_finds_runtime_addition_inside_a_match_arm() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    original = owned_add(ids, [own.UnmanagedArgument(ids.first), own.UnmanagedArgument(ids.third)])
+
+    assert original.functions.length() == 1
+    function ?= original.functions.get(0)
+
+    matched = { function |
+        operations = [
+            own.DefineValue({
+                id = ids.first,
+                value_type = specialized.UnionType(ids.union_id),
+                operation = own.ConstructDefinition(ids.second_variant, [], own.FreshCell),
+                result = own.UnmanagedResult,
+                span = span(1)
+            }),
+            own.ExecuteJoin({
+                result = own.UnmanagedJoinParameter({
+                    id = ids.second,
+                    value_type = specialized.IntegerType(Int64Format),
+                    span = span(30)
+                }),
+                carried = [],
+                entering = [],
+                selection = selection_inputs.direct(own.UnmanagedArgument(ids.first)),
+                arms = [
+                    {
+                        id = model.match_arm_id(0),
+                        inputs = [],
+                        operations = [
+                            own.DefineValue({
+                                id = ids.third,
+                                value_type = specialized.IntegerType(Int64Format),
+                                operation = own.IntegerDefinition(Int64Format, 20),
+                                result = own.UnmanagedResult,
+                                span = span(10)
+                            }),
+                            own.DefineValue({
+                                id = ids.fourth,
+                                value_type = specialized.IntegerType(Int64Format),
+                                operation = own.IntegerDefinition(Int64Format, 22),
+                                result = own.UnmanagedResult,
+                                span = span(20)
+                            }),
+                            own.DefineValue({
+                                id = ids.fifth,
+                                value_type = specialized.IntegerType(Int64Format),
+                                operation = own.CallDefinition(
+                                    specialized.RuntimeFunction(
+                                        builtins.PlainCall(IntegerAdd(Int64Format))
+                                    ),
+                                    [
+                                        own.UnmanagedArgument(ids.third),
+                                        own.UnmanagedArgument(ids.fourth)
+                                    ]
+                                ),
+                                result = own.UnmanagedResult,
+                                span = span(30)
+                            })
+                        ],
+                        exit = own.Yield({
+                            transfer = own.UnmanagedReturn(ids.fifth),
+                            carried = []
+                        })
+                    }
+                ]
+            })
+        ],
+        result = own.UnmanagedReturn(ids.second)
+    }
+
+    code ?= verify({ original | unions = ids.unions, functions = [matched] }).and_then(
+        emit_without_constants
+    )
+
+    assert has_text(code, "static int64_t blorp_int_add(")
+    assert has_text(code, "blorp_int_add(blorp_vl_2,blorp_vl_3)")
+    Ok(void)
+
+
+pure test func unused_builtin_declaration_omits_its_runtime_helper() -> Result[Void, TestFailure]:
+    source = "func main() -> Int:\n    42\n"
+
+    code ?= emitted_sources_with([{ source = source, targets = [] }], {
+        declarations = ADD,
+        selection = ["add"]
+    })
+
+    assert has_text(code, "blorp_int_add") == False
+    assert has_text(code, "blorp_f_1") == False
+    assert has_text(code, "return blorp_program_finish((int)blorp_f_0());")
+    Ok(void)
+
+
+pure test func encoder_emission_moves_one_fresh_root_into_some() -> Result[Void, TestFailure]:
+    output ?= emitted_sources_with(
+        [{ source = STRING_INTEGER_MAIN, targets = [] }],
+        STRING_INTEGER_OPERATIONS
+    )
+
+    assert has_text(
+        output,
+        "struct blorp_string *blorp_runtime_4=NULL;const uint8_t blorp_runtime_4_some=blorp_string_from_codepoint(blorp_vl_3,&blorp_runtime_4);"
+    )
+
+    assert has_text(output, "blorp_vl_4=blorp_runtime_4_some?((struct blorp_u_")
+    assert has_text(output, ".blorp_uf_0=blorp_runtime_4")
+    assert occurrences(output, "_some=blorp_string_from_codepoint(") == 1
+    assert occurrences(output, "blorp_string_retain(blorp_runtime_4)") == 0
+    assert occurrences(output, "blorp_string_release(blorp_runtime_4)") == 0
+    Ok(void)
+
+
+private STRING_UNITS_DECLARATIONS: String =
+    |pure func byte_length(value: String) -> Int:
+    |    builtin("string.byte_length")
+    |pure func codepoint_length(value: String) -> Int:
+    |    builtin("string.codepoint_length")
+    |pure func byte_slice(value: String, start: Int, end: Int) -> Option[String]:
+    |    builtin("string.byte_slice")
+    |pure func codepoint_slice(value: String, start: Int, end: Int) -> String:
+    |    builtin("string.codepoint_slice")
+    |pure func codepoint_at(value: String, index: Int) -> Option[Int]:
+    |    builtin("string.codepoint_at")
+    |
+
+
+private STRING_UNITS_OPERATIONS: TestOperations = {
+    declarations = STRING_UNITS_DECLARATIONS,
+    selection = [
+        "byte_length",
+        "codepoint_length",
+        "byte_slice",
+        "codepoint_slice",
+        "codepoint_at"
+    ]
+}
+
+
+private STRING_UNITS_SOURCE: String =
+    |func main() -> Int:
+    |    text = "héllo"
+    |    bytes = byte_length(text)
+    |    scalars = codepoint_length(text)
+    |    head = byte_slice(text, 0, 1)
+    |    word = codepoint_slice(text, 1, 3)
+    |    second = codepoint_at(text, 1)
+    |    0
+    |
+
+
+-- Each unit label calls its own C function once: the lengths and the
+-- code point slice as plain values, and the two optional results through
+-- their Some status.
+pure test func each_unit_operation_calls_its_own_runtime_function() -> Result[Void, TestFailure]:
+    output ?= emitted_sources_with(
+        [{ source = STRING_UNITS_SOURCE, targets = [] }],
+        STRING_UNITS_OPERATIONS
+    )
+
+    assert occurrences(output, "=blorp_string_byte_length(blorp_vl_") == 1
+    assert occurrences(output, "=blorp_string_codepoint_length(blorp_vl_") == 1
+    assert occurrences(output, "_some=blorp_string_byte_slice(blorp_vl_") == 1
+    assert occurrences(output, "=blorp_string_codepoint_slice(blorp_vl_") == 1
+    assert occurrences(output, "_some=blorp_string_codepoint_at(blorp_vl_") == 1
+    Ok(void)
+
+
+pure test "each unit operation calls its own runtime function":
+    assert each_unit_operation_calls_its_own_runtime_function()
+
+
+pure test "encoder emission moves one fresh root into Some":
+    assert encoder_emission_moves_one_fresh_root_into_some()
+
+
+pure test "module builtin addition is accepted":
+    assert module_builtin_add_is_accepted()
+
+
+pure test "parser publishes typed builtin source span":
+    assert parser_publishes_typed_builtin_and_source_span()
+
+
+pure test "binary runtime contract is complete":
+    operation: RuntimeOperation[Void, specialized.TypeRef] = builtins.PlainCall(
+        IntegerAdd(Int64Format)
+    )
+
+    contract = runtime_contract(operation)
+    result_matches = int_result(contract.return_type)
+    parameters_match = int_pair(contract.parameters)
+
+    assert (contract.effect == builtins.PureEffect)
+        .and(parameters_match)
+        .and(result_matches)
+
+
+pure test "foundation function parses ordinarily then rejects at role boundary":
+    assert foundation_builtin_function_uses_ordinary_parser_and_rejects_at_role_boundary()
+
+
+pure test "unknown builtin label is rejected by parser":
+    assert unknown_builtin_label_is_rejected_before_checking()
+
+
+pure test "builtin body rejects trailing expression":
+    assert builtin_body_cannot_have_a_trailing_expression()
+
+
+pure test "builtin rejects prefix bindings":
+    assert builtin_rejects_prefix_bindings()
+
+
+pure test "checker reads ordered parameter identities":
+    assert checked_builtin_reads_its_ordered_parameter_identities()
+
+
+pure test "specialization keeps binary runtime contract":
+    assert specialization_keeps_binary_runtime_contract()
+
+
+pure test "verifier accepts two unmanaged runtime arguments":
+    assert verifier_accepts_two_unmanaged_runtime_arguments()
+
+
+pure test "verifier rejects missing runtime argument":
+    assert verifier_rejects_a_missing_runtime_argument()
+
+
+pure test "emitter includes the addition helper":
+    assert emitter_includes_the_addition_helper_only_for_runtime_calls()
+
+
+pure test "label selects renamed local operation":
+    assert label_selects_operation_for_a_renamed_local_function()
+
+
+pure test "imported builtin uses normal UFCS":
+    assert imported_builtin_uses_normal_ufcs()
+
+
+pure test "verifier checks second runtime argument type":
+    assert verifier_checks_second_runtime_argument_type()
+
+
+pure test "unary module builtin borrows an argument its caller owns and drops":
+    assert unary_module_builtin_borrows_the_caller_owned_argument()
+
+
+pure test "unary module builtin emits caller cleanup":
+    assert unary_module_builtin_emits_caller_cleanup()
+
+
+pure test "module builtin's fresh String result is owned and dropped by its caller":
+    assert module_builtin_fresh_string_result_is_owned_and_dropped_by_its_caller()
+
+
+pure test "imported builtin keeps ordinary declaration identity":
+    assert imported_builtin_call_keeps_ordinary_declaration_identity()
+
+
+pure test "addition helper absent without runtime calls":
+    assert addition_helper_is_absent_without_runtime_calls()
+
+
+pure test "emitter finds addition inside match arm":
+    assert emitter_finds_runtime_addition_inside_a_match_arm()
+
+
+pure test "unused builtin omits runtime helper":
+    assert unused_builtin_declaration_omits_its_runtime_helper()

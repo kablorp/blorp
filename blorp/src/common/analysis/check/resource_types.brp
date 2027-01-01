@@ -1,0 +1,209 @@
+---
+Synchronous loans use the parsed declarations as their resource authority: a
+`resource union`, and the channel ends, which are lent as resources are. These
+checks publish no runtime or downstream lifetime representation.
+---
+import:
+    ../../syntax/syntax: Span, Purity(Pure)
+    ../ids: DeclarationInventory
+    ./errors as errors:
+        CheckError,
+        LentType(DeclaredResource, ChannelEnd, WorkerGroupHandle, ServiceHandle),
+        ResourceUse,
+        checker_invariant,
+        resource_error
+    ./model as model: AggregateId, TypeRef, type_children
+
+
+-- `id` when it declares a resource; the one place that decides it. The
+-- inventory issued every id, so a miss is a checker defect: it stops the check
+-- instead of reading as "not a resource", which would turn the loan rules off.
+pure func declared_resource(
+    id: AggregateId,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Option[AggregateId], CheckError]:
+    -- Every type a resource walk visits reaches this, so each arm answers
+    -- directly rather than through a Result[Bool] it unwraps again.
+    match id:
+        model.UnionAggregate(owner):
+            match inventory.is_resource_union(owner):
+                Some(declared): id.resource_when(declared)
+                None: Err(checker_invariant(span, errors.InvalidCheckedUnion(owner)))
+        model.RecordAggregate(_):
+            Ok(None)
+
+
+private pure func resource_when(
+    id: AggregateId,
+    declared: Bool
+) -> Result[Option[AggregateId], CheckError]:
+    if declared:
+        Ok(Some(id))
+    else:
+        Ok(None)
+
+
+-- The declared resource `id` is, as a lent type.
+pure func declared_lent(
+    id: AggregateId,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Option[LentType], CheckError]:
+    id
+        .declared_resource(inventory, span)
+        .map(pure func(found) -> Option[LentType]:
+            match found:
+                None:
+                    None
+                Some(model.UnionAggregate(owner)):
+                    if inventory.is_worker_group_union(owner):
+                        Some(WorkerGroupHandle(model.UnionAggregate(owner)))
+                    else if inventory.is_service_handle_union(owner):
+                        Some(ServiceHandle(model.UnionAggregate(owner)))
+                    else:
+                        Some(DeclaredResource(model.UnionAggregate(owner)))
+                Some(other):
+                    Some(DeclaredResource(other))
+        )
+
+
+-- The lent type the whole type is, if it is one: the one place that
+-- classifies a lent type.
+pure func as_resource(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Option[LentType], CheckError]:
+    match value_type:
+        model.NominalType(id, _):
+            id.declared_lent(inventory, span)
+        model.ChannelEndType(direction, element):
+            Ok(Some(ChannelEnd(direction, element)))
+        model.ListType(_) | model.TupleType(_) | model.CallableType(_, _, _) | model.VoidType | model.IntegerType(_) | model.FloatType(_) | model.StringType | model.ParameterType(_):
+            Ok(None)
+
+
+-- The first lent type the type mentions, the type itself first.
+pure func mentioned_resource(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Option[LentType], CheckError]:
+    found = value_type.as_resource(inventory, span)
+
+    match found:
+        Ok(None):
+            value_type
+                .type_children()
+                .first_mentioned(inventory, span)
+        Ok(Some(_)) | Err(_):
+            found
+
+
+-- The first lent type any of the types mentions.
+pure func first_mentioned(
+    types: List[TypeRef],
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Option[LentType], CheckError]:
+    var found: Result[Option[LentType], CheckError] = Ok(None)
+
+    for value_type in types:
+        match found:
+            Ok(None): found = value_type.mentioned_resource(inventory, span)
+            Ok(Some(_)) | Err(_): break
+
+    found
+
+
+-- Rejects the lent type the search found, if any, as a `use` it cannot have.
+pure func refuse(
+    found: Result[Option[LentType], CheckError],
+    span: Span,
+    use: ResourceUse
+) -> Result[Void, CheckError]:
+    held ?= found
+
+    match held:
+        Some(lent): Err(resource_error(span, errors.MisusedResource(lent, use)))
+        None: Ok(void)
+
+
+-- Rejects the type as a `use` it cannot have when it is lent.
+pure func refuse_resource(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    span: Span,
+    use: ResourceUse
+) -> Result[Void, CheckError]:
+    value_type
+        .as_resource(inventory, span)
+        .refuse(span, use)
+
+
+pure func resource_free(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Void, CheckError]:
+    value_type
+        .mentioned_resource(inventory, span)
+        .refuse(span, errors.ResourceStorage)
+
+
+-- A written lent type may appear as a whole impure callable input. Source
+-- containers, channel ends and generic applications cannot contain even a
+-- callable that takes one.
+pure func admit_resource_type(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Void, CheckError]:
+    match value_type:
+        model.CallableType(purity, parameters, result):
+            var admitted: Result[Void, CheckError] = Ok(void)
+
+            for parameter in parameters:
+                if (purity == Pure).and(admitted.is_ok()):
+                    admitted = parameter.refuse_resource(
+                        inventory,
+                        span,
+                        errors.ResourcePureParameter
+                    )
+
+                if admitted.is_ok():
+                    admitted = parameter.admit_resource_type(inventory, span)
+
+            if admitted.is_ok():
+                admitted = result.refuse_resource(inventory, span, errors.ResourceResult)
+
+            if admitted.is_ok():
+                admitted = result.admit_resource_type(inventory, span)
+
+            admitted
+        -- A loan's scope cannot be tracked through a List.
+        model.ListType(_) | model.NominalType(_, _) | model.ChannelEndType(_, _):
+            value_type
+                .type_children()
+                .first_mentioned(inventory, span)
+                .refuse(span, errors.ResourceTypeArgument)
+        model.TupleType(_):
+            value_type.resource_free(inventory, span)
+        model.VoidType | model.IntegerType(_) | model.FloatType(_) | model.StringType | model.ParameterType(_):
+            Ok(void)
+
+
+-- Admits a type Self was read into as `resolve_type` admits a written one.
+-- `whole` is what a resource may not be in this place, if anything.
+pure func admit_as_written(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    span: Span,
+    whole: Option[ResourceUse]
+) -> Result[Void, CheckError]:
+    _: Void ?= match whole:
+        Some(use): value_type.refuse_resource(inventory, span, use)
+        None: Ok(void)
+
+    value_type.admit_resource_type(inventory, span)

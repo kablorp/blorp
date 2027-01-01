@@ -1,0 +1,802 @@
+---
+Parsing of `allow`/`disallow` permission blocks, C4 `?=` propagation context
+rules, loop-control rules, `builtin(...)` declarations, and teaching parse
+diagnostics. Each rejection marks its expected span with `[[`
+and `]]`.
+---
+import:
+    bool: and
+    testing: TestFailure
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/permissions:
+        Permission(Console, FileRead, FileWrite, Network, Process)
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(PermissionExpression),
+        ParsedBody(ParsedValueBody),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
+        ParsedStatement(BindingStatement, ExpressionStatement, PropagatingBinding, TupleBinding),
+        PermissionScopeKind(AllowScope, DisallowScope),
+        WrittenGateway,
+        WrittenPredicate
+    ./parse_rejection: parse_rejects, parsed
+
+
+private VALID_PERMISSIONS_HELP: String = "valid permissions are Console, Terminal, FileRead, FileWrite, Network, Certificates, Process, Environment, Clock, Random, AudioOutput, AudioInput, Foreign"
+
+
+pure test func permission_blocks_parse_in_both_positions() -> Result[Void, TestFailure]:
+    source: String =
+        |func work() -> Int:
+        |    allow Console, FileRead:
+        |        disallow FileRead:
+        |            a = 1
+        |    allow FileWrite:
+        |        b = 2
+        |    allow Console:
+        |        (d, e) = (b, c)
+        |    if True:
+        |        allow Console:
+        |            d
+        |    else:
+        |        match e:
+        |            _:
+        |                allow Console:
+        |                    e
+        |
+        |func tail_allow() -> Int:
+        |    allow FileRead, Console:
+        |        42
+        |
+
+    module ?= parsed(source)
+    functions = module_contents(module).functions
+
+    match functions:
+        [FreeFunction(work), FreeFunction(tail_allow)]:
+            match work.statements.get(0):
+                Some(ExpressionStatement(value)):
+                    match value.base:
+                        PermissionExpression(block):
+                            header_slice = source
+                                .byte_slice(block.span.start, block.header_end)
+                                .get_or("")
+
+                            assert block.kind == AllowScope
+                            assert header_slice == "allow Console, FileRead:"
+                            items = block.items
+
+                            match items:
+                                [CoarsePermissionItem(first), CoarsePermissionItem(second)]:
+                                    assert first.permission == Console
+                                    assert second.permission == FileRead
+                                _:
+                                    assert False, "expected 2 permissions, not ${items.length()}"
+                        _:
+                            assert False, "expected a permission block, not ${debug.to_string(value.base)}"
+                _:
+                    assert False, "expected an expression statement, not ${debug.to_string(work.statements.get(0))}"
+
+            match tail_allow.body:
+                ParsedValueBody(value):
+                    match value.base:
+                        PermissionExpression(block):
+                            items = block.items
+
+                            match items:
+                                [CoarsePermissionItem(first), CoarsePermissionItem(second)]:
+                                    assert first.permission == FileRead
+                                    assert second.permission == Console
+                                _:
+                                    assert False, "expected 2 permissions, not ${items.length()}"
+                        _:
+                            assert False, "expected a permission block, not ${debug.to_string(value.base)}"
+                _:
+                    assert False, "expected a value body, not ${debug.to_string(tail_allow.body)}"
+        _:
+            assert False, "expected 2 functions, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test "permission blocks parse as statements and as tails, through arms":
+    assert permission_blocks_parse_in_both_positions()
+
+
+pure test "`?=` parses inside top-level permission blocks as statements and tails":
+    source: String =
+        |func work() -> Result[Int, String]:
+        |    allow Console, FileRead:
+        |        a ?= step()
+        |        disallow Console:
+        |            b ?= step()
+        |            c = a + b
+        |    allow FileRead:
+        |        e ?= step()
+        |        d = e
+        |    allow FileRead:
+        |        j ?= step()
+        |        (h, i) = (j, j)
+        |    allow FileRead:
+        |        m ?= step()
+        |        k ?= Ok(m)
+        |    allow Console:
+        |        n ?= step()
+        |        Ok(d + h + i + k + n)
+        |
+
+    assert parsed(source).is_ok()
+
+
+pure test "`?=` is rejected inside constants, if/match, loops, lambdas, and tasks":
+    nested_msg = "`?=` can only be used at the top level of a function body"
+    nested_help = "match on the Result or Option in place, or move the `?=` binding to a top-level statement"
+    block_msg = "`?=` cannot be used inside an `if` or `match` block"
+    block_help = "match on the Result or Option in place, or move the block into its own function and use `?=` at its top"
+    loop_msg = "`?=` cannot be used inside a loop body"
+    loop_help = "bind it before the loop, or use `match` inside the loop"
+    lambda_msg = "`?=` cannot be used inside a lambda body"
+    lambda_help = "match on the Result or Option inside the lambda, bind the value before the lambda, or extract a helper function"
+    task_msg = "`?=` cannot leave a concurrent task"
+    task_help = "match the result inside the task, or use ?= after the block"
+
+    constant_case = parse_rejects(
+        "X: Int = mock g = h:\n    y [[?=]] z\n    y\n",
+        nested_msg,
+        nested_help
+    )
+
+    if_body_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    if True:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        block_msg,
+        block_help
+    )
+
+    match_arm_case = parse_rejects(
+        "func f(v: Int) -> Result[Int, String]:\n    match v:\n        _:\n            allow Console:\n                y [[?=]] z\n                Ok(y)\n",
+        block_msg,
+        block_help
+    )
+
+    loop_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    while True:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        loop_msg,
+        loop_help
+    )
+
+    lambda_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    g = func() -> Int:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        lambda_msg,
+        lambda_help
+    )
+
+    task_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    concurrent:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        task_msg,
+        task_help
+    )
+
+    assert constant_case
+    assert if_body_case
+    assert match_arm_case
+    assert loop_case
+    assert lambda_case
+    assert task_case
+
+
+-- Each `source` marks the keyword of a permission block whose value it takes.
+private pure func refuses_value(source: String, article: String, word: String) -> Bool:
+    parse_rejects(
+        source,
+        "${article} `${word}` block is not a value",
+        "bind the name inside the block; it stays visible after the block: write `${word} Console:`, then `result = compute()` indented under it"
+    )
+
+
+pure test "a permission block is refused wherever something takes its value":
+    for (article, word) in [("an", "allow"), ("a", "disallow")]:
+        block = "[[${word}]] Console:\n"
+
+        for source in [
+            "func f() -> Int:\n    x = ${block}        1\n    x\n",
+            "X: Int = ${block}    1\n",
+            "func f() -> Int:\n    while ${block}        True\n    :\n        void\n    1\n",
+            "func f() -> Int:\n    for n in 0..${block}        3\n    :\n        void\n    1\n",
+            "func f() -> Int:\n    x: Int = ${block}        1\n    x\n",
+            "func f() -> Int:\n    var x = ${block}        1\n    x\n",
+            "func f() -> Int:\n    x =\n        ${block}            1\n    x\n",
+            "func f() -> Int:\n    (x, y) = ${block}        (1, 2)\n    x + y\n",
+            "func f() -> Result[Int, String]:\n    x ?= ${block}        g()\n    Ok(x)\n",
+            "func f() -> Result[Int, String]:\n    _ ?= ${block}        g()\n    Ok(1)\n",
+            "func f() -> Int:\n    g(${block}        1\n    )\n",
+            "func f() -> Int:\n    x = (${block}        1\n    )\n    x\n",
+            "func f() -> Int:\n    1 + ${block}        1\n",
+            "func f() -> Int:\n    g = func() -> Int: ${block}        1\n    g()\n",
+            "func f() -> R:\n    { field = ${block}        1\n    }\n",
+            "func f() -> List[Int]:\n    [1, ${block}        1\n    ]\n",
+            "func f() -> Int:\n    if ${block}        True\n    :\n        1\n    else:\n        2\n",
+            "func f() -> Int:\n    for n in ${block}        [1]\n    :\n        void\n    1\n"
+        ]:
+            assert refuses_value(source, article, word), source
+
+
+-- The block is refused where its value is taken through what holds it.
+pure test "a taken value may not end in a permission block":
+    for source in [
+        "func f() -> Int:\n    x = if True:\n        [[allow]] Console:\n            1\n    else:\n        2\n    x\n",
+        "func f() -> Int:\n    x = if True:\n        1\n    else if False:\n        2\n    else:\n        [[allow]] Console:\n            3\n    x\n",
+        "func f(n: Int) -> Int:\n    x = match n:\n        0: 1\n        _:\n            [[allow]] Console:\n                2\n    x\n",
+        "test \"t\":\n    x = mock g = h:\n        [[allow]] Console:\n            1\n    assert x == 1\n",
+        "func f() -> Int:\n    x = with open() as y:\n        [[allow]] Console:\n            1\n    x\n",
+        "func f() -> Int:\n    x = if True:\n        if False:\n            [[allow]] Console:\n                1\n        else:\n            2\n    else:\n        3\n    x\n"
+    ]:
+        assert refuses_value(source, "an", "allow"), source
+
+    -- A line of a taken value that is not its last is a statement.
+    assert parsed(
+        "func f() -> Int:\n    x = if True:\n        allow Console:\n            y = 1\n        y\n    else:\n        2\n    x\n"
+    ).is_ok()
+
+
+pure test "a permission block gives its value as a body's last line":
+    for source in [
+        "func f() -> Int:\n    allow Console:\n        1\n",
+        "func f() -> Int:\n    if True:\n        allow Console:\n            1\n    else:\n        disallow Console:\n            2\n",
+        "func f(n: Int) -> Int:\n    match n:\n        _:\n            allow Console:\n                allow Console:\n                    1\n",
+        "func f() -> Int:\n    g = func() -> Int:\n        allow Console:\n            1\n    g()\n"
+    ]:
+        assert parsed(source).is_ok(), source
+
+
+pure test "loop controls work in statement permission blocks":
+    assert parsed(
+        "func f() -> Int:\n    while True:\n        allow Console:\n            break\n    for x in [1, 2]:\n        allow Console:\n            continue\n    0\n"
+    ).is_ok()
+
+
+-- `scheduler` is not reserved: a function may be named for it.
+pure test "a function may be named scheduler":
+    source: String =
+        |func scheduler(seed: Int) -> Int:
+        |    seed + 1
+        |
+
+    assert parsed(source).is_ok()
+
+
+-- `scheduler` is not reserved: a binding may be named for it.
+pure test "a binding may be named scheduler":
+    source: String =
+        |func next_seed(seed: Int) -> Int:
+        |    scheduler = seed + 1
+        |    scheduler
+        |
+
+    assert parsed(source).is_ok()
+
+
+pure test "permission block syntax mistakes produce teaching errors":
+    brackets = parse_rejects(
+        "func f() -> Int:\n    allow [[[]]Console, FileRead]:\n        0\n",
+        "permission lists do not use brackets",
+        "write `allow Console, FileRead:` without `[` and `]`"
+    )
+
+    parens = parse_rejects(
+        "func f() -> Int:\n    allow[[(]]Console):\n        0\n",
+        "expected a space between `allow` and `(`",
+        "write `allow (...):` with a space, or `allow Console:` without parentheses"
+    )
+
+    empty_colon = parse_rejects(
+        "func f() -> Int:\n    [[allow]]:\n        0\n",
+        "`allow` requires at least one permission",
+        "list one or more permissions, such as `allow Console:`"
+    )
+
+    plus_sep = parse_rejects(
+        "func f() -> Int:\n    allow Console [[+]] FileRead:\n        0\n",
+        "separate permissions with `,`, not `+`",
+        "write `allow Console, FileRead:`"
+    )
+
+    trailing_comma = parse_rejects(
+        "func f() -> Int:\n    allow Console[[,]]:\n        0\n",
+        "trailing comma in permission list",
+        "remove the trailing `,`"
+    )
+
+    duplicate = parse_rejects(
+        "func f() -> Int:\n    allow Console, [[Console]]:\n        0\n",
+        "duplicate permission `Console`",
+        "remove the repeated `Console`"
+    )
+
+    wrong_case = parse_rejects(
+        "func f() -> Int:\n    allow [[file_read]]:\n        0\n",
+        "unknown permission `file_read`; permissions are written in CapitalizedCamelCase",
+        "write `FileRead`"
+    )
+
+    foreign_kw = parse_rejects(
+        "func f() -> Int:\n    allow [[foreign]]:\n        0\n",
+        "unknown permission `foreign`; permissions are written in CapitalizedCamelCase",
+        "write `Foreign`"
+    )
+
+    unknown = parse_rejects(
+        "func f() -> Int:\n    allow [[Bogus]]:\n        0\n",
+        "unknown permission `Bogus`",
+        VALID_PERMISSIONS_HELP
+    )
+
+    cert_singular_hint = parse_rejects(
+        "func f() -> Int:\n    allow [[Certificate]]:\n        0\n",
+        "unknown permission `Certificate`",
+        "write `Certificates`"
+    )
+
+    certs_hint = parse_rejects(
+        "func f() -> Int:\n    allow [[certs]]:\n        0\n",
+        "unknown permission `certs`",
+        "write `Certificates`"
+    )
+
+    tls_hint = parse_rejects(
+        "func f() -> Int:\n    allow [[Tls]]:\n        0\n",
+        "unknown permission `Tls`",
+        "write `Certificates` for system certificate trust (TLS also uses `Network`, `Clock` and `Random`)"
+    )
+
+    trust_hint = parse_rejects(
+        "func f() -> Int:\n    allow [[Trust]]:\n        0\n",
+        "unknown permission `Trust`",
+        "write `Certificates` for system certificate trust (TLS also uses `Network`, `Clock` and `Random`)"
+    )
+
+    system_trust_hint = parse_rejects(
+        "func f() -> Int:\n    allow [[SystemTrust]]:\n        0\n",
+        "unknown permission `SystemTrust`",
+        "write `Certificates` for system certificate trust (TLS also uses `Network`, `Clock` and `Random`)"
+    )
+
+    audio_hint_upper = parse_rejects(
+        "func f() -> Int:\n    allow [[Audio]]:\n        0\n",
+        "unknown permission `Audio`",
+        "audio playback and capture have separate permissions; write AudioOutput for playback or AudioInput for capture"
+    )
+
+    audio_hint_lower = parse_rejects(
+        "func f() -> Int:\n    allow [[audio]]:\n        0\n",
+        "unknown permission `audio`",
+        "audio playback and capture have separate permissions; write AudioOutput for playback or AudioInput for capture"
+    )
+
+    resource_in_allow = parse_rejects(
+        "func f() -> Int:\n    allow [[resource]]:\n        0\n",
+        "unknown permission `resource`",
+        VALID_PERMISSIONS_HELP
+    )
+
+    fault_in_allow = parse_rejects(
+        "func f() -> Int:\n    allow [[fault]]:\n        0\n",
+        "unknown permission `fault`",
+        VALID_PERMISSIONS_HELP
+    )
+
+    scheduler_in_allow = parse_rejects(
+        "func f() -> Int:\n    allow [[scheduler]]:\n        0\n",
+        "unknown permission `scheduler`",
+        VALID_PERMISSIONS_HELP
+    )
+
+    single_line = parse_rejects(
+        "func f() -> Int:\n    allow Console: [[0]]\n",
+        "`allow` blocks must be indented on the next line",
+        "put the body on an indented line under `allow ...:`"
+    )
+
+    assert and(
+        and(and(brackets, parens), and(empty_colon, plus_sep)),
+        and(
+            and(and(trailing_comma, duplicate), and(wrong_case, foreign_kw)),
+            and(
+                and(
+                    and(unknown, and(cert_singular_hint, certs_hint)),
+                    and(
+                        and(tls_hint, and(trust_hint, system_trust_hint)),
+                        and(audio_hint_upper, audio_hint_lower)
+                    )
+                ),
+                and(and(resource_in_allow, fault_in_allow), and(scheduler_in_allow, single_line))
+            )
+        )
+    )
+
+
+pure test "a builtin declaration is its label alone, and `fault` remains a name":
+    assert parsed(
+        "pure func add(a: Int, b: Int) -> Int:\n    builtin(\"int.add\")\nfunc fault(message: String) -> Void:\n    void\n"
+    ).is_ok()
+
+
+pure test "a builtin declaration refuses a domain authority":
+    assert parse_rejects(
+        "func run(c: String) -> Int:\n    builtin(\"process.capture_command\"[[, Process]])\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"process.capture_command\")`: the compiler's table gives each builtin's effect"
+    )
+
+
+pure test "a builtin declaration refuses a marker authority":
+    assert parse_rejects(
+        "func f(s: Int, b: () -> Int) -> Int:\n    builtin(\"concurrency.simulate\"[[, scheduler]])\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"concurrency.simulate\")`: the compiler's table gives each builtin's effect"
+    )
+
+
+-- One error covers the whole tail, up to the `)` that closes the declaration.
+pure test "a builtin declaration refuses every argument after its label at once":
+    two_domains = parse_rejects(
+        "func f(p: String) -> Int:\n    builtin(\"fs.read_text\"[[, FileRead, FileWrite]])\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"fs.read_text\")`: the compiler's table gives each builtin's effect"
+    )
+
+    nested_parentheses = parse_rejects(
+        "func f(p: String) -> Int:\n    builtin(\"fs.read_text\"[[, FileRead(a, b), c]])\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"fs.read_text\")`: the compiler's table gives each builtin's effect"
+    )
+
+    trailing_comma = parse_rejects(
+        "func f(p: String) -> Int:\n    builtin(\"fs.read_text\"[[,]])\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"fs.read_text\")`: the compiler's table gives each builtin's effect"
+    )
+
+    assert and(two_domains, and(nested_parentheses, trailing_comma))
+
+
+-- With no closing `)` on the declaration's line, the error covers the comma
+-- alone, not the code after it.
+pure test "a refused argument list that is not closed ends at its comma":
+    unclosed = parse_rejects(
+        "func f() -> Int:\n    builtin(\"int.add\"[[,]]\n\nfunc g() -> Int:\n    0\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"int.add\")`: the compiler's table gives each builtin's effect"
+    )
+
+    block_lambda = parse_rejects(
+        "func f() -> Int:\n    builtin(\"int.add\"[[,]] func(x: Int) -> Int:\n        x\n    )\n",
+        "a builtin declaration takes only its label",
+        "write `builtin(\"int.add\")`: the compiler's table gives each builtin's effect"
+    )
+
+    assert and(unclosed, block_lambda)
+
+
+pure test "gateway allow and parenthesized allow/disallow parse and reject invalid forms":
+    valid_source: String =
+        |func work() -> Int:
+        |    allow (
+        |        Console,
+        |        Network(
+        |            network/http_client.send if pure func(req: Int) -> Bool:
+        |                req > 0
+        |            ,
+        |            network/tcp.connection,
+        |        ),
+        |        FileRead(files/read.read_text if in_assets),
+        |    ):
+        |        disallow (Console, FileRead,):
+        |            0
+        |    0
+        |
+
+    valid_ok = match parsed(valid_source):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(work_fn)]:
+                    match work_fn.statements.get(0):
+                        Some(ExpressionStatement(value)):
+                            match value.base:
+                                PermissionExpression(block):
+                                    items_ok: Bool = match block.items:
+                                        [CoarsePermissionItem(c), GatewayPermissionItem(n, gws, _), GatewayPermissionItem(fr, [rw], _)]:
+                                            and(
+                                                and(
+                                                    c.permission == Console,
+                                                    n.permission == Network
+                                                ),
+                                                and(
+                                                    and(
+                                                        fr.permission == FileRead,
+                                                        gws.length() == 2
+                                                    ),
+                                                    and(
+                                                        rw.predicate.is_some(),
+                                                        rw.module_path.length() == 2
+                                                    )
+                                                )
+                                            )
+                                        _:
+                                            False
+
+                                    and(block.outer_parens.is_some(), items_ok)
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+
+    assert valid_ok
+
+    assert parse_rejects(
+        "func f() -> Int:\n    disallow Network[[(]]network/http_client.send):\n        0\n",
+        "`disallow` only accepts coarse permission domains, not individual operations",
+        "use a narrowing nested `allow` (such as `allow Network(network/tcp.connection):`) to whitelist specific operations"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    disallow[[(]]Console):\n        0\n",
+        "expected a space between `disallow` and `(`",
+        "write `disallow (...):` with a space, or `disallow Console:` without parentheses"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow [[(]]):\n        0\n",
+        "`allow` requires at least one permission",
+        "list one or more permissions, such as `allow Console:`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    disallow [[(]]):\n        0\n",
+        "`disallow` requires at least one permission",
+        "list one or more permissions, such as `disallow Console:`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network[[(]]):\n        0\n",
+        "`Network()` requires at least one operation",
+        "list one or more operations such as `Network(...)`, or write `Network` for the whole domain"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network, [[Network]](network/http_client.send):\n        0\n",
+        "overlapping permission `Network`",
+        "write either `Network` for the whole domain or `Network(...)` for specific operations"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/http_client.send), [[Network]](network/tcp.connection):\n        0\n",
+        "duplicate permission `Network`",
+        "combine operations under one `Network(...)` entry"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/http_client.send, [[network/http_client.send]]):\n        0\n",
+        "duplicate operation `network/http_client.send` in `Network(...)`",
+        "remove the repeated `network/http_client.send`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileWrite(files/write.write_text [[files]]/read.read_text):\n        0\n",
+        "expected `)` after operations for `FileWrite`",
+        "an operation is a gateway named by its module path, such as `network/tcp.connection`; separate operations with `,` and close `FileWrite(...)` with `)`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read[[)]]:\n        0\n",
+        "expected `.` and a function name after the module path",
+        "write a gateway as `module/path.function`, the way `blorp.toml` names it"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files.read[[.]]read_text):\n        0\n",
+        "a gateway's module names are separated by `/`; only the function follows `.`",
+        "write `files/read.read_text`, not `files.read.read_text`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files [[/]]read.read_text):\n        0\n",
+        "unexpected space before `/` in a gateway name",
+        "write `module/path.function` with no spaces around `/` or `.`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/ [[read]].read_text):\n        0\n",
+        "unexpected space after `/` in a gateway name",
+        "write `module/path.function` with no spaces around `/` or `.`"
+    )
+
+    -- A function name is lower_snake_case, as a bare name or after a module path.
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/http_client.[[Send]]):\n        0\n",
+        "a gateway's function name is lower_snake_case",
+        "write a gateway such as `network/tcp.connection`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network([[Send]]):\n        0\n",
+        "a gateway's function name is lower_snake_case",
+        "write a gateway such as `network/tcp.connection`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/[[.]]read_text):\n        0\n",
+        "expected a module name after `/` in a gateway name",
+        "use an ASCII identifier starting with a letter; keywords and lone '_' are reserved"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read.[[)]]:\n        0\n",
+        "expected a function name after `.` in a gateway name",
+        "use an ASCII identifier starting with a letter; keywords and lone '_' are reserved"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read [[.]]read_text):\n        0\n",
+        "unexpected space before `.` in a gateway name",
+        "write `module/path.function` with no spaces around `/` or `.`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read. [[read_text]]):\n        0\n",
+        "unexpected space after `.` in a gateway name",
+        "write `module/path.function` with no spaces around `/` or `.`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network([[1]]):\n        0\n",
+        "expected a gateway such as `module/path.function` inside `Network(...)`",
+        "use an ASCII identifier starting with a letter; keywords and lone '_' are reserved"
+    )
+
+    -- The same function name under two module paths is two gateways.
+    distinct_paths = parsed(
+        "func f() -> Int:\n    allow Network(network/http_client.send, network/tcp.send):\n        0\n"
+    )
+
+    assert distinct_paths.is_ok()
+
+    assert refuses_value(
+        "func f() -> Int:\n    allow Network(network/http_client.send if [[allow]] Console:\n        True\n    ):\n        0\n",
+        "an",
+        "allow"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network [[(]]network/tcp.connect):\n        0\n",
+        "unexpected space before `(` in `Network(...)`",
+        "write `Network(...)` with no space before `(`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/tcp [[.]] connect):\n        0\n",
+        "unexpected space before `.` in a gateway name",
+        "write `module/path.function` with no spaces around `/` or `.`"
+    )
+
+
+pure test func allow_predicate_follows_if() -> Result[Void, TestFailure]:
+    source: String =
+        |func work() -> Int:
+        |    allow Network(network/tcp.connection if pure func(port: Int) -> Bool: port == 5432, network/dns.lookup if named, network/udp.send):
+        |        0
+        |
+
+    module ?= parsed(source)
+
+    checks: List[Option[String]] = match module_contents(module).functions:
+        [FreeFunction(work)]:
+            match work.body:
+                ParsedValueBody(value):
+                    match value.base:
+                        PermissionExpression(block):
+                            match block.items:
+                                [GatewayPermissionItem(_, gateways, _)]:
+                                    gateways.map(
+                                        pure func(gateway: WrittenGateway) -> Option[String]:
+                                            gateway.predicate.and_then(
+                                                pure func(
+                                                    predicate: WrittenPredicate
+                                                ) -> Option[String]:
+                                                    source.byte_slice(
+                                                        predicate.if_word.start,
+                                                        gateway.span.end
+                                                    )
+                                            )
+                                    )
+                                _:
+                                    []
+                        _:
+                            []
+                _:
+                    []
+        _:
+            []
+
+    assert (
+        checks
+        == [Some("if pure func(port: Int) -> Bool: port == 5432"), Some("if named"), None]
+    ), debug.to_string(checks)
+
+    Ok(void)
+
+
+pure test "an `allow` predicate follows `if` and ends at the item list's `,` or `)`":
+    assert allow_predicate_follows_if()
+
+
+pure test "a predicate in parentheses is rejected with the `if` form":
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read.read_text[[(in_etc)]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `files/read.read_text if in_etc`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read.read_text [[( in_etc, )]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `files/read.read_text if in_etc`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/tcp.send[[(pure func(a: Int, b: Int) -> Bool: a == b)]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `network/tcp.send if pure func(a: Int, b: Int) -> Bool: a == b`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/tcp.send[[(pure func(a: Int) -> Bool:\n        a == 1\n    )]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `network/tcp.send if` followed by the predicate, without the parentheses"
+    )
+
+    -- Two predicates were never valid, so neither is echoed.
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/tcp.send[[(a, b)]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `network/tcp.send if` followed by the predicate, without the parentheses"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/tcp.send[[()]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "remove `()`, or write `network/tcp.send if` followed by a predicate"
+    )
+
+    -- A comment inside the parentheses is not part of the predicate.
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read.read_text[[(in_etc -- only etc\n    )]]):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `files/read.read_text if in_etc`"
+    )
+
+    -- What does not parse as values has no `)` to reach, so the `(` is marked.
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(network/tcp.send[[(]]a b)):\n        0\n",
+        "a predicate follows `if`, not parentheses",
+        "write `network/tcp.send if` followed by the predicate, without the parentheses"
+    )
+
+
+pure test "`if` in an `allow` item needs a predicate":
+    help: String = "write a pure function that takes the gateway's parameters and returns `Bool`: `files/read.read_text if pure func(path: Path) -> Bool: ...`"
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read.read_text if[[)]]:\n        0\n",
+        "expected a predicate after `if`",
+        help
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow FileRead(files/read.read_text if[[,]] files/read.read_bytes):\n        0\n",
+        "expected a predicate after `if`",
+        help
+    )

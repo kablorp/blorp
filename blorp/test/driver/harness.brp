@@ -1,0 +1,1100 @@
+import:
+    console/output: flush
+    files/entry: EntryKind
+    first: First(Finished, Timeout)
+    list: repeat
+    path: Path
+    process:
+        Captured,
+        CaptureError,
+        Command,
+        Exit(Exited, Signaled, Cancelled),
+        capture,
+        command,
+        find_program
+    time: milliseconds
+    ../../src/common/analysis/load/package_cache: PACKAGE_CACHE_ENV
+    ../../src/common/cli/usage: EXIT_REJECTED
+    ../../src/common/codegen/links: LinkRequirements, host_system, library_arguments
+    ../../src/common/codegen/runtime/audio: AUDIO_LINK_HEADER
+    ../../src/common/codegen/runtime/certificates: CERT_LINK_HEADER
+    ./binary_cache: binary_cache_root, cached_binary, claim_program_name, prepare_binary_cache
+    ./file_access: make_directories, read_file, write_file, kind_of, path_of
+    ./reports: positive_allocations, within_ceiling, without_peak_heap
+
+
+private SHELL: String = "/bin/sh"
+LIBRARY_ROOT: String = "blorp/standard_library"
+FIXTURES: String = "blorp/test/test_compile/fixtures/"
+-- Compilation includes C sanitizer linking.
+COMPILATION_TIMEOUT_MS: Int = 600000
+-- How long a fixture's native run may take before it counts as hung. It bounds a hang
+-- and says nothing of how long a run takes: a loaded machine stretches the wall clock,
+-- and a CPU-bound check took 14 s at a load average of 33 (TEST_SPEED_PLAN.md). The
+-- same 120 s as the other fixtures that run beside heavy load (network_peer.brp,
+-- certificates.test.brp).
+NATIVE_TIMEOUT_MS: Int = 120000
+private PRESERVED_OUTPUT: String = "preserve this rejected output"
+
+
+private union NativeMode:
+    NormalNative
+    StrictNative
+
+
+-- A C compiler, and the flag with which it probes each page of a stack frame
+-- larger than a page as the frame grows. Make chooses the flag per platform
+-- (STACK_PROBE_FLAG in blorp/Makefile), and every build of a program that may
+-- run fibers or threads passes it.
+record CCompiler {
+    path: String,
+    stack_probe: String
+}
+
+
+-- The stack-probing flag as a zero- or one-element list, so an empty override
+-- (`STACK_PROBE_FLAG=""`) never passes an empty argument to the C compiler.
+pure func stack_probe_arguments(c_compiler: CCompiler) -> List[String]:
+    if c_compiler.stack_probe.is_empty():
+        []
+    else:
+        [c_compiler.stack_probe]
+
+
+-- A fixture the compiler must reject with exactly this diagnostic text.
+record Rejection {
+    name: String,
+    source: String,
+    diagnostic: String
+}
+
+
+-- `text` written `count` times, for expected output too long to type.
+pure func repeated(text: String, count: Int) -> String:
+    repeat(text, count).join("")
+
+
+private pure func expect(
+    actual: String,
+    expected: String,
+    description: String
+) -> Result[Void, String]:
+    if actual.equals(expected):
+        Ok(void)
+    else:
+        Err(description + ": expected [" + expected + "], got [" + actual + "]")
+
+
+-- Children that must not inherit a leak-check or statistics setting run with
+-- these removed, so their output is the same wherever the driver runs.
+pure func without_diagnostics() -> Dict[String, Option[String]]:
+    { "BLORP_LEAK_CHECK" => None, "BLORP_MEMORY_STATS" => None }
+
+
+-- A program under test reports its allocations on stderr, and fails on a leak.
+pure func strict_leak_check() -> Dict[String, Option[String]]:
+    { "BLORP_LEAK_CHECK" => Some("strict"), "BLORP_MEMORY_STATS" => None }
+
+
+-- `program`, a path the suites build or are given as text, with `arguments`,
+-- without the settings of without_diagnostics.
+pure func isolated(program: String, arguments: List[String]) -> Result[Command, String]:
+    binary ?= path_of(program)
+    Ok({ command(binary, arguments) | environment = without_diagnostics() })
+
+
+-- How a child ended, for a failure: "exited 2", "killed by signal 9" or
+-- "cancelled".
+pure func ending(exit: Exit) -> String:
+    match exit:
+        Exited(status): "exited ${status}"
+        Signaled(signal): "killed by signal ${signal}"
+        Cancelled: "cancelled"
+
+
+private func capture_for_timeout(
+    name: String,
+    invocation: Command
+) -> Result[Captured, CaptureError]:
+    result = capture(invocation)
+
+    -- A program whose cases each print a line shows the last case it finished.
+    match result:
+        Ok(captured):
+            if captured.exit == Cancelled:
+                flush()
+
+                if captured.stdout.length() > 0:
+                    print_error("${name} stdout before timeout:\n${captured.stdout}")
+
+                if captured.stderr.length() > 0:
+                    print_error("${name} stderr before timeout:\n${captured.stderr}")
+        Err(_):
+            void
+
+    result
+
+
+-- Runs `invocation`, cancelling and killing its process group if it does not
+-- finish within `timeout_ms`. Prints any child stdout and stderr captured
+-- before a timeout so a hung run keeps the output that explains it.
+func capture_within(name: String, invocation: Command, timeout_ms: Int) -> Result[Captured, String]:
+    outcome = first:
+        timeout(milliseconds(timeout_ms))
+        capture_for_timeout(name, invocation)
+
+    match outcome:
+        Finished(Ok(captured)): Ok(captured)
+        Finished(Err(error)): Err("${name}: ${error}")
+        Timeout: Err("${name}: timed out after ${timeout_ms} ms")
+
+
+-- Runs `invocation` within `timeout_ms` and returns what it printed when it
+-- exits with `status`. Anything else is an error that starts with `name` and
+-- ends with the child's stderr, so a crash keeps the output that explains it.
+func run_expecting(
+    name: String,
+    invocation: Command,
+    timeout_ms: Int,
+    status: Int
+) -> Result[Captured, String]:
+    captured ?= capture_within(name, invocation, timeout_ms)
+
+    if captured.exit == Exited(status):
+        Ok(captured)
+    else:
+        Err("${name}: expected exit ${status}; ${captured.exit.ending()}: ${captured.stderr}")
+
+
+-- A copy of the library at `directory`, with the modules at `added` in its root. A program
+-- compiled against it reaches the library's internal modules through those, which no
+-- program can import itself.
+func library_with(directory: String, added: List[String]) -> Result[String, String]:
+    _ ?= make_directories(directory)
+
+    copy ?= find_program("cp").map_err(pure func(error) -> String:
+        "cp: ${error}"
+    )
+
+    copied ?= isolated(
+        "${copy}",
+        ["-R", LIBRARY_ROOT + "/."]
+            .concat(added)
+            .append(directory + "/")
+    )
+
+    _ ?= run_expecting("copying the library", copied, COMPILATION_TIMEOUT_MS, 0)
+    Ok(directory)
+
+
+-- Returns the compile's allocations, from its strict report. `inputs` are the
+-- compiler arguments between the command and the library root.
+func compile_allocations(
+    compiler: String,
+    library_root: String,
+    inputs: List[String],
+    prefix: String
+) -> Result[Int, String]:
+    compile_allocations_in(compiler, None, library_root, inputs, prefix)
+
+
+-- As `compile_allocations`, optionally running the compiler in `working_directory`
+-- with a private package cache inside that directory (for `--program` compiles).
+private func compile_allocations_in(
+    compiler: String,
+    working_directory: Option[String],
+    library_root: String,
+    inputs: List[String],
+    prefix: String
+) -> Result[Int, String]:
+    arguments = ["compile"]
+        .concat(inputs)
+        .concat(["--library-root", library_root, "-o", prefix + ".c"])
+
+    compile ?= isolated(compiler, arguments)
+
+    directory: Option[Path] ?= match working_directory:
+        None:
+            Ok(None)
+        Some(dir):
+            path_of(dir).map(pure func(dir_path: Path) -> Option[Path]:
+                Some(dir_path)
+            )
+
+    environment = match working_directory:
+        None: strict_leak_check()
+        Some(dir): strict_leak_check().set(PACKAGE_CACHE_ENV, Some("${dir}/.cache"))
+
+    compiled ?= run_expecting(
+        prefix + ".compile",
+        { compile | directory = directory, environment = environment },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= expect(compiled.stdout, "", "compiler stdout")
+    allocations: Int ?= positive_allocations(compiled.stderr)
+    generated: String ?= read_file(prefix + ".c")
+
+    if (
+        generated
+            .length()
+            .equals(0)
+    ):
+        Err("successful compilation emitted empty C")
+    else:
+        Ok(allocations)
+
+
+-- The language and warnings every build of a program's C is held to.
+STRICT_C_FLAGS: List[String] = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"]
+
+
+-- The flags both modes link with, around the one that sets the mode.
+private COMPILE_FLAGS: List[String] = STRICT_C_FLAGS.concat([
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+])
+
+
+-- The levels an optimized build may use. GCC runs the flow analyses behind
+-- some warnings only when it optimizes, and each level runs its own set.
+private OPTIMIZING_LEVELS: List[String] = ["-O1", "-O2", "-O3", "-Os"]
+
+
+private LIBRARY_FLAGS: List[String] = ["-lm", "-lpthread"]
+
+
+-- A C program on an e2e case's far side, such as a peer, or a driver that
+-- starts the program and signals it: `source` built as `name` in
+-- `work_directory`, at -O2 with the warnings a program's C is held to. It links
+-- what its first line names, as a program's C does.
+func build_c_side(
+    c_compiler: CCompiler,
+    work_directory: String,
+    source: String,
+    name: String
+) -> Result[String, String]:
+    executable = work_directory + "/" + name
+    libraries ?= required_libraries(source)
+
+    build ?= isolated(
+        c_compiler.path,
+        STRICT_C_FLAGS
+            .concat(["-O2", source, "-o", executable])
+            .concat(libraries)
+    )
+
+    _ ?= run_expecting("${name}'s build", build, COMPILATION_TIMEOUT_MS, 0)
+    Ok(executable)
+
+
+private pure func mode_definition(mode: NativeMode) -> String:
+    match mode:
+        NormalNative: "-DBLORP_MEMORY_DIAGNOSTICS=0"
+        StrictNative: "-DBLORP_MEMORY_DIAGNOSTICS=1"
+
+
+-- What generated C says it needs, in its first lines: the emitter writes one for each
+-- of the program's LinkRequirements, in this order.
+private pure func stated_requirements(generated: String) -> LinkRequirements:
+    {
+        audio = generated.starts_with(AUDIO_LINK_HEADER),
+        tls = generated
+            .starts_with(CERT_LINK_HEADER)
+            .or(generated.starts_with(AUDIO_LINK_HEADER + CERT_LINK_HEADER))
+    }
+
+
+-- What generated C text needs linked on this host, as `blorp run` links it.
+func required_libraries_for(generated: String) -> List[String]:
+    library_arguments(host_system(), stated_requirements(generated))
+
+
+-- What the generated C at `source` needs linked on this host, as `blorp run` links it.
+func required_libraries(source: String) -> Result[List[String], String]:
+    generated ?= read_file(source)
+    Ok(required_libraries_for(generated))
+
+
+func platform_audio_link_flags() -> List[String]:
+    library_arguments(host_system(), { audio = True, tls = False })
+
+
+-- The C file at `source` linked to `output` as `mode`'s binary, with each of
+-- `headers` read before it.
+private func link_fixture(
+    c_compiler: CCompiler,
+    headers: List[String],
+    source: String,
+    output: String,
+    mode: NativeMode
+) -> Result[Void, String]:
+    libraries ?= required_libraries(source)
+
+    link ?= isolated(
+        c_compiler.path,
+        COMPILE_FLAGS
+            .concat(stack_probe_arguments(c_compiler))
+            .append(mode_definition(mode))
+            .concat(
+                headers.fold([], pure func(flags: List[String], header: String) -> List[String]:
+                    flags.concat(["-include", header])
+                )
+            )
+            .concat([source, "-o", output])
+            .concat(LIBRARY_FLAGS)
+            .concat(libraries)
+    )
+
+    linked ?= run_expecting(output + ".link", link, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect(linked.stdout, "", "C compiler stdout")
+    expect(linked.stderr, "", "C compiler stderr")
+
+
+-- Compiles `source` against `library_root`, then builds its C, without
+-- linking, at every optimizing level, as a user may build it; the programs'
+-- own builds are at -O0. GCC reports some defects at some levels alone:
+-- the library's fault read as endless recursion at -O2, and capture's launch
+-- as possibly unset at -O1. Clang reports neither, so only GCC lanes catch them.
+func verify_optimized_builds(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    source: String,
+    library_root: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/${name}"
+
+    -- Writes the C; its allocations are not held here.
+    _: Int ?= compile_allocations(compiler, library_root, [source], prefix)
+
+    var outcome: Result[Void, String] = Ok(void)
+
+    for level in OPTIMIZING_LEVELS:
+        match outcome:
+            Ok(_): outcome = optimized_build(c_compiler, prefix, level)
+            Err(_): void
+
+    outcome
+
+
+-- Under -Werror any warning fails the build, with the C compiler's report as
+-- the error.
+private func optimized_build(
+    c_compiler: CCompiler,
+    prefix: String,
+    level: String
+) -> Result[Void, String]:
+    build ?= isolated(
+        c_compiler.path,
+        STRICT_C_FLAGS
+            .concat([level, mode_definition(NormalNative), "-c"])
+            .concat([prefix + ".c", "-o", prefix + ".o"])
+    )
+
+    _ ?= run_expecting("${prefix}.c at ${level}", build, COMPILATION_TIMEOUT_MS, 0)
+    Ok(void)
+
+
+func c_compiler_version(c_compiler: CCompiler) -> Result[String, String]:
+    invocation ?= isolated(c_compiler.path, ["--version"])
+    version ?= run_expecting(c_compiler.path + " --version", invocation, COMPILATION_TIMEOUT_MS, 0)
+    Ok(version.stdout)
+
+
+-- Everything that decides what a link produces besides the C: the compiler
+-- and its version, and both modes' flags. An SDK change that leaves the
+-- version as it was goes unseen, and `make clean` is the remedy.
+private func toolchain_stamp(c_compiler: CCompiler) -> Result[String, String]:
+    version ?= c_compiler_version(c_compiler)
+
+    Ok(
+        [c_compiler.path, version, c_compiler.stack_probe]
+            .concat(COMPILE_FLAGS)
+            .append(mode_definition(NormalNative))
+            .append(mode_definition(StrictNative))
+            .concat(LIBRARY_FLAGS)
+            .join("\n")
+    )
+
+
+-- Run once before a group's shards start: empties the binary cache unless the
+-- same toolchain made it, and frees every program name.
+func prepare_binaries(c_compiler: CCompiler) -> Result[Void, String]:
+    stamp ?= toolchain_stamp(c_compiler)
+    root ?= binary_cache_root()
+    prepare_binary_cache(root, stamp)
+
+
+-- What a strict run's leak check writes as the program's last act.
+union StrictReport:
+    -- Every one of this many allocations was released.
+    BalancedAllocations(Int)
+    -- Every allocation was released, however many there were: for a run whose
+    -- count depends on the host, as a listing of the process's own descriptors
+    -- does under an emulator that holds descriptors of its own.
+    BalancedAtAnyCount
+    -- Nothing: the runtime stopped the program before any of its code ran,
+    -- as it does for a bad BLORP_THREADS.
+    StoppedBeforeStart
+
+
+-- One native invocation. A run that shares its fixture with others has a
+-- `label` naming it in error text; `directory` is where the program starts
+-- (None keeps the runner's own), and `descriptor_limit` the most files it may
+-- hold open (None keeps the runner's own). `environment` is set over the
+-- run's isolated environment: Some sets a variable and None removes it.
+-- `stderr` is everything the program itself writes to stderr, byte for byte.
+record NativeRun {
+    label: Option[String],
+    arguments: List[String],
+    directory: Option[String],
+    descriptor_limit: Option[Int],
+    environment: Dict[String, Option[String]],
+    status: Int,
+    stdout: String,
+    stderr: String,
+    report: StrictReport
+}
+
+
+-- The shell only lowers its soft open-file limit, which the program inherits,
+-- and then replaces itself with the program. The hard limit stays, so a
+-- program with fiber blocks can raise the soft one, as its pool does when it
+-- starts: the limit bounds only a program without them. The process API sets
+-- no limits.
+private LIMIT_DESCRIPTORS: String = "ulimit -S -n \"$1\" && shift && exec \"$@\""
+
+
+-- One run of `binary`, isolated in `isolation`, with the run's own
+-- environment set over it.
+private pure func launch(
+    binary: String,
+    run: NativeRun,
+    isolation: Dict[String, Option[String]]
+) -> Result[Command, String]:
+    started ?= match run.descriptor_limit:
+        None:
+            isolated(binary, run.arguments)
+        Some(limit):
+            isolated(
+                SHELL,
+                ["-c", LIMIT_DESCRIPTORS, "sh", limit.to_string(), binary].concat(run.arguments)
+            )
+
+    directory: Option[Path] ?= match run.directory:
+        None:
+            Ok(None)
+        Some(text):
+            path_of(text).map(pure func(place: Path) -> Option[Path]:
+                Some(place)
+            )
+
+    var environment = isolation
+
+    for (name, value) in run.environment.entries():
+        environment = environment.set(name, value)
+
+    Ok({ started | directory = directory, environment = environment })
+
+
+private pure func label_suffix(run: NativeRun) -> String:
+    match run.label:
+        None: ""
+        Some(label): "." + label
+
+
+private func run_normal(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
+    launched ?= launch(binaries.normal, run, without_diagnostics())
+
+    ran ?= run_expecting(
+        binaries.normal + label_suffix(run) + ".run",
+        launched,
+        NATIVE_TIMEOUT_MS,
+        run.status
+    )
+
+    _ ?= expect(ran.stdout, run.stdout, "native stdout" + label_suffix(run))
+    expect(ran.stderr, run.stderr, "native stderr" + label_suffix(run))
+
+
+-- A strict run's stderr: `written`, what the program itself wrote, and then one
+-- balanced report of any count.
+private pure func balanced_after(stderr: String, written: String) -> Result[Void, String]:
+    _: Void ?= if stderr.starts_with(written):
+        Ok(void)
+    else:
+        Err("expected ${written} before the report; got ${stderr}")
+
+    report: String ?= stderr
+        .byte_slice(written.byte_length(), stderr.byte_length())
+        .to_result("no report after the program's own stderr")
+
+    _ ?= positive_allocations(report)
+    Ok(void)
+
+
+private func run_strict(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
+    launched ?= launch(binaries.strict, run, strict_leak_check())
+
+    ran ?= run_expecting(
+        binaries.strict + label_suffix(run) + ".run",
+        launched,
+        NATIVE_TIMEOUT_MS,
+        run.status
+    )
+
+    _ ?= expect(ran.stdout, run.stdout, "strict native stdout" + label_suffix(run))
+
+    match run.report:
+        StoppedBeforeStart:
+            expect(ran.stderr, run.stderr, "strict native stderr" + label_suffix(run))
+        BalancedAtAnyCount:
+            context = "strict native stderr and accounting" + label_suffix(run)
+
+            balanced_after(ran.stderr, run.stderr).map_err(
+                pure func(error: String): "${context}: ${error}"
+            )
+        BalancedAllocations(allocations):
+            -- The runtime writes its report as the program's last act, after
+            -- everything the program wrote to the same stream. Its peak heap
+            -- line, last, varies with the fixture; the peak heap runtime suite
+            -- checks its value.
+            report = (
+                ("blorp: leak check: " + allocations.to_string() + " allocs, ")
+                + allocations.to_string()
+                + " releases, 0 leaked, 0 bytes\n"
+            )
+
+            match without_peak_heap(ran.stderr):
+                Err(error):
+                    Err("strict native stderr" + label_suffix(run) + ": " + error)
+                Ok(before_peak):
+                    expect(
+                        before_peak,
+                        run.stderr + report,
+                        "strict native stderr and accounting" + label_suffix(run)
+                    )
+
+
+private func run_fixture(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
+    _ ?= run_normal(binaries, run)
+    run_strict(binaries, run)
+
+
+-- Runs the binaries as every entry of `runs`, in order, until one fails.
+private func run_all(
+    binaries: ProgramBinaries,
+    runs: List[NativeRun],
+    run_one: (ProgramBinaries, NativeRun) -> Result[Void, String]
+) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for run in runs:
+        match outcome:
+            Ok(_): outcome = run_one(binaries, run)
+            Err(_): void
+
+    outcome
+
+
+-- What one compilation may cost the compiler under test: the allocations of its
+-- strict report. Each ceiling is its program's measured cost plus 15%; the
+-- commit that changes a ceiling states the measured cost in its message. The
+-- record keeps the field's name at every program's declaration, where it sits
+-- beside the run's exact allocation count. Retired instructions are not held
+-- here: they vary with machine load, and `scripts/self-compile-cost` measures
+-- a change's compile cost instead.
+record CompileCeiling {
+    allocations: Int
+}
+
+
+-- What the compiler is given: one program, `--test-suite` roots (whose first
+-- root owns the entry and whose later roots follow it in command-line order),
+-- or a `[programs.NAME]` declared in `blorp.toml` inside a directory.
+union CompileInput:
+    SingleSource(String)
+    SuiteRoots(String, List[String])
+    ManifestProgram(String, String)
+
+
+-- A program that compiles once against `library_root`, within `ceiling`, and
+-- then runs as every entry of `runs`, in order. The constructors below use the
+-- standard library.
+record Program {
+    name: String,
+    input: CompileInput,
+    library_root: String,
+    ceiling: CompileCeiling,
+    runs: List[NativeRun]
+}
+
+
+-- The compiler arguments that name the inputs, between `compile` and the options.
+private pure func compiler_inputs(input: CompileInput) -> List[String]:
+    match input:
+        SingleSource(source): [source]
+        SuiteRoots(entry, grouped): ["--test-suite", entry].concat(grouped)
+        ManifestProgram(_, name): ["--program", name]
+
+
+private pure func compile_directory(input: CompileInput) -> Option[String]:
+    match input:
+        ManifestProgram(directory, _): Some(directory)
+        _: None
+
+
+-- Where a program's two binaries are. They live in the binary cache, not the
+-- run's work directory, so one that macOS has already checked runs again
+-- without a new check (TEST_SPEED_PLAN.md, T2).
+record ProgramBinaries {
+    normal: String,
+    strict: String
+}
+
+
+-- The one place that names a program's binaries.
+func program_binaries(name: String) -> Result[ProgramBinaries, String]:
+    root ?= binary_cache_root()
+    Ok({ normal = "${root}/${name}.normal", strict = "${root}/${name}.strict" })
+
+
+-- Claims the program's name for the run, compiles the program within its
+-- ceiling and returns its binaries without and with diagnostics, linked again
+-- only when the C changed.
+func build_program(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program
+) -> Result[ProgramBinaries, String]:
+    build_program_behind([], compiler, c_compiler, work_directory, program)
+
+
+-- The contents of every file at `paths`, one after the other.
+private func texts_of(paths: List[String]) -> Result[String, String]:
+    var joined: Result[String, String] = Ok("")
+
+    for path in paths:
+        match joined:
+            Ok(before):
+                joined = read_file(path).map(pure func(text: String) -> String:
+                    before + text
+                )
+            Err(_):
+                void
+
+    joined
+
+
+-- As `build_program`, with each of `headers` read before the program's C: a
+-- test's stand-in for a call of the system's. A header that another includes is
+-- named as well, so that a change to it links again.
+func build_program_behind(
+    headers: List[String],
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program
+) -> Result[ProgramBinaries, String]:
+    root ?= binary_cache_root()
+    _ ?= claim_program_name(root, program.name)
+    prefix = work_directory + "/" + program.name
+
+    allocations: Int ?= compile_allocations_in(
+        compiler,
+        compile_directory(program.input),
+        program.library_root,
+        compiler_inputs(program.input),
+        prefix
+    )
+
+    _ ?= within_ceiling("compile allocations", allocations, program.ceiling.allocations)
+
+    source ?= texts_of(headers.append(prefix + ".c"))
+    binaries ?= program_binaries(program.name)
+
+    _ ?= cached_binary(
+        binaries.normal,
+        source,
+        func(output: String): link_fixture(
+            c_compiler,
+            headers,
+            prefix + ".c",
+            output,
+            NormalNative
+        )
+    )
+
+    _ ?= cached_binary(
+        binaries.strict,
+        source,
+        func(output: String): link_fixture(
+            c_compiler,
+            headers,
+            prefix + ".c",
+            output,
+            StrictNative
+        )
+    )
+
+    Ok(binaries)
+
+
+func verify_program(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program
+) -> Result[Void, String]:
+    binaries ?= build_program(compiler, c_compiler, work_directory, program)
+    run_program(binaries, program.runs)
+
+
+-- Each run on both binaries, until one fails.
+func run_program(binaries: ProgramBinaries, runs: List[NativeRun]) -> Result[Void, String]:
+    run_all(binaries, runs, run_fixture)
+
+
+-- The ways to declare a program's runs. `once` is a program with one run and
+-- no arguments, `once_given` one with arguments after the program name;
+-- `with_arguments` is one of several runs, and `label` names its captures.
+-- `exits_with` prints nothing; `prints` exits 0.
+pure func once_given(
+    arguments: List[String],
+    status: Int,
+    stdout: String,
+    allocations: Int
+) -> List[NativeRun]:
+    [
+        {
+            label = None,
+            arguments = arguments,
+            directory = None,
+            descriptor_limit = None,
+            environment = {},
+            status = status,
+            stdout = stdout,
+            stderr = "",
+            report = BalancedAllocations(allocations)
+        }
+    ]
+
+
+pure func once(status: Int, stdout: String, allocations: Int) -> List[NativeRun]:
+    once_given([], status, stdout, allocations)
+
+
+pure func with_arguments(
+    label: String,
+    arguments: List[String],
+    status: Int,
+    stdout: String,
+    allocations: Int
+) -> NativeRun:
+    {
+        label = Some(label),
+        arguments = arguments,
+        directory = None,
+        descriptor_limit = None,
+        environment = {},
+        status = status,
+        stdout = stdout,
+        stderr = "",
+        report = BalancedAllocations(allocations)
+    }
+
+
+private pure func fixture_path(fixture: String) -> String:
+    FIXTURES + fixture + ".brp"
+
+
+-- `fixture` is a path under FIXTURES, without the extension.
+pure func fixture_program(
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    runs: List[NativeRun]
+) -> Program:
+    {
+        name = name,
+        input = SingleSource(fixture_path(fixture)),
+        library_root = LIBRARY_ROOT,
+        ceiling = ceiling,
+        runs = runs
+    }
+
+
+-- A `--test-suite` program over fixtures, without the extension; `entry` owns
+-- the entry and `grouped` follow it.
+pure func suite_program(
+    name: String,
+    entry: String,
+    grouped: List[String],
+    ceiling: CompileCeiling,
+    runs: List[NativeRun]
+) -> Program:
+    {
+        name = name,
+        input = SuiteRoots(fixture_path(entry), grouped.map(fixture_path)),
+        library_root = LIBRARY_ROOT,
+        ceiling = ceiling,
+        runs = runs
+    }
+
+
+pure func exits_with(
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    status: Int,
+    allocations: Int
+) -> Program:
+    fixture_program(name, fixture, ceiling, once(status, "", allocations))
+
+
+pure func prints(
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    stdout: String,
+    allocations: Int
+) -> Program:
+    fixture_program(name, fixture, ceiling, once(0, stdout, allocations))
+
+
+-- A program that prints nothing to stdout and `stderr` to stderr.
+pure func writes_errors(
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    status: Int,
+    stderr: String,
+    allocations: Int
+) -> Program:
+    fixture_program(name, fixture, ceiling, [
+        {
+            label = None,
+            arguments = [],
+            directory = None,
+            descriptor_limit = None,
+            environment = {},
+            status = status,
+            stdout = "",
+            stderr = stderr,
+            report = BalancedAllocations(allocations)
+        }
+    ])
+
+
+-- A rejected compilation publishes nothing: it creates no C file where there
+-- was none, and leaves an existing one as it was. `rejection.diagnostic` follows
+-- the source path in the compiler's message.
+func verify_unpublished_against(
+    compiler: String,
+    library_root: String,
+    work_directory: String,
+    rejection: Rejection
+) -> Result[Void, String]:
+    verify_unpublished_expecting(
+        compiler,
+        library_root,
+        work_directory,
+        rejection.name,
+        rejection.source,
+        rejection.source + rejection.diagnostic
+    )
+
+
+-- The same, for a message that does not begin with the source's own path, such
+-- as an error located in an imported module.
+func verify_unpublished_expecting(
+    compiler: String,
+    library_root: String,
+    work_directory: String,
+    name: String,
+    source: String,
+    expected: String
+) -> Result[Void, String]:
+    prefix = work_directory + "/" + name
+    output = prefix + ".c"
+    arguments = ["compile", source, "--library-root", library_root, "-o", output]
+
+    _ ?= expect_failure(compiler, arguments, prefix, expected)
+    created: Option[EntryKind] ?= kind_of(output)
+
+    unpublished: Void ?= match created:
+        None: Ok(void)
+        Some(_): Err("a rejected compilation created " + output)
+
+    _ ?= write_file(output, PRESERVED_OUTPUT)
+    _ ?= expect_failure(compiler, arguments, prefix + ".existing", expected)
+
+    unchanged: String ?= read_file(output)
+    expect(unchanged, PRESERVED_OUTPUT, "rejected output sentinel")
+
+
+-- The same, for `text` written to a source in the work directory.
+func verify_unpublished_rejection(
+    compiler: String,
+    work_directory: String,
+    name: String,
+    text: String,
+    diagnostic: String
+) -> Result[Void, String]:
+    source = work_directory + "/" + name + ".brp"
+    _ ?= write_file(source, text)
+
+    verify_unpublished_against(compiler, LIBRARY_ROOT, work_directory, {
+        name = name,
+        source = source,
+        diagnostic = diagnostic
+    })
+
+
+-- The compiler, given exactly `arguments`, exits with `status`, nothing on
+-- stdout and exactly this stderr.
+func expect_status(
+    compiler: String,
+    arguments: List[String],
+    prefix: String,
+    status: Int,
+    expected_stderr: String
+) -> Result[Void, String]:
+    invocation ?= isolated(compiler, arguments)
+    compiled ?= run_expecting(prefix + ".compile", invocation, COMPILATION_TIMEOUT_MS, status)
+    _ ?= expect(compiled.stdout, "", "failed compiler stdout")
+    expect(compiled.stderr, expected_stderr, "failed compiler diagnostic")
+
+
+-- The same, for a rejection: status 1, the code needs fixing.
+func expect_failure(
+    compiler: String,
+    arguments: List[String],
+    prefix: String,
+    expected_stderr: String
+) -> Result[Void, String]:
+    expect_status(compiler, arguments, prefix, EXIT_REJECTED, expected_stderr)
+
+
+-- The arguments of an ordinary compilation of `source` to `output`.
+pure func compile_arguments(library_root: String, source: String, output: String) -> List[String]:
+    ["compile", source, "--library-root", library_root, "-o", output]
+
+
+func verify_rejection(
+    compiler: String,
+    work_directory: String,
+    rejection: Rejection
+) -> Result[Void, String]:
+    prefix = work_directory + "/" + rejection.name
+    arguments = ["compile", rejection.source, "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"]
+
+    expect_failure(compiler, arguments, prefix, rejection.source + rejection.diagnostic)
+
+
+func verify_manifest_rejection(
+    compiler: String,
+    directory: String,
+    library_root: String,
+    work_directory: String,
+    name: String,
+    program_name: String,
+    expected_stderr: String
+) -> Result[Void, String]:
+    prefix = work_directory + "/" + name
+
+    arguments = [
+        "compile",
+        "--program",
+        program_name,
+        "--library-root",
+        library_root,
+        "-o",
+        prefix + ".c"
+    ]
+
+    dir_path ?= path_of(directory)
+    invocation ?= isolated(compiler, arguments)
+
+    manifest_invocation = { invocation |
+        directory = Some(dir_path),
+        environment = without_diagnostics().set(PACKAGE_CACHE_ENV, Some("${directory}/.cache"))
+    }
+
+    compiled ?= run_expecting(
+        prefix + ".compile",
+        manifest_invocation,
+        COMPILATION_TIMEOUT_MS,
+        EXIT_REJECTED
+    )
+
+    _ ?= expect(compiled.stdout, "", "failed compiler stdout")
+    expect(compiled.stderr, expected_stderr, "failed compiler diagnostic")
+
+
+-- A case's reason goes to stderr, which is unbuffered, and its [FAIL] line to
+-- stdout, which a pipe buffers. Flushing stdout first keeps the reason just
+-- above its [FAIL] line in a log that merges the two, as CI's does.
+func reported(result: Result[Void, String]) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(error):
+            flush()
+            print_error(error)
+            False
+
+
+-- A prepare script, which builds on `directory` a tree no fs operation can.
+pure func preparation(script: String, directory: String) -> Result[Command, String]:
+    isolated(SHELL, [script, directory])
+
+
+-- Rebuilds the directory a program that changes it is given, from nothing.
+private func rebuilt_tree(script: String, directory: String) -> Result[Void, String]:
+    invocation ?= preparation(script, directory)
+    _ ?= run_expecting(script, invocation, NATIVE_TIMEOUT_MS, 0)
+    Ok(void)
+
+
+-- The write and directories programs change the directory they are given, so
+-- each run's two executions get the directory, which is also the program's
+-- argument, just rebuilt by its prepare script, and neither sees the other's
+-- changes.
+func verify_on_rebuilt_tree(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program,
+    directory: String,
+    script: String
+) -> Result[Void, String]:
+    binaries ?= build_program(compiler, c_compiler, work_directory, program)
+
+    run_all(
+        binaries,
+        program.runs,
+        func(files: ProgramBinaries, run: NativeRun): run_on_rebuilt_tree(
+            files,
+            run,
+            directory,
+            script
+        )
+    )
+
+
+private func run_on_rebuilt_tree(
+    binaries: ProgramBinaries,
+    run: NativeRun,
+    directory: String,
+    script: String
+) -> Result[Void, String]:
+    _ ?= rebuilt_tree(script, directory)
+    _ ?= run_normal(binaries, run)
+    _ ?= rebuilt_tree(script, directory)
+    run_strict(binaries, run)

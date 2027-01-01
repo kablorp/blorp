@@ -1,0 +1,2560 @@
+---
+YAML 1.2.2 Core Schema parser (`parse`, `parse_documents`), renderer (`render`,
+`render_documents`), and exact-spelling value model (`Yaml`, `YamlNumber`).
+
+Values preserve mapping insertion order and arbitrary YAML keys (`Mapping`),
+exact number lexemes and integer/float tags (`YamlNumber`), and non-core custom
+tags (`Tagged`). Parsing enforces strict YAML 1.2.2 Core Schema rules (no YAML
+1.1 `yes`/`no` booleans, `0777` octal, or `<<` merge keys), rejects duplicate
+canonical mapping keys, and bounds both container nesting (`MAX_NESTING_DEPTH`)
+and stream-wide alias expansion (`MAX_ALIAS_NODES`).
+---
+import:
+    dict: combine_hash
+    float64: float_from_bits
+    int64: INT_MAX, INT_MIN, add_checked, multiply_checked
+    ./_parse: RawDocument, RawError, RawErrorKind, RawNode, RawNodeKind, RawTag, parse_stream
+    ./_scan: ScanErrorKind
+
+
+---
+Maximum container nesting depth permitted during parsing and alias expansion.
+---
+MAX_NESTING_DEPTH: Int = 512
+
+
+---
+Maximum total logical nodes produced by alias expansion across a single YAML
+stream.
+---
+MAX_ALIAS_NODES: Int = 1_000_000
+
+
+private POS_INF_BITS: Int = 9218868437227405312 -- 0x7FF0_0000_0000_0000
+private NEG_INF_BITS: Int = -4503599627370496 -- 0xFFF0_0000_0000_0000
+private QNAN_BITS: Int = 9221120237041090560 -- 0x7FF8_0000_0000_0000
+private BIT_52: Int = 4503599627370496 -- 1 << 52 (implicit binary64 leading bit)
+private BIT_53: Int = 9007199254740992 -- 1 << 53 (significand carry boundary)
+private INT_MOD_1: Int = 1_000_000_007
+private INT_MOD_2: Int = 1_000_000_009
+private LIMB_BASE: Int = 1_000_000_000
+private SMALL_MAPPING_THRESHOLD: Int = 8
+private CORE_PREFIX: String = "tag:yaml.org,2002:"
+private DIGIT_0: UInt8 = 48
+private DIGIT_7: UInt8 = 55
+private DIGIT_9: UInt8 = 57
+private PLUS: UInt8 = 43
+private MINUS: UInt8 = 45
+private DOT: UInt8 = 46
+private UPPER_A: UInt8 = 65
+private UPPER_E: UInt8 = 69
+private UPPER_F: UInt8 = 70
+private LOWER_A: UInt8 = 97
+private LOWER_E: UInt8 = 101
+private LOWER_F: UInt8 = 102
+private LOWER_O: UInt8 = 111
+private LOWER_X: UInt8 = 120
+private SPACE: UInt8 = 32
+private BANG: UInt8 = 33
+private HASH: UInt8 = 35
+private PERCENT: UInt8 = 37
+private COLON: UInt8 = 58
+private UPPER_Z: UInt8 = 90
+private LOWER_Z: UInt8 = 122
+private MAX_SIMPLE_KEY_CHARS: Int = 1024
+private HEX_UPPER: String = "0123456789ABCDEF"
+private SPACES_64: String = "                                                                "
+
+
+---
+A validated YAML 1.2.2 Core Schema number lexeme with its exact spelling and
+Core Schema kind (`!!int` or `!!float`).
+---
+union YamlNumber:
+    private IntegerLexeme(String)
+    private FloatLexeme(String)
+
+
+implements Equatable for YamlNumber:
+    pure func equals(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (IntegerLexeme(a), IntegerLexeme(b)): a == b
+            (FloatLexeme(a), FloatLexeme(b)): a == b
+            _: False
+
+
+implements Hashable for YamlNumber:
+    pure func hash(value: Self) -> Int:
+        match value:
+            IntegerLexeme(text): combine_hash(1, text.hash())
+            FloatLexeme(text): combine_hash(2, text.hash())
+
+
+implements Stringable for YamlNumber:
+    pure func to_string(value: Self) -> String:
+        number_text(value)
+
+
+---
+A YAML 1.2.2 Core Schema value: null, boolean, exact-spelling number, text
+string, sequence, order-preserving mapping of arbitrary keys, or custom-tagged
+value.
+---
+union Yaml:
+    Null
+    Boolean(Bool)
+    Number(YamlNumber)
+    Text(String)
+    Sequence(List[Yaml])
+    Mapping(List[(Yaml, Yaml)])
+    Tagged(String, Yaml)
+
+
+---
+Why YAML parsing or number validation failed.
+---
+fixed union ParseErrorKind:
+    InvalidCharacter
+    InvalidTabIndentation
+    InvalidIndentation
+    InvalidDirective
+    ExpectedDocumentStart
+    InvalidTag
+    InvalidTagValue
+    InvalidAnchor
+    DuplicateNodeProperty
+    UnknownAlias
+    CyclicAlias
+    TooManyAliasNodes
+    UnclosedString
+    ExpectedEscape
+    ExpectedHexDigits
+    InvalidUnicodeScalar
+    InvalidBlockScalarHeader
+    InvalidBlockScalarIndentation
+    InvalidSimpleKey
+    ExpectedFlowDelimiter
+    ExpectedValue
+    DuplicateKey
+    MultipleDocuments
+    InvalidNumber
+    TrailingData
+    TooDeep
+
+
+implements Stringable for ParseErrorKind:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidCharacter:
+                "character is not allowed in YAML; escape control or non-printable characters in a double-quoted string"
+            InvalidTabIndentation:
+                "tabs cannot be used for YAML block indentation; use spaces instead"
+            InvalidIndentation:
+                "invalid YAML block indentation"
+            InvalidDirective:
+                "invalid YAML directive; expected '%YAML 1.x' or '%TAG !handle! prefix'"
+            ExpectedDocumentStart:
+                "expected '---' after YAML directives"
+            InvalidTag:
+                "invalid or undefined YAML tag; declare custom '!handle!' handles with '%TAG' or use '!<uri>'"
+            InvalidTagValue:
+                "YAML value does not match its explicit tag"
+            InvalidAnchor:
+                "invalid YAML anchor or alias; names cannot be empty or contain whitespace or ', [] {}', and aliases cannot carry properties"
+            DuplicateNodeProperty:
+                "duplicate anchor or tag on the same YAML node"
+            UnknownAlias:
+                "alias references an unknown YAML anchor; define '&name' earlier in the same document"
+            CyclicAlias:
+                "YAML alias forms a cycle, which cannot be represented as a value"
+            TooManyAliasNodes:
+                "YAML alias expansion exceeds ${MAX_ALIAS_NODES} nodes"
+            UnclosedString:
+                "expected closing quote for YAML string"
+            ExpectedEscape:
+                "expected a valid YAML escape sequence after backslash"
+            ExpectedHexDigits:
+                "expected hexadecimal digits after '\\x', '\\u', or '\\U' escape"
+            InvalidUnicodeScalar:
+                "invalid Unicode scalar value or unpaired surrogate in YAML escape"
+            InvalidBlockScalarHeader:
+                "invalid YAML block scalar header; only chomping ('-', '+') and indent ('1'-'9') indicators may follow '|' or '>'"
+            InvalidBlockScalarIndentation:
+                "leading spaces before YAML block scalar exceed its content indentation"
+            InvalidSimpleKey:
+                "implicit YAML mapping key must stay on one line within 1024 characters; use '?' for a complex key"
+            ExpectedFlowDelimiter:
+                "expected ',', ']', or '}' in YAML flow collection"
+            ExpectedValue:
+                "expected a YAML value"
+            DuplicateKey:
+                "duplicate YAML mapping key"
+            MultipleDocuments:
+                "expected a single YAML document; use parse_documents for multi-document streams"
+            InvalidNumber:
+                "invalid YAML number"
+            TrailingData:
+                "unexpected data after YAML document"
+            TooDeep:
+                "YAML nesting is deeper than ${MAX_NESTING_DEPTH} levels"
+
+
+---
+A YAML parse or number validation failure with its zero-based Unicode code
+point `offset` (EOF at `text.length()`).
+---
+fixed record ParseError {
+    offset: Int,
+    kind: ParseErrorKind
+}
+
+
+implements Stringable for ParseError:
+    pure func to_string(value: Self) -> String:
+        "${value.kind}"
+
+
+-- === Core Schema scalar recognizers & YamlNumber ===
+
+private pure func byte_or(s: String, idx: Int) -> UInt8:
+    s
+        .byte_at(idx)
+        .get_or(0)
+
+
+private pure func is_dec_digit(b: UInt8) -> Bool:
+    (b >= DIGIT_0).and(b <= DIGIT_9)
+
+
+private pure func is_oct_digit(b: UInt8) -> Bool:
+    (b >= DIGIT_0).and(b <= DIGIT_7)
+
+
+private pure func hex_val(b: UInt8) -> Option[Int]:
+    if is_dec_digit(b):
+        Some((b - DIGIT_0).to_int())
+    else if (b >= UPPER_A).and(b <= UPPER_F):
+        Some((b - UPPER_A).to_int() + 10)
+    else if (b >= LOWER_A).and(b <= LOWER_F):
+        Some((b - LOWER_A).to_int() + 10)
+    else:
+        None
+
+
+private pure func is_core_null(s: String) -> Bool:
+    match s:
+        "" | "~" | "null" | "Null" | "NULL": True
+        _: False
+
+
+private pure func parse_core_bool(s: String) -> Option[Bool]:
+    match s:
+        "true" | "True" | "TRUE": Some(True)
+        "false" | "False" | "FALSE": Some(False)
+        _: None
+
+
+private pure func is_core_pos_inf(s: String) -> Bool:
+    match s:
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF": True
+        _: False
+
+
+private pure func is_core_neg_inf(s: String) -> Bool:
+    match s:
+        "-.inf" | "-.Inf" | "-.INF": True
+        _: False
+
+
+private pure func is_core_nan(s: String) -> Bool:
+    match s:
+        ".nan" | ".NaN" | ".NAN": True
+        _: False
+
+
+-- YAML 1.2.2 Core Schema §10.3.2 `!!int`: `[-+]?[0-9]+ | 0o[0-7]+ | 0x[0-9a-fA-F]+`.
+private pure func is_core_int(s: String) -> Bool:
+    len = s.byte_length()
+
+    if len == 0:
+        False
+    else if (
+        (len >= 3)
+            .and(byte_or(s, 0) == DIGIT_0)
+            .and(byte_or(s, 1) == LOWER_O)
+    ):
+        var ok = True
+
+        for i in 2..len:
+            if is_oct_digit(byte_or(s, i)).not():
+                ok = False
+                break
+
+        ok
+    else if (
+        (len >= 3)
+            .and(byte_or(s, 0) == DIGIT_0)
+            .and(byte_or(s, 1) == LOWER_X)
+    ):
+        var ok = True
+
+        for i in 2..len:
+            if hex_val(byte_or(s, i)).is_none():
+                ok = False
+                break
+
+        ok
+    else:
+        first = byte_or(s, 0)
+
+        start = if (first == PLUS).or(first == MINUS):
+            1
+        else:
+            0
+
+        if start >= len:
+            False
+        else:
+            var ok = True
+
+            for i in start..len:
+                if is_dec_digit(byte_or(s, i)).not():
+                    ok = False
+                    break
+
+            ok
+
+
+-- YAML 1.2.2 Core Schema §10.3.2 `!!float`:
+-- `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)? | [-+]?(\.inf|\.Inf|\.INF) | \.nan|\.NaN|\.NAN`.
+private pure func is_core_float(s: String) -> Bool:
+    if (
+        is_core_pos_inf(s)
+            .or(is_core_neg_inf(s))
+            .or(is_core_nan(s))
+    ):
+        True
+    else:
+        len = s.byte_length()
+
+        if len == 0:
+            False
+        else:
+            var i = 0
+
+            if (byte_or(s, 0) == PLUS).or(byte_or(s, 0) == MINUS):
+                i = 1
+
+            int_start = i
+
+            while (i < len).and(is_dec_digit(byte_or(s, i))):
+                i = i + 1
+
+            has_int = i > int_start
+            var has_frac = False
+
+            if (i < len).and(byte_or(s, i) == DOT):
+                i = i + 1
+                frac_start = i
+
+                while (i < len).and(is_dec_digit(byte_or(s, i))):
+                    i = i + 1
+
+                has_frac = i > frac_start
+
+            if (
+                has_int
+                    .not()
+                    .and(has_frac.not())
+            ):
+                False
+            else if i == len:
+                True
+            else if (byte_or(s, i) == LOWER_E).or(byte_or(s, i) == UPPER_E):
+                i = i + 1
+
+                if (i < len).and((byte_or(s, i) == PLUS).or(byte_or(s, i) == MINUS)):
+                    i = i + 1
+
+                exp_start = i
+
+                while (i < len).and(is_dec_digit(byte_or(s, i))):
+                    i = i + 1
+
+                (i > exp_start).and(i == len)
+            else:
+                False
+
+
+private pure func byte_to_codepoint_offset(text: String, byte_offset: Int) -> Int:
+    clamped = byte_offset
+        .max(0)
+        .min(text.byte_length())
+
+    match text.byte_slice(0, clamped):
+        Some(prefix): prefix.length()
+        None: 0
+
+
+private pure func invalid_number_byte_offset(s: String) -> Int:
+    len = s.byte_length()
+
+    if len == 0:
+        0
+    else if (
+        (len >= 2)
+            .and(byte_or(s, 0) == DIGIT_0)
+            .and((byte_or(s, 1) == LOWER_O).or(byte_or(s, 1) == LOWER_X))
+    ):
+        is_hex = byte_or(s, 1) == LOWER_X
+        var bad = len
+
+        for i in 2..len:
+            b = byte_or(s, i)
+
+            valid = if is_hex:
+                hex_val(b).is_some()
+            else:
+                is_oct_digit(b)
+
+            if valid.not():
+                bad = i
+                break
+
+        bad
+    else:
+        var i = 0
+
+        if (byte_or(s, 0) == PLUS).or(byte_or(s, 0) == MINUS):
+            i = 1
+
+        while (i < len).and(is_dec_digit(byte_or(s, i))):
+            i = i + 1
+
+        if (i < len).and(byte_or(s, i) == DOT):
+            i = i + 1
+
+            while (i < len).and(is_dec_digit(byte_or(s, i))):
+                i = i + 1
+
+        if (i < len).and((byte_or(s, i) == LOWER_E).or(byte_or(s, i) == UPPER_E)):
+            i = i + 1
+
+            if (i < len).and((byte_or(s, i) == PLUS).or(byte_or(s, i) == MINUS)):
+                i = i + 1
+
+            while (i < len).and(is_dec_digit(byte_or(s, i))):
+                i = i + 1
+
+        i
+
+
+---
+Validates `text` as a whole YAML 1.2.2 Core Schema number lexeme with no
+surrounding whitespace, preserving its exact spelling and `!!int` vs `!!float`
+kind.
+---
+pure func number(text: String) -> Result[YamlNumber, ParseError]:
+    if is_core_int(text):
+        Ok(YamlNumber.IntegerLexeme(text))
+    else if is_core_float(text):
+        Ok(YamlNumber.FloatLexeme(text))
+    else:
+        Err({
+            offset = byte_to_codepoint_offset(text, invalid_number_byte_offset(text)),
+            kind = InvalidNumber
+        })
+
+
+---
+Wraps an `Int` as an integer `YamlNumber`.
+---
+pure func integer(value: Int) -> YamlNumber:
+    YamlNumber.IntegerLexeme("".append_int(value))
+
+
+---
+Wraps a `Float` as a floating-point `YamlNumber` (using `.nan`, `.inf`, and
+`-.inf` for non-finite values, and appending `.0` when a finite spelling has
+neither `.` nor `e`/`E`).
+---
+pure func floating(value: Float) -> YamlNumber:
+    if value.is_nan():
+        YamlNumber.FloatLexeme(".nan")
+    else if (
+        value
+            .is_finite()
+            .not()
+    ):
+        if value > 0.0:
+            YamlNumber.FloatLexeme(".inf")
+        else:
+            YamlNumber.FloatLexeme("-.inf")
+    else:
+        text = value.to_string()
+
+        if (
+            text
+                .contains(".")
+                .or(text.contains("e"))
+                .or(text.contains("E"))
+        ):
+            YamlNumber.FloatLexeme(text)
+        else:
+            YamlNumber.FloatLexeme(text + ".0")
+
+
+---
+Returns the exact spelling of `value`.
+---
+pure func number_text(value: YamlNumber) -> String:
+    match value:
+        IntegerLexeme(text): text
+        FloatLexeme(text): text
+
+
+---
+Returns `True` when `value` has YAML Core Schema kind `!!int`, `False` for
+`!!float`.
+---
+pure func number_is_integer(value: YamlNumber) -> Bool:
+    match value:
+        IntegerLexeme(_): True
+        FloatLexeme(_): False
+
+
+private pure func parse_radix_int(s: String, start: Int, base: Int) -> Option[Int]:
+    len = s.byte_length()
+    var acc = 0
+    var ok = start < len
+
+    for i in start..len:
+        match hex_val(byte_or(s, i)):
+            None:
+                ok = False
+                break
+            Some(digit):
+                match acc.multiply_checked(base):
+                    Err(_):
+                        ok = False
+                        break
+                    Ok(shifted):
+                        match shifted.add_checked(digit):
+                            Err(_):
+                                ok = False
+                                break
+                            Ok(next):
+                                acc = next
+
+    if ok:
+        Some(acc)
+    else:
+        None
+
+
+private pure func parse_signed_decimal_int(s: String) -> Option[Int]:
+    len = s.byte_length()
+    neg = (len > 0).and(byte_or(s, 0) == MINUS)
+
+    start = if (len > 0).and((byte_or(s, 0) == PLUS).or(byte_or(s, 0) == MINUS)):
+        1
+    else:
+        0
+
+    var acc = 0
+    var ok = start < len
+
+    -- Accumulate as negative so `INT_MIN` fits without overflowing `INT_MAX`.
+    for i in start..len:
+        d = (byte_or(s, i) - DIGIT_0).to_int()
+
+        match acc.multiply_checked(10):
+            Err(_):
+                ok = False
+                break
+            Ok(shifted):
+                match shifted.add_checked(0 - d):
+                    Err(_):
+                        ok = False
+                        break
+                    Ok(next):
+                        acc = next
+
+    if ok.not():
+        None
+    else if neg:
+        Some(acc)
+    else if acc == INT_MIN:
+        None
+    else:
+        Some(0 - acc)
+
+
+---
+Parses `value` as a 64-bit signed `Int` when its kind is `!!int` and its value
+fits in `INT_MIN..INT_MAX`. Returns `None` for any `!!float` (even `!!float 42`
+or `1.0`) and for out-of-range integers.
+---
+pure func number_int(value: YamlNumber) -> Option[Int]:
+    match value:
+        FloatLexeme(_):
+            None
+        IntegerLexeme(s):
+            if s.starts_with("0o"):
+                parse_radix_int(s, 2, 8)
+            else if s.starts_with("0x"):
+                parse_radix_int(s, 2, 16)
+            else:
+                parse_signed_decimal_int(s)
+
+
+-- Exact IEEE 754 round-to-nearest-even conversion of unsigned `0o` / `0x`
+-- integers from raw bits (zero double-rounding; strips leading zeros first).
+private pure func radix_int_to_float(s: String, bits_per_digit: Int) -> Option[Float]:
+    len = s.byte_length()
+    var first = 2
+
+    while (first < len).and(byte_or(s, first) == DIGIT_0):
+        first = first + 1
+
+    if first >= len:
+        Some(0.0)
+    else:
+        lead_digit = hex_val(byte_or(s, first)).get_or(0)
+
+        lead_bits = if lead_digit >= 8:
+            4
+        else if lead_digit >= 4:
+            3
+        else if lead_digit >= 2:
+            2
+        else:
+            1
+
+        remaining_digits = len - first - 1
+        bit_len = lead_bits + remaining_digits * bits_per_digit
+
+        if bit_len > 1024:
+            None
+        else:
+            var sig53 = 0
+            var collected = 0
+            var guard = 0
+            var sticky = False
+
+            for idx in first..len:
+                digit = hex_val(byte_or(s, idx)).get_or(0)
+
+                width = if idx == first:
+                    lead_bits
+                else:
+                    bits_per_digit
+
+                var k = width - 1
+
+                while k >= 0:
+                    bit = digit
+                        .shift_right(k)
+                        .bit_and(1)
+
+                    if collected < 53:
+                        sig53 = sig53 * 2 + bit
+                        collected = collected + 1
+                    else if collected == 53:
+                        guard = bit
+                        collected = collected + 1
+                    else if bit == 1:
+                        sticky = True
+
+                    k = k - 1
+
+            if collected < 53:
+                sig53 = sig53.shift_left(53 - collected)
+
+            round_up = (guard == 1).and(sticky.or(sig53.bit_and(1) == 1))
+
+            var rounded = if round_up:
+                sig53 + 1
+            else:
+                sig53
+
+            var exp_unbiased = bit_len - 1
+
+            if rounded == BIT_53:
+                rounded = BIT_52
+                exp_unbiased = exp_unbiased + 1
+
+            if exp_unbiased >= 1024:
+                None
+            else:
+                biased_exp = exp_unbiased + 1023
+                mantissa = rounded - BIT_52
+
+                Some(
+                    float_from_bits(
+                        biased_exp
+                            .shift_left(52)
+                            .bit_or(mantissa)
+                    )
+                )
+
+
+private pure func normalize_decimal_float(s: String) -> String:
+    len = s.byte_length()
+    var i = 0
+    var out = ""
+
+    if (len > 0).and(byte_or(s, 0) == MINUS):
+        out = "-"
+        i = 1
+    else if (len > 0).and(byte_or(s, 0) == PLUS):
+        i = 1
+
+    if (i < len).and(byte_or(s, i) == DOT):
+        out = out + "0"
+
+    while i < len:
+        b = byte_or(s, i)
+
+        if b == DOT:
+            out = out + "."
+            i = i + 1
+
+            if (i >= len).or(is_dec_digit(byte_or(s, i)).not()):
+                out = out + "0"
+        else:
+            out = (
+                out
+                + s
+                    .byte_slice(i, i + 1)
+                    .get_or("")
+            )
+
+            i = i + 1
+
+    out
+
+
+---
+Converts `value` to its nearest binary64 `Float`. Returns `Some(+inf)`,
+`Some(-inf)`, or `Some(NaN)` for `.inf`/`-.inf`/`.nan` spellings, and `None`
+only when a finite number overflows binary64 (`>= 2^1024 - 2^970`).
+---
+pure func number_float(value: YamlNumber) -> Option[Float]:
+    s = number_text(value)
+
+    if is_core_pos_inf(s):
+        Some(float_from_bits(POS_INF_BITS))
+    else if is_core_neg_inf(s):
+        Some(float_from_bits(NEG_INF_BITS))
+    else if is_core_nan(s):
+        Some(float_from_bits(QNAN_BITS))
+    else if s.starts_with("0o"):
+        radix_int_to_float(s, 3)
+    else if s.starts_with("0x"):
+        radix_int_to_float(s, 4)
+    else:
+        match normalize_decimal_float(s).parse_float():
+            Some(f):
+                if f.is_finite():
+                    Some(f)
+                else:
+                    None
+            None:
+                None
+
+
+-- === Non-converting getters & mapping lookups ===
+
+---
+The payload of a `Boolean` value, otherwise `None`; no other variant converts.
+---
+pure func get_boolean(value: Yaml) -> Option[Bool]:
+    match value:
+        Boolean(payload): Some(payload)
+        _: None
+
+
+---
+The payload of a `Number` value, otherwise `None`; no other variant converts.
+---
+pure func get_number(value: Yaml) -> Option[YamlNumber]:
+    match value:
+        Number(payload): Some(payload)
+        _: None
+
+
+---
+The payload of a `Text` value, otherwise `None`; no other variant converts.
+---
+pure func get_text(value: Yaml) -> Option[String]:
+    match value:
+        Text(payload): Some(payload)
+        _: None
+
+
+---
+The payload of a `Sequence` value, otherwise `None`; no other variant converts.
+---
+pure func get_sequence(value: Yaml) -> Option[List[Yaml]]:
+    match value:
+        Sequence(payload): Some(payload)
+        _: None
+
+
+---
+The payload of a `Mapping` value, otherwise `None`; no other variant converts.
+---
+pure func get_mapping(value: Yaml) -> Option[List[(Yaml, Yaml)]]:
+    match value:
+        Mapping(payload): Some(payload)
+        _: None
+
+
+---
+The `(tag, inner)` payload of a `Tagged` value, otherwise `None`.
+---
+pure func get_tagged(value: Yaml) -> Option[(String, Yaml)]:
+    match value:
+        Tagged(tag, inner): Some((tag, inner))
+        _: None
+
+
+---
+Returns the value mapped to string key `name` when `value` is a `Mapping`,
+otherwise `None`.
+---
+pure func get_field(value: Yaml, name: String) -> Option[Yaml]:
+    match value:
+        Mapping(entries):
+            var found: Option[Yaml] = None
+
+            for (k, v) in entries:
+                match k:
+                    Text(s):
+                        if s == name:
+                            found = Some(v)
+                            break
+                    _:
+                        void
+
+            found
+        _:
+            None
+
+
+---
+Returns the value mapped to `key` when `value` is a `Mapping`, matching keys
+under YAML 1.2.2 Core Schema canonical equality (matching `DuplicateKey`:
+`16 == 0x10`, `1.0 == 1e0`, unordered mapping keys, while `!!int` != `!!float`).
+---
+pure func get_entry(value: Yaml, key: Yaml) -> Option[Yaml]:
+    match value:
+        Mapping(entries):
+            var found: Option[Yaml] = None
+
+            for (k, v) in entries:
+                if canonical_equals(k, key):
+                    found = Some(v)
+                    break
+
+            found
+        _:
+            None
+
+
+-- === Canonical key hashing & equality (DoS-resistant O(L) / O(M)) ===
+
+-- Dual-modulus signature `(is_neg, mod1, mod2)` for any Core Schema `!!int` in O(L).
+private pure func canonical_int_sig(s: String) -> (Bool, Int, Int):
+    len = s.byte_length()
+    var base = 10
+    var start = 0
+    var neg = False
+
+    if s.starts_with("0o"):
+        base = 8
+        start = 2
+    else if s.starts_with("0x"):
+        base = 16
+        start = 2
+    else if (len > 0).and(byte_or(s, 0) == MINUS):
+        neg = True
+        start = 1
+    else if (len > 0).and(byte_or(s, 0) == PLUS):
+        start = 1
+
+    var r1 = 0
+    var r2 = 0
+    var any_nonzero = False
+
+    for i in start..len:
+        d = hex_val(byte_or(s, i)).get_or(0)
+
+        if d != 0:
+            any_nonzero = True
+
+        r1 = (r1 * base + d) % INT_MOD_1
+        r2 = (r2 * base + d) % INT_MOD_2
+
+    if any_nonzero.not():
+        (False, 0, 0)
+    else:
+        (neg, r1, r2)
+
+
+private pure func strip_int_magnitude(s: String) -> (Int, String):
+    base = if s.starts_with("0o"):
+        8
+    else if s.starts_with("0x"):
+        16
+    else:
+        10
+
+    start = if base != 10:
+        2
+    else if (s.byte_length() > 0).and((byte_or(s, 0) == PLUS).or(byte_or(s, 0) == MINUS)):
+        1
+    else:
+        0
+
+    len = s.byte_length()
+    var i = start
+
+    while (i < len).and(byte_or(s, i) == DIGIT_0):
+        i = i + 1
+
+    if i >= len:
+        (base, "0")
+    else:
+        (
+            base,
+            s
+                .byte_slice(i, len)
+                .get_or("0")
+                .to_ascii_lowercase()
+        )
+
+
+-- Converts an unsigned digit string in `base` (8, 10, 16) to little-endian base-10^9 limbs.
+private pure func magnitude_to_limbs(digits: String, base: Int) -> List[Int]:
+    var limbs: List[Int] = []
+    len = digits.byte_length()
+
+    for i in 0..len:
+        var carry = hex_val(byte_or(digits, i)).get_or(0)
+        var j = 0
+
+        while j < limbs.length():
+            val = limbs.get_or(j, 0) * base + carry
+            limbs = limbs.set(j, val % LIMB_BASE)
+            carry = val / LIMB_BASE
+            j = j + 1
+
+        if carry > 0:
+            limbs = limbs.append(carry)
+
+    limbs
+
+
+private pure func canonical_int_equals(a: String, b: String) -> Bool:
+    match (number_int(YamlNumber.IntegerLexeme(a)), number_int(YamlNumber.IntegerLexeme(b))):
+        (Some(ia), Some(ib)):
+            ia == ib
+        _:
+            sig_a = canonical_int_sig(a)
+            sig_b = canonical_int_sig(b)
+
+            if sig_a != sig_b:
+                False
+            else:
+                (base_a, mag_a) = strip_int_magnitude(a)
+                (base_b, mag_b) = strip_int_magnitude(b)
+
+                if base_a == base_b:
+                    mag_a == mag_b
+                else:
+                    magnitude_to_limbs(mag_a, base_a) == magnitude_to_limbs(mag_b, base_b)
+
+
+-- Arbitrary-precision signed decimal string addition for float exponents (`exp_str + delta`).
+private pure func strip_leading_zeros(digits: String) -> String:
+    len = digits.byte_length()
+    var i = 0
+
+    while (i < len).and(byte_or(digits, i) == DIGIT_0):
+        i = i + 1
+
+    if i >= len:
+        "0"
+    else:
+        digits
+            .byte_slice(i, len)
+            .get_or("0")
+
+
+private pure func cmp_unsigned_dec(a: String, b: String) -> Int:
+    la = a.byte_length()
+    lb = b.byte_length()
+
+    if la < lb:
+        -1
+    else if la > lb:
+        1
+    else if a < b:
+        -1
+    else if a > b:
+        1
+    else:
+        0
+
+
+private pure func add_unsigned_dec(a: String, b: String) -> String:
+    var ia = a.byte_length() - 1
+    var ib = b.byte_length() - 1
+    var carry = 0
+    var rev: List[String] = []
+
+    while (
+        (ia >= 0)
+            .or(ib >= 0)
+            .or(carry > 0)
+    ):
+        da = if ia >= 0:
+            (byte_or(a, ia) - DIGIT_0).to_int()
+        else:
+            0
+
+        db = if ib >= 0:
+            (byte_or(b, ib) - DIGIT_0).to_int()
+        else:
+            0
+
+        sum = da + db + carry
+        rev = rev.append("".append_int(sum % 10))
+        carry = sum / 10
+        ia = ia - 1
+        ib = ib - 1
+
+    rev
+        .reverse()
+        .join("")
+
+
+-- Assumes `a >= b` as unsigned decimal digit strings.
+private pure func sub_unsigned_dec(a: String, b: String) -> String:
+    var ia = a.byte_length() - 1
+    var ib = b.byte_length() - 1
+    var borrow = 0
+    var rev: List[String] = []
+
+    while ia >= 0:
+        da = (byte_or(a, ia) - DIGIT_0).to_int() - borrow
+
+        db = if ib >= 0:
+            (byte_or(b, ib) - DIGIT_0).to_int()
+        else:
+            0
+
+        if da < db:
+            rev = rev.append("".append_int(da + 10 - db))
+            borrow = 1
+        else:
+            rev = rev.append("".append_int(da - db))
+            borrow = 0
+
+        ia = ia - 1
+        ib = ib - 1
+
+    strip_leading_zeros(
+        rev
+            .reverse()
+            .join("")
+    )
+
+
+private pure func add_signed_dec(neg_a: Bool, mag_a: String, delta: Int) -> String:
+    neg_b = delta < 0
+    mag_b = "".append_int(delta.abs())
+    a = strip_leading_zeros(mag_a)
+    b = strip_leading_zeros(mag_b)
+
+    if neg_a == neg_b:
+        sum = add_unsigned_dec(a, b)
+
+        if sum == "0":
+            "0"
+        else if neg_a:
+            "-" + sum
+        else:
+            sum
+    else:
+        c = cmp_unsigned_dec(a, b)
+
+        if c == 0:
+            "0"
+        else if c > 0:
+            diff = sub_unsigned_dec(a, b)
+
+            if neg_a:
+                "-" + diff
+            else:
+                diff
+        else:
+            diff = sub_unsigned_dec(b, a)
+
+            if neg_b:
+                "-" + diff
+            else:
+                diff
+
+
+-- Canonical float key: `(kind_tag, neg, sig_digits, canonical_exp10)`.
+-- `kind_tag`: 0 = finite, 1 = +inf, 2 = -inf, 3 = nan.
+-- Checks all-zero significand BEFORE touching exponent so `0e99999999999999999999 == 0.0 == -0.0`.
+private pure func canonical_float_key(s: String) -> (Int, Bool, String, String):
+    if is_core_pos_inf(s):
+        (1, False, "", "")
+    else if is_core_neg_inf(s):
+        (2, True, "", "")
+    else if is_core_nan(s):
+        (3, False, "", "")
+    else:
+        len = s.byte_length()
+        var i = 0
+        var neg = False
+
+        if byte_or(s, 0) == MINUS:
+            neg = True
+            i = 1
+        else if byte_or(s, 0) == PLUS:
+            i = 1
+
+        var digits = ""
+        var int_len = 0
+        var seen_dot = False
+
+        while i < len:
+            b = byte_or(s, i)
+
+            if (b == LOWER_E).or(b == UPPER_E):
+                break
+            else if b == DOT:
+                seen_dot = True
+            else:
+                digits = (
+                    digits
+                    + s
+                        .byte_slice(i, i + 1)
+                        .get_or("")
+                )
+
+                if seen_dot.not():
+                    int_len = int_len + 1
+
+            i = i + 1
+
+        -- Strip leading zeros to find first non-zero digit.
+        dlen = digits.byte_length()
+        var first_nz = 0
+
+        while (first_nz < dlen).and(byte_or(digits, first_nz) == DIGIT_0):
+            first_nz = first_nz + 1
+
+        if first_nz >= dlen:
+            -- All-zero significand: `-0.0`, `0.0`, `0e99999999999999999999` share one key.
+            (0, False, "0", "0")
+        else:
+            var last_nz = dlen - 1
+
+            while (last_nz > first_nz).and(byte_or(digits, last_nz) == DIGIT_0):
+                last_nz = last_nz - 1
+
+            sig = digits
+                .byte_slice(first_nz, last_nz + 1)
+                .get_or("")
+
+            -- Scientific exponent shift: value = sig[0].sig[1..] * 10^(exp + int_len - first_nz - 1).
+            shift = int_len - first_nz - 1
+            var exp_neg = False
+            var exp_digits = "0"
+
+            if i < len:
+                i = i + 1
+
+                if (i < len).and(byte_or(s, i) == MINUS):
+                    exp_neg = True
+                    i = i + 1
+                else if (i < len).and(byte_or(s, i) == PLUS):
+                    i = i + 1
+
+                exp_digits = s
+                    .byte_slice(i, len)
+                    .get_or("0")
+
+            canonical_exp = add_signed_dec(exp_neg, exp_digits, shift)
+            (0, neg, sig, canonical_exp)
+
+
+private pure func hash_canonical_number(n: YamlNumber) -> Int:
+    match n:
+        IntegerLexeme(s):
+            (neg, r1, r2) = canonical_int_sig(s)
+
+            sign_tag = if neg:
+                1
+            else:
+                0
+
+            combine_hash(3, combine_hash(sign_tag, combine_hash(r1, r2)))
+        FloatLexeme(s):
+            (tag, neg, sig, exp10) = canonical_float_key(s)
+
+            sign_tag = if neg:
+                1
+            else:
+                0
+
+            combine_hash(
+                4,
+                combine_hash(tag, combine_hash(sign_tag, combine_hash(sig.hash(), exp10.hash())))
+            )
+
+
+private pure func canonical_hash(value: Yaml) -> Int:
+    match value:
+        Null:
+            1
+        Boolean(b):
+            combine_hash(2, b.hash())
+        Number(n):
+            hash_canonical_number(n)
+        Text(s):
+            combine_hash(5, s.hash())
+        Sequence(items):
+            var h = 6
+
+            for item in items:
+                h = combine_hash(h, canonical_hash(item))
+
+            h
+        Mapping(entries):
+            var sum = 0
+
+            for (k, v) in entries:
+                sum = sum + combine_hash(canonical_hash(k), canonical_hash(v))
+
+            combine_hash(7, combine_hash(entries.length(), sum))
+        Tagged(tag, inner):
+            combine_hash(8, combine_hash(tag.hash(), canonical_hash(inner)))
+
+
+private pure func canonical_mapping_equals(
+    left: List[(Yaml, Yaml)],
+    right: List[(Yaml, Yaml)]
+) -> Bool:
+    if left.length() != right.length():
+        False
+    else if left.length() <= SMALL_MAPPING_THRESHOLD:
+        var matched = True
+
+        for (lk, lv) in left:
+            var found = False
+
+            for (rk, rv) in right:
+                if canonical_equals(lk, rk):
+                    found = canonical_equals(lv, rv)
+                    break
+
+            if found.not():
+                matched = False
+                break
+
+        matched
+    else:
+        -- O(M) average bucketed comparison for large mapping keys.
+        var buckets: Dict[Int, List[Int]] = {}
+
+        for (rk, _) in right index idx:
+            h = canonical_hash(rk)
+            bucket = buckets.get_or(h, [])
+            buckets = buckets.set(h, bucket.append(idx))
+
+        var matched = True
+
+        for (lk, lv) in left:
+            h = canonical_hash(lk)
+            var found = False
+
+            for r_idx in buckets.get_or(h, []):
+                match right.get(r_idx):
+                    Some((rk, rv)):
+                        if canonical_equals(lk, rk):
+                            found = canonical_equals(lv, rv)
+                            break
+                    None:
+                        void
+
+            if found.not():
+                matched = False
+                break
+
+        matched
+
+
+private pure func canonical_equals(left: Yaml, right: Yaml) -> Bool:
+    match (left, right):
+        (Null, Null):
+            True
+        (Boolean(a), Boolean(b)):
+            a == b
+        (Number(IntegerLexeme(a)), Number(IntegerLexeme(b))):
+            canonical_int_equals(a, b)
+        (Number(FloatLexeme(a)), Number(FloatLexeme(b))):
+            canonical_float_key(a) == canonical_float_key(b)
+        (Text(a), Text(b)):
+            a == b
+        (Sequence(a), Sequence(b)):
+            if a.length() != b.length():
+                False
+            else:
+                var eq = True
+
+                for item in a index i:
+                    match b.get(i):
+                        Some(other):
+                            if canonical_equals(item, other).not():
+                                eq = False
+                                break
+                        None:
+                            eq = False
+                            break
+
+                eq
+        (Mapping(a), Mapping(b)):
+            canonical_mapping_equals(a, b)
+        (Tagged(ta, ia), Tagged(tb, ib)):
+            (ta == tb).and(canonical_equals(ia, ib))
+        _:
+            False
+
+
+-- === Stage 3: Core Schema Resolver & Anchor Safety ===
+
+private record AnchorEntry {
+    value: Yaml,
+    node_count: Int,
+    max_depth: Int,
+    canonical_hash: Int
+}
+
+
+private union AnchorBinding:
+    InProgress(Int)
+    Ready(AnchorEntry)
+
+
+private record ResolvedNode {
+    value: Yaml,
+    node_count: Int,
+    max_depth: Int,
+    canonical_hash: Int
+}
+
+
+private record ResolveState {
+    anchors: Dict[String, AnchorBinding],
+    next_anchor_id: Int,
+    alias_nodes_used: Int
+}
+
+
+private pure func map_scan_error(kind: ScanErrorKind) -> ParseErrorKind:
+    match kind:
+        ScanErrorKind.InvalidCharacter: ParseErrorKind.InvalidCharacter
+        ScanErrorKind.InvalidTabIndentation: ParseErrorKind.InvalidTabIndentation
+        ScanErrorKind.InvalidIndentation: ParseErrorKind.InvalidIndentation
+        ScanErrorKind.InvalidDirective: ParseErrorKind.InvalidDirective
+        ScanErrorKind.InvalidTag: ParseErrorKind.InvalidTag
+        ScanErrorKind.InvalidAnchor: ParseErrorKind.InvalidAnchor
+        ScanErrorKind.UnclosedString: ParseErrorKind.UnclosedString
+        ScanErrorKind.ExpectedEscape: ParseErrorKind.ExpectedEscape
+        ScanErrorKind.ExpectedHexDigits: ParseErrorKind.ExpectedHexDigits
+        ScanErrorKind.InvalidUnicodeScalar: ParseErrorKind.InvalidUnicodeScalar
+        ScanErrorKind.InvalidBlockScalarHeader: ParseErrorKind.InvalidBlockScalarHeader
+        ScanErrorKind.InvalidBlockScalarIndentation: ParseErrorKind.InvalidBlockScalarIndentation
+        ScanErrorKind.InvalidSimpleKey: ParseErrorKind.InvalidSimpleKey
+        ScanErrorKind.ExpectedFlowDelimiter: ParseErrorKind.ExpectedFlowDelimiter
+        ScanErrorKind.ExpectedValue: ParseErrorKind.ExpectedValue
+        ScanErrorKind.TrailingData: ParseErrorKind.TrailingData
+
+
+private pure func map_raw_error(err: RawError) -> ParseError:
+    kind = match err.kind:
+        RawErrorKind.Scan(sk): map_scan_error(sk)
+        RawErrorKind.ExpectedDocumentStart: ParseErrorKind.ExpectedDocumentStart
+        RawErrorKind.DuplicateNodeProperty: ParseErrorKind.DuplicateNodeProperty
+        RawErrorKind.MultipleDocuments: ParseErrorKind.MultipleDocuments
+        RawErrorKind.TrailingData: ParseErrorKind.TrailingData
+        RawErrorKind.TooDeep: ParseErrorKind.TooDeep
+
+    { offset = err.offset, kind = kind }
+
+
+private pure func leaf_node(value: Yaml, key_hash: Int) -> ResolvedNode:
+    { value = value, node_count = 1, max_depth = 0, canonical_hash = key_hash }
+
+
+private pure func resolve_implicit_plain(text: String) -> ResolvedNode:
+    if is_core_null(text):
+        leaf_node(Null, 1)
+    else:
+        match parse_core_bool(text):
+            Some(b):
+                leaf_node(Boolean(b), combine_hash(2, b.hash()))
+            None:
+                if is_core_int(text):
+                    n = YamlNumber.IntegerLexeme(text)
+                    leaf_node(Number(n), hash_canonical_number(n))
+                else if is_core_float(text):
+                    n = YamlNumber.FloatLexeme(text)
+                    leaf_node(Number(n), hash_canonical_number(n))
+                else:
+                    leaf_node(Text(text), combine_hash(5, text.hash()))
+
+
+private pure func resolve_tagged_scalar(
+    uri: String,
+    text: String,
+    offset: Int
+) -> Result[ResolvedNode, ParseError]:
+    match uri:
+        "tag:yaml.org,2002:null":
+            if is_core_null(text):
+                Ok(leaf_node(Null, 1))
+            else:
+                Err({ offset = offset, kind = InvalidTagValue })
+        "tag:yaml.org,2002:bool":
+            match parse_core_bool(text):
+                Some(b): Ok(leaf_node(Boolean(b), combine_hash(2, b.hash())))
+                None: Err({ offset = offset, kind = InvalidTagValue })
+        "tag:yaml.org,2002:int":
+            if is_core_int(text):
+                n = YamlNumber.IntegerLexeme(text)
+                Ok(leaf_node(Number(n), hash_canonical_number(n)))
+            else:
+                Err({ offset = offset, kind = InvalidTagValue })
+        "tag:yaml.org,2002:float":
+            if is_core_float(text):
+                n = YamlNumber.FloatLexeme(text)
+                Ok(leaf_node(Number(n), hash_canonical_number(n)))
+            else:
+                Err({ offset = offset, kind = InvalidTagValue })
+        "tag:yaml.org,2002:str":
+            Ok(leaf_node(Text(text), combine_hash(5, text.hash())))
+        "tag:yaml.org,2002:seq" | "tag:yaml.org,2002:map":
+            Err({ offset = offset, kind = InvalidTagValue })
+        _:
+            inner_h = combine_hash(5, text.hash())
+
+            Ok({
+                value = Tagged(uri, Text(text)),
+                node_count = 2,
+                max_depth = 0,
+                canonical_hash = combine_hash(8, combine_hash(uri.hash(), inner_h))
+            })
+
+
+private pure func is_core_tag(uri: String) -> Bool:
+    match uri:
+        "tag:yaml.org,2002:null" | "tag:yaml.org,2002:bool" | "tag:yaml.org,2002:int" | "tag:yaml.org,2002:float" | "tag:yaml.org,2002:str" | "tag:yaml.org,2002:seq" | "tag:yaml.org,2002:map":
+            True
+        _:
+            False
+
+
+private pure func wrap_collection_tag(
+    tag: RawTag,
+    expected_core: String,
+    inner: ResolvedNode,
+    offset: Int
+) -> Result[ResolvedNode, ParseError]:
+    match tag:
+        RawTag.ImplicitPlain | RawTag.NonSpecific:
+            Ok(inner)
+        RawTag.Resolved(uri):
+            if uri == expected_core:
+                Ok(inner)
+            else if is_core_tag(uri):
+                Err({ offset = offset, kind = InvalidTagValue })
+            else:
+                Ok({
+                    value = Tagged(uri, inner.value),
+                    node_count = inner.node_count + 1,
+                    max_depth = inner.max_depth,
+                    canonical_hash = combine_hash(
+                        8,
+                        combine_hash(uri.hash(), inner.canonical_hash)
+                    )
+                })
+
+
+private record SeqResolveMeta {
+    owner: RawNode,
+    anchor_id: Int,
+    raw_items: List[RawNode],
+    index: Int,
+    total_nodes: Int,
+    child_max_depth: Int,
+    hash_acc: Int
+}
+
+
+private record MapResolveMeta {
+    owner: RawNode,
+    anchor_id: Int,
+    raw_entries: List[(RawNode, RawNode)],
+    index: Int,
+    awaiting_value: Bool,
+    current_key: Option[ResolvedNode],
+    total_nodes: Int,
+    child_max_depth: Int,
+    hash_sum: Int
+}
+
+
+-- Mutable accumulators (`values`, `entries`, `buckets`) sit as direct union
+-- payloads rather than record fields so they stay uniquely owned (`rc == 1`)
+-- for in-place COW updates after `pop_resolve_frame`.
+private union ResolveFrame:
+    EmptyFrame
+    SeqFrame(SeqResolveMeta, List[Yaml])
+    MapFrame(MapResolveMeta, List[(Yaml, Yaml)], Dict[Int, List[Int]])
+
+
+private union ResolveAction:
+    ResolvePush(ResolveFrame, RawNode)
+    ResolveDeliver(ResolvedNode)
+
+
+private union ResolveStep:
+    Enter(RawNode)
+    Deliver(ResolvedNode)
+
+
+private pure func begin_anchor(state: ResolveState, anchor: Option[String]) -> (ResolveState, Int):
+    match anchor:
+        Some(name):
+            id = state.next_anchor_id
+
+            (
+                { state |
+                    anchors = state.anchors.set(name, AnchorBinding.InProgress(id)),
+                    next_anchor_id = id + 1
+                },
+                id
+            )
+        None:
+            (state, -1)
+
+
+-- Commits `Ready(entry)` on container/scalar exit only if no inner node shadowed
+-- the same anchor name while descending (§6.9.2).
+private pure func finish_anchor(
+    state: ResolveState,
+    anchor: Option[String],
+    anchor_id: Int,
+    resolved: ResolvedNode
+) -> ResolveState:
+    match anchor:
+        Some(name):
+            still_mine = match state.anchors.get(name):
+                Some(AnchorBinding.InProgress(id)): id == anchor_id
+                _: False
+
+            if still_mine:
+                entry: AnchorEntry = {
+                    value = resolved.value,
+                    node_count = resolved.node_count,
+                    max_depth = resolved.max_depth,
+                    canonical_hash = resolved.canonical_hash
+                }
+
+                { state | anchors = state.anchors.set(name, AnchorBinding.Ready(entry)) }
+            else:
+                state
+        None:
+            state
+
+
+private pure func resolve_enter(
+    state: ResolveState,
+    depth: Int,
+    node: RawNode
+) -> Result[(ResolveState, ResolveAction), ParseError]:
+    match node.kind:
+        RawNodeKind.Alias(name):
+            match state.anchors.get(name):
+                None:
+                    Err({ offset = node.offset, kind = UnknownAlias })
+                Some(AnchorBinding.InProgress(_)):
+                    Err({ offset = node.offset, kind = CyclicAlias })
+                Some(AnchorBinding.Ready(entry)):
+                    if depth + entry.max_depth > MAX_NESTING_DEPTH:
+                        Err({ offset = node.offset, kind = TooDeep })
+                    else if (MAX_ALIAS_NODES - state.alias_nodes_used) < entry.node_count:
+                        Err({ offset = node.offset, kind = TooManyAliasNodes })
+                    else:
+                        next_st = { state |
+                            alias_nodes_used = state.alias_nodes_used + entry.node_count
+                        }
+
+                        resolved: ResolvedNode = {
+                            value = entry.value,
+                            node_count = entry.node_count,
+                            max_depth = entry.max_depth,
+                            canonical_hash = entry.canonical_hash
+                        }
+
+                        Ok((next_st, ResolveDeliver(resolved)))
+        RawNodeKind.Scalar(text):
+            (st_in, aid) = begin_anchor(state, node.anchor)
+
+            scalar_res: Result[ResolvedNode, ParseError] = match node.tag:
+                RawTag.ImplicitPlain: Ok(resolve_implicit_plain(text))
+                RawTag.NonSpecific: Ok(leaf_node(Text(text), combine_hash(5, text.hash())))
+                RawTag.Resolved(uri): resolve_tagged_scalar(uri, text, node.offset)
+
+            match scalar_res:
+                Err(err): Err(err)
+                Ok(res): Ok((finish_anchor(st_in, node.anchor, aid, res), ResolveDeliver(res)))
+        RawNodeKind.Sequence(raw_items):
+            (st_in, aid) = begin_anchor(state, node.anchor)
+
+            match raw_items.get(0):
+                None:
+                    empty_seq: ResolvedNode = {
+                        value = Sequence([]),
+                        node_count = 1,
+                        max_depth = 1,
+                        canonical_hash = 6
+                    }
+
+                    match wrap_collection_tag(
+                        node.tag,
+                        CORE_PREFIX + "seq",
+                        empty_seq,
+                        node.offset
+                    ):
+                        Err(err):
+                            Err(err)
+                        Ok(wrapped):
+                            Ok(
+                                (
+                                    finish_anchor(st_in, node.anchor, aid, wrapped),
+                                    ResolveDeliver(wrapped)
+                                )
+                            )
+                Some(first_item):
+                    meta: SeqResolveMeta = {
+                        owner = node,
+                        anchor_id = aid,
+                        raw_items = raw_items,
+                        index = 0,
+                        total_nodes = 1,
+                        child_max_depth = 0,
+                        hash_acc = 6
+                    }
+
+                    Ok((st_in, ResolvePush(SeqFrame(meta, []), first_item)))
+        RawNodeKind.Mapping(raw_entries):
+            (st_in, aid) = begin_anchor(state, node.anchor)
+
+            match raw_entries.get(0):
+                None:
+                    empty_map: ResolvedNode = {
+                        value = Mapping([]),
+                        node_count = 1,
+                        max_depth = 1,
+                        canonical_hash = combine_hash(7, combine_hash(0, 0))
+                    }
+
+                    match wrap_collection_tag(
+                        node.tag,
+                        CORE_PREFIX + "map",
+                        empty_map,
+                        node.offset
+                    ):
+                        Err(err):
+                            Err(err)
+                        Ok(wrapped):
+                            Ok(
+                                (
+                                    finish_anchor(st_in, node.anchor, aid, wrapped),
+                                    ResolveDeliver(wrapped)
+                                )
+                            )
+                Some((first_k, _)):
+                    meta: MapResolveMeta = {
+                        owner = node,
+                        anchor_id = aid,
+                        raw_entries = raw_entries,
+                        index = 0,
+                        awaiting_value = False,
+                        current_key = None,
+                        total_nodes = 1,
+                        child_max_depth = 0,
+                        hash_sum = 0
+                    }
+
+                    Ok((st_in, ResolvePush(MapFrame(meta, [], {}), first_k)))
+
+
+private pure func deliver_to_seq(
+    state: ResolveState,
+    meta: SeqResolveMeta,
+    values: List[Yaml],
+    item: ResolvedNode
+) -> Result[(ResolveState, ResolveAction), ParseError]:
+    next_values = values.append(item.value)
+    next_nodes = meta.total_nodes + item.node_count
+    next_depth = meta.child_max_depth.max(item.max_depth + 1)
+    next_hash = combine_hash(meta.hash_acc, item.canonical_hash)
+    next_idx = meta.index + 1
+
+    match meta.raw_items.get(next_idx):
+        Some(next_raw):
+            updated: SeqResolveMeta = { meta |
+                index = next_idx,
+                total_nodes = next_nodes,
+                child_max_depth = next_depth,
+                hash_acc = next_hash
+            }
+
+            Ok((state, ResolvePush(SeqFrame(updated, next_values), next_raw)))
+        None:
+            seq_node: ResolvedNode = {
+                value = Sequence(next_values),
+                node_count = next_nodes,
+                max_depth = next_depth.max(1),
+                canonical_hash = next_hash
+            }
+
+            match wrap_collection_tag(
+                meta.owner.tag,
+                CORE_PREFIX + "seq",
+                seq_node,
+                meta.owner.offset
+            ):
+                Err(err):
+                    Err(err)
+                Ok(wrapped):
+                    st_done = finish_anchor(state, meta.owner.anchor, meta.anchor_id, wrapped)
+                    Ok((st_done, ResolveDeliver(wrapped)))
+
+
+private pure func has_duplicate_key(
+    entries: List[(Yaml, Yaml)],
+    buckets: Dict[Int, List[Int]],
+    key: ResolvedNode
+) -> Bool:
+    var dup = False
+
+    for existing_idx in buckets.get_or(key.canonical_hash, []):
+        match entries.get(existing_idx):
+            Some((existing_k, _)):
+                if canonical_equals(existing_k, key.value):
+                    dup = True
+                    break
+            None:
+                void
+
+    dup
+
+
+private pure func deliver_to_map(
+    state: ResolveState,
+    meta: MapResolveMeta,
+    entries: List[(Yaml, Yaml)],
+    buckets: Dict[Int, List[Int]],
+    resolved: ResolvedNode
+) -> Result[(ResolveState, ResolveAction), ParseError]:
+    if meta.awaiting_value.not():
+        if has_duplicate_key(entries, buckets, resolved):
+            key_off = match meta.raw_entries.get(meta.index):
+                Some((raw_k, _)): raw_k.offset
+                None: meta.owner.offset
+
+            Err({ offset = key_off, kind = DuplicateKey })
+        else:
+            match meta.raw_entries.get(meta.index):
+                Some((_, raw_v)):
+                    updated: MapResolveMeta = { meta |
+                        awaiting_value = True,
+                        current_key = Some(resolved)
+                    }
+
+                    Ok((state, ResolvePush(MapFrame(updated, entries, buckets), raw_v)))
+                None:
+                    Err({ offset = meta.owner.offset, kind = ExpectedValue })
+    else:
+        match meta.current_key:
+            None:
+                Err({ offset = meta.owner.offset, kind = ExpectedValue })
+            Some(resolved_k):
+                entry_idx = entries.length()
+                next_entries = entries.append((resolved_k.value, resolved.value))
+                bucket = buckets.get_or(resolved_k.canonical_hash, [])
+                next_buckets = buckets.set(resolved_k.canonical_hash, bucket.append(entry_idx))
+                next_nodes = meta.total_nodes + resolved_k.node_count + resolved.node_count
+                pair_depth = resolved_k.max_depth.max(resolved.max_depth) + 1
+                next_depth = meta.child_max_depth.max(pair_depth)
+
+                next_sum = (
+                    meta.hash_sum
+                    + combine_hash(resolved_k.canonical_hash, resolved.canonical_hash)
+                )
+
+                next_idx = meta.index + 1
+
+                match meta.raw_entries.get(next_idx):
+                    Some((next_k, _)):
+                        updated: MapResolveMeta = { meta |
+                            index = next_idx,
+                            awaiting_value = False,
+                            current_key = None,
+                            total_nodes = next_nodes,
+                            child_max_depth = next_depth,
+                            hash_sum = next_sum
+                        }
+
+                        Ok(
+                            (
+                                state,
+                                ResolvePush(MapFrame(updated, next_entries, next_buckets), next_k)
+                            )
+                        )
+                    None:
+                        map_node: ResolvedNode = {
+                            value = Mapping(next_entries),
+                            node_count = next_nodes,
+                            max_depth = next_depth.max(1),
+                            canonical_hash = combine_hash(
+                                7,
+                                combine_hash(next_entries.length(), next_sum)
+                            )
+                        }
+
+                        match wrap_collection_tag(
+                            meta.owner.tag,
+                            CORE_PREFIX + "map",
+                            map_node,
+                            meta.owner.offset
+                        ):
+                            Err(err):
+                                Err(err)
+                            Ok(wrapped):
+                                st_done = finish_anchor(
+                                    state,
+                                    meta.owner.anchor,
+                                    meta.anchor_id,
+                                    wrapped
+                                )
+
+                                Ok((st_done, ResolveDeliver(wrapped)))
+
+
+-- Iterative Stage 3 resolver (O(1) native stack and in-place O(1) frame updates).
+private pure func resolve_root(
+    state: ResolveState,
+    root: RawNode
+) -> Result[(ResolveState, ResolvedNode), ParseError]:
+    var st = state
+    var frames: List[ResolveFrame] = []
+    var sp = 0
+    var step: ResolveStep = Enter(root)
+    var done: Option[ResolvedNode] = None
+    var failure: Option[ParseError] = None
+
+    while True:
+        var action_res: Result[(ResolveState, ResolveAction), ParseError] = Err({
+            offset = root.offset,
+            kind = ExpectedValue
+        })
+
+        var finished = False
+
+        match step:
+            Enter(node):
+                action_res = resolve_enter(st, sp, node)
+            Deliver(resolved):
+                if sp == 0:
+                    done = Some(resolved)
+                    finished = True
+                else:
+                    sp = sp - 1
+                    top = frames.get(sp)
+                    frames = frames.set(sp, EmptyFrame)
+
+                    action_res = match top:
+                        Some(SeqFrame(meta, values)):
+                            deliver_to_seq(st, meta, values, resolved)
+                        Some(MapFrame(meta, entries, buckets)):
+                            deliver_to_map(st, meta, entries, buckets, resolved)
+                        _:
+                            Err({ offset = root.offset, kind = ExpectedValue })
+
+        if finished:
+            break
+
+        match action_res:
+            Err(err):
+                failure = Some(err)
+                break
+            Ok((st1, ResolvePush(frame, next_node))):
+                st = st1
+
+                if sp < frames.length():
+                    frames = frames.set(sp, frame)
+                else:
+                    frames = frames.append(frame)
+
+                sp = sp + 1
+                step = Enter(next_node)
+            Ok((st1, ResolveDeliver(resolved))):
+                st = st1
+                step = Deliver(resolved)
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            match done:
+                Some(res): Ok((st, res))
+                None: Err({ offset = root.offset, kind = ExpectedValue })
+
+
+private pure func parse_raw_with_cp_errors(
+    text: String,
+    single_document: Bool
+) -> Result[List[RawDocument], ParseError]:
+    match parse_stream(text, single_document, MAX_NESTING_DEPTH):
+        Ok(docs):
+            Ok(docs)
+        Err(err):
+            converted = map_raw_error(err)
+
+            Err({
+                offset = byte_to_codepoint_offset(text, converted.offset),
+                kind = converted.kind
+            })
+
+
+private pure func resolve_documents_raw(
+    text: String,
+    single_document: Bool
+) -> Result[List[Yaml], ParseError]:
+    raw_docs ?= parse_raw_with_cp_errors(text, single_document)
+
+    -- `alias_nodes_used` persists across all documents in the stream;
+    -- `anchors` resets at every document boundary per YAML 1.2.2 §9.1.
+    var alias_nodes_used = 0
+    var results: List[Yaml] = []
+    var failure: Option[ParseError] = None
+
+    for doc in raw_docs:
+        st: ResolveState = { anchors = {}, next_anchor_id = 0, alias_nodes_used = alias_nodes_used }
+
+        match resolve_root(st, doc.root):
+            Err(err):
+                failure = Some({
+                    offset = byte_to_codepoint_offset(text, err.offset),
+                    kind = err.kind
+                })
+
+                break
+            Ok((after_st, resolved)):
+                alias_nodes_used = after_st.alias_nodes_used
+                results = results.append(resolved.value)
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(results)
+
+
+---
+Parses a single YAML 1.2.2 Core Schema document from `text`.
+
+An empty, whitespace-only, comment-only, or bare-`...` stream returns
+`Ok(Null)`. A stream with two or more documents fails with `MultipleDocuments`.
+---
+pure func parse(text: String) -> Result[Yaml, ParseError]:
+    docs ?= resolve_documents_raw(text, True)
+
+    match docs.get(0):
+        Some(doc): Ok(doc)
+        None: Ok(Null)
+
+
+---
+Parses a YAML 1.2.2 Core Schema stream of zero or more documents from `text`.
+
+An empty or comment-only stream returns `Ok([])`; a single explicit empty
+document (`---`) returns `Ok([Null])`.
+---
+pure func parse_documents(text: String) -> Result[List[Yaml], ParseError]:
+    resolve_documents_raw(text, False)
+
+
+-- === Rendering (YAML 1.2.2 block style, iterative O(1) native stack) ===
+
+private pure func slice_or_empty(s: String, start: Int, end: Int) -> String:
+    s
+        .byte_slice(start, end)
+        .get_or("")
+
+
+private pure func hex_byte_upper(b: Int) -> String:
+    hi = (b / 16) % 16
+    lo = b % 16
+    slice_or_empty(HEX_UPPER, hi, hi + 1) + slice_or_empty(HEX_UPPER, lo, lo + 1)
+
+
+private pure func decode_utf8_at(s: String, pos: Int) -> (Int, Int):
+    b0 = byte_or(s, pos).to_int()
+
+    if b0 < 128:
+        (b0, 1)
+    else if b0 < 224:
+        b1 = byte_or(s, pos + 1).to_int()
+        (((b0 - 192) * 64) + (b1 - 128), 2)
+    else if b0 < 240:
+        b1 = byte_or(s, pos + 1).to_int()
+        b2 = byte_or(s, pos + 2).to_int()
+        (((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128), 3)
+    else:
+        b1 = byte_or(s, pos + 1).to_int()
+        b2 = byte_or(s, pos + 2).to_int()
+        b3 = byte_or(s, pos + 3).to_int()
+        (((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128), 4)
+
+
+private pure func is_indicator_start(b: UInt8) -> Bool:
+    match b.to_int():
+        33 | 34 | 35 | 37 | 38 | 39 | 42 | 44 | 45 | 58 | 62 | 63 | 64 | 91 | 93 | 96 | 123 | 124 | 125:
+            True
+        _:
+            False
+
+
+private pure func escape_control_cp(cp: Int) -> Option[String]:
+    if (cp < 32).or((cp >= 127).and(cp <= 159)):
+        Some("\\x" + hex_byte_upper(cp))
+    else:
+        None
+
+
+private pure func escape_double_quoted_cp(cp: Int) -> Option[String]:
+    match cp:
+        0: Some("\\0")
+        7: Some("\\a")
+        8: Some("\\b")
+        9: Some("\\t")
+        10: Some("\\n")
+        11: Some("\\v")
+        12: Some("\\f")
+        13: Some("\\r")
+        27: Some("\\e")
+        34: Some("\\\"")
+        92: Some("\\\\")
+        133: Some("\\N")
+        160: Some("\\_")
+        8232: Some("\\L")
+        8233: Some("\\P")
+        65279: Some("\\uFEFF")
+        65534: Some("\\uFFFE")
+        65535: Some("\\uFFFF")
+        _: escape_control_cp(cp)
+
+
+private pure func can_be_plain_scalar(s: String) -> Bool:
+    len = s.byte_length()
+
+    if len == 0:
+        False
+    else if (
+        (byte_or(s, 0) == SPACE)
+            .or(byte_or(s, len - 1) == SPACE)
+            .or(byte_or(s, len - 1) == COLON)
+            .or(is_indicator_start(byte_or(s, 0)))
+            .or(s.starts_with("..."))
+            .or(is_core_null(s))
+            .or(parse_core_bool(s).is_some())
+            .or(is_core_int(s))
+            .or(is_core_float(s))
+    ):
+        False
+    else:
+        var pos = 0
+        var ok = True
+
+        while pos < len:
+            (cp, width) = decode_utf8_at(s, pos)
+
+            next_b = if pos + 1 < len:
+                byte_or(s, pos + 1)
+            else:
+                0
+
+            -- `"` (34) and `\` (92) need escaping only inside double quotes;
+            -- every other escaped code point, plus `: ` and ` #`, forces quotes.
+            if (
+                (
+                    (cp != 34)
+                        .and(cp != 92)
+                        .and(escape_double_quoted_cp(cp).is_some())
+                )
+                    .or((cp == 58).and(next_b == SPACE))
+                    .or((cp == 32).and(next_b == HASH))
+            ):
+                ok = False
+                break
+
+            pos = pos + width
+
+        ok
+
+
+private pure func quote_string(s: String) -> String:
+    len = s.byte_length()
+    var chunks: List[String] = ["\""]
+    var chunk_start = 0
+    var pos = 0
+
+    while pos < len:
+        (cp, width) = decode_utf8_at(s, pos)
+
+        match escape_double_quoted_cp(cp):
+            Some(esc):
+                if pos > chunk_start:
+                    chunks = chunks.append(slice_or_empty(s, chunk_start, pos))
+
+                chunks = chunks.append(esc)
+                chunk_start = pos + width
+            None:
+                void
+
+        pos = pos + width
+
+    if pos > chunk_start:
+        chunks = chunks.append(slice_or_empty(s, chunk_start, pos))
+
+    chunks
+        .append("\"")
+        .join("")
+
+
+-- YAML 1.2.2 [39] ns-uri-char excluding `%`.
+private pure func is_uri_non_percent(b: UInt8) -> Bool:
+    if (
+        is_dec_digit(b)
+            .or((b >= UPPER_A).and(b <= UPPER_Z))
+            .or((b >= LOWER_A).and(b <= LOWER_Z))
+    ):
+        True
+    else:
+        match b.to_int():
+            33 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 58 | 59 | 61 | 63 | 64 | 91 | 93 | 95 | 126:
+                True
+            _:
+                False
+
+
+-- Safe shorthand `!suffix` byte: ns-tag-char excluding `!`, `%`, and flow indicators.
+private pure func is_shorthand_suffix_byte(b: UInt8) -> Bool:
+    is_uri_non_percent(b)
+        .and(b != BANG)
+        .and(b != 44)
+        .and(b != 91)
+        .and(b != 93)
+
+
+private pure func can_use_shorthand_tag(tag: String) -> Bool:
+    len = tag.byte_length()
+
+    if (len < 2).or(byte_or(tag, 0) != BANG):
+        False
+    else:
+        var ok = True
+
+        for i in 1..len:
+            if is_shorthand_suffix_byte(byte_or(tag, i)).not():
+                ok = False
+                break
+
+        ok
+
+
+-- Checks whether `tag` is already valid verbatim `ns-uri-char+` (returning
+-- `Some("!<tag>")`) or percent-encodes invalid bytes into `!<...>` for fallback.
+private pure func encode_verbatim_tag(tag: String) -> (Bool, String):
+    len = tag.byte_length()
+    var chunks: List[String] = ["!<"]
+    var chunk_start = 0
+    var i = 0
+    var already_valid = (len > 0).and(tag != "!")
+
+    while i < len:
+        b = byte_or(tag, i)
+
+        if is_uri_non_percent(b):
+            i = i + 1
+        else if (
+            (b == PERCENT)
+                .and(i + 2 < len)
+                .and(hex_val(byte_or(tag, i + 1)).is_some())
+                .and(hex_val(byte_or(tag, i + 2)).is_some())
+        ):
+            i = i + 3
+        else:
+            already_valid = False
+
+            if i > chunk_start:
+                chunks = chunks.append(slice_or_empty(tag, chunk_start, i))
+
+            chunks = chunks.append("%" + hex_byte_upper(b.to_int()))
+            i = i + 1
+            chunk_start = i
+
+    if already_valid:
+        (True, "!<" + tag + ">")
+    else:
+        if len > chunk_start:
+            chunks = chunks.append(slice_or_empty(tag, chunk_start, len))
+
+        (
+            False,
+            chunks
+                .append(">")
+                .join("")
+        )
+
+
+private pure func percent_encode_tag_suffix(handle: String, tag: String, start: Int) -> String:
+    len = tag.byte_length()
+    var chunks: List[String] = [handle]
+    var chunk_start = start
+    var i = start
+
+    while i < len:
+        b = byte_or(tag, i)
+
+        if is_shorthand_suffix_byte(b):
+            i = i + 1
+        else:
+            if i > chunk_start:
+                chunks = chunks.append(slice_or_empty(tag, chunk_start, i))
+
+            chunks = chunks.append("%" + hex_byte_upper(b.to_int()))
+            i = i + 1
+            chunk_start = i
+
+    if len > chunk_start:
+        chunks = chunks.append(slice_or_empty(tag, chunk_start, len))
+
+    chunks.join("")
+
+
+private pure func format_tag(tag: String) -> String:
+    if can_use_shorthand_tag(tag):
+        tag
+    else if tag == "!":
+        "!<%21>"
+    else:
+        (valid_verbatim, verbatim) = encode_verbatim_tag(tag)
+
+        if valid_verbatim:
+            verbatim
+        else if (tag.byte_length() >= 2).and(byte_or(tag, 0) == BANG):
+            percent_encode_tag_suffix("!", tag, 1)
+        else if (tag.starts_with(CORE_PREFIX)).and(tag.byte_length() > CORE_PREFIX.byte_length()):
+            percent_encode_tag_suffix("!!", tag, CORE_PREFIX.byte_length())
+        else:
+            verbatim
+
+
+-- Drops empty tags and collapses caller-built nested `Tagged` to the outermost
+-- non-empty tag so `render` never emits invalid `!<>` or `!a !b`.
+private pure func unwrap_tagged(value: Yaml) -> (Option[String], Yaml):
+    var outer: Option[String] = None
+    var cur = value
+
+    while True:
+        match cur:
+            Tagged(tag, inner):
+                if (outer.is_none()).and(tag.byte_length() > 0):
+                    outer = Some(tag)
+
+                cur = inner
+            _:
+                break
+
+    (outer, cur)
+
+
+private pure func is_inline_value(inner: Yaml) -> Bool:
+    match inner:
+        Sequence(items): items.is_empty()
+        Mapping(entries): entries.is_empty()
+        _: True
+
+
+private pure func format_inline_value(tag_opt: Option[String], inner: Yaml) -> String:
+    body = match inner:
+        Null:
+            "null"
+        Boolean(True):
+            "true"
+        Boolean(False):
+            "false"
+        Number(FloatLexeme(text)):
+            if (tag_opt.is_none()).and(is_core_int(text)):
+                "!!float " + text
+            else:
+                text
+        Number(IntegerLexeme(text)):
+            text
+        Text(s):
+            if can_be_plain_scalar(s):
+                s
+            else:
+                quote_string(s)
+        Sequence(_):
+            "[]"
+        Mapping(_):
+            "{}"
+        Tagged(_, _):
+            "null"
+
+    match tag_opt:
+        Some(tag): format_tag(tag) + " " + body
+        None: body
+
+
+private pure func simple_key_text(key: Yaml) -> Option[String]:
+    (ktag, kinner) = unwrap_tagged(key)
+
+    match kinner:
+        Sequence(_) | Mapping(_):
+            None
+        _:
+            rendered = format_inline_value(ktag, kinner)
+
+            if rendered.length() <= MAX_SIMPLE_KEY_CHARS:
+                Some(rendered)
+            else:
+                None
+
+
+private pure func first_mapping_key_is_simple(entries: List[(Yaml, Yaml)]) -> Bool:
+    match entries.get(0):
+        Some((k, _)): simple_key_text(k).is_some()
+        None: False
+
+
+private pure func append_indent(parts: List[String], indent: Int) -> List[String]:
+    var out = parts
+    var rem = indent
+
+    while rem >= 64:
+        out = out.append(SPACES_64)
+        rem = rem - 64
+
+    if rem > 0:
+        out = out.append(slice_or_empty(SPACES_64, 0, rem))
+
+    out
+
+
+private union RenderTask:
+    EmptyTask
+    WriteBlockSeq(List[Yaml], Int, Int, Bool)
+    WriteBlockMap(List[(Yaml, Yaml)], Int, Int, Bool)
+    WriteExplicitVal(Yaml, Int)
+
+
+private pure func push_render_task(
+    tasks: List[RenderTask],
+    sp: Int,
+    task: RenderTask
+) -> List[RenderTask]:
+    if sp < tasks.length():
+        tasks.set(sp, task)
+    else:
+        tasks.append(task)
+
+
+private pure func child_block_task(inner: Yaml, indent: Int, inline_first: Bool) -> RenderTask:
+    match inner:
+        Sequence(items): WriteBlockSeq(items, 0, indent, inline_first)
+        Mapping(entries): WriteBlockMap(entries, 0, indent, inline_first)
+        _: EmptyTask
+
+
+private pure func plan_entry_value(
+    prefix: String,
+    value: Yaml,
+    child_indent: Int,
+    allow_compact: Bool
+) -> (String, Option[RenderTask]):
+    (tag_opt, inner) = unwrap_tagged(value)
+
+    head = if prefix.is_empty():
+        ""
+    else:
+        prefix + " "
+
+    if is_inline_value(inner):
+        (head + format_inline_value(tag_opt, inner) + "\n", None)
+    else:
+        match tag_opt:
+            Some(tag):
+                (head + format_tag(tag) + "\n", Some(child_block_task(inner, child_indent, False)))
+            None:
+                if prefix.is_empty():
+                    ("", Some(child_block_task(inner, 0, False)))
+                else:
+                    compact = if allow_compact:
+                        match inner:
+                            Sequence(_): True
+                            Mapping(entries): first_mapping_key_is_simple(entries)
+                            _: False
+                    else:
+                        False
+
+                    if compact:
+                        (head, Some(child_block_task(inner, child_indent, True)))
+                    else:
+                        (prefix + "\n", Some(child_block_task(inner, child_indent, False)))
+
+
+private pure func render_value_into(value: Yaml, initial_parts: List[String]) -> List[String]:
+    (root_chunk, root_task) = plan_entry_value("", value, 2, False)
+
+    var parts = if root_chunk.is_empty():
+        initial_parts
+    else:
+        initial_parts.append(root_chunk)
+
+    var tasks: List[RenderTask] = match root_task:
+        Some(task): [task]
+        None: []
+
+    var sp = tasks.length()
+
+    while sp > 0:
+        sp = sp - 1
+        top = tasks.get(sp)
+        tasks = tasks.set(sp, EmptyTask)
+        var chunk = ""
+        var next_task: Option[RenderTask] = None
+
+        match top:
+            Some(WriteBlockSeq(items, idx, indent, inline_first)):
+                match items.get(idx):
+                    None:
+                        void
+                    Some(item):
+                        if idx + 1 < items.length():
+                            rest: RenderTask = WriteBlockSeq(items, idx + 1, indent, False)
+                            tasks = push_render_task(tasks, sp, rest)
+                            sp = sp + 1
+
+                        if inline_first.not():
+                            parts = append_indent(parts, indent)
+
+                        (c1, child) = plan_entry_value("-", item, indent + 2, True)
+                        chunk = c1
+                        next_task = child
+            Some(WriteBlockMap(entries, idx, indent, inline_first)):
+                match entries.get(idx):
+                    None:
+                        void
+                    Some((key, val)):
+                        if idx + 1 < entries.length():
+                            rest: RenderTask = WriteBlockMap(entries, idx + 1, indent, False)
+                            tasks = push_render_task(tasks, sp, rest)
+                            sp = sp + 1
+
+                        if inline_first.not():
+                            parts = append_indent(parts, indent)
+
+                        match simple_key_text(key):
+                            Some(key_str):
+                                prefix = key_str + ":"
+                                (c1, child) = plan_entry_value(prefix, val, indent + 2, False)
+                                chunk = c1
+                                next_task = child
+                            None:
+                                tasks = push_render_task(tasks, sp, WriteExplicitVal(val, indent))
+                                sp = sp + 1
+                                (c1, child) = plan_entry_value("?", key, indent + 2, False)
+                                chunk = c1
+                                next_task = child
+            Some(WriteExplicitVal(val, indent)):
+                parts = append_indent(parts, indent)
+                (c1, child) = plan_entry_value(":", val, indent + 2, False)
+                chunk = c1
+                next_task = child
+            _:
+                void
+
+        if (
+            chunk
+                .is_empty()
+                .not()
+        ):
+            parts = parts.append(chunk)
+
+        match next_task:
+            Some(task):
+                tasks = push_render_task(tasks, sp, task)
+                sp = sp + 1
+            None:
+                void
+
+    parts
+
+
+---
+Renders a single YAML 1.2.2 Core Schema document in readable 2-space block
+style, ending with a trailing newline.
+
+Every value returned by `parse` round-trips losslessly
+(`parse(render(value)) == Ok(value)`), except `%TAG`-expanded non-`!!` global
+tags whose shorthand suffix decoded to non-URI bytes (which render as valid
+percent-encoded verbatim tags because `render` does not emit `%TAG`
+directives). Caller-constructed mappings with duplicate canonical keys, nested
+`Tagged` values, or custom-tagged `Null`/`Boolean`/`Number` values still render
+as valid YAML 1.2.2.
+---
+pure func render(value: Yaml) -> String:
+    render_value_into(value, []).join("")
+
+
+---
+Renders zero or more YAML 1.2.2 Core Schema documents as a YAML stream.
+
+Returns `""` for an empty list, and prefixes every document in a non-empty list
+with `"---\n"` so `parse_documents(render_documents(docs)) == Ok(docs)` holds
+for every list of parsed documents (under `render`'s `%TAG` non-URI caveat),
+including `[]`, `[Null]`, and `[Null, Null]`.
+---
+pure func render_documents(documents: List[Yaml]) -> String:
+    var parts: List[String] = []
+
+    for doc in documents:
+        parts = parts.append("---\n")
+        parts = render_value_into(doc, parts)
+
+    parts.join("")

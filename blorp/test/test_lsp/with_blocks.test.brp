@@ -1,0 +1,172 @@
+---
+LSP support for `with` blocks: keyword completion, contextual keyword
+highlighting inside `with` headers/bodies, and go-to-definition `name_uses`.
+---
+import:
+    ../../src/common/analysis/check/check: Analysis, analyze, declaration_inventory, name_uses
+    ../../src/common/analysis/check/name_uses:
+        Referent(FunctionReferent, TypeReferent, VariantReferent)
+    ../../src/common/analysis/check/render: render_failure
+    ../../src/common/analysis/load/load: LibrarySource(EmbeddedLibrary)
+    ../../src/common/cli/report: render_diagnostics
+    ../../src/common/syntax/source: ROOT_MODULE_ID
+    ../../src/lsp/completion:
+        CompletionPlan(Answered, Probing),
+        completion_plan,
+        probe_hole,
+        probe_outcome,
+        probed_completion
+    ../../src/lsp/syntax_tokens: contextual_keywords
+    ../support/mock_fs: empty_fs, load_program_with_sources_in_fs
+    ../support/text_search: find_text, replace_first
+
+
+private APP_ROOT: String = "/work/with_lsp.brp"
+
+
+private test func analyze_source(source: String) -> Result[Analysis, String]:
+    match load_program_with_sources_in_fs(
+        empty_fs(),
+        APP_ROOT,
+        EmbeddedLibrary,
+        [{ path = APP_ROOT, contents = source }],
+        None
+    ):
+        Err(_):
+            Err("load failed")
+        Ok(loaded):
+            match analyze(loaded.program):
+                Ok(analysis): Ok(analysis)
+                Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+test "with is offered in keyword completion":
+    marked =
+        |func main() -> Void:
+        |    wi¦
+        |
+
+    text = marked.replace_first("¦", "")
+    offset = find_text(marked, "¦", 0).get_or(0)
+
+    labels: List[String] = match completion_plan(text, offset, None):
+        Answered(Some(done)):
+            done.items.map(pure func(item): item.label)
+        Answered(None):
+            []
+        Probing(site):
+            loaded = load_program_with_sources_in_fs(
+                empty_fs(),
+                APP_ROOT,
+                EmbeddedLibrary,
+                [{ path = APP_ROOT, contents = text }],
+                Some(site.probe_hole())
+            )
+
+            probed_completion(site, probe_outcome(loaded), None).items.map(
+                pure func(item): item.label
+            )
+
+    assert labels.contains("with")
+
+
+test "with records name_uses for opener, else mapper, and Ok tail and highlights contextual keywords":
+    source =
+        |import:
+        |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+        |    path: PathError, to_path
+        |    workers: workers
+        |
+        |union AppErr:
+        |    BadPath(PathError)
+        |    Dir(TemporaryDirectoryError)
+        |
+        |func run_ok() -> Result[Int, AppErr]:
+        |    allow (FileRead, FileWrite):
+        |        parent ?= to_path("/tmp").map_err(AppErr.BadPath)
+        |        with (
+        |            temporary_directory(parent, "lsp-") as dir else AppErr.Dir,
+        |            workers(2) as w
+        |        ):
+        |            Ok(dir)
+        |
+        |func main() -> Void:
+        |    r = run_ok()
+        |    void
+        |
+
+    -- Replace Ok(dir) with Ok(1) so lent resource does not escape.
+    valid = source.replace_first("Ok(dir)", "Ok(1)")
+
+    match analyze_source(valid):
+        Err(msg):
+            assert False, "analyze failed: ${msg}"
+        Ok(analysis):
+            uses = analysis.name_uses()
+            opener_start = find_text(valid, "temporary_directory(parent", 0).get_or(-1)
+            dir_type_start = find_text(valid, "AppErr.Dir", 0).get_or(-1)
+            dir_variant_start = dir_type_start + "AppErr.".length()
+            ok_start = find_text(valid, "Ok(1)", 0).get_or(-1)
+
+            has_opener = uses.any_match(pure func(u):
+                match u.referent:
+                    FunctionReferent(_): u.span.start == opener_start
+                    _: False
+            )
+
+            has_mapper_type = uses.any_match(pure func(u):
+                match u.referent:
+                    TypeReferent(_): u.span.start == dir_type_start
+                    _: False
+            )
+
+            has_mapper_variant = uses.any_match(pure func(u):
+                match u.referent:
+                    VariantReferent(_): u.span.start == dir_variant_start
+                    _: False
+            )
+
+            has_ok_tail = uses.any_match(pure func(u):
+                match u.referent:
+                    VariantReferent(_): u.span.start == ok_start
+                    _: False
+            )
+
+            assert has_opener
+            assert has_mapper_type
+            assert has_mapper_variant
+            assert has_ok_tail
+
+    -- Contextual keywords inside a `with` body (`first:`) get highlighted.
+    race_src =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |
+        |@with_compatible
+        |func open(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |
+        |func work(x: Int) -> Int:
+        |    x
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        with open() as x:
+        |            v = first:
+        |                timeout(milliseconds(10))
+        |                work(x)
+        |                work(x + 1)
+        |            void
+        |
+
+    match analyze_source(race_src):
+        Err(msg):
+            assert False, "race analyze failed: ${msg}"
+        Ok(race_analysis):
+            spans = race_analysis
+                .declaration_inventory()
+                .contextual_keywords(ROOT_MODULE_ID)
+
+            first_start = find_text(race_src, "first:\n", 0).get_or(-1)
+            assert spans.any_match(pure func(span): span.start == first_start)

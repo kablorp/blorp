@@ -1,0 +1,454 @@
+-- ECDSA signatures over P-256 and P-384 (FIPS 186-5). Every input is public, so nothing
+-- here is constant-time.
+import:
+    _base: Int, UInt8, List, Bool(True, False), Option(Some, None), Void
+    _big_numbers:
+        Modulus,
+        Residue,
+        inverse,
+        is_zero,
+        minus,
+        plus,
+        precomputed_modulus,
+        precomputed_residue,
+        times,
+        to_bytes,
+        to_residue,
+        to_wrapped_residue,
+        zero
+    _der: INTEGER, SEQUENCE, elements_in, number_in, require, whole
+    bytes: Bytes
+    int64: Int methods
+    list: List methods
+    uint8: UInt8 methods
+
+
+-- A point of a curve as x / z^2 and y / z^3. Where z is 0 it is the point at infinity.
+private_create record Point {
+    x: Residue,
+    y: Residue,
+    z: Residue
+}
+
+
+-- y^2 = x^3 - 3x + b over a prime field, with a base point of prime order.
+private_create record Curve {
+    field: Modulus,
+    order: Modulus,
+    b: Residue,
+    base: Point
+}
+
+
+-- A point on the curve that is not the point at infinity.
+private_create record EllipticKey {
+    curve: Curve,
+    point: Point
+}
+
+
+-- The field, the order, b, and the base point's x and y (SP 800-186, section 3.2.1),
+-- precomputed in 30-bit Montgomery limbs (R = 2^270 for P-256, R = 2^390 for P-384)
+-- so importing TLS incurs zero compile-time big-number doubling. Equivalence against
+-- `to_modulus` and `to_residue` on the official hex strings is verified in tests.
+private P256_FIELD: Modulus = precomputed_modulus(
+    [0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF, 0x3F, 0x0, 0x0, 0x1000, 0x3FFF_C000, 0xFFFF],
+    0x1,
+    [0x4000, 0x0, 0x0, 0x3FF0_0000, 0x3FFF_FFFF, 0x3FFF_FFFF, 0x3BFF_FFFF, 0xFFF_FFFF, 0x0],
+    [
+        0x3000_0000,
+        0x0,
+        0x0,
+        0x3FFF_FFFC,
+        0x3FFF_FFBF,
+        0x3FFF_FFBF,
+        0x3FFF_FFFF,
+        0x3FFF_F7FF,
+        0x4FFF
+    ],
+    256
+)
+
+
+private P256_ORDER: Modulus = precomputed_modulus(
+    [
+        0x3C63_2551,
+        0xEE7_2B0B,
+        0x3179_E84F,
+        0x39BE_AB69,
+        0x3FFF_FFBC,
+        0x3FFF_FFFF,
+        0xFFF,
+        0x3FFF_C000,
+        0xFFFF
+    ],
+    0x2E00_BC4F,
+    [
+        0x36AB_C000,
+        0x353D_039C,
+        0x5EC_3118,
+        0x1525_8E86,
+        0x10_C641,
+        0x0,
+        0x3C00_0000,
+        0xFFF_FFFF,
+        0x0
+    ],
+    [
+        0x887_AC57,
+        0x5D9_11A5,
+        0x1307_85E0,
+        0x2A32_8AB8,
+        0x1907_6A9E,
+        0x1AFB_1658,
+        0x2484_A92B,
+        0x2A0E_BF05,
+        0x55AB
+    ],
+    256
+)
+
+
+P256: Curve = {
+    field = P256_FIELD,
+    order = P256_ORDER,
+    b = precomputed_residue([
+        0x2F77_F70C,
+        0x1F62_29C4,
+        0x243_6273,
+        0x1CC9_C543,
+        0x35AB_3C01,
+        0x2BF7_212E,
+        0x1025_C882,
+        0x1E0B_7483,
+        0x187
+    ]),
+    base = {
+        x = precomputed_residue([
+            0x50F_0624,
+            0x30D4_18A9,
+            0x1805_E79C,
+            0x1FC4_75DB,
+            0x41D_6EA5,
+            0x2B77_6225,
+            0x1985_ADCC,
+            0x2BDC_755C,
+            0x17DD
+        ]),
+        y = precomputed_residue([
+            0x1582_A15C,
+            0x1357_CE95,
+            0x1173_77C9,
+            0xE43_4A9E,
+            0x962_D2AE,
+            0x8DD_21F3,
+            0x1535_E21A,
+            0xAAF_85D8,
+            0x7FC6
+        ]),
+        z = P256_FIELD.one
+    }
+}
+
+
+private P384_FIELD: Modulus = precomputed_modulus(
+    [
+        0x3FFF_FFFF,
+        0x3,
+        0x0,
+        0x3FFF_FFC0,
+        0x3FFF_FEFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0xFF_FFFF
+    ],
+    0x1,
+    [0x40, 0x3FFF_FF00, 0x3FFF_FFFF, 0xFFF, 0x4000, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0],
+    [
+        0x1000,
+        0x3FFF_8000,
+        0xFFFF,
+        0x8_0000,
+        0x0,
+        0x3F80_0000,
+        0xFF_FFFF,
+        0x800_0000,
+        0x1000_0000,
+        0x0,
+        0x0,
+        0x0,
+        0x0
+    ],
+    384
+)
+
+
+private P384_ORDER: Modulus = precomputed_modulus(
+    [
+        0xCC5_2973,
+        0x33B0_65AB,
+        0xB0A_77AE,
+        0x683_6C92,
+        0x372D_DF58,
+        0xD36_07D0,
+        0x3FFF_FC76,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0x3FFF_FFFF,
+        0xFF_FFFF
+    ],
+    0x288F_DC45,
+    [
+        0xEB5_A340,
+        0x13E6_9533,
+        0x3D62_144C,
+        0x1F24_DB74,
+        0x3488_29F9,
+        0x327E_0BC8,
+        0xE272,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0
+    ],
+    [
+        0x692_2E28,
+        0x4F9_98AD,
+        0x3EB_ACA0,
+        0x30EA_AA38,
+        0x38A9_7703,
+        0x3C89_12DD,
+        0x5BF_01EE,
+        0x1D2A_AC73,
+        0x1D40_D491,
+        0xA09_9A25,
+        0x3FB0_5B7A,
+        0x2CE6_FC84,
+        0x4E_E012
+    ],
+    384
+)
+
+
+P384: Curve = {
+    field = P384_FIELD,
+    order = P384_ORDER,
+    b = precomputed_residue([
+        0x104B_7333,
+        0x1188_70D1,
+        0x30CB_B020,
+        0x1ADD_9464,
+        0x8B_F0CA,
+        0x209B_1920,
+        0x2B89_DFC8,
+        0x3EE9_4938,
+        0x2538_CDD2,
+        0x341F_0220,
+        0x26D8_AC87,
+        0x3604_FBFF,
+        0x42_0452
+    ]),
+    base = {
+        x = precomputed_residue([
+            0x302D_4A13,
+            0x1075_65FD,
+            0x1B38_E0F7,
+            0x378E_2ECD,
+            0x135B_9B38,
+            0x3AFC_541B,
+            0x3BFE_1E70,
+            0x2845_9A30,
+            0xAD9_1521,
+            0x2361_4EDE,
+            0xE04_BFDC,
+            0x2299_E151,
+            0x4E_AB70
+        ]),
+        y = precomputed_residue([
+            0xE9_3F8A,
+            0x43D_AD23,
+            0x12A6_B08C,
+            0x3A8B_FA3B,
+            0x2C14_326F,
+            0x2756_2E83,
+            0x3F66_2EB7,
+            0x2196_8F4F,
+            0x1031_B0D4,
+            0x2639_69A8,
+            0x2776_0008,
+            0x25A1_5C5E,
+            0xDE_2AF0
+        ]),
+        z = P384_FIELD.one
+    }
+}
+
+
+private UNCOMPRESSED: UInt8 = 4
+
+
+-- A key as a certificate writes it: x and y, uncompressed (RFC 5480, section 2.2). The
+-- curve's points all have its prime order, so being on the curve is enough.
+pure func to_elliptic_key(on: Curve, data: Bytes) -> Option[EllipticKey]:
+    f = on.field
+    _ ?= require((data.length() == 1 + 2 * f.width).and(data.get_or(0, 0) == UNCOMPRESSED))
+    x ?= f.to_residue(data.slice(1, 1 + f.width))
+    y ?= f.to_residue(data.slice(1 + f.width, data.length()))
+    three = f.plus(f.plus(f.one, f.one), f.one)
+    right = f.plus(f.times(x, f.minus(f.times(x, x), three)), on.b)
+    _ ?= require(f.times(y, y) == right)
+    Some({ curve = on, point = { x = x, y = y, z = f.one } })
+
+
+-- The Explicit-Formulas Database's dbl-2001-b, for a curve whose a is -3.
+private pure func doubled(f: Modulus, p: Point) -> Point:
+    delta = f.times(p.z, p.z)
+    gamma = f.times(p.y, p.y)
+    beta = f.times(p.x, gamma)
+    slope = f.times(f.minus(p.x, delta), f.plus(p.x, delta))
+    alpha = f.plus(f.plus(slope, slope), slope)
+    beta_2 = f.plus(beta, beta)
+    beta_4 = f.plus(beta_2, beta_2)
+    x = f.minus(f.times(alpha, alpha), f.plus(beta_4, beta_4))
+    both = f.plus(p.y, p.z)
+    square = f.times(gamma, gamma)
+    square_2 = f.plus(square, square)
+    square_4 = f.plus(square_2, square_2)
+
+    {
+        x = x,
+        y = f.minus(f.times(alpha, f.minus(beta_4, x)), f.plus(square_4, square_4)),
+        z = f.minus(f.minus(f.times(both, both), gamma), delta)
+    }
+
+
+private pure func sum(f: Modulus, p: Point, q: Point) -> Point:
+    if p.z.is_zero():
+        q
+    else if q.z.is_zero():
+        p
+    else:
+        p_square = f.times(p.z, p.z)
+        q_square = f.times(q.z, q.z)
+        x1 = f.times(p.x, q_square)
+        y1 = f.times(p.y, f.times(q.z, q_square))
+        across = f.minus(f.times(q.x, p_square), x1)
+        up = f.minus(f.times(q.y, f.times(p.z, p_square)), y1)
+
+        if (
+            across
+                .is_zero()
+                .and(up.is_zero())
+        ):
+            -- One point twice, where the formula below gives z as 0.
+            doubled(f, p)
+        else:
+            -- Where only `across` is 0 the points are opposite, and z is rightly 0.
+            square = f.times(across, across)
+            cube = f.times(across, square)
+            middle = f.times(x1, square)
+            x = f.minus(f.minus(f.times(up, up), cube), f.plus(middle, middle))
+
+            {
+                x = x,
+                y = f.minus(f.times(up, f.minus(middle, x)), f.times(y1, cube)),
+                z = f.times(f.times(p.z, q.z), across)
+            }
+
+
+private pure func two_bits(digits: Bytes, place: Int) -> Int:
+    digits
+        .get_or(place / 4, 0)
+        .to_int()
+        .shift_right(6 - place % 4 * 2)
+        .bit_and(3)
+
+
+-- u * base + v * point, taking two bits of each at a time from a table of the 16 sums.
+private pure func combined(key: EllipticKey, u: Bytes, v: Bytes) -> Point:
+    f = key.curve.field
+    nothing: Point = { x = f.one, y = f.one, z = f.zero() }
+    var table: List[Point] = [nothing]
+
+    for index in 1..16:
+        next = if index < 4:
+            sum(f, table.get_or(index - 1, nothing), key.point)
+        else:
+            sum(f, table.get_or(index - 4, nothing), key.curve.base)
+
+        table = table.append(next)
+
+    var result = nothing
+
+    for place in 0..u.length() * 4:
+        result = doubled(f, doubled(f, result))
+        result = sum(f, result, table.get_or(two_bits(u, place) * 4 + two_bits(v, place), nothing))
+
+    result
+
+
+-- FIPS 186-5, section 6.4.2: Some when `signature`, a DER sequence of r and s, is the
+-- key's for this digest.
+pure func signed_by(key: EllipticKey, digest: Bytes, signature: Bytes) -> Option[Void]:
+    outer ?= whole(signature)
+    parts ?= elements_in(signature, outer, SEQUENCE)
+    _ ?= require(parts.length() == 2)
+    r_element ?= parts.get(0)
+    s_element ?= parts.get(1)
+    r_digits ?= number_in(signature, r_element, INTEGER)
+    s_digits ?= number_in(signature, s_element, INTEGER)
+    n = key.curve.order
+    r ?= n.to_residue(r_digits)
+    s ?= n.to_residue(s_digits)
+
+    _ ?= require(
+        r
+            .is_zero()
+            .or(s.is_zero())
+            .not()
+    )
+
+    -- The digest's first bits, as many as the order has.
+    e ?= n.to_wrapped_residue(digest.slice(0, n.width))
+    w = n.inverse(s)
+    found = combined(key, n.to_bytes(n.times(e, w)), n.to_bytes(n.times(r, w)))
+
+    _ ?= require(
+        found.z
+            .is_zero()
+            .not()
+    )
+
+    require(is_at(key.curve, found, r_digits))
+
+
+-- Whether the point's x is r modulo the order. It is below the field's size, so it is r,
+-- or r and the order once more. Comparing x with r * z^2 saves a division.
+private pure func is_at(on: Curve, point: Point, r: Bytes) -> Bool:
+    f = on.field
+    square = f.times(point.z, point.z)
+
+    match (f.to_residue(r), f.to_residue(on.order.digits)):
+        (Some(near), Some(order)):
+            room = f.to_bytes(f.minus(f.zero(), order))
+            far = f.plus(near, order)
+
+            (point.x == f.times(near, square)).or(
+                (
+                    f
+                        .to_bytes(near)
+                        .to_list()
+                    < room.to_list()
+                ).and(point.x == f.times(far, square))
+            )
+        _:
+            False

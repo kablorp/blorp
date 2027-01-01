@@ -1,0 +1,275 @@
+-- The connection ceiling (NETWORKING_PLAN.md, section 6; POLLER_AND_CARRIERS_PLAN.md,
+-- Landing 8): the most connections that every serve in a process admits at
+-- once, which serve's admission reads (TCP_ACCEPT_RUNTIME) and
+-- connection_ceiling() reports. It is taken once, at the first of the two.
+-- Because all five TCP waiting operations park in the shared readiness poller
+-- rather than holding blocking-pool helper threads, each connection holds only
+-- its socket descriptor and (on Linux) its fiber stack + guard mappings. Each
+-- limit gives a term: what is left of the limit, less what the program's capped
+-- helpers may hold of it, over what one connection holds. The least term, less
+-- a reserve of 128 connections' worth, is the ceiling, and it is at least 1.
+--
+-- The readings, the formula and the capped helpers' share are functions of
+-- their own, so the runtime suite gives the formula fixed readings, the share
+-- each kind, and on Linux the readers fixed files.
+import:
+    ./certificates: CERT_VERIFY_MOST
+    ./dns: DNS_LOOKUPS_MOST
+
+
+-- The other subsystems whose descriptors and (on Linux) stack mappings the
+-- ceiling accounts for: DNS lookups' and macOS certificate checks' capped
+-- helpers (whose shares are reserved explicitly), and a pure pool (whose
+-- threads are started first so their mappings are counted as in use on Linux).
+--
+-- Emit passes them explicitly, from the same system calls that select the
+-- helpers' own fragments, so a program sets aside a share for exactly the
+-- helpers it can start.
+fixed record OtherThreads {
+    lookups: Bool,
+    certificate_checks: Bool,
+    pure_pool: Bool,
+    fibers: Bool
+}
+
+
+-- After the thread runtime and, in a program with a pure pool, the pool's
+-- (join.brp), whose start it calls. Its limits are read on the calling thread:
+-- a few small kernel files on Linux, and nothing that waits.
+private CEILING_RUNTIME: String =
+    |
+    |#include <errno.h>
+    |#include <fcntl.h>
+    |#include <pthread.h>
+    |#include <stdint.h>
+    |#include <string.h>
+    |#include <sys/resource.h>
+    |#include <unistd.h>
+    |#include <dirent.h>
+    |/* What one connection holds of each limit (Landing 8): its socket descriptor, and on Linux its fiber's stack and
+    |   guard mappings. Connections hold zero blocking-pool helper threads. */
+    |enum {BLORP_CONNECTION_DESCRIPTORS=1,BLORP_CONNECTION_MAPPINGS=2};
+    |/* Connections' worth of every limit kept for the rest of the process: the shared poller, bounded blocking pool
+    |   helpers, listeners, and handlers' own outgoing connections and files. */
+    |enum {BLORP_CONNECTION_RESERVE=128};
+    |/* A limit that a system does not have, that is unlimited, or that could not be read, whose term is left out. Every
+    |   count is below it. */
+    |#define BLORP_CEILING_NO_LIMIT INT64_MAX
+    |/* A count that could not be read, which counts as none in use, so that its limit's term is still a bound. */
+    |enum {BLORP_CEILING_UNCOUNTED=-1};
+    |/* Each limit the ceiling reads, and how much of it is in use, when it is taken. */
+    |struct blorp_ceiling_readings {
+    |    int64_t descriptors;          /* this process's open descriptors */
+    |    int64_t descriptors_most;     /* RLIMIT_NOFILE, which a program with fibers raised as it started */
+    |    int64_t mappings;             /* Linux: this process's memory mappings */
+    |    int64_t mappings_most;        /* Linux's vm.max_map_count */
+    |};
+    |/* What capped helpers other than connections may hold at most of each limit, which connections cannot count on. */
+    |struct blorp_ceiling_share {int64_t descriptors;int64_t mappings;};
+    |/* What is left of `most` with `used` of it in use: none when more is used. */
+    |static int64_t blorp_ceiling_left(int64_t most,int64_t used){
+    |if(most==BLORP_CEILING_NO_LIMIT)return BLORP_CEILING_NO_LIMIT;
+    |if(used==BLORP_CEILING_UNCOUNTED)return most;
+    |return most>used?most-used:0;
+    |}
+    |static int64_t blorp_ceiling_least(int64_t one,int64_t other){
+    |return one<other?one:other;
+    |}
+    |/* The connections that `left` of a limit admits at `each` per connection, once `share` of it is set aside. */
+    |static int64_t blorp_ceiling_term(int64_t left,int64_t share,int64_t each){
+    |if(left==BLORP_CEILING_NO_LIMIT)return BLORP_CEILING_NO_LIMIT;
+    |return left>share?(left-share)/each:0;
+    |}
+    |/* The ceiling from `readings`, with `share` set aside: the least term, less the reserve, and at least 1. A process
+    |   none of whose limits could be read has no ceiling, BLORP_CEILING_NO_LIMIT. */
+    |static int64_t blorp_connection_ceiling_of(struct blorp_ceiling_readings readings,struct blorp_ceiling_share share){
+    |const int64_t descriptors=blorp_ceiling_term(blorp_ceiling_left(readings.descriptors_most,readings.descriptors),share.descriptors,
+    |BLORP_CONNECTION_DESCRIPTORS);
+    |const int64_t mappings=blorp_ceiling_term(blorp_ceiling_left(readings.mappings_most,readings.mappings),share.mappings,
+    |BLORP_CONNECTION_MAPPINGS);
+    |const int64_t least=blorp_ceiling_least(descriptors,mappings);
+    |if(least==BLORP_CEILING_NO_LIMIT)return BLORP_CEILING_NO_LIMIT;
+    |return least>BLORP_CONNECTION_RESERVE?least-BLORP_CONNECTION_RESERVE:1;
+    |}
+    |/* What one capped helper holds of each limit: the two ends of its waiter's pipe, and on Linux its stack's mapping
+    |   and its guard's. */
+    |enum {BLORP_CAPPED_HELPER_DESCRIPTORS=2,BLORP_CAPPED_HELPER_MAPPINGS=2};
+    |/* What the capped helpers and worker carrier threads hold at most, of the kinds whose flags emit sets from the
+    |   program's system calls: DNS lookups, macOS certificate checks, and (on Linux) worker carrier stacks + guards. */
+    |static struct blorp_ceiling_share blorp_ceiling_share_of(int lookups,int certificate_checks,int carrier_threads){
+    |struct blorp_ceiling_share share={0,0};
+    |if(lookups){
+    |share.descriptors+=${DNS_LOOKUPS_MOST}*BLORP_CAPPED_HELPER_DESCRIPTORS;
+    |#if !defined(__APPLE__)
+    |share.mappings+=${DNS_LOOKUPS_MOST}*BLORP_CAPPED_HELPER_MAPPINGS;
+    |#endif
+    |}
+    |#if defined(__APPLE__)
+    |if(certificate_checks){
+    |share.descriptors+=${CERT_VERIFY_MOST}*BLORP_CAPPED_HELPER_DESCRIPTORS;
+    |}
+    |(void)carrier_threads;
+    |#else
+    |(void)certificate_checks;
+    |if(carrier_threads>0)share.mappings+=(int64_t)carrier_threads*BLORP_CAPPED_HELPER_MAPPINGS;
+    |#endif
+    |return share;
+    |}
+    |/* The soft limit on `resource`: BLORP_CEILING_NO_LIMIT when it is unlimited or cannot be read. */
+    |static int64_t blorp_ceiling_resource_most(int resource){
+    |struct rlimit limit;
+    |if(getrlimit(resource,&limit)!=0||limit.rlim_cur==RLIM_INFINITY||limit.rlim_cur>=(rlim_t)BLORP_CEILING_NO_LIMIT)return BLORP_CEILING_NO_LIMIT;
+    |return (int64_t)limit.rlim_cur;
+    |}
+    |/* The entries of the directory at `path`, but "." and "..". */
+    |static int64_t blorp_ceiling_count_entries(const char *path){
+    |DIR *const directory=opendir(path);
+    |if(directory==NULL)return BLORP_CEILING_UNCOUNTED;
+    |int64_t entries=0;
+    |for(;;){
+    |errno=0;
+    |const struct dirent *const entry=readdir(directory);
+    |if(entry==NULL){
+    |if(errno!=0)entries=BLORP_CEILING_UNCOUNTED;
+    |break;
+    |}
+    |entries+=strcmp(entry->d_name,".")!=0&&strcmp(entry->d_name,"..")!=0;
+    |}
+    |(void)closedir(directory);
+    |return entries;
+    |}
+    |/* The directory that lists each descriptor the process has open: on macOS /dev/fd, which lists every one, and on
+    |   Linux /proc/self/fd, since a system can mount /proc without /dev/fd. */
+    |#if defined(__APPLE__)
+    |#define BLORP_CEILING_DESCRIPTORS_LISTING "/dev/fd"
+    |#else
+    |#define BLORP_CEILING_DESCRIPTORS_LISTING "/proc/self/fd"
+    |#endif
+    |/* The descriptors the process has open, but the listing's own. */
+    |static int64_t blorp_ceiling_descriptors(void){
+    |const int64_t listed=blorp_ceiling_count_entries(BLORP_CEILING_DESCRIPTORS_LISTING);
+    |return listed>0?listed-1:BLORP_CEILING_UNCOUNTED;
+    |}
+    |#if defined(__APPLE__)
+    |static struct blorp_ceiling_readings blorp_ceiling_read(void){
+    |return (struct blorp_ceiling_readings){
+    |.descriptors=blorp_ceiling_descriptors(),.descriptors_most=blorp_ceiling_resource_most(RLIMIT_NOFILE),
+    |.mappings=BLORP_CEILING_UNCOUNTED,.mappings_most=BLORP_CEILING_NO_LIMIT};
+    |}
+    |#else
+    |/* Chunk size for scanning /proc/self/maps and buffer size for single-number sysctl files. */
+    |enum {BLORP_CEILING_TEXT_BYTES=4096,BLORP_CEILING_NUMBER_BYTES=32};
+    |/* Reads the file at `path` into `text`, at most `size` less 1 bytes, ended by a NUL. 0 when it cannot be read. */
+    |static int blorp_ceiling_read_text(const char *path,char *text,size_t size){
+    |const int descriptor=open(path,O_RDONLY|O_CLOEXEC);
+    |if(descriptor<0)return 0;
+    |size_t length=0;
+    |int read_all=1;
+    |while(length<size-1){
+    |const ssize_t got=read(descriptor,text+length,size-1-length);
+    |if(got<0&&errno==EINTR)continue;
+    |if(got<=0){
+    |read_all=got==0;
+    |break;
+    |}
+    |length+=(size_t)got;
+    |}
+    |(void)close(descriptor);
+    |text[length]='\0';
+    |return read_all;
+    |}
+    |/* The count that `text` starts with, in decimal after blanks, and ended by a blank, a newline or its end;
+    |   BLORP_CEILING_UNCOUNTED for anything else, or for a count as large as BLORP_CEILING_NO_LIMIT. */
+    |static int64_t blorp_ceiling_parse_count(const char *text){
+    |while(*text==' '||*text=='\t')text++;
+    |if(*text<'0'||*text>'9')return BLORP_CEILING_UNCOUNTED;
+    |int64_t count=0;
+    |for(;*text>='0'&&*text<='9';text++){
+    |const int64_t digit=*text-'0';
+    |if(count>(BLORP_CEILING_NO_LIMIT-1-digit)/10)return BLORP_CEILING_UNCOUNTED;
+    |count=count*10+digit;
+    |}
+    |return *text=='\0'||*text=='\n'||*text==' '||*text=='\t'?count:BLORP_CEILING_UNCOUNTED;
+    |}
+    |/* The count the file at `path` holds: BLORP_CEILING_UNCOUNTED when it cannot be read. */
+    |static int64_t blorp_ceiling_read_count(const char *path){
+    |char text[BLORP_CEILING_NUMBER_BYTES];
+    |return blorp_ceiling_read_text(path,text,sizeof text)?blorp_ceiling_parse_count(text):BLORP_CEILING_UNCOUNTED;
+    |}
+    |/* The limit the file at `path` holds, such as vm.max_map_count: BLORP_CEILING_NO_LIMIT when it cannot be read or
+    |   holds no count. */
+    |static int64_t blorp_ceiling_read_limit(const char *path){
+    |const int64_t most=blorp_ceiling_read_count(path);
+    |return most==BLORP_CEILING_UNCOUNTED?BLORP_CEILING_NO_LIMIT:most;
+    |}
+    |/* The lines of the file at `path`, such as /proc/self/maps, which has one per mapping. */
+    |static int64_t blorp_ceiling_count_lines(const char *path){
+    |const int descriptor=open(path,O_RDONLY|O_CLOEXEC);
+    |if(descriptor<0)return BLORP_CEILING_UNCOUNTED;
+    |char chunk[BLORP_CEILING_TEXT_BYTES];
+    |int64_t lines=0;
+    |for(;;){
+    |const ssize_t got=read(descriptor,chunk,sizeof chunk);
+    |if(got<0&&errno==EINTR)continue;
+    |if(got<=0){
+    |if(got<0)lines=BLORP_CEILING_UNCOUNTED;
+    |break;
+    |}
+    |for(ssize_t index=0;index<got;index++)lines+=chunk[index]=='\n';
+    |}
+    |(void)close(descriptor);
+    |return lines;
+    |}
+    |static struct blorp_ceiling_readings blorp_ceiling_read(void){
+    |return (struct blorp_ceiling_readings){
+    |.descriptors=blorp_ceiling_descriptors(),.descriptors_most=blorp_ceiling_resource_most(RLIMIT_NOFILE),
+    |.mappings=blorp_ceiling_count_lines("/proc/self/maps"),.mappings_most=blorp_ceiling_read_limit("/proc/sys/vm/max_map_count")};
+    |}
+    |#endif
+    |static int64_t blorp_connection_ceiling_taken;
+    |static pthread_once_t blorp_connection_ceiling_once=PTHREAD_ONCE_INIT;
+    |
+
+
+-- Started before the ceiling is taken, the pure pool's threads are among the
+-- process's mappings that it counts as in use on Linux. Read instead, whether
+-- the pool had started would race with a join that starts it.
+private POOL_FIRST: String = "pthread_once(&blorp_join_once,blorp_join_start);\n"
+
+
+-- `value` as a C flag.
+private pure func c_flag(value: Bool) -> String:
+    if value:
+        "1"
+    else:
+        "0"
+
+
+-- The ceiling's C for a program that can start `others`: a program that serves
+-- emits it before serve's native, and one that asks for it before
+-- tcp.connection_ceiling's.
+pure func connection_ceiling_runtime(others: OtherThreads) -> String:
+    pool_first = if others.pure_pool:
+        POOL_FIRST
+    else:
+        ""
+
+    carriers = if others.fibers:
+        "blorp_thread_count_configured()-1"
+    else:
+        "0"
+
+    share = "blorp_ceiling_share_of(${others.lookups.c_flag()},${others.certificate_checks.c_flag()},${carriers})"
+
+    (
+        CEILING_RUNTIME
+        + "static void blorp_connection_ceiling_take(void){\n"
+        + pool_first
+        + "blorp_connection_ceiling_taken=blorp_connection_ceiling_of(blorp_ceiling_read(),${share});\n"
+        + "}\n"
+        + "/* The connection ceiling, taken at the first call: the first serve's, or the first connection_ceiling()'s. */\n"
+        + "BLORP_NOINLINE int64_t blorp_connection_ceiling(void){\n"
+        + "pthread_once(&blorp_connection_ceiling_once,blorp_connection_ceiling_take);\n"
+        + "return blorp_connection_ceiling_taken;\n"
+        + "}\n"
+    )

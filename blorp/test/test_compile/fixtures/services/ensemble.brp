@@ -1,0 +1,139 @@
+---
+Declared `service` started inside an `ensemble:` block beside cyclic channels:
+1. Request/reply `ensemble:` where one line hosts `Tripler.start(...)` and answers
+   all requests cleanly (`Ok(45)`);
+2. Natural end (C3) where both lines only receive while `Tripler`'s 2 workers sit
+   idle (`Ok(void)`, 0 leaks);
+3. True deadlock where both lines block on `send` while `Tripler`'s 2 workers sit
+   idle — verifying the deadlock detector catches the cycle through `blorp_site`,
+   reports the idle workers (`for a call`), cancels the block, and shuts the
+   service down cleanly with 0 leaks.
+---
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, receive, send
+    service: ActionStep(Reply)
+
+
+union MulAction:
+    Triple(Int)
+
+
+service Tripler():
+    workers = 2
+    init = func(): 0
+
+    on action = func(calls: Int, action: MulAction) -> ActionStep[Int, Int]:
+        match action:
+            Triple(v): Reply(calls + 1, v * 3)
+
+
+func serve_questions(questions: ChannelReceiver[Int], answers: ChannelSender[Int]) -> Void:
+    Tripler.start(func(tripler: Tripler) -> Void:
+        for v in questions:
+            tripled = tripler
+                .call(Triple(v))
+                .get_or(0)
+
+            sent = answers.send(tripled)
+    )
+
+
+func ask_all(questions: ChannelSender[Int], answers: ChannelReceiver[Int]) -> Int:
+    var sum = 0
+
+    for i in 1..6:
+        sent = questions.send(i)
+
+        match answers.receive():
+            Some(v): sum = sum + v
+            None: break
+
+    sum
+
+
+func receive_only_with_service(
+    incoming: ChannelReceiver[Int],
+    outgoing: ChannelSender[Int]
+) -> Void:
+    Tripler.start(func(tripler: Tripler) -> Void:
+        warmed = tripler
+            .call(Triple(1))
+            .get_or(0)
+
+        match incoming.receive():
+            Some(v):
+                sent = outgoing.send(v + warmed)
+                void
+            None:
+                void
+    )
+
+
+func receive_only_peer(incoming: ChannelReceiver[Int], outgoing: ChannelSender[Int]) -> Void:
+    match incoming.receive():
+        Some(v):
+            sent = outgoing.send(v)
+            void
+        None:
+            void
+
+
+func send_deadlock_with_service(
+    incoming: ChannelReceiver[Int],
+    outgoing: ChannelSender[Int]
+) -> Void:
+    Tripler.start(func(tripler: Tripler) -> Void:
+        warmed = tripler
+            .call(Triple(1))
+            .get_or(0)
+
+        -- Both sides block on send() while Tripler's 2 workers sit idle.
+        sent = outgoing.send(warmed)
+        ignored = incoming.receive()
+        void
+    )
+
+
+func send_deadlock_peer(incoming: ChannelReceiver[Int], outgoing: ChannelSender[Int]) -> Void:
+    sent = outgoing.send(1)
+    ignored = incoming.receive()
+    void
+
+
+func main() -> Int:
+    allow Console:
+        answered: Result[Int, Deadlock] = ensemble (
+            questions: Channel[Int](0),
+            answers: Channel[Int](0)
+        ):
+            serve_questions(questions, answers.sender)
+            total = ask_all(questions.sender, answers)
+            yield total
+
+        match answered:
+            Ok(total): print("ensemble:${total}")
+            Err(d): print("unexpected:${d.to_string()}")
+
+        natural = ensemble left: Channel[Int](0), right: Channel[Int](0):
+            receive_only_with_service(left, right.sender)
+            receive_only_peer(right, left.sender)
+
+        match natural:
+            Ok(_): print("natural:ok")
+            Err(_): print("natural:err")
+
+        knotted = ensemble left: Channel[Int](0), right: Channel[Int](0):
+            send_deadlock_with_service(left, right.sender)
+            send_deadlock_peer(right, left.sender)
+
+        match knotted:
+            Ok(_):
+                print("deadlock:missed")
+            Err(report):
+                has_workers = report
+                    .to_string()
+                    .contains("workers wait for a call")
+
+                print("deadlock:caught:${has_workers}")
+
+    0

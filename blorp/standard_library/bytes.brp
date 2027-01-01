@@ -1,0 +1,267 @@
+---
+`Bytes`, a sequence of bytes that is its own type, not a list of small numbers.
+
+A Bytes is a List[UInt8] that only this module can open, so a byte sequence and
+a list of small numbers are different types to the checker and to the reader.
+Import it as `bytes: Bytes, from_list, String methods`.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Equatable,
+        Addable,
+        Hashable
+    int64: Int methods
+    list: List methods
+    order: max, min
+
+
+---
+An owned sequence of raw bytes, distinct from `List[UInt8]`.
+
+Contents are bytes, not characters, so there is no boundary to cut: indexes
+clamp as List's do and nothing fails.
+---
+union Bytes:
+    private Underlying(List[UInt8])
+
+
+private pure func native_to_text(data: List[UInt8]) -> Option[String]:
+    builtin("bytes.to_text")
+
+
+private pure func native_to_bytes(text: String) -> List[UInt8]:
+    builtin("string.to_bytes")
+
+
+---
+Wraps a list of bytes as `Bytes` without copying.
+---
+pure func from_list(values: List[UInt8]) -> Bytes:
+    Bytes.Underlying(values)
+
+
+---
+Returns the underlying list of bytes without copying.
+---
+pure func to_list(data: Bytes) -> List[UInt8]:
+    match data:
+        Bytes.Underlying(contents): contents
+
+
+---
+Returns the number of bytes in `data`.
+---
+pure func length(data: Bytes) -> Int:
+    match data:
+        Bytes.Underlying(contents): contents.length()
+
+
+---
+Returns True when `data` contains no bytes.
+---
+pure func is_empty(data: Bytes) -> Bool:
+    match data:
+        Bytes.Underlying(contents): contents.is_empty()
+
+
+---
+Returns the byte at `index`, or None when `index` is out of bounds.
+---
+pure func get(data: Bytes, index: Int) -> Option[UInt8]:
+    match data:
+        Bytes.Underlying(contents): contents.get(index)
+
+
+---
+Returns the byte at `index`, or `fallback` when `index` is out of bounds.
+---
+pure func get_or(data: Bytes, index: Int, fallback: UInt8) -> UInt8:
+    match data:
+        Bytes.Underlying(contents): contents.get_or(index, fallback)
+
+
+---
+Keeps the bytes from `start` up to, not including, `end`.
+
+Both bounds clamp to `data`, and an `end` before `start` gives empty data,
+as List's `take` and `drop` clamp their count: nothing fails.
+
+A slice is a copy of its own length, so walk data with an offset: re-slicing
+what is left in a loop is quadratic (7.3 billion instructions for 200 KB).
+---
+pure func slice(data: Bytes, start: Int, end: Int) -> Bytes:
+    match data:
+        Bytes.Underlying(contents): Bytes.Underlying(contents.slice(start, end))
+
+
+---
+Whether the first bytes of `data` equal `prefix`; every value starts with empty data.
+---
+pure func starts_with(data: Bytes, prefix: Bytes) -> Bool:
+    data_contents = match data:
+        Bytes.Underlying(data_contents): data_contents
+
+    match prefix:
+        Bytes.Underlying(prefix_contents): data_contents.starts_with(prefix_contents)
+
+
+---
+Appends one byte, in place when `data` is uniquely owned.
+---
+pure func append_byte(data: Bytes, value: UInt8) -> Bytes:
+    match data:
+        Bytes.Underlying(contents): Bytes.Underlying(contents.append(value))
+
+
+---
+Finds the first index at or after `start` that holds `value`, or None.
+
+`start` clamps to 0 through the length: a negative start is 0, not counted
+from the end.
+---
+pure func index_of_byte(data: Bytes, value: UInt8, start: Int) -> Option[Int]:
+    contents = data.to_list()
+
+    var index = start
+        .max(0)
+        .min(contents.length())
+
+    var found: Option[Int] = None
+
+    while index < contents.length():
+        -- index is below the length, so the fallback is never read.
+        if contents.get_or(index, 0) == value:
+            found = Some(index)
+            break
+
+        index = index + 1
+
+    found
+
+
+-- Whether wanted's bytes are at offset in contents. The caller has checked that
+-- they fit, so no fallback is read, and index_of's loop checks no bound twice.
+private pure func fits_at(contents: List[UInt8], wanted: List[UInt8], offset: Int) -> Bool:
+    var matches: Bool = True
+
+    for index in 0..wanted.length():
+        if contents.get_or(offset + index, 0) != wanted.get_or(index, 0):
+            matches = False
+            break
+
+    matches
+
+
+---
+Whether `needle`'s bytes are at `offset` in `data`, copying nothing.
+
+False where they do not fit.
+---
+pure func occurs_at(data: Bytes, needle: Bytes, offset: Int) -> Bool:
+    -- The bound cannot overflow, so `and` may evaluate it whole; the `if` guards the reads.
+    if (offset >= 0).and(offset <= data.length() - needle.length()):
+        data
+            .to_list()
+            .fits_at(needle.to_list(), offset)
+    else:
+        False
+
+
+---
+Finds the first index at or after `start` where `needle`'s bytes occur, or None.
+
+`start` clamps as `index_of_byte`'s does; an empty `needle` occurs at the
+clamped start.
+---
+pure func index_of(data: Bytes, needle: Bytes, start: Int) -> Option[Int]:
+    contents = data.to_list()
+    wanted = needle.to_list()
+    last = contents.length() - wanted.length()
+
+    var index = start
+        .max(0)
+        .min(contents.length())
+
+    var found: Option[Int] = None
+
+    while index <= last:
+        if contents.fits_at(wanted, index):
+            found = Some(index)
+            break
+
+        index = index + 1
+
+    found
+
+
+---
+Splits `data` at each occurrence of `separator`, each piece a copy.
+
+n separators give n + 1 pieces. Empty data gives one empty piece, and an empty
+separator gives `[data]`.
+---
+pure func split(data: Bytes, separator: Bytes) -> List[Bytes]:
+    var pieces: List[Bytes] = []
+    var start = 0
+
+    var searching = separator
+        .is_empty()
+        .not()
+
+    while searching:
+        match data.index_of(separator, start):
+            Some(at):
+                pieces = pieces.append(data.slice(start, at))
+                start = at + separator.length()
+            None:
+                searching = False
+
+    pieces.append(data.slice(start, data.length()))
+
+
+---
+Decodes `data` as UTF-8 text, or returns None when `data` is not valid UTF-8.
+
+Empty data decodes to the empty string.
+---
+pure func to_text(data: Bytes) -> Option[String]:
+    match data:
+        Bytes.Underlying(contents): contents.native_to_text()
+
+
+---
+Returns the UTF-8 bytes of `text`, including any NUL byte it holds.
+---
+pure func to_bytes(text: String) -> Bytes:
+    Bytes.Underlying(text.native_to_bytes())
+
+
+implements Equatable for Bytes:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left_contents = match left:
+            Bytes.Underlying(left_contents): left_contents
+
+        match right:
+            Bytes.Underlying(right_contents): left_contents == right_contents
+
+
+-- Concatenation, in place when the left side is uniquely owned.
+implements Addable for Bytes:
+    pure func add(left: Self, right: Self) -> Self:
+        left_contents = match left:
+            Bytes.Underlying(left_contents): left_contents
+
+        match right:
+            Bytes.Underlying(right_contents): Bytes.Underlying(left_contents.concat(right_contents))
+
+
+implements Hashable for Bytes:
+    pure func hash(value: Self) -> Int:
+        match value:
+            Bytes.Underlying(contents): contents.hash()

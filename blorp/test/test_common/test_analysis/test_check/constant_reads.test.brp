@@ -1,0 +1,162 @@
+---
+A constant read publishes `ReadConstant` with the constant's identity, and a
+callable constant's call reads the constant as its callee. An initializer is a
+pure body with no parameters, its InitializerBody, so its bindings scope to it
+and it may read other constants; an impure call in one says why a constant
+must be pure.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: analyze, binding_definition, checked_functions
+    ../../../../src/common/analysis/check/model as checked
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/ids: constant_number
+    ../../../support/input: checked_source, elaborated_bodies, parse
+
+
+private SOURCE: String =
+    |record Limits { low: Int, high: Int }
+    |pure func double(value: Int) -> Int:
+    |    value
+    |LIMITS: Limits = { low = 1, high = 9 }
+    |NAMES: List[String] = ["one", "two"]
+    |DOUBLE: pure (Int) -> Int = double
+    |pure func limits() -> Limits:
+    |    LIMITS
+    |pure func names() -> List[String]:
+    |    NAMES
+    |pure func twice() -> Int:
+    |    DOUBLE(2)
+    |func main() -> Int:
+    |    0
+    |
+
+
+-- The returned value of the function declared at this position in SOURCE.
+private pure func returned_value(position: Int) -> Option[checked.CheckedExpr]:
+    match checked_source(SOURCE):
+        Err(_):
+            None
+        Ok(program):
+            match elaborated_bodies(checked_functions(program).functions).get(position):
+                Some(function):
+                    match function.body:
+                        checked.CheckedValueBody(checked.ReturnExpression(value)): Some(value)
+                        _: None
+                None:
+                    None
+
+
+-- A called constant's callee is a read of the constant.
+pure test func a_called_constant_reads_the_constant_as_callee() -> Result[Void, TestFailure]:
+    value ?= returned_value(3)
+
+    match value.form:
+        checked.InvokeFunction(call):
+            match call.target:
+                checked.ValueCall(callee):
+                    match callee.form:
+                        checked.ReadConstant(id): assert constant_number(id) == 2
+                        _: assert False, "expected the callee to read a constant"
+                _:
+                    assert False, "expected a call of a value"
+        _:
+            assert False, "expected the returned value to be a call"
+
+    Ok(void)
+
+
+-- LABEL's initializer matches on a pair holding BASE and binds `other` in
+-- its own body.
+private INITIALIZER: String =
+    |BASE: Int = 7
+    |LABEL: String = match (BASE, 2):
+    |    (7, _): "seven"
+    |    (other, _): "other"
+    |func main() -> Int:
+    |    0
+    |
+
+
+pure test func an_initializer_is_a_body_that_reads_a_constant() -> Result[Void, TestFailure]:
+    analysis = parse(INITIALIZER).map(analyze)
+
+    program ?= checked_source(INITIALIZER)
+    attempt ?= analysis
+    analysed ?= attempt.map_err(render_failure)
+    label ?= checked_functions(program).constants.get(1)
+
+    match label.value.form:
+        checked.Match(join):
+            match join.scrutinee.form:
+                checked.ConstructTuple([first, _]):
+                    match first.form:
+                        checked.ReadConstant(id): assert constant_number(id) == 0
+                        _: assert False, "expected the first pair element to read a constant"
+                _:
+                    assert False, "expected the match to scrutinize a pair"
+        _:
+            assert False, "expected the initializer to be a match"
+
+    defined ?= analysed.binding_definition({
+        owner = checked.InitializerBody(label.id),
+        binding = checked.binding_id(0)
+    })
+
+    assert defined.named
+    Ok(void)
+
+
+private IMPURE: String =
+    |func read_config() -> String:
+    |    "x"
+    |CONFIG: String = read_config()
+    |func main() -> Int:
+    |    0
+    |
+
+
+pure test func an_impure_call_in_a_constant_says_why() -> Result[Void, TestFailure]:
+    error ?= testing.expect_err(
+        checked_source(IMPURE).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert error.message == "a constant cannot call `read_config`, which is impure"
+
+    assert (
+        error.help
+        == "a constant is computed once, while compiling, so it can call only pure functions; call `read_config` in `main` and pass its result where it is needed"
+    )
+
+    assert error.span.start == 55
+    assert error.span.end == 66
+    Ok(void)
+
+
+-- `limits` and `names` read the first and second constant by identity.
+pure test "a constant read publishes its identity":
+    reads = [1, 2].map(pure func(position: Int) -> Option[Int]:
+        match returned_value(position).map(
+            pure func(value: checked.CheckedExpr) -> checked.CheckedForm:
+                value.form
+        ):
+            Some(checked.ReadConstant(id)): Some(constant_number(id))
+            _: None
+    )
+
+    expected: List[Option[Int]] = [Some(0), Some(1)]
+    assert reads == expected
+
+
+pure test "a called constant reads the constant as callee":
+    assert a_called_constant_reads_the_constant_as_callee()
+
+
+pure test "an initializer is a body that reads a constant":
+    assert an_initializer_is_a_body_that_reads_a_constant()
+
+
+pure test "an impure call in a constant says why":
+    assert an_impure_call_in_a_constant_says_why()

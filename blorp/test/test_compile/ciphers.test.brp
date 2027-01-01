@@ -1,0 +1,276 @@
+---
+End-to-end checks of the ciphers that TLS is made of. No program can import the
+library's internal modules, so each case copies the library, adds a module of its own
+from fixtures/ciphers, and compiles a program against the copy.
+
+cipher_cases.brp holds the RFCs' numbers. secret_paths.brp holds each computation on
+secrets, and trace.c counts the ways that the compiled program goes on many secrets.
+It must be one, at -O0 and at -O2, since an optimizer can both add a branch and hide
+one. What the count cannot see: a path so rare that no secret tried takes it, which is
+why P-256's field is also run on chosen numbers, an instruction whose own time depends
+on its numbers, a branch that the C compiler makes after it has added its hooks, and
+with GCC, which hooks blocks of code alone, an address or a divisor.
+---
+import:
+    ../driver/e2e: E2eContext, check_in_context
+    ../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        CompileCeiling,
+        CompileInput(SuiteRoots),
+        NativeRun,
+        STRICT_C_FLAGS,
+        StrictReport(BalancedAtAnyCount),
+        compile_allocations,
+        isolated,
+        library_with,
+        once,
+        run_expecting,
+        verify_program
+
+
+private FIXTURES: String = "blorp/test/test_compile/fixtures/ciphers"
+private RUN_TIMEOUT_MS: Int = 120000
+
+
+-- The compile's measured cost, 863994, plus 15%. As a test file the cases cost more to
+-- compile than the old suite runner did (739144, ceiling 850016).
+private VECTORS_CEILING: CompileCeiling = { allocations = 993593 }
+
+
+private VECTORS_STDOUT: String =
+    |[PASS] ${FIXTURES}/vectors.test.brp:35:1 "RFC 8439's example seals and opens"
+    |[PASS] ${FIXTURES}/vectors.test.brp:39:1 "RFC 8439's decryption example opens"
+    |[PASS] ${FIXTURES}/vectors.test.brp:43:1 "a record's number changes the nonce"
+    |[PASS] ${FIXTURES}/vectors.test.brp:47:1 "the edges of Poly1305"
+    |[PASS] ${FIXTURES}/vectors.test.brp:51:1 "every length to 130 bytes"
+    |[PASS] ${FIXTURES}/vectors.test.brp:55:1 "any changed byte is refused"
+    |[PASS] ${FIXTURES}/vectors.test.brp:59:1 "any cut is refused"
+    |[PASS] ${FIXTURES}/vectors.test.brp:63:1 "RFC 7748's examples"
+    |[PASS] ${FIXTURES}/vectors.test.brp:67:1 "two sides agree"
+    |[PASS] ${FIXTURES}/vectors.test.brp:71:1 "shares past the prime, and the top bit"
+    |[PASS] ${FIXTURES}/vectors.test.brp:75:1 "shares that fix the secret are refused"
+    |[PASS] ${FIXTURES}/vectors.test.brp:79:1 "only 32 bytes make a key"
+    |[PASS] ${FIXTURES}/vectors.test.brp:83:1 "keys are equal only byte for byte"
+    |[PASS] ${FIXTURES}/vectors.test.brp:87:1 "FIPS 197's AES-128 example"
+    |[PASS] ${FIXTURES}/vectors.test.brp:91:1 "GCM's test cases 1 to 4"
+    |[PASS] ${FIXTURES}/vectors.test.brp:95:1 "AES-GCM's numbers change the nonce"
+    |[PASS] ${FIXTURES}/vectors.test.brp:99:1 "AES-GCM seals every length to 130 bytes"
+    |[PASS] ${FIXTURES}/vectors.test.brp:103:1 "AES-GCM refuses changes and cuts"
+    |[PASS] ${FIXTURES}/vectors.test.brp:107:1 "an AES key is its first 16 bytes"
+    |[PASS] ${FIXTURES}/vectors.test.brp:111:1 "the nonce past 32 bits"
+    |[PASS] ${FIXTURES}/vectors.test.brp:115:1 "both ciphers take numbers past 32 bits"
+    |[PASS] ${FIXTURES}/vectors.test.brp:119:1 "RFC 8448's P-256 shares"
+    |[PASS] ${FIXTURES}/vectors.test.brp:123:1 "RFC 8448's P-256 secret, from both sides"
+    |[PASS] ${FIXTURES}/vectors.test.brp:127:1 "P-256's scalars 1, n - 1 and n + 1"
+    |[PASS] ${FIXTURES}/vectors.test.brp:131:1 "P-256's scalars 0 and n give nothing"
+    |[PASS] ${FIXTURES}/vectors.test.brp:135:1 "P-256's points with x 0 and y 1"
+    |[PASS] ${FIXTURES}/vectors.test.brp:139:1 "unusable P-256 shares are refused"
+    |27 passed, 0 failed
+    |
+
+
+private func verify_vectors(context: E2eContext) -> Result[Void, String]:
+    library ?= library_with(context.work_directory + "/cipher_vectors_library", [
+        FIXTURES + "/cipher_cases.brp"
+    ])
+
+    verify_program(context.compiler, context.c_compiler, context.work_directory, {
+        name = "cipher_vectors",
+        input = SuiteRoots(FIXTURES + "/vectors.test.brp", []),
+        library_root = library,
+        ceiling = VECTORS_CEILING,
+        runs = once(0, VECTORS_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+
+-- What the C compiler can report to trace.c, and whether that is more than blocks.
+private record Hooks {
+    flag: String,
+    sees_addresses: Bool
+}
+
+
+-- Asked of the compiler itself, since `cc` may be either.
+private func available_hooks(c_compiler: CCompiler) -> Result[Hooks, String]:
+    ask ?= isolated(c_compiler.path, ["-dM", "-E", "-x", "c", "/dev/null"])
+    macros ?= run_expecting("the C compiler's macros", ask, COMPILATION_TIMEOUT_MS, 0)
+
+    if macros.stdout.contains("#define __clang__ "):
+        Ok({
+            flag = "-fsanitize-coverage=trace-pc-guard,trace-loads,trace-stores,trace-div,trace-gep",
+            sees_addresses = True
+        })
+    else:
+        Ok({ flag = "-fsanitize-coverage=trace-pc", sees_addresses = False })
+
+
+-- Computations that must go one way whatever the secret, by constant_time.brp's names.
+private ONE_WAY: List[String] = [
+    "key exchange",
+    "sealing",
+    "opening",
+    "refusing",
+    "comparing",
+    "authenticating",
+    "scheduling keys",
+    "making AES keys",
+    "sealing with AES",
+    "opening with AES",
+    "refusing with AES",
+    "sharing on P-256",
+    "agreeing on P-256",
+    "reducing P-256's edges"
+]
+
+
+-- Leaks that the count must show, or it would show no other.
+private LEAKS_BY_BRANCH: List[String] = ["leaking by branch", "leaking by comparison"]
+
+
+private LEAKS_BY_ADDRESS: List[String] = [
+    "leaking by address",
+    "leaking by record",
+    "leaking by division"
+]
+
+
+-- constant_time.brp's RUNS.
+private ONE_WAY_REPORT: String = "64 runs, 1 ways\n"
+
+
+private func count_ways(binary: String, computation: String) -> Result[String, String]:
+    run ?= isolated(binary, [computation])
+    ran ?= run_expecting(computation, run, RUN_TIMEOUT_MS, 0)
+    Ok(ran.stderr)
+
+
+private func goes_one_way(binary: String, computation: String) -> Result[Void, String]:
+    ways ?= count_ways(binary, computation)
+
+    if ways == ONE_WAY_REPORT:
+        Ok(void)
+    else:
+        Err("${binary}: ${computation}: its secret chooses its way: ${ways}")
+
+
+private func is_caught(binary: String, computation: String) -> Result[Void, String]:
+    ways ?= count_ways(binary, computation)
+
+    if (
+        ways
+            .starts_with("64 runs, ")
+            .and(ways != ONE_WAY_REPORT)
+    ):
+        Ok(void)
+    else:
+        Err("${binary}: ${computation}: the count did not show this leak: ${ways}")
+
+
+-- Checks each computation until one fails.
+private func each(
+    computations: List[String],
+    check: (String) -> Result[Void, String]
+) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for computation in computations:
+        match outcome:
+            Ok(_): outcome = check(computation)
+            Err(_): void
+
+    outcome
+
+
+-- The program's random bytes and memory come from trace.c, by these names.
+private TRACED_NAMES: List[String] = [
+    "-Dgetentropy=traced_getentropy",
+    "-Dmalloc=traced_malloc",
+    "-Dcalloc=traced_calloc",
+    "-Drealloc=traced_realloc",
+    "-Dfree=traced_free"
+]
+
+
+-- constant_time.brp, compiled against `library`, built at `level` with trace.c.
+private func build_traced(
+    compiler: String,
+    c_compiler: CCompiler,
+    library: String,
+    level: String,
+    hooks: Hooks
+) -> Result[String, String]:
+    generated = "${library}/constant_time"
+    tracer = "${library}/trace.o"
+    object = "${library}/constant_time.o"
+    binary = "${library}/constant_time${level}"
+
+    -- Writes the C; the compile's allocations are not held here.
+    _: Int ?= compile_allocations(compiler, library, [FIXTURES + "/constant_time.brp"], generated)
+
+    trace ?= isolated(
+        c_compiler.path,
+        STRICT_C_FLAGS.concat(["-O2", "-c", FIXTURES + "/trace.c", "-o", tracer])
+    )
+
+    _ ?= run_expecting("trace.c's build", trace, COMPILATION_TIMEOUT_MS, 0)
+
+    -- Without the warnings: the renamed functions lose what the C compiler knows of them.
+    compile ?= isolated(
+        c_compiler.path,
+        ["-std=c11", "-w", level, c_compiler.stack_probe, hooks.flag, "-c", generated + ".c"]
+            .concat(["-o", object])
+            .concat(TRACED_NAMES)
+    )
+
+    _ ?= run_expecting("constant_time.c at ${level}", compile, COMPILATION_TIMEOUT_MS, 0)
+    link ?= isolated(c_compiler.path, [object, tracer, "-lm", "-lpthread", "-o", binary])
+    _ ?= run_expecting("constant_time's link at ${level}", link, COMPILATION_TIMEOUT_MS, 0)
+    Ok(binary)
+
+
+private func verify_one_way(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    level: String
+) -> Result[Void, String]:
+    hooks ?= available_hooks(c_compiler)
+    library ?= library_with("${work_directory}/ways${level}", [FIXTURES + "/secret_paths.brp"])
+    binary ?= build_traced(compiler, c_compiler, library, level, hooks)
+
+    leaks = if hooks.sees_addresses:
+        LEAKS_BY_BRANCH.concat(LEAKS_BY_ADDRESS)
+    else:
+        LEAKS_BY_BRANCH
+
+    _ ?= each(leaks, func(computation: String): is_caught(binary, computation))
+    each(ONE_WAY, func(computation: String): goes_one_way(binary, computation))
+
+
+test "the RFCs' numbers, altered messages and weak shares":
+    assert check_in_context(verify_vectors)
+
+
+test "no secret chooses a computation's way at -O0":
+    assert check_in_context(
+        func(context: E2eContext): verify_one_way(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            "-O0"
+        )
+    )
+
+
+test "no secret chooses a computation's way at -O2":
+    assert check_in_context(
+        func(context: E2eContext): verify_one_way(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            "-O2"
+        )
+    )

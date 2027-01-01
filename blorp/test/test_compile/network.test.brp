@@ -1,0 +1,610 @@
+---
+End-to-end cases for network/tcp (NETWORKING_PLAN.md, sections 2 and 3), on
+loopback and on ports the system chooses. fixtures/network/local.brp needs no
+peer: it runs as a harness program, with exact stdout and a balanced strict
+report whose count is not held, since it lists the process's descriptors and
+an emulator's own descriptors are listed too. fixtures/network/client.brp
+talks to fixtures/network/peer.c, which listens, starts the client with its
+port, and serves it as each case's mode says. The client compiles once within
+its ceiling, and each case runs its normal and its strict binary through the
+peer with exact stdout. A strict run's report must balance, but its count is
+not held: how many receives a payload takes depends on how the kernel
+delivers it. fixtures/network/server.brp serves on a port the system chooses,
+and fixtures/network/clients.c starts it, connects to it, and stops it with a
+line on its standard input, which cancels its serve through `first:`, so it
+returns, and its strict binary's report must balance.
+fixtures/network/http_server.brp serves HTTP the same way, but stops at
+SIGTERM, through wait_for_termination, and fixtures/network/http_clients.c
+checks its replies byte for byte. fixtures/network/race_serve.brp needs no peer:
+it races `serve` in `first:` on a listener it lends itself, against clients of
+its own, and runs as a harness program like local.brp. So do fixtures/network/http_streamed.brp,
+which serves with `serve_http_streamed`, and http_streamed_faults.brp, which is compiled
+against a copy of the library with a module that takes the server's state away.
+---
+import:
+    testing: TestFailure
+    ../driver/e2e: E2eContext, check_in_context, check_program
+    ../driver/harness:
+        CCompiler,
+        CompileCeiling,
+        CompileInput(SingleSource),
+        NativeRun,
+        Program,
+        ProgramBinaries,
+        StrictReport(BalancedAtAnyCount),
+        build_c_side,
+        build_program,
+        fixture_program,
+        isolated,
+        library_with,
+        once,
+        run_expecting,
+        strict_leak_check,
+        verify_program
+    ../driver/reports: verify_accounting
+    ./network_peer: PeerCase, RUN_TIMEOUT_MS, run_through_peer
+
+
+private PEER_SOURCE: String = "blorp/test/test_compile/fixtures/network/peer.c"
+private CLIENTS_SOURCE: String = "blorp/test/test_compile/fixtures/network/clients.c"
+private HTTP_CLIENTS_SOURCE: String = "blorp/test/test_compile/fixtures/network/http_clients.c"
+private HTTP_EXCHANGE_FIXTURES: String = "blorp/test/test_compile/fixtures/network"
+
+-- 940559 measured, plus 15%.
+private HTTP_EXCHANGE_CEILING: CompileCeiling = { allocations = 1081643 }
+
+
+private HTTP_EXCHANGE_STDOUT: String =
+    |ok: slow first request timeout
+    |ok: mid-body request timeout
+    |ok: idle timeout before second request
+    |ok: send small vs large split and remaining budget
+    |ok: refuse send failure still records rejection
+    |ok: expect 100-continue ordering and failure
+    |ok: one-byte fragmented head length and chunked
+    |ok: cutoff reset and cancel close silently
+    |ok: buffer trim over 128 KiB pipelined
+    |ok: HTTP/1.0 default close and keep-alive
+    |ok: closing emits connection close and stops
+    |ok: malformed head after a kept response
+    |ok: padded chunks refused wherever they are cut
+    |
+
+
+-- What http_streamed.brp prints: every byte that each client got but the dates.
+private HTTP_STREAMED_STDOUT: String =
+    |port 0: a port is 1 to 65535; for a free port, use listener_on_any_port
+    |get: HTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |pipelined: HTTP/1.1 200 OK | content-length: 6 |  | echo aHTTP/1.1 200 OK | content-length: 5 |  | helloHTTP/1.1 200 OK | content-length: 6 |  | echo bHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |content in chunks, sent apart: HTTP/1.1 200 OK | content-length: 8 |  | echo abcHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |work longer than the timeout: HTTP/1.1 100 Continue |  | HTTP/1.1 200 OK | content-length: 10 |  | echo afterHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |content never sent: HTTP/1.1 100 Continue |  | <end>
+    |slow head, then slow content: not answered
+    |unread content: HTTP/1.1 200 OK | content-length: 15 | connection: close |  | did not read it<end>
+    |a large upload, unread: HTTP/1.1 200 OK | content-length: 15 | connection: close |  | did not read it<end>
+    |no content to leave unread: HTTP/1.1 200 OK | content-length: 15 |  | did not read itHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |length over the limit: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |length at the limit: HTTP/1.1 200 OK | content-length: 21 |  | echo 0123456789abcdefHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |chunks over the limit: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |a second answer: HTTP/1.1 500 Internal Server Error | content-length: 0 |  | HTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |the first of two answers: HTTP/1.1 200 OK | content-length: 6 |  | echo aHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |a second answer to a GET: HTTP/1.1 500 Internal Server Error | content-length: 0 |  | HTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |an answer inside an answer: HTTP/1.1 200 OK | content-length: 6 |  | echo aHTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |an answer after a refusal: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |a second refusal: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |an answer to keep: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |an answer kept for later: HTTP/1.1 200 OK | content-length: 5 |  | hello<end>
+    |and with content: <end>
+    |content-length 0, the next whole: HTTP/1.1 200 OK | content-length: 5 |  | echo HTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |content-length 0, the next split: HTTP/1.1 200 OK | content-length: 5 |  | echo HTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |rejected: the first line is not a valid HTTP/1.1 start line: it is METHOD SP target SP HTTP/1.1 or HTTP/1.1 SP status SP reason, ending in CRLF
+    |a malformed head after a kept response: HTTP/1.1 200 OK | content-length: 5 |  | helloHTTP/1.1 400 Bad Request | content-length: 0 | connection: close |  | <end>
+    |rejected: the first line is not a valid HTTP/1.1 start line: it is METHOD SP target SP HTTP/1.1 or HTTP/1.1 SP status SP reason, ending in CRLF
+    |a malformed head behind content: HTTP/1.1 200 OK | content-length: 6 |  | echo aHTTP/1.1 400 Bad Request | content-length: 0 | connection: close |  | <end>
+    |many requests: 401 answered
+    |a client that stops reading: part of 1 response, ended True
+    |closing during a handler: HTTP/1.1 200 OK | content-length: 5 | connection: close |  | hello<end>
+    |
+
+
+-- What http_streamed_faults.brp prints. In each case the request behind the one that loses
+-- its state is never answered, and the bystander is.
+private HTTP_STREAMED_FAULTS_STDOUT: String =
+    |no state to open
+    |  client: <over>
+    |  handler: /answered
+    |  client: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |  given back: 1048575
+    |lost before a GET is answered
+    |  handler: /before
+    |  lost: True
+    |  client: <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost before a whole response is given
+    |  handler: /before
+    |  lost: True
+    |  client: <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost before content is read
+    |  handler: /before
+    |  lost: True
+    |  client: <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost after content is read
+    |  handler: /before
+    |  lost: True
+    |  handler: /lose-inside
+    |  client: <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost while the content is read
+    |  handler: /before
+    |  client: HTTP/1.1 100 Continue |  | 
+    |  lost: True
+    |  handler: /lose-newest
+    |  handler: /reading
+    |  client: <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost while the answer is sent
+    |  handler: /before
+    |  lost: True
+    |  handler: /lose-newest
+    |  client: 16777216 bytes, then <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |
+
+
+-- Each ceiling is the compile's measured cost plus 15%.
+-- LOCAL_CEILING: 284637 measured, with the two lookups of localhost.
+private LOCAL_CEILING: CompileCeiling = { allocations = 327333 }
+-- 786915 measured: it compiles the HTTP stack beside the echo.
+private RACE_SERVE_CEILING: CompileCeiling = { allocations = 904952 }
+-- 211533 measured.
+private SESSION_CEILING: CompileCeiling = { allocations = 243263 }
+private CLIENT_CEILING: CompileCeiling = { allocations = 216083 }
+private SERVER_CEILING: CompileCeiling = { allocations = 253796 }
+-- 702647 measured, as the HTTP stack brings in more of the library.
+private HTTP_SERVER_CEILING: CompileCeiling = { allocations = 808045 }
+-- 865716 measured.
+private HTTP_STREAMED_CEILING: CompileCeiling = { allocations = 961207 }
+-- 823257 measured.
+private HTTP_STREAMED_FAULTS_CEILING: CompileCeiling = { allocations = 938280 }
+-- 2245847 measured, plus 15%.
+private HTTP_SERVICE_CEILING: CompileCeiling = { allocations = 2582724 }
+-- 2826148 measured: every program that fetches compiles the library's TLS, with both of
+-- its suites and both of its groups, and its judge of certificates.
+private HTTP_CLIENT_CEILING: CompileCeiling = { allocations = 3250070 }
+
+
+-- What local.brp prints. Each error is its Stringable text.
+private LOCAL_STDOUT: String =
+    |listen on 0: failed: a port is 1 to 65535; for a free port, use listener_on_any_port
+    |listen on 65536: failed: a port is 1 to 65535; for a free port, use listener_on_any_port
+    |connect to 0: failed: a port is 1 to 65535
+    |connect to 70000: failed: a port is 1 to 65535
+    |listen on a port in use: failed: another program, or an earlier run still exiting, is listening on this port
+    |connect to a closed port: failed: nothing is listening on that port; start the server, or check the port
+    |connect over IPv4 to an IPv6 listener: failed: nothing is listening on that port; start the server, or check the port
+    |localhost: loopback addresses, each once
+    |localhost from two tasks: loopback addresses, each once; loopback addresses, each once
+    |failed: the body failed; failed: the body failed; descriptors: none left open
+    |
+
+
+-- What fixtures/network/http_client.brp prints: one line for each case. The server
+-- prints `server saw` when a request reaches it that it will not answer, so the line
+-- shows how many times a POST arrived.
+private HTTP_CLIENT_STDOUT: String =
+    |content-length: 200 OK, 5 bytes, hello
+    |chunked: 200 OK, 11 bytes, hello world
+    |until close: 200 OK, 11 bytes, until close
+    |204: 204 No Content, 0 bytes, 
+    |304 with a length: 304 Not Modified, 0 bytes, 
+    |after 100 Continue: 200 OK, 2 bytes, ok
+    |a head at the limit: 200 OK, 2 bytes, ok
+    |a head one over: failed: the response's headers are larger than this client reads (64 KiB, 16 KiB of trailers, 100 fields a section), which cannot be raised; the server must send less
+    |trailers at the limit: 200 OK, 2 bytes, ok
+    |trailers one over: failed: the response's headers are larger than this client reads (64 KiB, 16 KiB of trailers, 100 fields a section), which cannot be raised; the server must send less
+    |a head of 100 fields: 200 OK, 2 bytes, ok
+    |a head of 101 fields: failed: the response's headers are larger than this client reads (64 KiB, 16 KiB of trailers, 100 fields a section), which cannot be raised; the server must send less
+    |localhost: 200 OK, 5 bytes, hello
+    |localhost, where ::1 has no server: 200 OK, 5 bytes, hello
+    |HEAD with a length: 200 OK, 0 bytes, 
+    |no user info: failed: the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/
+    |not http: failed: the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/
+    |an address that is a number: failed: the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/
+    |a bracket that holds no address: failed: the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/
+    |refused: failed: nothing is listening on that port; start the server, or check the port
+    |silent until the timeout: failed: no whole response within the timeout; raise timeout, or check the server
+    |cancelled: gave up, and the send ended with it
+    |closed unanswered: failed: the connection ended before the response was whole
+    |cut short: failed: the connection ended before the response was whole
+    |HTTP/2: failed: the server's response is not valid HTTP/1.1: the first line is not a valid HTTP/1.1 start line: it is METHOD SP target SP HTTP/1.1 or HTTP/1.1 SP status SP reason, ending in CRLF
+    |a body at the limit: 200 OK, 5 bytes, hello
+    |a body one over: failed: the response is larger than max_body_bytes; raise it if the server is trusted
+    |a chunked body at the limit: 200 OK, 11 bytes, hello world
+    |a chunked body one over: failed: the response is larger than max_body_bytes; raise it if the server is trusted
+    |chunks padded past reading: failed: the server's response is not valid HTTP/1.1: the chunked body carries too much framing for its content: drop chunk extensions and leading zeros of chunk sizes, or send larger chunks
+    |until close at the limit: 200 OK, 11 bytes, until close
+    |until close one over: failed: the response is larger than max_body_bytes; raise it if the server is trusted
+    |server saw POST /closed
+    |POST sent once: failed: the connection ended before the response was whole
+    |POST with no time left is not sent: failed: no whole response within the timeout; raise timeout, or check the server
+    |answered with a length, then reset: 413 Content Too Large, 4 bytes, stop
+    |answered until close, then reset: failed: the connection ended before the response was whole
+    |answered before its content was read: 413 Content Too Large, 0 bytes, 
+    |redirect: 200 OK, 5 bytes, hello
+    |redirect loop: 302 Found, 0 bytes, 
+    |send does not follow: 302 Found, 0 bytes, 
+    |303 turns POST into GET: 200 OK, 3 bytes, GET
+    |307 keeps POST and its content: 200 OK, 7 bytes, payload
+    |same origin keeps secrets: 200 OK, 64 bytes, host,user-agent,authorization,cookie,x-api-key,accept,connection
+    |other origin keeps no secrets: 200 OK, 33 bytes, host,user-agent,accept,connection
+    |redirect to user info: failed: the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/
+    |one deadline for every hop: failed: no whole response within the timeout; raise timeout, or check the server
+    |predicate denies one IP and falls through to loopback4: 200 OK, 5 bytes, hello
+    |predicate denies one IP and other is refused: both refused
+    |predicate denies every IP: failed: permission denied
+    |predicate denies dns lookup: failed: permission denied
+    |done
+    |
+
+
+private ECHOED: String = "echoed 200000 bytes, the same bytes, from 127.0.0.1, on the port it connected to\n"
+
+
+-- Builds the peer and the client, then runs each case on the client's normal
+-- binary and then its strict one, until one fails.
+private func verify_peer_cases(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    cases: List[PeerCase]
+) -> Result[Void, String]:
+    peer ?= build_c_side(c_compiler, work_directory, PEER_SOURCE, "network_peer")
+
+    binaries: ProgramBinaries ?= build_program(
+        compiler,
+        c_compiler,
+        work_directory,
+        fixture_program("network_client", "network/client", CLIENT_CEILING, [])
+    )
+
+    var outcome: Result[Void, String] = Ok(void)
+
+    for case in cases:
+        match outcome:
+            Ok(_):
+                outcome = run_through_peer(peer, binaries.normal, False, case)
+
+                match outcome:
+                    Ok(_): outcome = run_through_peer(peer, binaries.strict, True, case)
+                    Err(_): void
+            Err(_):
+                void
+
+    outcome
+
+
+-- The client's cases: an echo of more than one receive holds, the same from
+-- two fibers to a peer that serves one connection at a time, a receive from a
+-- peer that reset the connection, and sends after the peer's FIN until one
+-- finds it gone, which SIGPIPE must not end.
+private PEER_CASES: List[PeerCase] = [
+    { peer = ["echo", "1"], mode = "echo", stdout = ECHOED },
+    { peer = ["echo", "2"], mode = "echo_on_fibers", stdout = ECHOED + ECHOED },
+    {
+        peer = ["reset"],
+        mode = "reset",
+        stdout = "receive: the peer has gone: it reset or closed the connection\n"
+    },
+    {
+        peer = ["vanish"],
+        mode = "vanish",
+        stdout = "end of input, then send: the peer has gone: it reset or closed the connection\n"
+    }
+]
+
+
+-- What race_serve.brp prints: a client of each serve on a free port, one of
+-- them through a pipeline block, the
+-- connection ceiling, and the descriptors that its rounds left open.
+private RACE_SERVE_STDOUT: String =
+    |echo: hello
+    |stream: hello
+    |http: HTTP/1.1 200 OK
+    |two serves: left and right
+    |ceiling at least 1: True
+    |descriptors: none left open
+    |
+
+
+-- What session.brp prints: a client that talks through a wrapper of its connection.
+private SESSION_STDOUT: String =
+    |session: echoed True
+    |closed
+    |
+
+
+-- What clients.c prints when the server passes each of its checks.
+private SERVED_STDOUT: String =
+    |echo: 20 clients each got their own line back
+    |peer: a client got back its own address and port
+    |admission: a third client waited until one of two held handlers had ended
+    |reset: a client that reset before its accept left the server serving the next
+    |the server returned once its serve was cancelled
+    |
+
+
+-- What http_clients.c prints when the HTTP server passes each of its checks.
+private HTTP_SERVED_STDOUT: String =
+    |get: a GET was answered 200 with the answer
+    |keep-alive: two requests in turn on one connection were both answered
+    |pipelining: two requests in one write were answered in order
+    |continue: 100-continue was answered 100 before the content, then the echo
+    |too large: a content length over the limit was answered 413 with no 100, and the connection closed
+    |one byte: content sent a byte per write was echoed whole
+    |trailers: chunked content and trailers sent a byte per write were read to their end
+    |malformed: a malformed request line was answered 400, the connection closed, and the server reported it
+    |slow start: a connection that sent nothing was closed at the request timeout, not the idle timeout
+    |burst: 2000 pipelined requests in one write were answered in order and in full
+    |large: content longer than the head's send arrived whole, and the next reply followed it
+    |clean close: clients that closed after one reply left the server serving the next
+    |closing: a request being answered at SIGTERM was answered with connection: close, and the connection closed
+    |the server returned 0 at SIGTERM, once it had drained
+    |
+
+
+-- The clients' run against `server`: they exit 0 and print `expected`. They
+-- copy to their standard error what the server writes there that they do not
+-- read themselves: nothing from the normal binary, and from the strict one,
+-- which returns once its serve is cancelled or at SIGTERM, a report that must balance at any
+-- count, as a peer case's does.
+private func run_clients(
+    clients: String,
+    server: String,
+    strict: Bool,
+    expected: String
+) -> Result[Void, String]:
+    started ?= isolated(clients, [server])
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(server, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+
+    _: Void ?= if strict:
+        verify_accounting(ran.stderr, True).map_err(pure func(error: String): "${server}: ${error}")
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${server}: expected no stderr; got ${ran.stderr}")
+
+    if ran.stdout == expected:
+        Ok(void)
+    else:
+        Err("${server}: expected stdout ${expected}; got ${ran.stdout}")
+
+
+-- Builds `clients_source` and the server fixture, then runs the clients
+-- against the server's normal binary and then its strict one.
+private func verify_served(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    clients_source: String,
+    server: Program,
+    expected: String
+) -> Result[Void, String]:
+    clients ?= build_c_side(c_compiler, work_directory, clients_source, "${server.name}_clients")
+    binaries: ProgramBinaries ?= build_program(compiler, c_compiler, work_directory, server)
+    _ ?= run_clients(clients, binaries.normal, False, expected)
+    run_clients(clients, binaries.strict, True, expected)
+
+
+private func check_peer_cases(cases: List[PeerCase]) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_peer_cases(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            cases
+        )
+    )
+
+
+private func check_served(
+    clients_source: String,
+    server: Program,
+    expected: String
+) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_served(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            clients_source,
+            server,
+            expected
+        )
+    )
+
+
+test "ports out of range, a port in use, a closed port and IPv4 to an IPv6 listener fail with their texts, localhost resolves alone and from two tasks at once, and scopes close their descriptors whether the body succeeds or fails":
+    assert check_program(
+        fixture_program("network_local", "network/local", LOCAL_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = LOCAL_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "a program races serve in first: on a listener it lends, on a free port: an echo server and an HTTP server answer a client of their own, two serves on one listener answer each of two clients once, every race ends on the cancel, and no descriptor is left open":
+    assert check_program(
+        fixture_program("network_race_serve", "network/race_serve", RACE_SERVE_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = RACE_SERVE_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "a resource union wrapping a lent connection sends and receives through it on loopback":
+    assert check_program(
+        fixture_program("network_session", "network/session", SESSION_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = SESSION_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "a client echoes more than a receive holds, alone and from two fibers, and a reset peer and one gone after its FIN are Reset without SIGPIPE":
+    assert check_peer_cases(PEER_CASES)
+
+
+test "a server's handler and the environment it captured are borrowed by every connection's fiber: it echoes 20 clients at once, records each one's address and port, admits two at a time, serves on after a reset before its accept, and returns with every allocation released once its serve is cancelled":
+    assert check_served(
+        CLIENTS_SOURCE,
+        fixture_program("network_server", "network/server", SERVER_CEILING, []),
+        SERVED_STDOUT
+    )
+
+
+test "an HTTP client reads each framing, tells each failure by its error, sends a POST once when the server closes without answering, reads an answer sent before its content, ends a cancelled send, follows redirects with the secrets of one origin left in it, and keeps one deadline for them all":
+    assert check_program(
+        fixture_program("network_http_client", "network/http_client", HTTP_CLIENT_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = HTTP_CLIENT_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "an HTTP server dates each final reply, answers a GET, keeps a connection for the next request, answers pipelined requests in order, sends 100 before the content it was asked to, refuses a content length over its limit with 413, echoes content sent a byte at a time, answers 400 to a malformed request and reports it, closes a connection that sends nothing at the request timeout, answers a burst of 2,000 pipelined requests in order, sends content longer than its head's send whole, serves on after clients close, and at SIGTERM answers the request in flight with connection: close and returns 0":
+    assert check_served(
+        HTTP_CLIENTS_SOURCE,
+        fixture_program("network_http_server", "network/http_server", HTTP_SERVER_CEILING, []),
+        HTTP_SERVED_STDOUT
+    )
+
+
+test "32 loopback clients hit serve_http, handling /health inline and dispatching /work through WorkerGroup.run into a declared service":
+    assert check_program(
+        fixture_program("network_http_service", "network/http_service", HTTP_SERVICE_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = "health=healthy matched=32/32\n",
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+private func verify_http_exchange(context: E2eContext) -> Result[Void, String]:
+    library ?= library_with(context.work_directory + "/http_exchange_library", [
+        HTTP_EXCHANGE_FIXTURES + "/http_exchange_cases.brp"
+    ])
+
+    verify_program(context.compiler, context.c_compiler, context.work_directory, {
+        name = "network_http_exchange",
+        input = SingleSource(HTTP_EXCHANGE_FIXTURES + "/http_exchange.brp"),
+        library_root = library,
+        ceiling = HTTP_EXCHANGE_CEILING,
+        runs = once(0, HTTP_EXCHANGE_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+
+test "network/_http_exchange handles virtual-clock timeouts, split send budgets, 100-continue ordering, fragmented bodies, cutoffs, 128 KiB trim, HTTP/1.0, closing, and linger":
+    assert check_in_context(verify_http_exchange)
+
+
+test "serve_http_streamed answers whole: content once the handler asks for it, a refused length with no 100, one response to a request whatever its handler returns, a clean close after unread content, a response cut short, or closing, and the next request on a kept connection, whole or split":
+    assert check_program(
+        fixture_program("network_http_streamed", "network/http_streamed", HTTP_STREAMED_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = HTTP_STREAMED_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+private func verify_http_streamed_faults(context: E2eContext) -> Result[Void, String]:
+    library ?= library_with(context.work_directory + "/http_streamed_faults_library", [
+        HTTP_EXCHANGE_FIXTURES + "/http_streamed_faults_cases.brp"
+    ])
+
+    verify_program(context.compiler, context.c_compiler, context.work_directory, {
+        name = "network_http_streamed_faults",
+        input = SingleSource(HTTP_EXCHANGE_FIXTURES + "/http_streamed_faults.brp"),
+        library_root = library,
+        ceiling = HTTP_STREAMED_FAULTS_CEILING,
+        runs = once(0, HTTP_STREAMED_FAULTS_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+
+test "serve_http_streamed closes a connection with no state to open unanswered, and one that loses its state without answering the request behind it, while another is answered":
+    assert check_in_context(verify_http_streamed_faults)

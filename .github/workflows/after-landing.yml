@@ -1,0 +1,199 @@
+name: After landing
+
+# The jobs that run after a commit lands on main: the language fixtures on both
+# arm64 lanes, full `make test` on amd64, and the bootstrap suite. Each job
+# runs in scripts/ci's image with no network, so it fails as it would when run
+# by hand. Beside them, the seed jobs build this commit's seed for every target,
+# and when every job has passed on a push to main, publish releases the seeds as
+# blorp-seed-<commit12>.
+#
+# Each job's timeout-minutes is based on recent slowest runs plus headroom. A
+# job that reaches it is cancelled and publish does not run: treat it as a
+# failure, not as a cancellation to rerun.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  after-landing:
+    name: ${{ matrix.job }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: linux-arm64-clang, runner: ubuntu-24.04-arm, timeout: 7 }
+          - { job: linux-arm64-gcc, runner: ubuntu-24.04-arm, timeout: 6 }
+          - { job: linux-amd64-gcc, runner: ubuntu-24.04, timeout: 25 }
+          - { job: bootstrap, runner: ubuntu-24.04-arm, timeout: 3 }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Fetch the pinned seed into a seed store
+        # The runner's architecture is its job's, so the bootstrap fetches and
+        # verifies the one seed that job needs, in the store's layout.
+        run: BLORP_COMPILER_BOOTSTRAP_CACHE_DIR="$HOME/blorp-seeds" scripts/blorp-compiler-bootstrap --print-path
+
+      - name: Run the job
+        run: scripts/ci --after --job ${{ matrix.job }} HEAD
+
+      - name: Upload the job's record
+        # A job cancelled at its timeout skips failure() steps.
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v6
+        with:
+          name: after-landing-${{ matrix.job }}
+          path: build/ci/
+
+  # The compiler's C, which every target emits alike: reference A, built from
+  # the pinned seed, emits it (scripts/blorp-seed-build c), in scripts/ci's
+  # image, where the Linux seeds were linked.
+  compiler-c:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Fetch the pinned seed into a seed store
+        run: BLORP_COMPILER_BOOTSTRAP_CACHE_DIR="$HOME/blorp-seeds" scripts/blorp-compiler-bootstrap --print-path
+
+      - name: Build the CI image
+        run: docker build --quiet --tag blorp-ci - < scripts/ci-image/Dockerfile
+
+      - name: A emits the compiler's C
+        # The commit and its date, read here because the image has no git, are
+        # what the seed's `blorp version` prints.
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$HOME/blorp-seeds:/seeds:ro" --env BLORP_COMPILER_BOOTSTRAP_CACHE_DIR=/seeds \
+            --volume "$PWD:/work" --workdir /work blorp-ci \
+            scripts/blorp-seed-build c "$GITHUB_SHA" "$(git show -s --format=%cI "$GITHUB_SHA")"
+
+      - name: Upload the C and the generated modules it compiles
+        uses: actions/upload-artifact@v6
+        with:
+          name: compiler-c
+          path: |
+            build/blorp-seed/compiler.c
+            blorp/build/generated/embedded_library.brp
+            blorp/build/generated/build_stamp.brp
+          if-no-files-found: error
+
+  # Each target links that C as B, the seed, and B must emit the same C
+  # (scripts/blorp-seed-build b): Linux in scripts/ci's image, macOS natively.
+  seed:
+    name: seed ${{ matrix.target }}
+    needs: compiler-c
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download the C and the generated modules it compiles
+        uses: actions/download-artifact@v7
+        with:
+          name: compiler-c
+
+      - name: Build the CI image
+        if: runner.os == 'Linux'
+        run: docker build --quiet --tag blorp-ci - < scripts/ci-image/Dockerfile
+
+      - name: Link the C as B, and B emits the same C
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+              --volume "$PWD:/work" --workdir /work blorp-ci scripts/blorp-seed-build b
+          else
+            scripts/blorp-seed-build b
+          fi
+
+      - name: Upload the seed
+        uses: actions/upload-artifact@v6
+        with:
+          name: seed-${{ matrix.target }}
+          path: dist/blorp-${{ matrix.target }}
+          if-no-files-found: error
+
+  # Once every job has passed on a push to main, releases the seeds, under the
+  # names the bootstrap downloads, with the C and their SHA256SUMS. A release
+  # never changes the pin: rotating blorp/bootstrap.env is a commit of its own.
+  publish:
+    needs: [after-landing, seed]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the seeds
+        uses: actions/download-artifact@v7
+        with:
+          pattern: seed-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download the C
+        uses: actions/download-artifact@v7
+        with:
+          name: compiler-c
+          path: compiler-c
+
+      - name: Publish blorp-seed-<commit12>
+        run: |
+          set -euo pipefail
+          tag=blorp-seed-${GITHUB_SHA::12}
+          # A release is never replaced.
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released." >&2
+            exit 1
+          fi
+          # GITHUB_TOKEN cannot make a tag at a commit whose workflows differ
+          # from main's, so after a later landing changes them, its run publishes.
+          changed=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" \
+            --jq '[.files[]? | select(.filename | startswith(".github/workflows/"))] | length')
+          if [ "$changed" != 0 ]; then
+            echo "::warning title=Seed not published::main has changed the workflows since $tag's commit."
+            exit 0
+          fi
+          gzip -n -c compiler-c/build/blorp-seed/compiler.c > dist/blorp-compiler.c.gz
+          (cd dist && sha256sum blorp-* > SHA256SUMS && cat SHA256SUMS)
+          # The three seeds, the C and SHA256SUMS.
+          test "$(ls dist | wc -l)" -eq 5
+          c_sha256=$(sha256sum compiler-c/build/blorp-seed/compiler.c | cut -d ' ' -f 1)
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          # scripts/install.sh installs GitHub's latest release, so this one
+          # becomes the latest unless a later commit's run has published first.
+          # A later run that publishes between this check and the upload below
+          # would still be overtaken; the next landing's release corrects it.
+          latest=--latest
+          newest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2> /dev/null || true)
+          case $newest in
+            blorp-seed-*)
+              # "ahead" says the latest release's commit comes after this one;
+              # ignore compare errors across unrelated or removed histories.
+              relation=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$newest" --jq .status 2> /dev/null || true)
+              if [ "$relation" = ahead ]; then latest=--latest=false; fi ;;
+          esac
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" "$latest" \
+            --title "Blorp seed ${GITHUB_SHA::12}" \
+            --notes "Blorp seed built by itself from $GITHUB_SHA. Every target's B emitted the same compiler C (SHA-256 $c_sha256). Built and published by $run_url."

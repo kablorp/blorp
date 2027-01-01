@@ -1,0 +1,939 @@
+-- Virtual-clock scripted-chunks tests for `network/_http_exchange`.
+-- Added into a temporary copy of the standard library via `library_with` so
+-- internal `network/_http_exchange` stays unexposed to user programs.
+import:
+    _base: Int, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    bytes: Bytes, from_list, String methods
+    int64: Int methods
+    list: List methods, repeat
+    network/_http_exchange: ExchangeConfig, JOINED_CONTENT_BYTES, LINGER_TIMEOUT, exchange_over
+    network/http:
+        DEFAULT_LIMITS,
+        Limits,
+        OK,
+        Rejection(InvalidMessage, MissingHost),
+        MessageFault(BodyTooLarge, ExcessChunkFraming),
+        RequestHead,
+        Response
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp: ConnectionError(Reset, TimedOut), Received
+    order: min
+    string: String methods
+    time: Duration, Instant, from_unix_seconds, milliseconds, seconds, to_nanoseconds
+
+
+private union WireStep:
+    Chunk(Bytes)
+    Pause(Duration)
+    Close
+    Cancel
+    Fail(ConnectionError)
+
+
+private union SendRule:
+    Allow(Duration)
+    FailSend(Duration, ConnectionError)
+
+
+private record WireState {
+    steps: List[WireStep],
+    step_index: Int,
+    send_rules: List[SendRule],
+    send_index: Int,
+    elapsed: Duration,
+    clock: Option[Instant],
+    close_after_answers: Option[Int],
+    answers: Int,
+    written: Bytes,
+    send_sizes: List[Int],
+    send_timeouts: List[Duration],
+    continues: Int,
+    rejections: List[(Rejection, IpAddress)],
+    kept_opens: List[Bool],
+    closed_lingers: List[Duration],
+    events: List[String]
+}
+
+
+private EMPTY_BYTES: Bytes = from_list([])
+private FIXED_INSTANT: Instant = from_unix_seconds(0)
+
+
+private pure func ignore_rejection(_: Rejection, _: IpAddress) -> Void:
+    void
+
+
+private DEFAULT_CONFIG: ExchangeConfig = {
+    limits = DEFAULT_LIMITS,
+    idle_timeout = seconds(60),
+    request_timeout = seconds(30),
+    send_timeout = seconds(30),
+    on_rejection = ignore_rejection
+}
+
+
+private pure func initial_state(steps: List[WireStep]) -> WireState:
+    {
+        steps = steps,
+        step_index = 0,
+        send_rules = [],
+        send_index = 0,
+        elapsed = milliseconds(0),
+        clock = Some(FIXED_INSTANT),
+        close_after_answers = None,
+        answers = 0,
+        written = EMPTY_BYTES,
+        send_sizes = [],
+        send_timeouts = [],
+        continues = 0,
+        rejections = [],
+        kept_opens = [],
+        closed_lingers = [],
+        events = []
+    }
+
+
+private pure func ok_response(text: String) -> Response:
+    { status = OK, fields = [], body = text.to_bytes() }
+
+
+private func run_wire(
+    initial: WireState,
+    config: ExchangeConfig,
+    answer: scoped (RequestHead, Bytes, IpAddress) -> Response
+) -> WireState:
+    exchange_over(
+        initial,
+        config,
+        LOOPBACK_IPV4,
+        answer,
+        func(state: WireState, timeout: Duration) -> Result[(WireState, Received), ConnectionError]:
+            match state.steps.get(state.step_index):
+                None:
+                    Ok(({ state | events = state.events.append("recv:eof") }, Received.EndOfInput))
+                Some(Chunk(data)):
+                    Ok(
+                        (
+                            { state |
+                                step_index = state.step_index + 1,
+                                events = state.events.append("recv:chunk")
+                            },
+                            Received.Chunk(data)
+                        )
+                    )
+                Some(Pause(duration)):
+                    if duration.to_nanoseconds() >= timeout.to_nanoseconds():
+                        Ok(
+                            (
+                                { state |
+                                    step_index = state.step_index + 1,
+                                    elapsed = state.elapsed + timeout,
+                                    events = state.events.append("recv:timeout")
+                                },
+                                Received.NothingYet
+                            )
+                        )
+                    else:
+                        -- Short pause advances clock and continues to the next step on next call.
+                        match state.steps.get(state.step_index + 1):
+                            Some(Chunk(data)):
+                                Ok(
+                                    (
+                                        { state |
+                                            step_index = state.step_index + 2,
+                                            elapsed = state.elapsed + duration,
+                                            events = state.events.append("recv:delayed_chunk")
+                                        },
+                                        Received.Chunk(data)
+                                    )
+                                )
+                            _:
+                                Ok(
+                                    (
+                                        { state |
+                                            step_index = state.step_index + 1,
+                                            elapsed = state.elapsed + duration,
+                                            events = state.events.append("recv:pause_eof")
+                                        },
+                                        Received.EndOfInput
+                                    )
+                                )
+                Some(Close):
+                    Ok(
+                        (
+                            { state |
+                                step_index = state.step_index + 1,
+                                events = state.events.append("recv:close")
+                            },
+                            Received.EndOfInput
+                        )
+                    )
+                Some(Cancel):
+                    Ok(
+                        (
+                            { state |
+                                step_index = state.step_index + 1,
+                                events = state.events.append("recv:cancel")
+                            },
+                            Received.Cancelled
+                        )
+                    )
+                Some(Fail(error)):
+                    Err(error)
+        ,
+        func(
+            state: WireState,
+            bytes: Bytes,
+            timeout: Duration
+        ) -> (WireState, Result[Void, ConnectionError]):
+            match state.send_rules.get(state.send_index):
+                Some(FailSend(cost, error)):
+                    (
+                        { state |
+                            send_index = state.send_index + 1,
+                            elapsed = state.elapsed + cost,
+                            send_sizes = state.send_sizes.append(bytes.length()),
+                            send_timeouts = state.send_timeouts.append(timeout),
+                            events = state.events.append("send:fail")
+                        },
+                        Err(error)
+                    )
+                Some(Allow(cost)):
+                    (
+                        { state |
+                            send_index = state.send_index + 1,
+                            elapsed = state.elapsed + cost,
+                            written = state.written + bytes,
+                            send_sizes = state.send_sizes.append(bytes.length()),
+                            send_timeouts = state.send_timeouts.append(timeout),
+                            events = state.events.append("send:ok")
+                        },
+                        Ok(void)
+                    )
+                None:
+                    (
+                        { state |
+                            send_index = state.send_index + 1,
+                            written = state.written + bytes,
+                            send_sizes = state.send_sizes.append(bytes.length()),
+                            send_timeouts = state.send_timeouts.append(timeout),
+                            events = state.events.append("send:ok")
+                        },
+                        Ok(void)
+                    )
+        ,
+        pure func(state: WireState) -> Duration:
+            state.elapsed
+        ,
+        pure func(state: WireState) -> Option[Instant]:
+            state.clock
+        ,
+        pure func(state: WireState) -> Bool:
+            match state.close_after_answers:
+                Some(limit): state.answers >= limit
+                None: False
+        ,
+        pure func(_: WireState) -> Bool:
+            False
+        ,
+        pure func(state: WireState) -> WireState:
+            { state | continues = state.continues + 1, events = state.events.append("continue") }
+        ,
+        pure func(state: WireState, rejection: Rejection, peer: IpAddress) -> WireState:
+            { state |
+                rejections = state.rejections.append((rejection, peer)),
+                events = state.events.append("refuse")
+            }
+        ,
+        pure func(state: WireState, kept: Bool) -> WireState:
+            { state |
+                answers = state.answers + 1,
+                kept_opens = state.kept_opens.append(kept),
+                events = state.events.append("response")
+            }
+        ,
+        pure func(state: WireState, linger: Duration) -> WireState:
+            { state |
+                closed_lingers = state.closed_lingers.append(linger),
+                events = state.events.append("close")
+            }
+    )
+
+
+private pure func check_true(condition: Bool, message: String) -> Result[Void, String]:
+    if condition:
+        Ok(void)
+    else:
+        Err(message)
+
+
+private func case_slow_first_request_timeout() -> Result[Void, String]:
+    config = { DEFAULT_CONFIG | request_timeout = seconds(5) }
+
+    state = run_wire(
+        initial_state([Pause(seconds(6)), Chunk("GET / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes())]),
+        config,
+        pure func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("ok")
+    )
+
+    _ ?= check_true(state.answers == 0, "slow first request must not answer")
+    _ ?= check_true(state.written.is_empty(), "slow first request must write nothing")
+    _ ?= check_true(state.rejections == [], "timeout must not record rejection")
+    _ ?= check_true(state.elapsed == seconds(5), "elapsed must stop at request_timeout")
+
+    _ ?= check_true(
+        state.closed_lingers == [LINGER_TIMEOUT],
+        "finish_close must run once with LINGER_TIMEOUT"
+    )
+
+    -- Starts after 2 s and stalls: the 5 s are counted from the accept, not the first bytes.
+    stalled = run_wire(
+        initial_state([
+            Pause(seconds(2)),
+            Chunk("GET / HTTP/1.1\r\n".to_bytes()),
+            Pause(seconds(6))
+        ]),
+        config,
+        pure func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("ok")
+    )
+
+    check_true(stalled.elapsed == seconds(5), "a late first head has what is left of the timeout")
+
+
+private func case_mid_body_request_timeout() -> Result[Void, String]:
+    config = { DEFAULT_CONFIG | request_timeout = seconds(5) }
+
+    -- Multi-chunk slow-loris: 2s short pause arrives with partial body, then 4s pause
+    -- exceeds the remaining 3s of the original 5s deadline (cumulative, never reset).
+    state = run_wire(
+        initial_state([
+            Chunk("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n12".to_bytes()),
+            Pause(seconds(2)),
+            Chunk("34".to_bytes()),
+            Pause(seconds(4)),
+            Chunk("567890".to_bytes())
+        ]),
+        config,
+        pure func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("ok")
+    )
+
+    _ ?= check_true(state.answers == 0, "mid-body timeout must not answer")
+    _ ?= check_true(state.written.is_empty(), "mid-body timeout must write nothing")
+    _ ?= check_true(state.rejections == [], "mid-body timeout must not record rejection")
+    _ ?= check_true(state.elapsed == seconds(5), "elapsed must stop at cumulative request_timeout")
+    check_true(state.closed_lingers == [LINGER_TIMEOUT], "finish_close must run once")
+
+
+private func case_idle_timeout_before_second_request() -> Result[Void, String]:
+    config = { DEFAULT_CONFIG | request_timeout = seconds(5), idle_timeout = seconds(10) }
+
+    state = run_wire(
+        initial_state([
+            Chunk("GET /one HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes()),
+            Pause(seconds(11)),
+            Chunk("GET /two HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes())
+        ]),
+        config,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    text = state.written
+        .to_text()
+        .get_or("")
+
+    _ ?= check_true(state.answers == 1, "only first request should be answered")
+    _ ?= check_true(state.kept_opens == [True], "first response should keep connection open")
+    _ ?= check_true(text.contains("/one"), "first response body missing")
+
+    _ ?= check_true(
+        text
+            .contains("/two")
+            .not(),
+        "second request must not run after idle_timeout"
+    )
+
+    _ ?= check_true(state.elapsed == seconds(10), "elapsed must advance by idle_timeout")
+    _ ?= check_true(state.closed_lingers == [LINGER_TIMEOUT], "finish_close must run once")
+
+    -- Post-idle slow request #2: 4s idle wait (< 10s idle_timeout), then partial req #2
+    -- + 6s pause hits elapsed == 9s (4s + 5s request_timeout).
+    post_idle = run_wire(
+        initial_state([
+            Chunk("GET /one HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes()),
+            Pause(seconds(4)),
+            Chunk("POST /two HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nab".to_bytes()),
+            Pause(seconds(6)),
+            Chunk("cde".to_bytes())
+        ]),
+        config,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    _ ?= check_true(post_idle.answers == 1, "post-idle slow req #2 must time out")
+    _ ?= check_true(post_idle.elapsed == seconds(9), "post-idle deadline must start from 4s -> 9s")
+
+    -- Pipelined slow request #2 after a 3s send on req #1: deadline starts at 3s -> 8s.
+    pipelined_init = { initial_state([
+        Chunk(
+            "GET /one HTTP/1.1\r\nHost: h\r\n\r\nPOST /two HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nab".to_bytes()
+        ),
+        Pause(seconds(6)),
+        Chunk("cde".to_bytes())
+    ]) |
+        send_rules = [Allow(seconds(3))]
+    }
+
+    pipelined = run_wire(
+        pipelined_init,
+        config,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    _ ?= check_true(pipelined.answers == 1, "pipelined slow req #2 must time out")
+    check_true(pipelined.elapsed == seconds(8), "pipelined deadline must start after 3s send -> 8s")
+
+
+private func case_send_small_vs_large_split_and_budget() -> Result[Void, String]:
+    config = { DEFAULT_CONFIG | send_timeout = seconds(10) }
+    small_body = repeat("a", JOINED_CONTENT_BYTES).join("")
+
+    small = run_wire(
+        initial_state([
+            Chunk("GET /small HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n".to_bytes())
+        ]),
+        config,
+        func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(small_body)
+    )
+
+    _ ?= check_true(
+        small.send_sizes.length() == 1,
+        "payload <= JOINED_CONTENT_BYTES must send once"
+    )
+
+    large_body = repeat("b", JOINED_CONTENT_BYTES + 1).join("")
+
+    large_init = { initial_state([
+        Chunk("GET /large HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n".to_bytes())
+    ]) |
+        send_rules = [Allow(seconds(3)), Allow(seconds(1))]
+    }
+
+    large = run_wire(large_init, config, func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+        ok_response(large_body)
+    )
+
+    _ ?= check_true(
+        large.send_sizes.length() == 2,
+        "payload > JOINED_CONTENT_BYTES must split into 2 sends"
+    )
+
+    _ ?= check_true(
+        large.send_sizes.get(1) == Some(JOINED_CONTENT_BYTES + 1),
+        "second send must be body alone"
+    )
+
+    _ ?= check_true(
+        large.send_timeouts == [seconds(10), seconds(7)],
+        "second send must get remaining budget"
+    )
+
+    -- Head send failure skips content send and closes cleanly.
+    failed_init = { initial_state([Chunk("GET /fail HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes())]) |
+        send_rules = [FailSend(seconds(2), TimedOut)]
+    }
+
+    failed = run_wire(failed_init, config, func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+        ok_response(large_body)
+    )
+
+    _ ?= check_true(failed.send_sizes.length() == 1, "failed head send must not send content")
+    _ ?= check_true(failed.elapsed == seconds(2), "failed send must preserve state")
+
+    check_true(
+        failed.closed_lingers == [LINGER_TIMEOUT],
+        "failed send must still call finish_close"
+    )
+
+
+private func case_refuse_send_failure_still_records_rejection() -> Result[Void, String]:
+    init = { initial_state([Chunk("GET / HTTP/1.1\r\n\r\n".to_bytes())]) |
+        send_rules = [FailSend(milliseconds(50), Reset)]
+    }
+
+    state = run_wire(init, DEFAULT_CONFIG, func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+        ok_response("unreachable")
+    )
+
+    _ ?= check_true(
+        state.rejections == [(MissingHost, LOOPBACK_IPV4)],
+        "rejection must still record on send fail"
+    )
+
+    _ ?= check_true(state.elapsed == milliseconds(50), "state from failed send must be preserved")
+    check_true(state.closed_lingers == [LINGER_TIMEOUT], "refuse must call finish_close")
+
+
+private func case_expect_continue_ordering_and_failure() -> Result[Void, String]:
+    -- Normal: 100 Continue is sent BEFORE body chunk is received.
+    state = run_wire(
+        initial_state([
+            Chunk(
+                "POST /up HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".to_bytes()
+            ),
+            Chunk("hello".to_bytes()),
+            Close
+        ]),
+        DEFAULT_CONFIG,
+        func(_: RequestHead, body: Bytes, _: IpAddress) -> Response:
+            ok_response(
+                body
+                    .to_text()
+                    .get_or("")
+            )
+    )
+
+    _ ?= check_true(state.continues == 1, "expected one 100 Continue")
+
+    _ ?= check_true(
+        (
+            state.events
+            == [
+                "recv:chunk",
+                "send:ok",
+                "continue",
+                "recv:chunk",
+                "send:ok",
+                "response",
+                "recv:close",
+                "close"
+            ]
+        ),
+        "100 Continue must be sent before receiving body chunk"
+    )
+
+    -- Content-Length over limit: refused 413 without sending 100 Continue.
+    tight_limits: Limits = { DEFAULT_LIMITS | body_bytes = 4 }
+    tight = { DEFAULT_CONFIG | limits = tight_limits }
+
+    over = run_wire(
+        initial_state([
+            Chunk(
+                "POST /up HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".to_bytes()
+            )
+        ]),
+        tight,
+        func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("unreachable")
+    )
+
+    _ ?= check_true(over.continues == 0, "413 must not send 100 Continue")
+
+    _ ?= check_true(
+        over.rejections == [(InvalidMessage(BodyTooLarge), LOOPBACK_IPV4)],
+        "expected BodyTooLarge rejection"
+    )
+
+    -- Chunked body over limit after 100 Continue triggers body-phase 413 refuse.
+    chunked_over = run_wire(
+        initial_state([
+            Chunk(
+                "POST /up HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes()
+            ),
+            Chunk("5\r\nhello\r\n0\r\n\r\n".to_bytes())
+        ]),
+        tight,
+        pure func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("unreachable")
+    )
+
+    _ ?= check_true(
+        chunked_over.continues == 1,
+        "chunked 100-continue sends 100 before body limit hits"
+    )
+
+    _ ?= check_true(chunked_over.answers == 0, "body-phase 413 must not call answer")
+
+    _ ?= check_true(
+        chunked_over.rejections == [(InvalidMessage(BodyTooLarge), LOOPBACK_IPV4)],
+        "chunked body over limit must trigger body-phase BodyTooLarge"
+    )
+
+    -- Failure sending 100 Continue closes immediately without receiving body or calling answer.
+    fail_init = { initial_state([
+        Chunk(
+            "POST /up HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".to_bytes()
+        ),
+        Chunk("hello".to_bytes())
+    ]) |
+        send_rules = [FailSend(milliseconds(10), Reset)]
+    }
+
+    failed = run_wire(
+        fail_init,
+        DEFAULT_CONFIG,
+        pure func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("unreachable")
+    )
+
+    _ ?= check_true(failed.answers == 0, "failed 100 Continue must not answer")
+    _ ?= check_true(failed.continues == 0, "failed 100 Continue must not fire on_continue")
+    _ ?= check_true(failed.step_index == 1, "failed 100 Continue must not read body chunk")
+    _ ?= check_true(failed.elapsed == milliseconds(10), "the state after the send must be kept")
+
+    check_true(
+        failed.closed_lingers == [LINGER_TIMEOUT],
+        "failed 100 Continue must call finish_close"
+    )
+
+
+private pure func byte_steps(raw: Bytes) -> List[WireStep]:
+    var steps: List[WireStep] = []
+    var i = 0
+
+    while i < raw.length():
+        steps = steps.append(Chunk(raw.slice(i, i + 1)))
+        i = i + 1
+
+    steps.append(Close)
+
+
+private func case_one_byte_fragmented_head_length_and_chunked() -> Result[Void, String]:
+    req1 = "POST /len HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+    req2 = "POST /chk HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nX-End: 1\r\n\r\n"
+
+    state = run_wire(
+        initial_state(byte_steps((req1 + req2).to_bytes())),
+        DEFAULT_CONFIG,
+        pure func(head: RequestHead, body: Bytes, _: IpAddress) -> Response:
+            ok_response(
+                (
+                    head.target.path
+                    + "="
+                    + body
+                        .to_text()
+                        .get_or("")
+                )
+            )
+    )
+
+    written_text = state.written
+        .to_text()
+        .get_or("")
+
+    _ ?= check_true(state.answers == 2, "expected 2 fragmented answers")
+    _ ?= check_true(written_text.contains("/len=hello"), "Content-Length body must decode intact")
+    _ ?= check_true(written_text.contains("/chk=abcde"), "chunked body must decode intact")
+    _ ?= check_true(state.kept_opens == [True, False], "first kept open, second closed")
+    check_true(state.closed_lingers == [LINGER_TIMEOUT], "finish_close must run once")
+
+
+private func case_cutoff_reset_and_cancel_close_silently() -> Result[Void, String]:
+    cut_head = run_wire(
+        initial_state([Chunk("GET / HTTP/1.1\r\nHo".to_bytes()), Close]),
+        DEFAULT_CONFIG,
+        func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("no")
+    )
+
+    _ ?= check_true(cut_head.written.is_empty(), "cut-off head must write nothing")
+    _ ?= check_true(cut_head.rejections == [], "cut-off head must not reject")
+    _ ?= check_true(cut_head.step_index == 2, "the state after the cut-off must be kept")
+
+    cut_body = run_wire(
+        initial_state([
+            Chunk("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabc".to_bytes()),
+            Close
+        ]),
+        DEFAULT_CONFIG,
+        func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("no")
+    )
+
+    _ ?= check_true(cut_body.written.is_empty(), "cut-off body must write nothing")
+    _ ?= check_true(cut_body.rejections == [], "cut-off body must not reject")
+
+    reset = run_wire(
+        initial_state([Chunk("GET / HTTP/1.1\r\nHo".to_bytes()), Fail(Reset)]),
+        DEFAULT_CONFIG,
+        func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("no")
+    )
+
+    _ ?= check_true(reset.written.is_empty(), "reset must write nothing")
+    _ ?= check_true(reset.rejections == [], "reset must not reject")
+    _ ?= check_true(reset.closed_lingers == [LINGER_TIMEOUT], "reset must call finish_close")
+
+    cancelled = run_wire(
+        initial_state([Chunk("GET / HTTP/1.1\r\nHo".to_bytes()), Cancel]),
+        DEFAULT_CONFIG,
+        func(_: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response("no")
+    )
+
+    _ ?= check_true(cancelled.written.is_empty(), "cancel must write nothing")
+    _ ?= check_true(cancelled.rejections == [], "cancel must not reject")
+    check_true(cancelled.closed_lingers == [LINGER_TIMEOUT], "cancel must call finish_close")
+
+
+private func case_buffer_trim_over_128_kib_pipelined() -> Result[Void, String]:
+    -- First request has a 140 KiB body (past BUFFER_TRIM_BYTES = 131_072), pipelined with a second request.
+    big_body = repeat("z", 140_000).join("")
+    req1 = "POST /big HTTP/1.1\r\nHost: h\r\nContent-Length: 140000\r\n\r\n" + big_body
+    req2 = "GET /after HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+
+    state = run_wire(
+        initial_state([Chunk((req1 + req2).to_bytes())]),
+        DEFAULT_CONFIG,
+        pure func(head: RequestHead, body: Bytes, _: IpAddress) -> Response:
+            ok_response((head.target.path + ":").append_int(body.length()))
+    )
+
+    written_text = state.written
+        .to_text()
+        .get_or("")
+
+    _ ?= check_true(state.answers == 2, "expected both pipelined requests to answer")
+    _ ?= check_true(written_text.contains("/big:140000"), "140 KiB body must arrive whole")
+
+    _ ?= check_true(
+        written_text.contains("/after:0"),
+        "pipelined request after >128 KiB trim must parse"
+    )
+
+    check_true(state.closed_lingers == [LINGER_TIMEOUT], "finish_close must run once")
+
+
+private func case_http10_default_close_and_keep_alive() -> Result[Void, String]:
+    closed_10 = run_wire(
+        initial_state([
+            Chunk("GET /a HTTP/1.0\r\nHost: h\r\n\r\n".to_bytes()),
+            Chunk("GET /b HTTP/1.0\r\nHost: h\r\n\r\n".to_bytes())
+        ]),
+        DEFAULT_CONFIG,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    closed_text = closed_10.written
+        .to_text()
+        .get_or("")
+
+    _ ?= check_true(
+        closed_10.answers == 1,
+        "HTTP/1.0 without keep-alive must close after 1 request"
+    )
+
+    _ ?= check_true(closed_10.kept_opens == [False], "HTTP/1.0 default kept_open must be False")
+
+    _ ?= check_true(
+        closed_text.contains("connection: close\r\n"),
+        "HTTP/1.0 default must emit connection: close"
+    )
+
+    kept_10 = run_wire(
+        initial_state([
+            Chunk("GET /a HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n\r\n".to_bytes()),
+            Chunk("GET /b HTTP/1.0\r\nHost: h\r\n\r\n".to_bytes())
+        ]),
+        DEFAULT_CONFIG,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    kept_text = kept_10.written
+        .to_text()
+        .get_or("")
+
+    _ ?= check_true(
+        kept_10.answers == 2,
+        "HTTP/1.0 with Connection: keep-alive must keep open for req #2"
+    )
+
+    _ ?= check_true(kept_10.kept_opens == [True, False], "first kept open, second closed")
+
+    check_true(
+        kept_text.contains("connection: keep-alive\r\n"),
+        "HTTP/1.0 keep-alive must emit connection: keep-alive"
+    )
+
+
+private func case_closing_emits_connection_close_and_stops() -> Result[Void, String]:
+    -- Closing immediately: finishes the in-flight request with `connection: close`
+    -- and stops before request #2.
+    init_now = { initial_state([
+        Chunk("GET /one HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes()),
+        Chunk("GET /two HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes())
+    ]) |
+        close_after_answers = Some(0)
+    }
+
+    now_state = run_wire(
+        init_now,
+        DEFAULT_CONFIG,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    now_text = now_state.written
+        .to_text()
+        .get_or("")
+
+    _ ?= check_true(
+        now_state.answers == 1,
+        "closing server must stop after answering in-flight request"
+    )
+
+    _ ?= check_true(
+        now_state.kept_opens == [False],
+        "closing response must not keep connection open"
+    )
+
+    _ ?= check_true(
+        now_text.contains("connection: close\r\n"),
+        "closing response must emit connection: close"
+    )
+
+    _ ?= check_true(now_state.closed_lingers == [LINGER_TIMEOUT], "finish_close must run once")
+
+    -- Closing after 1 completed answer: request #1 stays open, request #2 answers with
+    -- `connection: close` and closes before request #3.
+    init_second = { initial_state([
+        Chunk("GET /one HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes()),
+        Chunk("GET /two HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes()),
+        Chunk("GET /three HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes())
+    ]) |
+        close_after_answers = Some(1)
+    }
+
+    second_state = run_wire(
+        init_second,
+        DEFAULT_CONFIG,
+        pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+            ok_response(head.target.path)
+    )
+
+    _ ?= check_true(second_state.answers == 2, "must answer 2 requests before closing")
+    _ ?= check_true(second_state.kept_opens == [True, False], "first kept open, second closed")
+    check_true(second_state.closed_lingers == [LINGER_TIMEOUT], "finish_close must run once")
+
+
+-- The second head is refused, whether it arrives after the first response, whole or in
+-- two pieces, or is already in the buffer with the first request.
+private func case_malformed_head_after_a_kept_response() -> Result[Void, String]:
+    first = "GET /one HTTP/1.1\r\nHost: h\r\n\r\n"
+    hostless = "GET /two HTTP/1.1\r\n\r\n"
+    third = "GET /three HTTP/1.1\r\nHost: h\r\n\r\n"
+
+    arrivals: List[List[WireStep]] = [
+        [Chunk(first.to_bytes()), Chunk((hostless + third).to_bytes())],
+        [Chunk((first + hostless + third).to_bytes())],
+        [
+            Chunk(first.to_bytes()),
+            Chunk("GET /two HTTP/1.1\r\n".to_bytes()),
+            Chunk(("\r\n" + third).to_bytes())
+        ]
+    ]
+
+    var outcome: Result[Void, String] = Ok(void)
+
+    for steps in arrivals:
+        state = run_wire(
+            initial_state(steps),
+            DEFAULT_CONFIG,
+            pure func(head: RequestHead, _: Bytes, _: IpAddress) -> Response:
+                ok_response(head.target.path)
+        )
+
+        text = state.written
+            .to_text()
+            .get_or("")
+
+        expected = (
+            "HTTP/1.1 200 OK\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\ncontent-length: 4\r\n\r\n/one"
+            + "HTTP/1.1 400 Bad Request\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+
+        if text != expected:
+            outcome = Err("one response, then one 400 that closes, not: ${text}")
+
+        if state.rejections != [(MissingHost, LOOPBACK_IPV4)]:
+            outcome = Err("the second head's rejection must be recorded once")
+
+        if state.kept_opens != [True]:
+            outcome = Err("the first response must keep the connection")
+
+        if state.closed_lingers != [LINGER_TIMEOUT]:
+            outcome = Err("finish_close must run once")
+
+    outcome
+
+
+-- A chunked request of one-byte chunks whose size lines are 1,024 bytes, each of which
+-- adds 1,006 to the excess framing: sixteen are within 16 KiB, and seventeen are not.
+private pure func padded_request(chunks: Int) -> String:
+    chunk = "1;${repeat("b", 1_022).join("")}\r\nx\r\n"
+
+    head = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    body = repeat(chunk, chunks).join("")
+    "${head}${body}0\r\n\r\n"
+
+
+private func case_padded_chunks_refused_wherever_they_are_cut() -> Result[Void, String]:
+    within = padded_request(16).to_bytes()
+    past = padded_request(17).to_bytes()
+    var outcome: Result[Void, String] = Ok(void)
+
+    -- Every cut around the seventeenth chunk's size line and data.
+    for cut in (within.length() - 40)..(past.length() + 1):
+        for (raw, answers) in [(within, 1), (past, 0)]:
+            at = cut.min(raw.length())
+
+            state = run_wire(
+                initial_state([Chunk(raw.slice(0, at)), Chunk(raw.slice(at, raw.length())), Close]),
+                DEFAULT_CONFIG,
+                pure func(_: RequestHead, body: Bytes, _: IpAddress) -> Response:
+                    ok_response("read ${body.length()}")
+            )
+
+            expected: List[(Rejection, IpAddress)] = if answers == 1:
+                []
+            else:
+                [(InvalidMessage(ExcessChunkFraming), LOOPBACK_IPV4)]
+
+            if (state.answers != answers).or(state.rejections != expected):
+                outcome = Err("${raw.length()} bytes cut at ${at}: ${state.answers} answers")
+
+    outcome
+
+
+CHECKS: List[(String, () -> Result[Void, String])] = [
+    ("slow first request timeout", case_slow_first_request_timeout),
+    ("mid-body request timeout", case_mid_body_request_timeout),
+    ("idle timeout before second request", case_idle_timeout_before_second_request),
+    ("send small vs large split and remaining budget", case_send_small_vs_large_split_and_budget),
+    (
+        "refuse send failure still records rejection",
+        case_refuse_send_failure_still_records_rejection
+    ),
+    ("expect 100-continue ordering and failure", case_expect_continue_ordering_and_failure),
+    (
+        "one-byte fragmented head length and chunked",
+        case_one_byte_fragmented_head_length_and_chunked
+    ),
+    ("cutoff reset and cancel close silently", case_cutoff_reset_and_cancel_close_silently),
+    ("buffer trim over 128 KiB pipelined", case_buffer_trim_over_128_kib_pipelined),
+    ("HTTP/1.0 default close and keep-alive", case_http10_default_close_and_keep_alive),
+    ("closing emits connection close and stops", case_closing_emits_connection_close_and_stops),
+    ("malformed head after a kept response", case_malformed_head_after_a_kept_response),
+    (
+        "padded chunks refused wherever they are cut",
+        case_padded_chunks_refused_wherever_they_are_cut
+    )
+]

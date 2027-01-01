@@ -1,0 +1,146 @@
+-- End-to-end YAML 1.2.2 round-trip: parse a realistic multi-document stream
+-- with anchors/aliases, block scalars, complex `?` keys, exact-spelling numbers
+-- (including `0x10` and `!!float 42`), and custom tags, render it back, re-parse,
+-- verify structural equality and rendered stability, and round-trip a 512-deep
+-- `!t [...]` tree under ASan/UBSan and the strict leak check.
+import:
+    yaml:
+        Yaml(Mapping, Number, Sequence, Tagged),
+        get_entry,
+        get_field,
+        get_number,
+        get_text,
+        integer,
+        number_int,
+        number_text,
+        parse,
+        parse_documents,
+        render,
+        render_documents
+
+
+private STREAM: String =
+    |%YAML 1.2
+    |---
+    |defaults: &defaults
+    |  retries: 3
+    |  ratio: !!float 42
+    |server:
+    |  host: 127.0.0.1
+    |  port: 0x1F90
+    |  policy: *defaults
+    |  notes: |
+    |    line one
+    |    line two
+    |  summary: >
+    |    folded
+    |    paragraph
+    |  secret: !Env API_TOKEN
+    |matrix:
+    |  ? [a, b]
+    |  : 0o755
+    |  ? 0x10
+    |  : hex-sixteen
+    |---
+    |!targets
+    |- name: cli
+    |  flags: [--release, --strict]
+    |- name: server
+    |  flags: []
+    |
+
+
+private pure func repeat_text(piece: String, count: Int) -> String:
+    var parts: List[String] = []
+
+    for _ in 0..count:
+        parts = parts.append(piece)
+
+    parts.join("")
+
+
+private pure func check_deep_round_trip() -> Bool:
+    deep_yaml = repeat_text("!t [", 512) + "1" + repeat_text("]", 512)
+
+    match parse(deep_yaml):
+        Err(_):
+            False
+        Ok(deep_val):
+            rendered = render(deep_val)
+
+            match parse(rendered):
+                Err(_): False
+                Ok(reparsed): (reparsed == deep_val).and(render(reparsed) == rendered)
+
+
+func main() -> Int:
+    allow Console:
+        line = match parse_documents(STREAM):
+            Err(err):
+                "parse err: ${err.offset} ${err}"
+            Ok(docs):
+                rendered = render_documents(docs)
+
+                match parse_documents(rendered):
+                    Err(err):
+                        "reparse err: ${err.offset} ${err}"
+                    Ok(reparsed):
+                        equal = reparsed == docs
+                        stable = render_documents(reparsed) == rendered
+
+                        host = match reparsed.get(0):
+                            Some(doc0):
+                                doc0
+                                    .get_field("server")
+                                    .and_then(pure func(s): s.get_field("host"))
+                                    .and_then(get_text)
+                                    .get_or("missing")
+                            None:
+                                "missing"
+
+                        port = match reparsed.get(0):
+                            Some(doc0):
+                                doc0
+                                    .get_field("server")
+                                    .and_then(pure func(s): s.get_field("port"))
+                                    .and_then(get_number)
+                                    .and_then(number_int)
+                                    .get_or(0)
+                            None:
+                                0
+
+                        hex_entry = match reparsed.get(0):
+                            Some(doc0):
+                                doc0
+                                    .get_field("matrix")
+                                    .and_then(pure func(m): m.get_entry(Number(integer(16))))
+                                    .and_then(get_text)
+                                    .get_or("missing")
+                            None:
+                                "missing"
+
+                        ratio_text = match reparsed.get(0):
+                            Some(doc0):
+                                doc0
+                                    .get_field("server")
+                                    .and_then(pure func(s) -> Option[Yaml]:
+                                        s.get_field("policy")
+                                    )
+                                    .and_then(pure func(p) -> Option[Yaml]:
+                                        p.get_field("ratio")
+                                    )
+                                    .and_then(get_number)
+                                    .map(number_text)
+                                    .get_or("missing")
+                            None:
+                                "missing"
+
+                        target_count = match reparsed.get(1):
+                            Some(Tagged("!targets", Sequence(items))): items.length()
+                            _: 0
+
+                        deep_ok = check_deep_round_trip()
+                        "yaml ${reparsed.length()} ${host}:${port} ${hex_entry} ${ratio_text} ${target_count} ${equal} ${stable} ${deep_ok}"
+
+        print(line)
+        0

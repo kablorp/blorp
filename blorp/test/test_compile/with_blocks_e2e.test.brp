@@ -1,0 +1,385 @@
+---
+End-to-end compile-and-run tests for `with` blocks under ASan/UBSan and strict
+leak checking:
+- Bite 1: LIFO cleanup across 3 clauses on normal exit, `?=` early exit, and
+  mid-header open failure
+- Real stdlib & declared service openers (`temporary_directory`,
+  `atomic_writer`, `workers`, `Service.start`, UFCS `held` tx)
+- Outer `var` snapshot in clause 2+ opener, local `var` in body, 2-pass `else`
+- `--test-suite` execution with `assert` in statement `with` (top-level & in
+  `for`), Bite 5 `res = with ...:` in `test func`, and auto-mapped opener errors
+---
+import:
+    ../driver/e2e: E2eContext, check_in_context
+    ../driver/file_access: make_directories, write_file
+    ../driver/harness: CCompiler, COMPILATION_TIMEOUT_MS, isolated, run_expecting, strict_leak_check
+    ../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private ASAN_DIAGNOSTIC: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+private LIFO_AND_OPENERS_PROGRAM: String =
+    |import:
+    |    bytes: to_bytes
+    |    files/read: ReadError, read_text
+    |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+    |    files/write: WriteError, atomic_writer, write_all
+    |    int64: to_string
+    |    path: PathError, SegmentError, join_segment, to_path
+    |    service: ActionStep
+    |    workers: workers
+    |
+    |union AppErr:
+    |    Open(String)
+    |    BadPath(PathError)
+    |    BadSeg(SegmentError)
+    |    Dir(TemporaryDirectoryError)
+    |    Write(WriteError)
+    |    Read(ReadError)
+    |    Step(String)
+    |
+    |union CounterAct:
+    |    Add(Int)
+    |    Get
+    |
+    |service Counter(seed: Int):
+    |    workers = 1
+    |    init = func() -> Int: seed
+    |    on action = func(s: Int, act: CounterAct) -> ActionStep[Int, Int]:
+    |        match act:
+    |            Add(n): ActionStep.Reply(s + n, s + n)
+    |            Get: ActionStep.Reply(s, s)
+    |
+    |@with_compatible
+    |func trace_open(
+    |    tag: String,
+    |    fail_open: Bool,
+    |    on_error: pure (String) -> err,
+    |    body: scoped (String) -> Result[t, err]
+    |) -> Result[t, err]:
+    |    print("open:" + tag)
+    |    if fail_open:
+    |        print("fail:" + tag)
+    |        Err(on_error("failed:" + tag))
+    |    else:
+    |        res = body("res:" + tag)
+    |        print("close:" + tag)
+    |        res
+    |
+    |@with_compatible
+    |func tx(
+    |    c: Counter,
+    |    on_error: pure (String) -> err,
+    |    body: held (Counter) -> Result[t, err]
+    |) -> Result[t, err]:
+    |    match c.hold(func(one: Counter) -> Result[t, err]:
+    |        print("tx:begin")
+    |        res = body(one)
+    |        match res:
+    |            Ok(_): print("tx:commit")
+    |            Err(_): print("tx:rollback")
+    |        res
+    |    ):
+    |        Some(r): r
+    |        None: Err(on_error("closed"))
+    |
+    |pure func maybe_fail(ok: Bool, val: Int) -> Result[Int, AppErr]:
+    |    if ok:
+    |        Ok(val)
+    |    else:
+    |        Err(AppErr.Step("aborted"))
+    |
+    |pure func show_int_res(r: Result[Int, AppErr]) -> String:
+    |    match r:
+    |        Ok(n): "Ok(" + n.to_string() + ")"
+    |        Err(AppErr.Open(s)): "Err(Open:" + s + ")"
+    |        Err(AppErr.Step(s)): "Err(Step:" + s + ")"
+    |        Err(_): "Err(other)"
+    |
+    |func run_real() -> Result[String, AppErr]:
+    |    parent ?= to_path("/tmp").map_err(AppErr.BadPath)
+    |    with (
+    |        temporary_directory(parent, "w1-") as dir else AppErr.Dir,
+    |        workers(2) as w,
+    |        Counter.start(10) as ctr
+    |    ):
+    |        file_path ?= dir.join_segment("hello.txt").map_err(AppErr.BadSeg)
+    |        written ?= with atomic_writer(file_path) as writer else AppErr.Write:
+    |            wres ?= write_all(writer, to_bytes("blorp-with")).map_err(AppErr.Write)
+    |            Ok(void)
+    |        content ?= read_text(file_path).map_err(AppErr.Read)
+    |        c1 = ctr.call(Add(5))
+    |        rb = with ctr.tx() as one else AppErr.Open:
+    |            c2 = one.call(Add(100))
+    |            fail ?= maybe_fail(False, 0)
+    |            Ok(0)
+    |        val = ctr.call(Get).get_or(0)
+    |        Ok("real:" + content + ":" + val.to_string() + ":" + show_int_res(rb))
+    |
+    |func run_inner_allow() -> Void:
+    |    with workers(1) as _:
+    |        allow Console:
+    |            print("inner-allow")
+    |
+    |func main() -> Void:
+    |    run_inner_allow()
+    |    allow (Clock, Console, FileRead, FileWrite):
+    |        -- 1. Normal LIFO exit across 3 clauses + loop-updated outer var snapshot in clause 2 + local var.
+    |        var tag2 = "init"
+    |        for _ in 0..1:
+    |            tag2 = "second"
+    |        r1 = with (
+    |            trace_open("first", False) as a else pure func(e): AppErr.Open(e),
+    |            trace_open(tag2, False) as b else AppErr.Open,
+    |            trace_open("third", False) as c else AppErr.Open
+    |        ):
+    |            var joined = a + "," + b + "," + c
+    |            joined = joined + "!"
+    |            print("body:" + joined)
+    |            Ok(1)
+    |        print("r1:" + show_int_res(r1))
+    |
+    |        -- 2. Early `?=` exit runs full LIFO close2 -> close1.
+    |        r2 = with (
+    |            trace_open("e1", False) as _ else AppErr.Open,
+    |            trace_open("e2", False) as _ else AppErr.Open
+    |        ):
+    |            fail ?= maybe_fail(False, 0)
+    |            print("unreachable")
+    |            Ok(2)
+    |        print("r2:" + show_int_res(r2))
+    |
+    |        -- 3. Clause-2 open failure closes clause 1 and skips body.
+    |        r3 = with (
+    |            trace_open("m1", False) as _ else AppErr.Open,
+    |            trace_open("m2", True) as _ else AppErr.Open
+    |        ):
+    |            print("unreachable")
+    |            Ok(3)
+    |        print("r3:" + show_int_res(r3))
+    |
+    |        -- 4. Real stdlib openers + Service.start + UFCS held tx rollback on `?=`.
+    |        match run_real():
+    |            Ok(summary): print(summary)
+    |            Err(_): print("real:err")
+    |
+
+
+private TEST_SUITE_PROGRAM: String =
+    |import:
+    |    testing: TestFailure
+    |
+    |union AppErr:
+    |    Boom(String)
+    |
+    |@with_compatible
+    |func open_flag(
+    |    should_fail: Bool,
+    |    on_error: pure (String) -> e,
+    |    body: scoped (Int) -> Result[t, e]
+    |) -> Result[t, e]:
+    |    if should_fail:
+    |        Err(on_error("boom-open"))
+    |    else:
+    |        body(41)
+    |
+    |pure func inc_res(x: Int) -> Result[Int, AppErr]:
+    |    Ok(x + 1)
+    |
+    |test func helper_expr_with() -> Result[Void, TestFailure]:
+    |    -- Bite 5: expression `with` with `?=` inside `test func`.
+    |    res = with open_flag(False) as n else AppErr.Boom:
+    |        v ?= inc_res(n)
+    |        Ok(v)
+    |    assert res == Ok(42)
+    |    Ok(void)
+    |
+    |test "assert in top-level and loop statement with":
+    |    with open_flag(False) as n:
+    |        assert n == 41
+    |    for i in 0..3:
+    |        with open_flag(False) as n:
+    |            assert n + i >= 41
+    |    assert helper_expr_with()
+    |
+
+
+private FAILING_TEST_SUITE_PROGRAM: String =
+    |@with_compatible
+    |func open_fail(
+    |    on_error: pure (String) -> e,
+    |    body: scoped (Int) -> Result[t, e]
+    |) -> Result[t, e]:
+    |    Err(on_error("cannot-connect"))
+    |
+    |test "omitted else auto-maps opener failure":
+    |    with open_fail() as n:
+    |        assert n == 1
+    |
+
+
+private pure func expect_empty(actual: String, label: String) -> Result[Void, String]:
+    if actual == "":
+        Ok(void)
+    else:
+        Err("${label}: ${actual}")
+
+
+private func compile_and_link(
+    compiler: String,
+    c_compiler: CCompiler,
+    directory: String,
+    source_name: String,
+    source: String,
+    compile_flags: List[String],
+    label: String
+) -> Result[String, String]:
+    _ ?= make_directories(directory)
+    src_path = "${directory}/${source_name}"
+    c_path = "${directory}/out.c"
+    bin_path = "${directory}/out"
+    _ ?= write_file(src_path, source)
+
+    compile_cmd ?= isolated(
+        compiler,
+        ["compile"]
+            .concat(compile_flags)
+            .concat([src_path, "-o", c_path])
+    )
+
+    compiled ?= run_expecting("${label} compile", compile_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_empty(compiled.stderr, "${label} compile stderr")
+
+    link_args = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", c_compiler.stack_probe]
+        .concat(ASAN_DIAGNOSTIC)
+        .concat([c_path, "-o", bin_path, "-lm", "-lpthread"])
+
+    link_cmd ?= isolated(c_compiler.path, link_args)
+    linked ?= run_expecting("${label} link", link_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_empty(linked.stderr, "${label} link stderr")
+    Ok(bin_path)
+
+
+private func verify_with_e2e(context: E2eContext) -> Result[Void, String]:
+    bin_path ?= compile_and_link(
+        context.compiler,
+        context.c_compiler,
+        "${context.work_directory}/with_e2e",
+        "app.brp",
+        LIFO_AND_OPENERS_PROGRAM,
+        [],
+        "with_e2e"
+    )
+
+    expected_stdout =
+        |inner-allow
+        |open:first
+        |open:second
+        |open:third
+        |body:res:first,res:second,res:third!
+        |close:third
+        |close:second
+        |close:first
+        |r1:Ok(1)
+        |open:e1
+        |open:e2
+        |close:e2
+        |close:e1
+        |r2:Err(Step:aborted)
+        |open:m1
+        |open:m2
+        |fail:m2
+        |close:m1
+        |r3:Err(Open:failed:m2)
+        |tx:begin
+        |tx:rollback
+        |real:blorp-with:115:Err(Step:aborted)
+        |
+
+    run_cmd ?= isolated(bin_path, [])
+
+    ran ?= run_expecting(
+        "with_e2e run",
+        { run_cmd | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= verify_accounting(ran.stderr, False)
+
+    if ran.stdout == expected_stdout:
+        Ok(void)
+    else:
+        Err("stdout mismatch:\nexpected:\n${expected_stdout}\ngot:\n${ran.stdout}")
+
+
+private func verify_with_test_runner(context: E2eContext) -> Result[Void, String]:
+    ok_bin ?= compile_and_link(
+        context.compiler,
+        context.c_compiler,
+        "${context.work_directory}/with_test_ok",
+        "ok.test.brp",
+        TEST_SUITE_PROGRAM,
+        ["--test-suite"],
+        "with_test_ok"
+    )
+
+    ok_cmd ?= isolated(ok_bin, [])
+
+    ok_ran ?= run_expecting(
+        "with_test_ok run",
+        { ok_cmd | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= verify_accounting(ok_ran.stderr, False)
+
+    fail_bin ?= compile_and_link(
+        context.compiler,
+        context.c_compiler,
+        "${context.work_directory}/with_test_fail",
+        "fail.test.brp",
+        FAILING_TEST_SUITE_PROGRAM,
+        ["--test-suite"],
+        "with_test_fail"
+    )
+
+    fail_cmd ?= isolated(fail_bin, [])
+
+    fail_ran ?= run_expecting(
+        "with_test_fail run",
+        { fail_cmd | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        1
+    )
+
+    _ ?= verify_accounting(fail_ran.stderr, False)
+
+    if (
+        fail_ran.stdout
+            .contains("cannot-connect")
+            .or(fail_ran.stderr.contains("cannot-connect"))
+    ):
+        Ok(void)
+    else:
+        Err(
+            "expected auto-mapped opener error 'cannot-connect', got stdout=[${fail_ran.stdout}] stderr=[${fail_ran.stderr}]"
+        )
+
+
+test "with blocks run LIFO cleanup, stdlib/service/held openers, and 0 leaks":
+    assert check_in_context(verify_with_e2e)
+
+
+test "with blocks support assert and auto-mapped opener failures in test suites":
+    assert check_in_context(verify_with_test_runner)

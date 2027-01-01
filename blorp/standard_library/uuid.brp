@@ -1,0 +1,416 @@
+---
+UUIDs (RFC 9562): `Uuid`, a 128-bit identifier made by `uuid4` or `uuid7`, read from
+text by `to_uuid` or from sixteen bytes by `from_bytes`, and written back by `Stringable`
+or `to_bytes`.
+
+Versions 4 and 7 are made here; `to_uuid` reads every version. Not here: versions 1, 3, 5,
+6 and 8, and any text form but the canonical one (no braces, no `urn:uuid:`, no missing
+hyphens).
+
+Import it as `uuid: Uuid, uuid4, uuid7`; for example `id = uuid7()`.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Equatable,
+        Hashable,
+        Orderable,
+        Stringable,
+        Bitwise
+    binary: append_int64_be, int64_be_at
+    bytes: Bytes, from_list
+    dict: combine_hash
+    hex: to_hex
+    int64: Int methods, INT_MIN
+    list: List methods
+    random: Random, RandomDraw, random_seed, next_int
+    string: String methods
+    time:
+        Instant,
+        from_unix_seconds,
+        milliseconds,
+        now,
+        plus,
+        since,
+        to_nanoseconds,
+        to_unix_seconds
+    uint8: UInt8 methods
+
+
+---
+A 128-bit universally unique identifier (RFC 9562). Make one with `uuid4` or
+`uuid7`, read one with `to_uuid` or `from_bytes`.
+
+Use `uuid7` for database keys and anything you want sorted by when it was
+made. Use `uuid4` when the identifier should reveal nothing, not even that.
+
+Compare with `==` and `<`: the order is the order of the sixteen bytes, so
+version 7 identifiers sort by time.
+---
+fixed union Uuid:
+    -- The first and last eight bytes, big-endian, as Int's two's-complement bits.
+    private Halves(Int, Int)
+
+
+---
+The UUID whose bits are all zero.
+---
+NIL_UUID: Uuid = Halves(0, 0)
+---
+The UUID whose bits are all one.
+---
+MAX_UUID: Uuid = Halves(-1, -1)
+
+
+---
+Why `to_uuid` refused a text.
+
+An offset counts bytes from the start of the text. A length error comes first;
+after it, the error names the first byte that is not what the form puts there.
+---
+fixed union UuidError:
+    -- The text has this many bytes, not 36.
+    WrongLength(Int)
+    -- The byte at this offset should be a hyphen.
+    MissingHyphen(Int)
+    -- The byte at this offset is not a hex digit.
+    InvalidDigit(Int)
+
+
+implements Stringable for UuidError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            WrongLength(length):
+                "the text has ${length} bytes and a UUID has 36: write five groups of hex digits joined by hyphens, such as 0190a5d4-8c3e-7b21-9f00-2ad5c1e6b7f8; a form without hyphens, in braces or with `urn:uuid:` is not read"
+            MissingHyphen(offset):
+                "the byte at offset ${offset} should be a hyphen: write 8, 4, 4, 4 and 12 hex digits with a hyphen between each group"
+            InvalidDigit(offset):
+                "the byte at offset ${offset} is not a hex digit: use 0-9, a-f or A-F"
+
+
+-- The version nibble: bits 15 to 12 of the high half.
+private VERSION_BITS: Int = 0xF000
+private VERSION_4: Int = 0x4000
+private VERSION_7: Int = 0x7000
+private VERSION_SHIFT: Int = 12
+private NIBBLE_MASK: Int = 0xF
+-- The variant: the top two bits of the low half, `10` for RFC 9562's.
+private VARIANT_BITS: Int = 0xC000_0000_0000_0000
+private RFC_VARIANT: Int = 0x8000_0000_0000_0000
+-- A version 7 high half is 48 bits of Unix milliseconds, the version, then a
+-- 12-bit fraction of the millisecond.
+private MILLISECOND_SHIFT: Int = 16
+private FRACTION_STEPS: Int = 4096
+-- `rand_a`, the 12 bits under the version nibble; `rand_b`, the 62 bits under the variant.
+private RAND_A_BITS: Int = 0x0FFF
+private RAND_B_BITS: Int = 0x3FFF_FFFF_FFFF_FFFF
+-- One step in the 48-bit time, and the largest time there is.
+private ONE_MILLISECOND_BITS: Int = 0x1_0000
+private LAST_UNIX_MILLISECONDS: Int = 0xFFFF_FFFF_FFFF
+private MILLISECONDS_PER_SECOND: Int = 1000
+private NANOSECONDS_PER_MILLISECOND: Int = 1_000_000
+private BYTES: Int = 16
+private HALF_BYTES: Int = 8
+private TEXT_LENGTH: Int = 36
+-- Where the four hyphens stand: after the 8th, 12th, 16th and 20th digit.
+private HYPHEN_OFFSETS: List[Int] = [8, 13, 18, 23]
+private HYPHEN: UInt8 = 45
+private HALF_DIGITS: Int = 16
+private BITS_PER_DIGIT: Int = 4
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private UPPER_A: UInt8 = 65
+private UPPER_F: UInt8 = 70
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+-- A letter digit's value is its distance from `a` or `A`, plus ten.
+private FIRST_LETTER_VALUE: UInt8 = 10
+
+
+implements Equatable for Uuid:
+    pure func equals(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (Halves(left_high, left_low), Halves(right_high, right_low)):
+                (left_high == right_high).and(left_low == right_low)
+
+
+-- Both halves, in order: a version 7 high half is nearly all timestamp, so
+-- combining them beats an exclusive-or, which would cancel equal ones.
+implements Hashable for Uuid:
+    pure func hash(value: Self) -> Int:
+        match value:
+            Halves(high, low): combine_hash(combine_hash(0, high), low)
+
+
+-- Byte order, which is each half's unsigned order. Flipping the sign bit maps
+-- unsigned order onto Int's signed order.
+implements Orderable for Uuid:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (Halves(left_high, left_low), Halves(right_high, right_low)):
+                if left_high != right_high:
+                    left_high.bit_xor(INT_MIN) < right_high.bit_xor(INT_MIN)
+                else:
+                    left_low.bit_xor(INT_MIN) < right_low.bit_xor(INT_MIN)
+
+
+-- Lower-case hex in five groups: 8, 4, 4, 4 and 12 digits.
+implements Stringable for Uuid:
+    pure func to_string(value: Self) -> String:
+        digits = value
+            .to_bytes()
+            .to_hex()
+
+        -- Five groups of 8, 4, 4, 4 and 12 digits.
+        "${digits.slice(0, 8)}-${digits.slice(8, 12)}-${digits.slice(12, 16)}-${digits.slice(16, 20)}-${digits.slice(20, 32)}"
+
+
+-- The UUID with these bits, its version and variant fields overwritten.
+private pure func stamped(high: Int, low: Int, version_field: Int) -> Uuid:
+    Halves(
+        high
+            .bit_and(VERSION_BITS.bit_not())
+            .bit_or(version_field),
+        low
+            .bit_and(VARIANT_BITS.bit_not())
+            .bit_or(RFC_VARIANT)
+    )
+
+
+---
+The version 4 UUID that takes its bits from `generator`, so a whole run's
+identifiers follow from one seed.
+
+`Random` is not for cryptography: its state can be worked out from a few
+outputs, and with it every identifier before and after. Never use this for a
+token, a session id or anything a stranger must not guess; use `uuid4`.
+---
+pure func next_uuid4(generator: Random) -> RandomDraw[Uuid]:
+    first = generator.next_int()
+    second = first.next.next_int()
+
+    { value = stamped(first.value, second.value, VERSION_4), next = second.next }
+
+
+---
+A version 4 UUID: 122 bits from the operating system's random generator.
+
+On Linux the first call can wait, early in boot, until the system has
+gathered entropy.
+---
+func uuid4() -> Uuid:
+    stamped(random_seed(), random_seed(), VERSION_4)
+
+
+-- RFC 9562 section 5.7 with the fraction of the millisecond in `rand_a`
+-- (section 6.2, method 3). Before 1970 the time is 0. There is no upper clamp:
+-- the last `Instant`, 9999-12-31T23:59:59.999999999Z, is 253,402,300,799,999 ms,
+-- under the 2^48 that 48 bits hold.
+private pure func version7(moment: Instant, random_bits: Int) -> Uuid:
+    seconds = moment.to_unix_seconds()
+
+    if seconds < 0:
+        stamped(0, random_bits, VERSION_7)
+    else:
+        nanoseconds_into_second = moment
+            .since(from_unix_seconds(seconds))
+            .to_nanoseconds()
+
+        nanoseconds_into_millisecond = nanoseconds_into_second % NANOSECONDS_PER_MILLISECOND
+
+        time_bits = (seconds * MILLISECONDS_PER_SECOND + nanoseconds_into_second / NANOSECONDS_PER_MILLISECOND)
+            .shift_left(MILLISECOND_SHIFT)
+            .bit_or(nanoseconds_into_millisecond * FRACTION_STEPS / NANOSECONDS_PER_MILLISECOND)
+
+        stamped(time_bits, random_bits, VERSION_7)
+
+
+---
+The version 7 UUID for `moment`, with its random bits from `generator`. A moment
+before 1970 gives time 0.
+---
+pure func next_uuid7(generator: Random, moment: Instant) -> RandomDraw[Uuid]:
+    draw = generator.next_int()
+
+    { value = version7(moment, draw.value), next = draw.next }
+
+
+---
+A version 7 UUID: the wall clock's time now, then 62 bits from the operating
+system's random generator. Its time is visible to anyone who holds it.
+
+Identifiers made later sort later whenever the wall clock moved forward
+between them, and are best effort within a millisecond. To be sure of it, see
+`after`.
+---
+func uuid7() -> Uuid:
+    version7(now(), random_seed())
+
+
+---
+The sixteen bytes, first byte first: what a database's binary format and a wire
+format carry.
+---
+pure func to_bytes(id: Uuid) -> Bytes:
+    empty: List[UInt8] = []
+
+    match id:
+        Halves(high, low):
+            from_list(empty)
+                .append_int64_be(high)
+                .append_int64_be(low)
+
+
+---
+Reads sixteen bytes, first byte first; `None` unless `data` is 16 bytes long.
+---
+pure func from_bytes(data: Bytes) -> Option[Uuid]:
+    if data.length() != BYTES:
+        None
+    else:
+        match (data.int64_be_at(0), data.int64_be_at(HALF_BYTES)):
+            (Some(high), Some(low)): Some(Halves(high, low))
+            _: None
+
+
+---
+The version field, 0 to 15: 4 for `uuid4`, 7 for `uuid7`, 0 for `NIL_UUID` and 15
+for `MAX_UUID`.
+---
+pure func version(id: Uuid) -> Int:
+    match id:
+        Halves(high, _):
+            high
+                .shift_right(VERSION_SHIFT)
+                .bit_and(NIBBLE_MASK)
+
+
+---
+The time a version 7 UUID was made, to the millisecond; `None` for any other
+version.
+---
+pure func timestamp(id: Uuid) -> Option[Instant]:
+    match id:
+        Halves(high, _):
+            if id.is_version_7():
+                unix_milliseconds = high.shift_right(MILLISECOND_SHIFT)
+
+                Some(
+                    from_unix_seconds(unix_milliseconds / MILLISECONDS_PER_SECOND).plus(
+                        milliseconds(unix_milliseconds % MILLISECONDS_PER_SECOND)
+                    )
+                )
+            else:
+                None
+
+
+private pure func is_version_7(id: Uuid) -> Bool:
+    match id:
+        Halves(high, _): high.bit_and(VERSION_BITS) == VERSION_7
+
+
+-- The version 7 UUID one above `id` in random bits, which are carried into the
+-- time and never into the version or variant. At the largest version 7 UUID
+-- (the year 10889) there is nothing above, so `id` comes back: the one result
+-- that is not greater.
+private pure func stepped(id: Uuid) -> Uuid:
+    match id:
+        Halves(high, low):
+            if low.bit_and(RAND_B_BITS) != RAND_B_BITS:
+                Halves(high, low + 1)
+            else if high.bit_and(RAND_A_BITS) != RAND_A_BITS:
+                Halves(high + 1, low.bit_and(RAND_B_BITS.bit_not()))
+            else if high.shift_right(MILLISECOND_SHIFT) != LAST_UNIX_MILLISECONDS:
+                Halves(
+                    high.bit_and(RAND_A_BITS.bit_not()) + ONE_MILLISECOND_BITS,
+                    low.bit_and(RAND_B_BITS.bit_not())
+                )
+            else:
+                id
+
+
+---
+`fresh`, if it is greater than `previous`; otherwise the version 7 UUID one
+step above `previous`. Keep the last version 7 identifier you made and pass
+it here, and each one is greater than the one before, whatever the clock
+does.
+
+A step counts up the 74 random bits; an identifier made by a step is
+guessable from the one before it. When `previous` is not version 7 the
+result is `fresh`, even where that is the smaller. The largest version 7
+UUID, in the year 10889, has no step and comes back as it is.
+---
+pure func after(fresh: Uuid, previous: Uuid) -> Uuid:
+    if previous < fresh:
+        fresh
+    else if previous.is_version_7():
+        previous.stepped()
+    else:
+        fresh
+
+
+-- A digit's value, 0 to 15, or None for any other byte or past the end.
+private pure func digit_value(byte: Option[UInt8]) -> Option[Int]:
+    match byte:
+        None:
+            None
+        Some(present):
+            if (present >= DIGIT_ZERO).and(present <= DIGIT_NINE):
+                Some((present - DIGIT_ZERO).to_int())
+            else if (present >= LOWER_A).and(present <= LOWER_F):
+                Some((present - LOWER_A + FIRST_LETTER_VALUE).to_int())
+            else if (present >= UPPER_A).and(present <= UPPER_F):
+                Some((present - UPPER_A + FIRST_LETTER_VALUE).to_int())
+            else:
+                None
+
+
+---
+Reads the canonical form: 8, 4, 4, 4 and 12 hex digits, in either case, with a
+hyphen between each group. Every version and variant is read, `NIL_UUID` and
+`MAX_UUID` among them.
+---
+pure func to_uuid(text: String) -> Result[Uuid, UuidError]:
+    length = text.byte_length()
+
+    if length != TEXT_LENGTH:
+        Err(WrongLength(length))
+    else:
+        var high = 0
+        var low = 0
+        var digits = 0
+        var refusal: Option[UuidError] = None
+
+        for offset in 0..TEXT_LENGTH:
+            byte = text.byte_at(offset)
+
+            if HYPHEN_OFFSETS.contains(offset):
+                if byte != Some(HYPHEN):
+                    refusal = Some(MissingHyphen(offset))
+                    break
+            else:
+                match digit_value(byte):
+                    None:
+                        refusal = Some(InvalidDigit(offset))
+                        break
+                    Some(value):
+                        if digits < HALF_DIGITS:
+                            high = high
+                                .shift_left(BITS_PER_DIGIT)
+                                .bit_or(value)
+                        else:
+                            low = low
+                                .shift_left(BITS_PER_DIGIT)
+                                .bit_or(value)
+
+                        digits = digits + 1
+
+        match refusal:
+            Some(problem): Err(problem)
+            None: Ok(Halves(high, low))

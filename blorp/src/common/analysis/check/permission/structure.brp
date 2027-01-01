@@ -1,0 +1,700 @@
+---
+Pass 0 structural validation for `allow`, `disallow`, and `mock` scopes:
+placement bans (library and dependency modules, pure functions/lambdas/tasks),
+manifest `restrict_to` ceiling checks on `allow`, and nesting rules.
+Walks scoped bodies iteratively on an explicit worklist stack so arbitrarily
+deep expression chains never overflow C stack limits at `-O0`.
+---
+import:
+    ../../../syntax/permissions:
+        CapabilitySet,
+        EMPTY_CAPABILITIES,
+        intersect_capabilities,
+        subtract_capabilities,
+        union_capabilities
+    ../../../syntax/source: ModuleKind, is_dependency_module, is_readonly_module
+    ../../../syntax/syntax: PermissionScopeKind(AllowScope, DisallowScope), Purity(Pure), Span
+    ../../../utils/stack: push_at
+    ../../assemble: ManifestPolicy, ParsedContents
+    ../../ids: FunctionId, function_number
+    ../bodies: CheckedBodies
+    ../errors:
+        CheckError,
+        CheckerInvariant(InvalidBlockTask),
+        GatewayLabel,
+        PermissionError(
+            AllowExceedsRestrictTo,
+            MockInDependencyModule,
+            MockInLibraryModule,
+            MockInPureBody,
+            NestedAllowDisallowed,
+            NestedAllowEscalation,
+            PermissionInDependencyModule,
+            PermissionInLibraryModule,
+            PermissionInPureBody
+        ),
+        PermissionNote(DisallowedHereNote),
+        PureScopeContext(PureFunctionScope, PureLambdaScope, PureTaskScope),
+        checker_invariant,
+        permission_error
+    ../model:
+        AcceptedTraits,
+        BlockTask,
+        BodyRoot(FunctionRoot),
+        CallTarget(JoinTasks, RaceTasks, RunTask, StartFibers, StartChannelBlock, ValueCall),
+        CallableChoice(LambdaCallable, StoredCallable),
+        CheckedBody(CheckedMatchBody, CheckedValueBody),
+        CheckedCallOperand(CallableOperand, ValueOperand),
+        CheckedExit(RecurWith, ReturnExpression),
+        CheckedExpr,
+        CheckedForm(InvokeFunction, Match, FrameScope, PermissionScope),
+        CheckedFunction,
+        CheckedIteration(AscendingIntRange, ChannelReceiverIteration, ListIteration),
+        CheckedLambda,
+        CheckedStatement(
+            BreakSourceLoop,
+            ContinueSourceLoop,
+            DiscardExpression,
+            InitializeBinding,
+            FrameStatements,
+            ReassignBinding,
+            RunFor,
+            RunWhile,
+            ScopedStatements
+        ),
+        FrameBindings(GuardBindings, MockBindings),
+        FunctionElaboration(ElaboratedBody),
+        LambdaOrigin(BlockRest, BlockTask, WrittenLambda),
+        PermissionScopeInfo,
+        child_expressions,
+        fiber_block_tasks,
+        race_commit_operands,
+        race_tasks,
+        lambda_number
+    ./gateways: scope_capabilities
+    ./model:
+        UNSCOPED_ACTIVE,
+        ActiveScope(InAllowScope, NoActiveAllow),
+        DisallowRecord,
+        GatewayCatalog,
+        append_unique,
+        function_module_role,
+        lambda_module_role
+
+
+pure func find_disallow_span_in(
+    records: List[DisallowRecord],
+    missing: CapabilitySet,
+    fallback: Span
+) -> Span:
+    var found = fallback
+
+    for item in records:
+        if intersect_capabilities(item.permissions, missing) != EMPTY_CAPABILITIES:
+            found = item.span
+
+    found
+
+
+-- Transitions `outer` by `info` (`allow`/`disallow`). When `validate` is True
+-- (Pass 0), allows narrowing nested `allow` (`B ⊆ outer.effective`), rejects
+-- escalation/re-allow, and allows standalone idempotent `disallow`.
+pure func enter_scope_nesting(
+    info: PermissionScopeInfo,
+    info_caps: CapabilitySet,
+    outer: ActiveScope,
+    labels: List[GatewayLabel],
+    validate: Bool
+) -> Result[ActiveScope, CheckError]:
+    match info.kind:
+        AllowScope:
+            match outer:
+                InAllowScope(active):
+                    missing = subtract_capabilities(info_caps, active.effective)
+
+                    if validate.and(missing != EMPTY_CAPABILITIES):
+                        disallowed_hit = intersect_capabilities(missing, active.disallowed)
+
+                        if disallowed_hit == missing:
+                            Err(
+                                permission_error(
+                                    info.span,
+                                    NestedAllowDisallowed(
+                                        info_caps,
+                                        missing,
+                                        find_disallow_span_in(
+                                            active.disallow_spans,
+                                            missing,
+                                            active.allow_span
+                                        ),
+                                        []
+                                    ),
+                                    labels
+                                )
+                            )
+                        else:
+                            notes: List[PermissionNote] = if disallowed_hit != EMPTY_CAPABILITIES:
+                                [
+                                    DisallowedHereNote(
+                                        find_disallow_span_in(
+                                            active.disallow_spans,
+                                            disallowed_hit,
+                                            active.allow_span
+                                        ),
+                                        disallowed_hit
+                                    )
+                                ]
+                            else:
+                                []
+
+                            Err(
+                                permission_error(
+                                    info.span,
+                                    NestedAllowEscalation(
+                                        missing,
+                                        active.allow_span,
+                                        active.allowed,
+                                        notes
+                                    ),
+                                    labels
+                                )
+                            )
+                    else:
+                        Ok(
+                            InAllowScope({
+                                allowed = info_caps,
+                                effective = info_caps,
+                                disallowed = active.disallowed,
+                                allow_span = info.header_span,
+                                disallow_spans = active.disallow_spans
+                            })
+                        )
+                NoActiveAllow(state):
+                    disallowed_hit = intersect_capabilities(info_caps, state.disallowed)
+
+                    if validate.and(disallowed_hit != EMPTY_CAPABILITIES):
+                        Err(
+                            permission_error(
+                                info.span,
+                                NestedAllowDisallowed(
+                                    info_caps,
+                                    disallowed_hit,
+                                    find_disallow_span_in(
+                                        state.disallow_spans,
+                                        disallowed_hit,
+                                        info.header_span
+                                    ),
+                                    []
+                                ),
+                                labels
+                            )
+                        )
+                    else:
+                        Ok(
+                            InAllowScope({
+                                allowed = info_caps,
+                                effective = info_caps,
+                                disallowed = state.disallowed,
+                                allow_span = info.header_span,
+                                disallow_spans = state.disallow_spans
+                            })
+                        )
+        DisallowScope:
+            match outer:
+                NoActiveAllow(state):
+                    Ok(
+                        NoActiveAllow({
+                            disallowed = union_capabilities(state.disallowed, info_caps),
+                            disallow_spans = state.disallow_spans.append({
+                                permissions = info_caps,
+                                span = info.header_span
+                            })
+                        })
+                    )
+                InAllowScope(active):
+                    Ok(
+                        InAllowScope({
+                            allowed = active.allowed,
+                            effective = subtract_capabilities(active.effective, info_caps),
+                            disallowed = union_capabilities(active.disallowed, info_caps),
+                            allow_span = active.allow_span,
+                            disallow_spans = active.disallow_spans.append({
+                                permissions = info_caps,
+                                span = info.header_span
+                            })
+                        })
+                    )
+
+
+private record StructureContext {
+    module_role: ModuleKind,
+    is_synthesized_harness: Bool,
+    manifest_policy: Option[ManifestPolicy],
+    catalog: GatewayCatalog,
+    functions: List[CheckedFunction],
+    traits: AcceptedTraits,
+    lambdas: List[CheckedLambda]
+}
+
+
+private union StructureWork:
+    WorkExpr(CheckedExpr, ActiveScope, Option[PureScopeContext])
+    WorkStmt(CheckedStatement, ActiveScope, Option[PureScopeContext])
+    WorkTask(BlockTask, ActiveScope, Option[PureScopeContext])
+
+
+private record StructureStack {
+    items: List[StructureWork],
+    depth: Int
+}
+
+
+private pure func push_work(stack: StructureStack, item: StructureWork) -> StructureStack:
+    depth = stack.depth
+    { items = stack.items.push_at(depth, item), depth = depth + 1 }
+
+
+private pure func push_rev(
+    stack: StructureStack,
+    values: List[item],
+    scope: ActiveScope,
+    pure_ctx: Option[PureScopeContext],
+    wrap: pure (item, ActiveScope, Option[PureScopeContext]) -> StructureWork
+) -> StructureStack:
+    var depth = stack.depth
+    var items = stack.items
+    var index = values.length()
+
+    while index > 0:
+        index = index - 1
+
+        match values.get(index):
+            Some(value):
+                items = items.push_at(depth, wrap(value, scope, pure_ctx))
+                depth = depth + 1
+            None:
+                break
+
+    { items = items, depth = depth }
+
+
+private pure func push_exprs_rev(
+    stack: StructureStack,
+    exprs: List[CheckedExpr],
+    scope: ActiveScope,
+    pure_ctx: Option[PureScopeContext]
+) -> StructureStack:
+    push_rev(stack, exprs, scope, pure_ctx, pure func(e, s, p): WorkExpr(e, s, p))
+
+
+private pure func push_stmts_rev(
+    stack: StructureStack,
+    statements: List[CheckedStatement],
+    scope: ActiveScope,
+    pure_ctx: Option[PureScopeContext]
+) -> StructureStack:
+    push_rev(stack, statements, scope, pure_ctx, pure func(st, s, p): WorkStmt(st, s, p))
+
+
+private pure func push_tasks_rev(
+    stack: StructureStack,
+    tasks: List[BlockTask],
+    scope: ActiveScope,
+    pure_ctx: Option[PureScopeContext]
+) -> StructureStack:
+    push_rev(stack, tasks, scope, pure_ctx, pure func(t, s, p): WorkTask(t, s, p))
+
+
+private pure func push_operands_rev(
+    stack: StructureStack,
+    operands: List[CheckedCallOperand],
+    scope: ActiveScope,
+    pure_ctx: Option[PureScopeContext]
+) -> StructureStack:
+    var current = stack
+    var index = operands.length()
+
+    while index > 0:
+        index = index - 1
+
+        match operands.get(index):
+            Some(ValueOperand(argument)):
+                current = current.push_work(WorkExpr(argument, scope, pure_ctx))
+            Some(CallableOperand(_, LambdaCallable(_, captures), _)):
+                current = current.push_exprs_rev(captures, scope, pure_ctx)
+            Some(CallableOperand(_, StoredCallable(inner), _)):
+                current = current.push_work(WorkExpr(inner, scope, pure_ctx))
+            Some(CallableOperand(_, _, _)):
+                void
+            None:
+                break
+
+    current
+
+
+private pure func push_exit(
+    stack: StructureStack,
+    exit: CheckedExit,
+    scope: ActiveScope,
+    pure_ctx: Option[PureScopeContext]
+) -> StructureStack:
+    match exit:
+        ReturnExpression(value): stack.push_work(WorkExpr(value, scope, pure_ctx))
+        RecurWith(args, _): stack.push_exprs_rev(args, scope, pure_ctx)
+
+
+private pure func validate_scope_placement(
+    span: Span,
+    permission_kind: Option[PermissionScopeKind],
+    context: StructureContext,
+    pure_ctx: Option[PureScopeContext]
+) -> Result[Void, CheckError]:
+    if context.module_role.is_readonly_module():
+        rejection: PermissionError = match permission_kind:
+            Some(kind):
+                if context.module_role.is_dependency_module():
+                    PermissionInDependencyModule(kind)
+                else:
+                    PermissionInLibraryModule(kind)
+            None:
+                if context.module_role.is_dependency_module():
+                    MockInDependencyModule
+                else:
+                    MockInLibraryModule
+
+        Err(permission_error(span, rejection, context.catalog.labels))
+    else:
+        match pure_ctx:
+            Some(found_pure):
+                rejection: PermissionError = match permission_kind:
+                    Some(kind): PermissionInPureBody(kind, found_pure)
+                    None: MockInPureBody(found_pure)
+
+                Err(permission_error(span, rejection, context.catalog.labels))
+            None:
+                Ok(void)
+
+
+-- Where a frame may be placed: a `mock` frame like a permission scope, and a
+-- guard frame anywhere its guarded `allow`'s permission scope, which it wraps
+-- and which reports its own placement, may be.
+private pure func validate_frame(
+    bindings: FrameBindings[mock_binding, guard_binding],
+    span: Span,
+    context: StructureContext,
+    pure_ctx: Option[PureScopeContext]
+) -> Result[Void, CheckError]:
+    match bindings:
+        MockBindings(_): validate_scope_placement(span, None, context, pure_ctx)
+        GuardBindings(_): Ok(void)
+
+
+private pure func validate_permission_scope(
+    info: PermissionScopeInfo,
+    outer: ActiveScope,
+    context: StructureContext,
+    pure_ctx: Option[PureScopeContext]
+) -> Result[ActiveScope, CheckError]:
+    _ ?= validate_scope_placement(info.span, Some(info.kind), context, pure_ctx)
+
+    info_caps ?= scope_capabilities(
+        context.catalog,
+        context.functions,
+        context.lambdas,
+        context.traits,
+        info,
+        True
+    )
+
+    match (info.kind, context.is_synthesized_harness, context.manifest_policy):
+        (AllowScope, False, Some(policy)):
+            ceiling = context.catalog.target_ceiling.get_or(EMPTY_CAPABILITIES)
+            excess = subtract_capabilities(info_caps, ceiling)
+
+            if excess != EMPTY_CAPABILITIES:
+                Err(
+                    permission_error(
+                        info.span,
+                        AllowExceedsRestrictTo(
+                            excess,
+                            policy.target_name,
+                            ceiling,
+                            policy.target_span
+                        ),
+                        context.catalog.labels
+                    )
+                )
+            else:
+                enter_scope_nesting(info, info_caps, outer, context.catalog.labels, True)
+        _:
+            enter_scope_nesting(info, info_caps, outer, context.catalog.labels, True)
+
+
+private pure func check_body_structure(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    context: StructureContext,
+    initial_pure: Option[PureScopeContext]
+) -> Result[Void, CheckError]:
+    var stack: StructureStack = { items = [], depth = 0 }
+
+    stack = match body:
+        CheckedValueBody(exit):
+            stack.push_exit(exit, UNSCOPED_ACTIVE, initial_pure)
+        CheckedMatchBody(matched):
+            var with_arms = stack
+            var arm_index = matched.arms.length()
+
+            while arm_index > 0:
+                arm_index = arm_index - 1
+
+                match matched.arms.get(arm_index):
+                    Some(arm):
+                        with_arms = with_arms
+                            .push_exit(arm.body, UNSCOPED_ACTIVE, initial_pure)
+                            .push_stmts_rev(arm.statements, UNSCOPED_ACTIVE, initial_pure)
+                    None:
+                        break
+
+            with_arms.push_work(WorkExpr(matched.scrutinee, UNSCOPED_ACTIVE, initial_pure))
+
+    stack = stack.push_stmts_rev(statements, UNSCOPED_ACTIVE, initial_pure)
+    var failure: Option[CheckError] = None
+
+    while stack.depth > 0:
+        next_depth = stack.depth - 1
+        stack = { stack | depth = next_depth }
+
+        match stack.items.get(next_depth):
+            None:
+                break
+            Some(WorkExpr(expr, scope, pure_ctx)):
+                match expr.form:
+                    PermissionScope(block):
+                        match validate_permission_scope(block.info, scope, context, pure_ctx):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(inner_scope):
+                                stack = stack
+                                    .push_work(WorkExpr(block.value, inner_scope, pure_ctx))
+                                    .push_stmts_rev(block.statements, inner_scope, pure_ctx)
+                    FrameScope(block):
+                        match validate_frame(block.bindings, block.span, context, pure_ctx):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(_):
+                                stack = stack
+                                    .push_work(WorkExpr(block.value, scope, pure_ctx))
+                                    .push_stmts_rev(block.statements, scope, pure_ctx)
+                                    .push_stmts_rev(block.setup, scope, pure_ctx)
+                    Match(joined):
+                        var arm_index = joined.arms.length()
+
+                        while arm_index > 0:
+                            arm_index = arm_index - 1
+
+                            match joined.arms.get(arm_index):
+                                Some(arm):
+                                    stack = stack
+                                        .push_work(WorkExpr(arm.value, scope, pure_ctx))
+                                        .push_stmts_rev(arm.statements, scope, pure_ctx)
+                                None:
+                                    break
+
+                        stack = stack.push_work(WorkExpr(joined.scrutinee, scope, pure_ctx))
+                    InvokeFunction(call):
+                        stack = match call.target:
+                            ValueCall(callee):
+                                stack.push_work(WorkExpr(callee, scope, pure_ctx))
+                            RunTask(task):
+                                stack.push_work(WorkTask(task, scope, pure_ctx))
+                            JoinTasks(left, right):
+                                stack
+                                    .push_work(WorkTask(right, scope, pure_ctx))
+                                    .push_work(WorkTask(left, scope, pure_ctx))
+                            StartFibers(block):
+                                stack.push_tasks_rev(block.fiber_block_tasks(), scope, pure_ctx)
+                            StartChannelBlock(block):
+                                stack.push_tasks_rev(block.lines, scope, pure_ctx)
+                            RaceTasks(race):
+                                stack
+                                    .push_tasks_rev(race.race_tasks(), scope, pure_ctx)
+                                    .push_exprs_rev(race.race_commit_operands(), scope, pure_ctx)
+                            _:
+                                stack
+
+                        stack = stack.push_operands_rev(call.operands, scope, pure_ctx)
+                    _:
+                        stack = stack.push_exprs_rev(expr.form.child_expressions(), scope, pure_ctx)
+            Some(WorkStmt(statement, scope, pure_ctx)):
+                match statement:
+                    ScopedStatements(block):
+                        match validate_permission_scope(block.info, scope, context, pure_ctx):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(inner_scope):
+                                stack = stack.push_stmts_rev(
+                                    block.statements,
+                                    inner_scope,
+                                    pure_ctx
+                                )
+                    FrameStatements(block):
+                        match validate_frame(block.bindings, block.span, context, pure_ctx):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(_):
+                                stack = stack
+                                    .push_stmts_rev(block.statements, scope, pure_ctx)
+                                    .push_stmts_rev(block.setup, scope, pure_ctx)
+                    RunWhile(loop):
+                        stack = stack
+                            .push_stmts_rev(loop.body, scope, pure_ctx)
+                            .push_work(WorkExpr(loop.condition, scope, pure_ctx))
+                    RunFor(loop):
+                        stack = stack.push_stmts_rev(loop.body, scope, pure_ctx)
+
+                        stack = match loop.iteration:
+                            ListIteration(iterable, _) | ChannelReceiverIteration(iterable, _, _):
+                                stack.push_work(WorkExpr(iterable, scope, pure_ctx))
+                            AscendingIntRange(start, end, _):
+                                stack
+                                    .push_work(WorkExpr(end, scope, pure_ctx))
+                                    .push_work(WorkExpr(start, scope, pure_ctx))
+                    InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                        stack = stack.push_work(WorkExpr(value, scope, pure_ctx))
+                    BreakSourceLoop(_) | ContinueSourceLoop(_):
+                        void
+            Some(WorkTask(task, scope, pure_ctx)):
+                match context.lambdas.get(task.lambda.lambda_number()):
+                    Some(lambda):
+                        match lambda.body:
+                            CheckedValueBody(ReturnExpression(value)):
+                                task_pure: Option[PureScopeContext] = if lambda.purity == Pure:
+                                    Some(PureTaskScope)
+                                else:
+                                    pure_ctx
+
+                                stack = stack
+                                    .push_work(WorkExpr(value, scope, task_pure))
+                                    .push_stmts_rev(lambda.statements, scope, task_pure)
+                                    .push_exprs_rev(task.captures, scope, pure_ctx)
+                            _:
+                                failure = Some(checker_invariant(task.span, InvalidBlockTask))
+                                break
+                    None:
+                        failure = Some(checker_invariant(task.span, InvalidBlockTask))
+                        break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
+private pure func check_scoped_owner(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    module_role: ModuleKind,
+    is_synthesized_harness: Bool,
+    pure_ctx: Option[PureScopeContext],
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    bodies: CheckedBodies,
+    catalog: GatewayCatalog
+) -> Option[CheckError]:
+    ctx: StructureContext = {
+        module_role = module_role,
+        is_synthesized_harness = is_synthesized_harness,
+        manifest_policy = parsed.manifest_policy,
+        catalog = catalog,
+        functions = bodies.functions,
+        traits = traits,
+        lambdas = bodies.lambdas
+    }
+
+    match check_body_structure(statements, body, ctx, pure_ctx):
+        Err(error): Some(error)
+        Ok(_): None
+
+
+pure func verify_scope_structure(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    bodies: CheckedBodies,
+    catalog: GatewayCatalog,
+    synthesized_entry: Option[FunctionId]
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+    scoped_fns = append_unique(bodies.permission_scoped_functions, bodies.mock_scoped_functions)
+
+    for fn_id in scoped_fns:
+        match bodies.functions.get(fn_id.function_number()):
+            Some(function):
+                match function.elaboration:
+                    ElaboratedBody(body):
+                        pure_ctx: Option[PureScopeContext] = if function.signature.purity == Pure:
+                            Some(PureFunctionScope)
+                        else:
+                            None
+
+                        failure = check_scoped_owner(
+                            body.statements,
+                            body.body,
+                            function_module_role(parsed, function.id),
+                            synthesized_entry == Some(function.id),
+                            pure_ctx,
+                            parsed,
+                            traits,
+                            bodies,
+                            catalog
+                        )
+
+                        if failure.is_some():
+                            break
+                    _:
+                        void
+            None:
+                void
+
+    if failure.is_none():
+        scoped_lams = append_unique(bodies.permission_scoped_lambdas, bodies.mock_scoped_lambdas)
+
+        for lambda_id in scoped_lams:
+            match bodies.lambdas.get(lambda_id.lambda_number()):
+                Some(lambda):
+                    match lambda.origin:
+                        BlockTask | BlockRest:
+                            void
+                        WrittenLambda:
+                            pure_ctx: Option[PureScopeContext] = if lambda.purity == Pure:
+                                Some(PureLambdaScope)
+                            else:
+                                None
+
+                            is_synthesized: Bool = match (synthesized_entry, lambda.root):
+                                (Some(synth), FunctionRoot(id)): synth == id
+                                _: False
+
+                            failure = check_scoped_owner(
+                                lambda.statements,
+                                lambda.body,
+                                lambda_module_role(parsed, lambda.root),
+                                is_synthesized,
+                                pure_ctx,
+                                parsed,
+                                traits,
+                                bodies,
+                                catalog
+                            )
+
+                            if failure.is_some():
+                                break
+                None:
+                    void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)

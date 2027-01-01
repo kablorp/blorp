@@ -1,0 +1,168 @@
+-- RSA signatures (RFC 8017): PKCS #1 v1.5, which certificates have, and PSS, which TLS
+-- 1.3 asks of a server. Every input is public, so nothing here is constant-time.
+import:
+    _base: Int, UInt8, List, Bool(True, False), Option(Some, None), Void
+    _big_numbers: Modulus, raised, to_bytes, to_modulus, to_residue
+    _der: INTEGER, SEQUENCE, elements_in, number_in, require, small_number_in, whole
+    _digests: Hash(Sha256, Sha384, Sha512), digest_length, hashed
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    option: Option methods
+    uint8: UInt8 methods
+
+
+private LEAST_BITS: Int = 2048
+-- The work grows with the cube of the length. 8,192 is the most that Go's TLS takes too.
+private MOST_BITS: Int = 8192
+-- Authorities use this one. The Baseline Requirements allow larger ones, which would only
+-- make a signature cost more to check.
+private MOST_EXPONENT: Int = 65_537
+
+
+private_create record RsaKey {
+    modulus: Modulus,
+    exponent: Bytes
+}
+
+
+-- A key as a certificate writes it: a DER sequence of the modulus and the exponent.
+pure func to_rsa_key(data: Bytes) -> Option[RsaKey]:
+    outer ?= whole(data)
+    parts ?= elements_in(data, outer, SEQUENCE)
+    _ ?= require(parts.length() == 2)
+    modulus_element ?= parts.get(0)
+    exponent_element ?= parts.get(1)
+    digits ?= number_in(data, modulus_element, INTEGER)
+    exponent ?= number_in(data, exponent_element, INTEGER)
+    power ?= small_number_in(data, exponent_element, INTEGER)
+
+    _ ?= require(
+        power
+            .is_between(3, MOST_EXPONENT)
+            .and(power % 2 == 1)
+    )
+
+    -- Before any arithmetic, so that no key can cost more.
+    _ ?= require((digits.length() * 8).is_between(LEAST_BITS, MOST_BITS))
+    modulus ?= to_modulus(digits)
+    _ ?= require(modulus.bits >= LEAST_BITS)
+
+    Some({ modulus = modulus, exponent = exponent })
+
+
+-- What the key's owner signed, as many bytes as the modulus has.
+private pure func opened(key: RsaKey, signature: Bytes) -> Option[Bytes]:
+    _ ?= require(signature.length() == key.modulus.width)
+    number ?= key.modulus.to_residue(signature)
+    Some(key.modulus.to_bytes(key.modulus.raised(number, key.exponent)))
+
+
+-- DER for the hash's name and the start of a string of its length (RFC 8017, section 9.2,
+-- note 1).
+private pure func digest_prefix(hash: Hash) -> Bytes:
+    digest_info: (UInt8, UInt8) = match hash:
+        Sha256: (0x31, 1)
+        Sha384: (0x41, 2)
+        Sha512: (0x51, 3)
+
+    (length, name) = digest_info
+
+    from_list([
+        0x30,
+        length,
+        0x30,
+        0x0D,
+        0x06,
+        0x09,
+        0x60,
+        0x86,
+        0x48,
+        0x01,
+        0x65,
+        0x03,
+        0x04,
+        0x02,
+        name,
+        0x05,
+        0x00,
+        0x04,
+        digest_length(hash).wrapped_to_uint8()
+    ])
+
+
+-- RFC 8017, section 8.2.2. The whole block is made again and compared, so that no byte of
+-- it goes unread.
+pure func signed_by_pkcs1(key: RsaKey, hash: Hash, digest: Bytes, signature: Bytes) -> Option[Void]:
+    block ?= opened(key, signature)
+    ending = from_list([0]) + digest_prefix(hash) + digest
+    filler: UInt8 = 0xFF
+
+    require(
+        (
+            block
+            == from_list([0, 1]) + from_list(repeat(filler, block.length() - ending.length() - 2)) + ending
+        )
+    )
+
+
+-- MGF1 (RFC 8017, appendix B.2.1).
+private pure func mask(hash: Hash, seed: Bytes, length: Int) -> Bytes:
+    var made = from_list([])
+    var counter: UInt8 = 0
+
+    while made.length() < length:
+        made = made + hashed(hash, seed + from_list([0, 0, 0, counter]))
+        counter = counter + 1
+
+    made.slice(0, length)
+
+
+private PSS_END: UInt8 = 0xBC
+
+
+-- RFC 8017, section 9.1.2, with a salt as long as the digest: the one length that TLS 1.3
+-- and the CA/Browser Forum allow.
+pure func signed_by_pss(key: RsaKey, hash: Hash, digest: Bytes, signature: Bytes) -> Option[Void]:
+    whole_block ?= opened(key, signature)
+    -- The block has one bit fewer than the modulus, so it may have a byte fewer.
+    bits = key.modulus.bits - 1
+    block = whole_block.slice(whole_block.length() - (bits + 7) / 8, whole_block.length())
+    -- That byte is then zero, and an empty block, which has none, is refused.
+    _ ?= require((block.length() == whole_block.length()).or(whole_block.get_or(0, 1) == 0))
+    _ ?= require(block.get_or(block.length() - 1, 0) == PSS_END)
+    size = digest.length()
+    seed_at = block.length() - size - 1
+    seed = block.slice(seed_at, seed_at + size)
+
+    masked = block
+        .slice(0, seed_at)
+        .to_list()
+
+    -- The bits of the first byte that the block has.
+    used = 0xFF
+        .shift_right(7 - (bits - 1) % 8)
+        .wrapped_to_uint8()
+
+    _ ?= require(masked.get_or(0, 0) <= used)
+    covering = mask(hash, seed, seed_at).to_list()
+    var plain: List[UInt8] = []
+
+    for index in 0..seed_at:
+        plain = plain.append(
+            masked
+                .get_or(index, 0)
+                .bit_xor(covering.get_or(index, 0))
+        )
+
+    plain = plain.set(
+        0,
+        plain
+            .get_or(0, 0)
+            .bit_and(used)
+    )
+
+    empty: UInt8 = 0
+    salt = plain.drop(seed_at - size)
+    _ ?= require(plain.take(seed_at - size) == repeat(empty, seed_at - size - 1).append(1))
+    require(hashed(hash, from_list(repeat(empty, 8)) + digest + from_list(salt)) == seed)

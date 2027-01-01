@@ -1,0 +1,381 @@
+---
+Tests for Landing M1:
+- `postgres/pool.fake_postgres_pool`: zero permissions, `simulate` determinism,
+  `fake_rule` / `.with_params` / `.once`, unmatched `42601` error, `fake_row`,
+  `FakeRows`, `FakeAffected`, `FakeRejected` (`25P02` aborted transaction +
+  savepoint recovery), `FakeDisconnect` (mid-tx poisoning without losing
+  recorded events or consumed `.once()` rules), and Bite 3 cancelled-holder
+  `on release` automatic `Rollback`.
+- Bite 1: inline `mock` lambdas for functions taking `PostgresPool` (`load_user`),
+  generic `postgres/pool.query[Int]`, and trait methods on a resource union,
+  executing under strict leak checking.
+---
+import:
+    first: First(Finished, Timeout), simulate
+    postgres: PostgresError, pgsql
+    postgres/pool:
+        FakeEvent(
+            Begin,
+            Commit,
+            Executed,
+            ReleaseSavepoint,
+            Rollback,
+            RollbackSavepoint,
+            Savepoint
+        ),
+        FakeOutcome(FakeAffected, FakeDisconnect, FakeRejected, FakeRows),
+        PostgresPool,
+        execute,
+        fake_events,
+        fake_postgres_pool,
+        fake_row,
+        fake_rule,
+        fake_statements,
+        once,
+        query,
+        savepoint,
+        transaction,
+        with_params
+    postgres/values: DecodeError, PgParameter(Value), PgValue(Integer, Text), Row, int, text
+    time: milliseconds, seconds, sleep
+
+
+private record User {
+    id: Int,
+    name: String
+}
+
+
+private pure func to_user(row: Row) -> Result[User, DecodeError]:
+    id ?= row.int("id")
+    name ?= row.text("name")
+    Ok({ id = id, name = name })
+
+
+private pure func to_id(row: Row) -> Result[Int, DecodeError]:
+    row.int("id")
+
+
+private union DomainErr:
+    Pg(PostgresError)
+    DuplicateEmail
+
+
+private func load_user(pool: PostgresPool, user_id: Int) -> Result[Option[User], PostgresError]:
+    rows ?= pool.query(pgsql"SELECT id, name FROM users WHERE id = ${user_id}", to_user, seconds(5))
+    Ok(rows.get(0))
+
+
+private func create_user(pool: PostgresPool, email: String) -> Result[Int, DomainErr]:
+    with pool.transaction(seconds(5)) as tx else DomainErr.Pg:
+        existing ?= tx
+            .query(pgsql"SELECT id FROM users WHERE email = ${email}", to_id, seconds(5))
+            .map_err(DomainErr.Pg)
+
+        dup_check: Result[Void, DomainErr] = if (
+            existing
+                .is_empty()
+                .not()
+        ):
+            Err(DomainErr.DuplicateEmail)
+        else:
+            Ok(void)
+
+        _ ?= dup_check
+
+        _ ?= tx
+            .execute(pgsql"INSERT INTO users (email) VALUES (${email})", seconds(5))
+            .map_err(DomainErr.Pg)
+
+        ids ?= tx
+            .query(pgsql"SELECT id FROM users WHERE email = ${email}", to_id, seconds(5))
+            .map_err(DomainErr.Pg)
+
+        match ids.get(0):
+            Some(id): Ok(id)
+            None: Err(DomainErr.Pg(PostgresError.ConnectionLost))
+
+
+private resource union TagResource:
+    Underlying(Int)
+
+
+private trait TagReader:
+    func read_tag(self: Self) -> Int
+
+
+implements TagReader for TagResource:
+    func read_tag(self: Self) -> Int:
+        match self:
+            TagResource.Underlying(n): n
+
+
+@with_compatible
+private func tag_resource(seed: Int, body: scoped (TagResource) -> t) -> t:
+    body(TagResource.Underlying(seed))
+
+
+test "fake_postgres_pool runs with zero permissions, matches rules/params/once, and records statements":
+    -- No `allow Clock:` or `allow Network:` needed!
+    with (
+        fake_postgres_pool([
+            fake_rule("FROM users WHERE email = $1", FakeRows([]))
+                .with_params([Value(Text("ada@example.com"))])
+                .once(),
+            fake_rule("INSERT INTO users", FakeAffected(1)),
+            fake_rule("FROM users WHERE email = $1", FakeRows([fake_row([("id", Integer(7))])]))
+        ]) as pool
+    ):
+        assert create_user(pool, "ada@example.com") == Ok(7)
+
+        -- Second call hits the remaining rule (the `.once()` rule was consumed), seeing existing row and rolling back!
+        assert create_user(pool, "ada@example.com") == Err(DomainErr.DuplicateEmail)
+
+        assert (
+            pool.fake_statements()
+            == [
+                {
+                    code = "SELECT id FROM users WHERE email = $1",
+                    parameters = [Value(Text("ada@example.com"))]
+                },
+                {
+                    code = "INSERT INTO users (email) VALUES ($1)",
+                    parameters = [Value(Text("ada@example.com"))]
+                },
+                {
+                    code = "SELECT id FROM users WHERE email = $1",
+                    parameters = [Value(Text("ada@example.com"))]
+                },
+                {
+                    code = "SELECT id FROM users WHERE email = $1",
+                    parameters = [Value(Text("ada@example.com"))]
+                }
+            ]
+        )
+
+        assert (
+            pool.fake_events()
+            == [
+                Begin,
+                Executed({
+                    code = "SELECT id FROM users WHERE email = $1",
+                    parameters = [Value(Text("ada@example.com"))]
+                }),
+                Executed({
+                    code = "INSERT INTO users (email) VALUES ($1)",
+                    parameters = [Value(Text("ada@example.com"))]
+                }),
+                Executed({
+                    code = "SELECT id FROM users WHERE email = $1",
+                    parameters = [Value(Text("ada@example.com"))]
+                }),
+                Commit,
+                Begin,
+                Executed({
+                    code = "SELECT id FROM users WHERE email = $1",
+                    parameters = [Value(Text("ada@example.com"))]
+                }),
+                Rollback
+            ]
+        )
+
+        -- Unmatched statement explains the SQL and parameters in `42601`.
+        unmatched = pool.execute(pgsql"DELETE FROM logs WHERE id = ${99}", seconds(5))
+
+        match unmatched:
+            Err(PostgresError.Rejected(state, msg)):
+                assert state == "42601"
+                assert msg.contains("DELETE FROM logs")
+                assert msg.contains("99")
+            _:
+                assert False
+
+
+test "fake_postgres_pool handles FakeRejected 25P02, savepoint recovery, and FakeDisconnect poisoning":
+    with (
+        fake_postgres_pool([
+            fake_rule("INSERT INTO good", FakeAffected(1)),
+            fake_rule("INSERT INTO bad", FakeRejected("23505", "unique violation")),
+            fake_rule("INSERT INTO drop", FakeDisconnect).once(),
+            fake_rule("SELECT 1", FakeRows([fake_row([("id", Integer(1))])]))
+        ]) as pool
+    ):
+        -- Rejected statement inside a savepoint rolls back the savepoint and lets the outer tx commit.
+        sp_ok = with pool.transaction(seconds(5)) as tx:
+            _ ?= tx.execute(pgsql"INSERT INTO good VALUES (1)", seconds(5))
+
+            inner = with tx.savepoint(seconds(5)) as sp:
+                _ ?= sp.execute(pgsql"INSERT INTO bad VALUES (1)", seconds(5))
+                Ok(void)
+
+            _ ?= tx.execute(pgsql"INSERT INTO good VALUES (2)", seconds(5))
+            Ok((inner, 42))
+
+        assert sp_ok == Ok((Err(PostgresError.Rejected("23505", "unique violation")), 42))
+
+        -- Rejected statement without savepoint aborts the transaction (`25P02` on follow-up and commit).
+        aborted: Result[Void, PostgresError] = with pool.transaction(seconds(5)) as tx:
+            first_ok = (
+                tx.execute(pgsql"INSERT INTO bad VALUES (2)", seconds(5))
+                == Err(PostgresError.Rejected("23505", "unique violation"))
+            )
+
+            second_ok = match tx.execute(pgsql"INSERT INTO good VALUES (3)", seconds(5)):
+                Err(PostgresError.Rejected(state, _)): state == "25P02"
+                _: False
+
+            if first_ok.and(second_ok):
+                Ok(void)
+            else:
+                Err(PostgresError.Rejected("99999", "unexpected fake transaction state"))
+
+        match aborted:
+            Err(PostgresError.Rejected(state, _)): assert state == "25P02"
+            _: assert False
+
+        -- Mid-tx FakeDisconnect poisons held handle (commit fails with ConnectionLost), preserves events and `.once()`.
+        dropped: Result[Void, PostgresError] = with pool.transaction(seconds(5)) as tx:
+            r1 = tx.execute(pgsql"INSERT INTO drop VALUES (1)", seconds(5))
+            r2 = tx.execute(pgsql"SELECT 1", seconds(5))
+
+            if (r1 == Err(PostgresError.ConnectionLost)).and(
+                r2 == Err(PostgresError.ConnectionLost)
+            ):
+                Ok(void)
+            else:
+                Err(PostgresError.Rejected("99999", "expected poisoned connection"))
+
+        assert dropped == Err(PostgresError.ConnectionLost)
+
+        -- After the dropped tx releases, the fake pool is usable again and `.once()` was consumed.
+        after_drop = pool.query(pgsql"SELECT 1", to_id, seconds(5))
+        assert after_drop == Ok([1])
+
+        assert pool
+            .fake_events()
+            .contains(RollbackSavepoint)
+
+        assert pool
+            .fake_events()
+            .contains(ReleaseSavepoint)
+
+        assert pool
+            .fake_events()
+            .contains(Commit)
+
+
+test "fake_postgres_pool handles standalone disconnect, disconnect in savepoint, nested savepoints, and tx guards":
+    with (
+        fake_postgres_pool([
+            fake_rule("PING_ONCE", FakeDisconnect).once(),
+            fake_rule("DROP_SP", FakeDisconnect).once(),
+            fake_rule("SELECT 1", FakeRows([fake_row([("id", Integer(1))])]))
+        ]) as pool
+    ):
+        -- Standalone FakeDisconnect outside a transaction returns ConnectionLost without poisoning.
+        assert pool.execute(pgsql"PING_ONCE", seconds(5)) == Err(PostgresError.ConnectionLost)
+        assert pool.query(pgsql"SELECT 1", to_id, seconds(5)) == Ok([1])
+
+        -- Savepoint outside a transaction fails with 25P01.
+        sp_outside: Result[Int, PostgresError] = with pool.savepoint(seconds(5)) as sp:
+            Ok(1)
+
+        match sp_outside:
+            Err(PostgresError.Rejected(state, _)): assert state == "25P01"
+            _: assert False
+
+        -- Nested transaction (25001) and depth-2 savepoint inside a transaction.
+        nested_ok = with pool.transaction(seconds(5)) as tx:
+            nested_tx: Result[Int, PostgresError] = with tx.transaction(seconds(5)) as inner:
+                Ok(1)
+
+            nested_tx_25001 = match nested_tx:
+                Err(PostgresError.Rejected(state, _)): state == "25001"
+                _: False
+
+            sp_val = with tx.savepoint(seconds(5)) as sp1:
+                with sp1.savepoint(seconds(5)) as sp2:
+                    sp2.query(pgsql"SELECT 1", to_id, seconds(5))
+
+            Ok((nested_tx_25001, sp_val))
+
+        assert nested_ok == Ok((True, Ok([1])))
+
+        -- FakeDisconnect inside a savepoint whose Err is caught by the outer tx still poisons the outer tx.
+        sp_drop: Result[Void, PostgresError] = with pool.transaction(seconds(5)) as tx:
+            inner = with tx.savepoint(seconds(5)) as sp:
+                _ ?= sp.execute(pgsql"DROP_SP", seconds(5))
+                Ok(void)
+
+            follow_up = tx.query(pgsql"SELECT 1", to_id, seconds(5))
+
+            if (inner == Err(PostgresError.ConnectionLost)).and(
+                follow_up == Err(PostgresError.ConnectionLost)
+            ):
+                Ok(void)
+            else:
+                Err(PostgresError.Rejected("99999", "expected poisoned outer transaction"))
+
+        assert sp_drop == Err(PostgresError.ConnectionLost)
+        assert pool.query(pgsql"SELECT 1", to_id, seconds(5)) == Ok([1])
+
+
+test "Bite 3: cancelling a fiber holding a fake transaction records Rollback via on release under simulate":
+    allow Clock:
+        ok = simulate(1, func() -> Bool:
+            with (
+                fake_postgres_pool([
+                    fake_rule("SELECT 1", FakeRows([fake_row([("id", Integer(1))])]))
+                ]) as pool
+            ):
+                raced = first:
+                    timeout(milliseconds(10))
+
+                    with pool.transaction(seconds(5)) as tx:
+                        _ ?= tx.query(pgsql"SELECT 1", to_id, seconds(5))
+                        sleep(seconds(1))
+                        Ok(1)
+
+                timed_out = match raced:
+                    Timeout: True
+                    Finished(_): False
+
+                -- `on release` automatically rolled back the cancelled transaction!
+                events_ok = (
+                    pool.fake_events()
+                    == [Begin, Executed({ code = "SELECT 1", parameters = [] }), Rollback]
+                )
+
+                -- Pool is clean for subsequent transactions.
+                next_ok = pool.query(pgsql"SELECT 1", to_id, seconds(5)) == Ok([1])
+
+                timed_out
+                    .and(events_ok)
+                    .and(next_ok)
+        )
+
+        assert ok
+
+
+test "Bite 1: inline mock lambdas replace functions and trait methods taking PostgresPool and resources":
+    with fake_postgres_pool([]) as pool, tag_resource(10) as tag:
+        mock (
+            load_user = pure func(_, id):
+                if id == 7:
+                    Ok(Some({ id = 7, name = "Ada" }))
+                else:
+                    Ok(None)
+            ,
+            query[Int] = pure func(_, _, _, _):
+                Ok([101, 202])
+            ,
+            read_tag[TagResource] = pure func(_):
+                999
+        ):
+            assert load_user(pool, 7) == Ok(Some({ id = 7, name = "Ada" }))
+            assert load_user(pool, 8) == Ok(None)
+            assert pool.query(pgsql"SELECT id FROM t", to_id, seconds(5)) == Ok([101, 202])
+            assert tag.read_tag() == 999
+
+        -- Restored after mock exits.
+        assert tag.read_tag() == 10

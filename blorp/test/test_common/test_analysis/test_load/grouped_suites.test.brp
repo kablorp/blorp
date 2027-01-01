@@ -1,0 +1,146 @@
+import:
+    bool: and
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: parsed_contents
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../../../src/common/syntax/source: ModuleKind(TestModule), ModuleSource, COMPILER_SOURCE
+    ../../../support/loader_rows: first_discovered_module_number
+    ../../../support/mock_fs:
+        VirtualFs,
+        empty_fs,
+        load_failure_diagnostic,
+        load_test_program_in_fs,
+        virtual_path,
+        add_files,
+        add_standard_library_at
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private FIXTURES: String = "blorp/test/test_compile/fixtures/test_entry/"
+
+
+private REPEATED_HELP: String = "list each test file once; foundation inputs come from the standard library"
+
+
+-- `name` is the file's name, with its extension: a root is a test file.
+private pure func fixture(name: String) -> String:
+    "${FIXTURES}${name}"
+
+
+private pure func grouped_fs() -> VirtualFs:
+    empty_fs()
+        .add_standard_library_at(LIBRARY_ROOT)
+        .add_files([
+            (fixture("passing.test.brp"), "pure test \"pure\":\n    assert True\n"),
+            (
+                fixture("shared_left.test.brp"),
+                "import:\n    ./shared_case: shared_case\n\npure test \"shared\":\n    assert shared_case()\n"
+            ),
+            (
+                fixture("shared_right.test.brp"),
+                "import:\n    ./shared_case: shared_case\n\npure test \"shared\":\n    assert shared_case()\n"
+            ),
+            (fixture("shared_case.brp"), "pure func shared_case() -> Bool:\n    True\n")
+        ])
+
+
+private pure func loaded_path(fs: VirtualFs, name: String) -> String:
+    fs.virtual_path(fixture(name))
+
+
+private pure func rows_with(rows: List[ModuleSource], path: String) -> Int:
+    rows
+        .filter(pure func(row): row.path == path)
+        .length()
+
+
+-- Two roots import one module: it is read and parsed once, both roots are test
+-- files, and the first root imports the later one for the entry. A root keeps
+-- the path it was given as.
+test func a_module_imported_by_two_roots_loads_once() -> Result[Void, TestFailure]:
+    fs = grouped_fs()
+
+    loaded ?= load_test_program_in_fs(
+        fs,
+        fixture("shared_left.test.brp"),
+        [fixture("shared_right.test.brp")],
+        LibraryDirectory(LIBRARY_ROOT)
+    ).map_err(load_failure_diagnostic)
+
+    modules = parsed_contents(loaded.program).modules
+    left ?= modules.get(0)
+    right ?= modules.get(first_discovered_module_number())
+
+    assert rows_with(loaded.sources.modules, loaded_path(fs, "shared_case.brp")) == 1
+    assert rows_with(loaded.sources.modules, fixture("shared_right.test.brp")) == 1
+    assert left.role == TestModule
+    assert right.role == TestModule
+    assert left.imports.any_match(pure func(request): request.target == right.module)
+    Ok(void)
+
+
+-- `grouped` is already queued: the first root or an earlier later root spelled
+-- differently, since the normalized path decides, or a foundation input.
+private test func repeated(grouped: String) -> Bool:
+    fs = grouped_fs()
+
+    match load_test_program_in_fs(
+        fs,
+        fixture("passing.test.brp"),
+        [fixture("shared_left.test.brp"), grouped],
+        LibraryDirectory(LIBRARY_ROOT)
+    ):
+        Ok(_):
+            False
+        Err(failure):
+            error = failure.diagnostic
+
+            and(
+                and(
+                    failure.sources.modules.is_empty(),
+                    and(error.span.source == COMPILER_SOURCE, error.note.is_none())
+                ),
+                and(
+                    error.message == "test file ${grouped} is already part of this compilation",
+                    error.help == REPEATED_HELP
+                )
+            )
+
+
+-- The last later root is queued after the earlier ones, in command-line order.
+test func later_roots_keep_command_line_order() -> Result[Void, TestFailure]:
+    fs = grouped_fs()
+
+    loaded ?= load_test_program_in_fs(
+        fs,
+        fixture("passing.test.brp"),
+        [fixture("shared_right.test.brp"), fixture("shared_left.test.brp")],
+        LibraryDirectory(LIBRARY_ROOT)
+    ).map_err(load_failure_diagnostic)
+
+    right ?= loaded.sources.modules.get(first_discovered_module_number())
+    left ?= loaded.sources.modules.get(first_discovered_module_number() + 1)
+
+    assert right.path == fixture("shared_right.test.brp")
+    assert left.path == fixture("shared_left.test.brp")
+    Ok(void)
+
+
+test "a module imported by two roots loads once":
+    assert a_module_imported_by_two_roots_loads_once()
+
+
+test "a repeated root is rejected":
+    assert repeated("${FIXTURES}../test_entry/passing.test.brp")
+
+
+test "a repeated later root is rejected":
+    assert repeated("./${FIXTURES}shared_left.test.brp")
+
+
+test "a foundation file is not a later root":
+    assert repeated("${LIBRARY_ROOT}/_base.brp")
+
+
+test "later roots keep command-line order":
+    assert later_roots_keep_command_line_order()

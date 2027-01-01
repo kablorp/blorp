@@ -1,0 +1,134 @@
+-- The C half of standard_library/termination.brp (NETWORKING_PLAN.md, section
+-- 4): one handler for SIGTERM and SIGINT, which a program that waits for
+-- termination installs as it starts, and the wait. The first signal is
+-- recorded and wakes the wait through a pipe; a second ends the process.
+--
+-- It composes with the terminal's handlers and with process.run's swap
+-- without changing either. A terminal scope installs its handlers only over a
+-- default disposition, so it installs none for these two signals, and the
+-- ending gives a held terminal back instead. run ignores SIGINT while its child
+-- runs and then restores this handler, so Ctrl-C reaches the child and is not
+-- recorded.
+--
+-- A known limit: a second SIGINT is lost when run, on another thread, swaps in
+-- SIG_IGN between the ending's SIG_DFL and its raise, since the raised signal
+-- is then ignored. The terminal's blorp_terminal_act_by_default has the same
+-- window, and a handler cannot close it by taking the fork lock, under which
+-- run swaps, since taking a lock is not async-signal-safe. SIGTERM is not
+-- affected, since run never swaps it.
+
+
+-- After the process helpers, whose pipe it makes, the readable wait, which the
+-- wait calls, and the ending (termination_ending_runtime), which the handler
+-- calls. The record is the first signal's number, 0 until it comes: only the
+-- handler writes it, and it is never cleared. blorp_termination_start writes
+-- the pipe, the owner and any failure to make the pipe before any of the
+-- program's code runs and before any thread exists; afterwards they are only
+-- read. The handler makes only async-signal-safe calls: getpid, a lock-free
+-- atomic exchange, one write, and the ending's.
+TERMINATION_RUNTIME: String =
+    raw
+        |#include <signal.h>
+        |#include <stdatomic.h>
+        |#include <string.h>
+        |_Static_assert(ATOMIC_INT_LOCK_FREE==2,"a signal handler may touch only lock-free atomics (C11 7.14.1.1)");
+        |static atomic_int blorp_termination_record;
+        |static int blorp_termination_pipe[2]={-1,-1};
+        |static pid_t blorp_termination_owner;
+        |static int blorp_termination_failure;
+        |/* The first signal writes the byte that wakes the wait. A second ends the process, and so does any signal in a
+        |   forked child before its exec, which must not wake the parent. Every signal is blocked while it runs. */
+        |static void blorp_termination_on_signal(int number){
+        |const int saved_errno=errno;
+        |if(getpid()!=blorp_termination_owner||atomic_exchange(&blorp_termination_record,number)!=0){
+        |blorp_termination_end(number);
+        |}else{
+        |const ssize_t written=write(blorp_termination_pipe[1],"",1);
+        |(void)written;
+        |}
+        |errno=saved_errno;
+        |}
+        |/* The pipe, close-on-exec and nonblocking, then the owner, then the handler for each signal still at its default,
+        |   so one the parent left ignored stays ignored. As the terminal's handlers do, it blocks every signal and restarts
+        |   what it interrupts. When the pipe cannot be made, no handler is installed and every wait fails with the errno,
+        |   as every reading fails when the clock cannot be read at the start. */
+        |void blorp_termination_start(void){
+        |int number=blorp_process_pipe(blorp_termination_pipe);
+        |for(int end=0;number==0&&end<2;end++){
+        |const int flags=fcntl(blorp_termination_pipe[end],F_GETFL);
+        |if(flags<0||fcntl(blorp_termination_pipe[end],F_SETFL,flags|O_NONBLOCK)!=0)number=errno;
+        |}
+        |if(number!=0){
+        |(void)blorp_process_close(&blorp_termination_pipe[0]);
+        |(void)blorp_process_close(&blorp_termination_pipe[1]);
+        |blorp_termination_failure=number;
+        |return;
+        |}
+        |blorp_termination_owner=getpid();
+        |const int numbers[]={SIGTERM,SIGINT};
+        |for(size_t index=0;index<sizeof numbers/sizeof numbers[0];index++){
+        |struct sigaction action;
+        |if(sigaction(numbers[index],NULL,&action)!=0||(action.sa_flags&SA_SIGINFO)!=0||action.sa_handler!=SIG_DFL)continue;
+        |memset(&action,0,sizeof action);
+        |action.sa_handler=blorp_termination_on_signal;
+        |/* SA_RESTART: the console's no-retry-on-EINTR rule relies on it. */
+        |action.sa_flags=SA_RESTART;
+        |(void)sigfillset(&action.sa_mask);
+        |(void)sigaction(numbers[index],&action,NULL);
+        |}
+        |}
+        |/* Returns at once when the record is set, and otherwise once the pipe's byte or `cancel`, when not negative, is
+        |   readable. It never clears the record and leaves the byte in the pipe, so every later wait returns at once too. A
+        |   wait that cannot watch the pipe fails, so it never returns as if a signal had come: with the errno of the call
+        |   that failed, or EBADF for Linux's POLLNVAL, which sets none. */
+        |uint8_t blorp_termination_wait_cancellable(int64_t *error,int cancel){
+        |int number=blorp_termination_failure;
+        |if(number==0&&atomic_load(&blorp_termination_record)==0){
+        |errno=0;
+        |if(blorp_wait_readable(blorp_termination_pipe[0],cancel,-1,NULL)==BLORP_READINESS_UNKNOWN)number=errno!=0?errno:EBADF;
+        |}
+        |if(number==0)return BLORP_FS_SUCCEEDED;
+        |*error=blorp_fs_errno_code_within(number,0);
+        |return BLORP_FS_FAILED;
+        |}
+        |uint8_t blorp_termination_wait(int64_t *error){
+        |return blorp_termination_wait_cancellable(error,-1);
+        |}
+        |
+
+
+-- The default action now, as the terminal's blorp_terminal_act_by_default
+-- takes it: SIG_DFL, the signal raised while the handler still blocks it, then
+-- unblocked on this thread, so it ends the process by itself.
+private TERMINATION_ENDS_BY_DEFAULT: String =
+    raw
+        |#include <pthread.h>
+        |#include <signal.h>
+        |#include <string.h>
+        |static void blorp_termination_end(int number){
+        |struct sigaction action;
+        |memset(&action,0,sizeof action);
+        |action.sa_handler=SIG_DFL;
+        |(void)sigemptyset(&action.sa_mask);
+        |(void)sigaction(number,&action,NULL);
+        |(void)raise(number);
+        |sigset_t unblock;
+        |(void)sigemptyset(&unblock);
+        |(void)sigaddset(&unblock,number);
+        |(void)pthread_sigmask(SIG_UNBLOCK,&unblock,NULL);
+        |}
+        |
+
+
+-- How the handler ends the process, for TERMINATION_RUNTIME, which follows it.
+-- A program that can enter a terminal scope emits TERMINAL_ENTRY_RUNTIME before
+-- it, and ends through the terminal's own ending, blorp_terminal_on_end, which
+-- runs in signal context: it gives back a terminal a scope holds, and acts by
+-- default when no scope holds it or the process does not own it, as a forked
+-- child does not. Any other program acts by default at once. Emit chooses, from
+-- the shared fragments it selected.
+pure func termination_ending_runtime(enters_terminal: Bool) -> String:
+    if enters_terminal:
+        "static void blorp_termination_end(int number){blorp_terminal_on_end(number);}\n"
+    else:
+        TERMINATION_ENDS_BY_DEFAULT

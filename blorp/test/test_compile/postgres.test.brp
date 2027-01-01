@@ -1,0 +1,209 @@
+---
+Native end-to-end cases for the `postgres` and `postgres/pool` packages:
+  1. A database-neutral `sql"..."` query cannot stand where a `PgSql` is wanted,
+     and an Option of an Int32 is not a hole.
+  2. Rule H rejects capturing a `WorkerGroup` (or channel/service) inside
+     `postgres/pool.transaction`'s `held` work closure.
+  3. Full loopback Postgres 3.0 + TLS 1.3 pool suite against `pg_pool_peer.c`:
+     settings validation, 16 callers / 4 workers concurrency, transaction commit,
+     `?=` rollback, aborted-commit guard, cancelled-holder `on release` rollback,
+     nested savepoints, raw `BEGIN` rejection, mid-transaction disconnect
+     `hold_epoch` poisoning and worker recovery, idle `on interval` keepalive
+     and broken-connection recycle, `network/tcp.connection`'s predicate admitting
+     or refusing a pool without connecting, and pure-Blorp
+     TLS 1.3 (`alpn = None`, `TlsRefused`, `NewSessionTicket` + `KeyUpdate`).
+---
+import:
+    testing: TestFailure
+    ../../src/common/codegen/links: HostSystem(MacOS), host_system
+    ../driver/e2e: E2eContext, check_in_context, current_directory_text
+    ../driver/file_access: make_directories, write_file
+    ../driver/harness:
+        CompileCeiling,
+        CompileInput(ManifestProgram),
+        LIBRARY_ROOT,
+        Program,
+        build_c_side,
+        build_program_behind,
+        verify_manifest_rejection
+    ./network_peer: PeerCase, run_through_peer
+
+
+private POOL_PEER_SOURCE: String = "blorp/test/test_compile/fixtures/postgres/pg_pool_peer.c"
+
+
+-- 2316764 measured, plus 15%.
+private POOL_CEILING: CompileCeiling = { allocations = 2664279 }
+
+
+private CERTIFICATES_HEADER: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/tls_certificates.h"
+
+
+private TRUSTING_HEADERS: List[String] = [
+    "blorp/test/test_compile/fixtures/network/trusting.h",
+    CERTIFICATES_HEADER
+]
+
+
+private BUNDLES_HEADERS: List[String] = [
+    "blorp/test/test_compile/fixtures/network/bundles.h",
+    CERTIFICATES_HEADER
+]
+
+
+private POOL_STDOUT: String =
+    |validation: workers=invalid ka=invalid host=invalid/invalid port=invalid timeout=invalid nul_user=invalid session_tls=invalid login=login_refused:28P01
+    |concurrency: 16/16
+    |tx: commit=ok early=rejected:23505 domain=domain_rb aborted=rejected:25P02 cancel_rb=True sp=ok sp_out=rejected:25P01 edges=rejected:25001/rejected:25P02 raw_commit=lost/True raw=tx_open/True drop=lost/lost/True committed=6 rollbacks=5
+    |keepalive: pinged=True recycled=True
+    |guard: admitted refused=on_error(CannotConnect(PermissionDenied)) accepted=0
+    |tls: refuse=tls_refused sni=localhost committed=7
+    |
+
+
+private func write_postgres_project(
+    work_directory: String,
+    repo_root: String,
+    name: String,
+    fixture_rel: String,
+    restrict_to: String
+) -> Result[(String, String), String]:
+    dir = "${work_directory}/${name}_project"
+    _ ?= make_directories(dir)
+    main_abs = "${repo_root}/${fixture_rel}"
+
+    manifest =
+        |[dependencies]
+        |postgres = { path = "${repo_root}/packages/postgres", restrict_to = ["Network(network/tcp.connection)", "Certificates(certificates.system_trust)", "Clock(time.elapsed, time.now, time.sleep)", "Random(random.random_bytes)"] }
+        |
+        |[programs.${name}]
+        |main = "${main_abs}"
+        |dependencies = ["postgres"]
+        |restrict_to = [${restrict_to}]
+        |
+
+    _ ?= write_file("${dir}/blorp.toml", manifest)
+    Ok((dir, main_abs))
+
+
+private func run_postgres_rejection(
+    context: E2eContext,
+    name: String,
+    fixture_rel: String,
+    restrict_to: String,
+    diagnostic: String
+) -> Result[Void, String]:
+    repo_root ?= current_directory_text()
+
+    project ?= write_postgres_project(
+        context.work_directory,
+        repo_root,
+        name,
+        fixture_rel,
+        restrict_to
+    )
+
+    (dir, main_abs) = project
+
+    verify_manifest_rejection(
+        context.compiler,
+        dir,
+        "${repo_root}/${LIBRARY_ROOT}",
+        context.work_directory,
+        name,
+        name,
+        main_abs + diagnostic
+    )
+
+
+private func check_postgres_rejection(
+    name: String,
+    fixture_rel: String,
+    restrict_to: String,
+    diagnostic: String
+) -> Result[Void, TestFailure]:
+    check_in_context(func(context: E2eContext) -> Result[Void, String]:
+        run_postgres_rejection(context, name, fixture_rel, restrict_to, diagnostic)
+    )
+
+
+private func verify_pool(context: E2eContext) -> Result[Void, String]:
+    repo_root ?= current_directory_text()
+
+    headers = if host_system() == MacOS:
+        TRUSTING_HEADERS
+    else:
+        BUNDLES_HEADERS
+
+    peer ?= build_c_side(
+        context.c_compiler,
+        context.work_directory,
+        POOL_PEER_SOURCE,
+        "pg_pool_peer"
+    )
+
+    project ?= write_postgres_project(
+        context.work_directory,
+        repo_root,
+        "postgres_pool",
+        "blorp/test/test_compile/fixtures/postgres/pg_pool_client.brp",
+        "\"Network(network/tcp.connection)\", \"Certificates(certificates.system_trust)\", \"Clock(time.elapsed, time.now, time.sleep)\", \"Random(random.random_bytes)\", \"Console\""
+    )
+
+    (dir, _) = project
+
+    pool_program: Program = {
+        name = "postgres_pool",
+        input = ManifestProgram(dir, "postgres_pool"),
+        library_root = "${repo_root}/${LIBRARY_ROOT}",
+        ceiling = POOL_CEILING,
+        runs = []
+    }
+
+    binaries ?= build_program_behind(
+        headers,
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        pool_program
+    )
+
+    expected = if host_system() == MacOS:
+        POOL_STDOUT + "judgings: 2, and none slow; 0 of their threads left\n"
+    else:
+        POOL_STDOUT
+
+    case: PeerCase = { peer = [], mode = "pool", stdout = expected }
+    _ ?= run_through_peer(peer, binaries.normal, False, case)
+    run_through_peer(peer, binaries.strict, True, case)
+
+
+test "a sql query cannot stand where a Postgres statement is wanted":
+    assert check_postgres_rejection(
+        "postgres_sql_for_pgsql",
+        "blorp/test/test_compile/fixtures/postgres/sql_for_pgsql.brp",
+        "\"Network\", \"Certificates\", \"Clock\", \"Random\"",
+        ":9:21: error: expression does not match the expected type\nhelp: use an expression of type PgSql here\n"
+    )
+
+
+test "an Option of an Int32 is not a Postgres hole":
+    assert check_postgres_rejection(
+        "postgres_option_int32_hole",
+        "blorp/test/test_compile/fixtures/postgres/option_int32_hole.brp",
+        "\"Network\", \"Certificates\", \"Clock\", \"Random\"",
+        ":10:28: error: Option[Int32] does not implement PgPart, so it cannot fill a hole in `pgsql\"...\"`\nhelp: interpolate its text, as in `$\{value.to_string()}`\n"
+    )
+
+
+test "Rule H rejects capturing a WorkerGroup inside postgres/pool.transaction":
+    assert check_postgres_rejection(
+        "postgres_rule_h_transaction",
+        "blorp/test/test_compile/fixtures/postgres/rule_h_transaction.brp",
+        "\"Network\", \"Certificates\", \"Clock\", \"Random\"",
+        ":38:25: error: a `held` body cannot use group, a WorkerGroup: waiting on a worker group permit while holding a service worker can deadlock\nhelp: use group outside `hold`, and pass plain values into the held body\n"
+    )
+
+
+test "postgres/pool handles concurrency, transactions, savepoints, cancel rollback, mid-tx disconnect recovery, idle keepalive, network/tcp.connection predicates, and pure-Blorp TLS 1.3":
+    assert check_in_context(verify_pool)

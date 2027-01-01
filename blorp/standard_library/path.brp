@@ -1,0 +1,578 @@
+---
+Pure logical paths: `to_path` parses text, and `join`, `normalize`, `parent`,
+`name`, `stem`, `extension` and `is_within` work on the result without touching
+the file system.
+
+Only ASCII '/' is a separator.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Equatable,
+        Hashable,
+        Stringable
+    bool: and, or
+    int64: Int methods
+    list: List methods
+    string: String methods
+
+
+private PATH_SEPARATOR_BYTE: UInt8 = 47
+
+private DOT_BYTE: UInt8 = 46
+
+private NUL_BYTE: UInt8 = 0
+
+
+private pure func is_separator(path: String, position: Int) -> Bool:
+    match path.byte_at(position):
+        Some(byte): byte.equals(PATH_SEPARATOR_BYTE)
+        None: False
+
+
+-- The length of `text` without its trailing separators; 0 for an empty text or
+-- one that is only separators.
+private pure func length_without_trailing_separators(text: String) -> Int:
+    var end = text.byte_length()
+
+    while end > 0:
+        if text.is_separator(end - 1):
+            end = end - 1
+        else:
+            break
+
+    end
+
+
+-- Callers supply one nonempty component cut at proved scalar boundaries.
+-- Only ordinary components cancel; unresolved relative parents remain stacked.
+private pure func normalized_component(
+    components: List[String],
+    component: String,
+    absolute: Bool
+) -> List[String]:
+    match component.equals("."):
+        True:
+            components
+        False:
+            match component.equals(".."):
+                False:
+                    components.append(component)
+                True:
+                    match components.last():
+                        Some(previous):
+                            match previous.equals(".."):
+                                True: components.append(component)
+                                False: components.take(components.length() - 1)
+                        None:
+                            match absolute:
+                                True: components
+                                False: components.append(component)
+
+
+-- Pure logical normalization: no filesystem, symlink or Unicode normalization.
+-- The byte scan/materialization is linear, and List.join builds its String in
+-- one pass; List append copies only when its List is shared.
+private pure func normalized_spelling(path: String) -> String:
+    absolute = path.is_separator(0)
+    size = path.byte_length()
+    var components: List[String] = []
+    var start = 0
+    var position = 0
+
+    while position < size:
+        if path.is_separator(position):
+            if start < position:
+                -- start is 0 or follows '/'; position points at ASCII '/'.
+                -- 0 <= start < position < size; both are scalar boundaries.
+                components = match path.byte_slice(start, position):
+                    Some(component): components.normalized_component(component, absolute)
+                    None: components
+
+            start = position + 1
+
+        position = position + 1
+
+    if start < size:
+        -- start is 0 or follows '/', and size is the input's scalar boundary.
+        -- 0 <= start < size; checked Slice cannot fail at these endpoints.
+        components = match path.byte_slice(start, size):
+            Some(component): components.normalized_component(component, absolute)
+            None: components
+
+    joined = components.join("/")
+
+    match absolute:
+        True:
+            "/" + joined
+        False:
+            match (
+                components
+                    .length()
+                    .equals(0)
+            ):
+                True: "."
+                False: joined
+
+
+---
+A pure logical path using ASCII `/` as its separator.
+
+Never empty and never containing a NUL byte; `to_path` is the only constructor.
+---
+union Path:
+    private Underlying(String)
+
+
+---
+Why `to_path` rejected a string.
+---
+fixed union PathError:
+    Empty
+    ContainsNul
+
+
+implements Stringable for PathError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            PathError.Empty: "a path cannot be empty"
+            PathError.ContainsNul: "a path cannot contain a NUL byte"
+
+
+---
+Why `join_segment` rejected a single path segment.
+---
+fixed union SegmentError:
+    Empty
+    ContainsNul
+    ContainsSeparator
+    DotSegment
+
+
+implements Stringable for SegmentError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            SegmentError.Empty: "a path segment cannot be empty"
+            SegmentError.ContainsNul: "a path segment cannot contain a NUL byte"
+            SegmentError.ContainsSeparator: "a path segment cannot contain '/'"
+            SegmentError.DotSegment: "a path segment cannot be '.' or '..'"
+
+
+implements Stringable for Path:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Path.Underlying(text): text
+
+
+implements Equatable for Path:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left_text = match left:
+            Path.Underlying(left_text): left_text
+
+        match right:
+            Path.Underlying(right_text): left_text == right_text
+
+
+implements Hashable for Path:
+    pure func hash(value: Self) -> Int:
+        match value:
+            Path.Underlying(text): text.hash()
+
+
+private pure func has_byte(text: String, wanted: UInt8) -> Bool:
+    var found: Bool = False
+
+    for position in 0..text.byte_length():
+        match text.byte_at(position):
+            Some(byte):
+                if byte == wanted:
+                    found = True
+                    break
+            None:
+                void
+
+    found
+
+
+---
+Validates `text` as a `Path`, rejecting empty strings and NUL bytes.
+---
+pure func to_path(text: String) -> Result[Path, PathError]:
+    if text.length() == 0:
+        Err(PathError.Empty)
+    else if text.has_byte(NUL_BYTE):
+        Err(PathError.ContainsNul)
+    else:
+        Ok(Path.Underlying(text))
+
+
+---
+Joins `child` under `base`, even when `child` is absolute (`/a` and `/b` give
+`/a/b`).
+
+Exactly one separator joins them; nothing else is cleaned, so `..`, `.` and
+repeated separators inside either part are kept as written. Unlike Rust's and
+Python's join, an absolute child does not replace `base`. At the junction,
+trailing separators on `base` (root stays `/`) and leading separators on `child`
+are dropped; a child made only of separators returns `base`.
+---
+pure func join(base: Path, child: Path) -> Path:
+    -- The `get_or` fallbacks below are unreachable: both slices lie inside the spelling.
+    base_text = match base:
+        Path.Underlying(base_text): base_text
+
+    child_text = match child:
+        Path.Underlying(child_text): child_text
+
+    var child_start = 0
+
+    while child_start < child_text.byte_length():
+        if child_text.is_separator(child_start):
+            child_start = child_start + 1
+        else:
+            break
+
+    if child_start == child_text.byte_length():
+        base
+    else:
+        base_end = base_text.length_without_trailing_separators()
+
+        below = child_text
+            .byte_slice(child_start, child_text.byte_length())
+            .get_or(child_text)
+
+        if base_end == 0:
+            -- Only separators: root.
+            Path.Underlying("/" + below)
+        else:
+            Path.Underlying(
+                (
+                    base_text
+                        .byte_slice(0, base_end)
+                        .get_or(base_text)
+                    + "/"
+                    + below
+                )
+            )
+
+
+---
+Appends one validated entry name `segment` under `base`.
+
+Rejects empty strings, NUL bytes, `/` separators, and `.` or `..` (in that
+order) so a single directory entry cannot traverse or add extra components.
+Uses `join`'s junction semantics: trailing separators on `base` are dropped
+(root stays `/`) and interior spelling is preserved.
+---
+pure func join_segment(base: Path, segment: String) -> Result[Path, SegmentError]:
+    if segment.is_empty():
+        Err(SegmentError.Empty)
+    else if segment.has_byte(NUL_BYTE):
+        Err(SegmentError.ContainsNul)
+    else if segment.has_byte(PATH_SEPARATOR_BYTE):
+        Err(SegmentError.ContainsSeparator)
+    else if (segment == ".").or(segment == ".."):
+        Err(SegmentError.DotSegment)
+    else:
+        base_text = match base:
+            Path.Underlying(base_text): base_text
+
+        base_end = base_text.length_without_trailing_separators()
+
+        if base_end == 0:
+            Ok(Path.Underlying("/" + segment))
+        else if base_end == base_text.byte_length():
+            Ok(Path.Underlying(base_text + "/" + segment))
+        else:
+            Ok(
+                Path.Underlying(
+                    (
+                        base_text
+                            .byte_slice(0, base_end)
+                            .get_or(base_text)
+                        + "/"
+                        + segment
+                    )
+                )
+            )
+
+
+private pure func is_dot(path: String, position: Int) -> Bool:
+    match path.byte_at(position):
+        Some(byte): byte.equals(DOT_BYTE)
+        None: False
+
+
+-- A component normalization keeps as written: nonempty, and neither `.` nor
+-- `..`. Reads the bytes from `start` up to `end`; slices nothing.
+private pure func is_ordinary_component(path: String, start: Int, end: Int) -> Bool:
+    match end - start:
+        0:
+            False
+        1:
+            path
+                .is_dot(start)
+                .not()
+        2:
+            path
+                .is_dot(start)
+                .and(path.is_dot(start + 1))
+                .not()
+        _:
+            True
+
+
+-- Whether `normalized_spelling` would return `path` unchanged: after an
+-- optional leading `/`, every component is ordinary, so there is no `//`, no
+-- trailing `/` and no `.` or `..` (`/` alone is normal). A scan with no
+-- slicing, so an already normal spelling costs nothing however many components
+-- it has, and a compile's allocations do not depend on the checkout's depth.
+-- It is narrower than "normalization leaves it unchanged": `../a` is stable
+-- but takes the slow path.
+private pure func is_normal_spelling(path: String) -> Bool:
+    size = path.byte_length()
+
+    first = if path.is_separator(0):
+        1
+    else:
+        0
+
+    if first == size:
+        first == 1
+    else:
+        var start = first
+        var position = first
+        var normal: Bool = True
+
+        while position < size:
+            if path.is_separator(position):
+                normal = path.is_ordinary_component(start, position)
+
+                if normal.not():
+                    break
+
+                start = position + 1
+
+            position = position + 1
+
+        normal.and(path.is_ordinary_component(start, size))
+
+
+---
+Lexically normalizes `path`, removing `.` components, repeated separators, and
+cancelled `a/..` pairs without consulting the filesystem, symlinks, or Unicode
+normalization.
+
+Never produces an empty path: an absolute path keeps its leading `/`, and a
+relative path with no components left becomes `.`.
+---
+pure func normalize(path: Path) -> Path:
+    match path:
+        Path.Underlying(spelling):
+            if spelling.is_normal_spelling():
+                path
+            else:
+                Path.Underlying(spelling.normalized_spelling())
+
+
+-- The last component, ignoring trailing separators, split at its last dot that
+-- does not begin it, `x.test.brp` is
+-- `x.test` and `brp`, `.hidden` has no extension, `a.` has the empty one, `...`
+-- is `..` and the empty one. `/`, `.` and `..` name no entry, so no parts.
+private record NameParts {
+    name: String,
+    stem: String,
+    extension: Option[String]
+}
+
+
+private pure func name_parts(spelling: String) -> Option[NameParts]:
+    end = spelling.length_without_trailing_separators()
+    var start = end
+
+    while start > 0:
+        if spelling.is_separator(start - 1):
+            break
+        else:
+            start = start - 1
+
+    text = spelling
+        .byte_slice(start, end)
+        .get_or("")
+
+    if or(text.length() == 0, or(text == ".", text == "..")):
+        None
+    else:
+        var dot: Option[Int] = None
+
+        for position in (start + 1)..end:
+            if spelling.byte_at(position) == Some(DOT_BYTE):
+                dot = Some(position)
+
+        match dot:
+            Some(index):
+                before = spelling
+                    .byte_slice(start, index)
+                    .get_or("")
+
+                Some({
+                    name = text,
+                    stem = before,
+                    extension = spelling.byte_slice(index + 1, end)
+                })
+            None:
+                Some({ name = text, stem = text, extension = None })
+
+
+---
+Returns the parent of `path` lexically.
+
+Total: a path with no parent component returns `.`, and root `/` is its own
+parent. `.` and `..` are treated as ordinary components. Trailing separators
+are ignored, the final component and its preceding separator run are removed,
+and interior components remain untouched.
+---
+pure func parent(path: Path) -> Path:
+    spelling = match path:
+        Path.Underlying(spelling): spelling
+
+    var end = spelling.length_without_trailing_separators()
+
+    while end > 0:
+        if spelling.is_separator(end - 1):
+            break
+        else:
+            end = end - 1
+
+    while end > 0:
+        if spelling.is_separator(end - 1):
+            end = end - 1
+        else:
+            break
+
+    if end == 0:
+        if spelling.is_separator(0):
+            Path.Underlying("/")
+        else:
+            Path.Underlying(".")
+    else:
+        -- 0 < end <= byte length, and byte[end] is ASCII '/'.
+        -- Both endpoints are scalar boundaries; checked Slice cannot fail.
+        Path.Underlying(
+            spelling
+                .byte_slice(0, end)
+                .get_or(".")
+        )
+
+
+---
+Returns the last component of `path`, ignoring trailing separators (`a/b/` is
+`Some("b")`), or None for `/`, `.`, and `..`.
+---
+pure func name(path: Path) -> Option[String]:
+    match path:
+        Path.Underlying(text):
+            match text.name_parts():
+                Some(parts): Some(parts.name)
+                None: None
+
+
+---
+Returns `name(path)` without its extension (`x.test.brp` is `Some("x.test")`,
+`.hidden` is `Some(".hidden")`), or None when `path` has no name.
+---
+pure func stem(path: Path) -> Option[String]:
+    match path:
+        Path.Underlying(text):
+            match text.name_parts():
+                Some(parts): Some(parts.stem)
+                None: None
+
+
+---
+Returns the part after the last dot in `name(path)`, without the dot (`x.brp`
+is `Some("brp")`, `a.` is `Some("")`, `.hidden` and `a` are `None`).
+---
+pure func extension(path: Path) -> Option[String]:
+    match path:
+        Path.Underlying(text):
+            match text.name_parts():
+                Some(parts): parts.extension
+                None: None
+
+
+-- Non-empty components, without `.`: it names the directory it is in, so
+-- skipping it changes nothing lexically.
+private pure func path_components(spelling: String) -> List[String]:
+    var result: List[String] = []
+    var start = 0
+
+    for position in 0..(spelling.byte_length() + 1):
+        if or(spelling.is_separator(position), position == spelling.byte_length()):
+            component = spelling
+                .byte_slice(start, position)
+                .get_or("")
+
+            if and(start < position, component != "."):
+                result = result.append(component)
+
+            start = position + 1
+
+    result
+
+
+---
+Returns True when `path` starts with `/`.
+
+`join` places an absolute child under its base, so a caller that wants
+replacement behavior checks `is_absolute` first.
+---
+pure func is_absolute(path: Path) -> Bool:
+    match path:
+        Path.Underlying(text): text.is_separator(0)
+
+
+---
+Returns True when `path` ends with `/` (`a/` and `/` do; `a` does not).
+---
+pure func ends_in_separator(path: Path) -> Bool:
+    match path:
+        Path.Underlying(spelling): spelling.is_separator(spelling.byte_length() - 1)
+
+
+---
+Returns True when `path` equals `root` or lies lexically below it, comparing
+whole components rather than byte prefixes (`a/b/c` is within `a/b`, `a/bc` is
+not).
+
+Both paths must be absolute or both relative; `.` components and repeated
+separators are ignored. Nothing is resolved, so any `..` below `root` returns
+False (`a/../b` is not within `a`, and `../a` is not within `.`). Lexical only:
+does not resolve symlinks, so it is not a sandbox check.
+---
+pure func is_within(path: Path, root: Path) -> Bool:
+    path_text = match path:
+        Path.Underlying(path_text): path_text
+
+    root_text = match root:
+        Path.Underlying(root_text): root_text
+
+    path_parts = path_text.path_components()
+    root_parts = root_text.path_components()
+    below = path_parts.drop(root_parts.length())
+
+    and(
+        path_text.is_separator(0) == root_text.is_separator(0),
+        and(
+            path_parts.take(root_parts.length()) == root_parts,
+            below
+                .contains("..")
+                .not()
+        )
+    )

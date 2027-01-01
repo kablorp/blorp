@@ -1,0 +1,1625 @@
+import:
+    bool: or
+    list: find, repeat
+    path: to_path
+    ../syntax/lex: lex, lex_with_completion_hole
+    ../syntax/names: NameId, NameTable, PROGRAM_NAMES
+    ../syntax/parse:
+        ImportSelection,
+        ImportOrigin(LibraryImport),
+        ModulePath,
+        ParsedModule,
+        ParsedModuleContents,
+        parse_module
+    ../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission(Console, FileWrite),
+        PermissionSet,
+        add_permission,
+        has_permission,
+        permission_names_with_gateways,
+        subtract_permissions
+    ../syntax/positions: LineIndex, PositionEncoding(Utf32), line_index, position_of
+    ../syntax/source:
+        ModuleId,
+        ModuleKind(
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule,
+            LibraryModule,
+            InternalLibraryModule,
+            DependencyModule,
+            InternalDependencyModule,
+            UserModule,
+            TestModule
+        ),
+        ModuleStem,
+        stem_text,
+        TEST_FILE_SUFFIX,
+        file_stem,
+        is_dependency_module,
+        is_user_code,
+        module_source,
+        ROOT_MODULE_ID
+    ../syntax/syntax:
+        CompletionHole,
+        Diagnostic,
+        DiagnosticNote(PreviousDeclaration),
+        ExpressionBase(
+            LambdaExpression,
+            ListExpression,
+            NameExpression,
+            DirectApplication,
+            PermissionExpression,
+            QualifiedApplication,
+            QualifiedName,
+            StringExpression,
+            TupleExpression,
+            VoidExpression
+        ),
+        LambdaBody(BlockBody),
+        ParameterPromise(NoPromise),
+        ParsedBinder(NamedBinder),
+        ParsedBody(ParsedValueBody),
+        ParsedBuiltinType,
+        ParsedConstant,
+        ParsedTemplate,
+        ParsedFunction,
+        ParsedQualified,
+        ParsedRecord,
+        ParsedService,
+        ParsedUnion,
+        ParsedBlock,
+        ParsedTest,
+        ParsedTrait,
+        ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        ParsedPermissionItem(CoarsePermissionItem),
+        ParsedStatement(ExpressionStatement),
+        PermissionScopeKind(AllowScope),
+        Purity(Impure),
+        Span,
+        TypeSyntax(AppliedType, AtomicType, QualifiedType),
+        UnionKind(ResourceUnion),
+        ValueExpression,
+        Visibility(Private, Public),
+        WrittenName,
+        COMPILER_SPAN,
+        diagnostic,
+        is_for_tests,
+        source_bundle_error
+    ./ids:
+        DeclarationInventory,
+        FunctionId,
+        FunctionRow,
+        UnionRow,
+        designate_worker_group,
+        inventory_functions,
+        inventory_unions,
+        issue_inventory
+
+
+-- Program assembly: the loader appends each parsed module in inventory order,
+-- and sealing validates the complete bundle once for checking.
+
+
+-- `path` is the written path, kept for diagnostics that name the module.
+record ModuleImport {
+    target: ModuleId,
+    path: ModulePath,
+    module_alias: Option[WrittenName],
+    symbols: List[ImportSelection],
+    span: Span
+}
+
+
+fixed record FoundationModules {
+    types: ModuleId,
+    prelude: ModuleId,
+    methods: ModuleId
+}
+
+
+-- Whose selections a module receives unimported: the prelude's, for a user
+-- module, or the foundation methods module's, for a library module.
+fixed union ImplicitSource:
+    NoSource
+    PreludeSource
+    MethodsSource
+
+
+fixed record ParsedBuiltinDeclaration {
+    module: ModuleId,
+    declaration: ParsedBuiltinType
+}
+
+
+record ParsedModuleRow {
+    module: ModuleId,
+    role: ModuleKind,
+    package_name: Option[String],
+    canonical_path: Option[String],
+    stem: ModuleStem,
+    imports: List[ModuleImport],
+    end: Span
+}
+
+
+-- A module that holds test code: a test file, or one with a `test func`.
+record TestSource {
+    module: ModuleId,
+    -- As the command line wrote it, for the positions that failures show.
+    path: String,
+    lines: LineIndex,
+    -- The name of the local where a nested assert records its failure, which no
+    -- source can spell.
+    recorded: NameId,
+    -- In order. Only a test file has any.
+    tests: List[FileTest]
+}
+
+
+-- A test, and the function that assembly made of it.
+record FileTest {
+    -- Its position among the program's tests, which names it to the program.
+    number: Int,
+    function: WrittenName,
+    description: String,
+    start: Span
+}
+
+
+-- The test code of a program that has loaded testing.brp.
+record ProgramTests {
+    -- The exact configured testing.brp.
+    testing: ModuleId,
+    sources: List[TestSource],
+    -- The function of every test in `sources`.
+    functions: List[FunctionId]
+}
+
+
+-- Where `offset` is in a source of test code, as diagnostics show a place.
+pure func written_place(source: TestSource, offset: Int) -> String:
+    position = source.lines.position_of(offset, Utf32)
+    "${source.path}:${position.line + 1}:${position.character + 1}"
+
+
+-- A test as a command line selects and shows it.
+record ListedTest {
+    number: Int,
+    path: String,
+    description: String,
+    shown: String
+}
+
+
+-- A test as --list and its results show it. The description is as source writes it, so
+-- that a line break in it ends no line.
+private pure func shown_test(source: TestSource, test: FileTest) -> String:
+    "${source.written_place(test.start.start)} ${debug.to_string(test.description)}"
+
+
+-- Every test of the program, in the order it runs them.
+pure func listed_tests(program: ParsedProgram) -> List[ListedTest]:
+    var listed: List[ListedTest] = []
+
+    match program.parsed_contents().tests:
+        Some(tests):
+            for source in tests.sources:
+                for test in source.tests:
+                    listed = listed.append({
+                        number = test.number,
+                        path = source.path,
+                        description = test.description,
+                        shown = source.shown_test(test)
+                    })
+        None:
+            void
+
+    listed
+
+
+fixed union ManifestTargetKind:
+    ProgramTarget
+    TestTarget
+
+
+record ManifestGatewaySpec {
+    permission: Permission,
+    module_path: String,
+    function_name: String,
+    canonical_name: String
+}
+
+
+record ManifestPermissionSpec {
+    coarse: PermissionSet,
+    gateways: List[ManifestGatewaySpec]
+}
+
+
+EMPTY_MANIFEST_PERMISSIONS: ManifestPermissionSpec = { coarse = EMPTY_PERMISSIONS, gateways = [] }
+
+
+pure func manifest_coarse_ceiling(spec: ManifestPermissionSpec) -> PermissionSet:
+    var ceiling = spec.coarse
+
+    for gw in spec.gateways:
+        ceiling = ceiling.add_permission(gw.permission)
+
+    ceiling
+
+
+pure func manifest_spec_names(spec: ManifestPermissionSpec) -> List[String]:
+    permission_names_with_gateways(spec.coarse, spec.gateways.map(named_gateway))
+
+
+pure func manifest_excess_names(
+    required: ManifestPermissionSpec,
+    allowed: ManifestPermissionSpec
+) -> List[String]:
+    var uncovered: List[(Permission, String)] = []
+
+    for gw in required.gateways:
+        covered = allowed.coarse
+            .has_permission(gw.permission)
+            .or(
+                allowed.gateways.any_match(pure func(entry: ManifestGatewaySpec) -> Bool:
+                    (entry.permission == gw.permission).and(
+                        entry.canonical_name == gw.canonical_name
+                    )
+                )
+            )
+
+        if covered.not():
+            uncovered = uncovered.append(gw.named_gateway())
+
+    permission_names_with_gateways(subtract_permissions(required.coarse, allowed.coarse), uncovered)
+
+
+private pure func named_gateway(gateway: ManifestGatewaySpec) -> (Permission, String):
+    (gateway.permission, gateway.canonical_name)
+
+
+-- Sealed policy published on `ParsedContents` for permission checking and verify.
+record DependencyPolicy {
+    name: String,
+    restrict_to: ManifestPermissionSpec,
+    span: Span
+}
+
+
+record ManifestPolicy {
+    target_name: String,
+    target_kind: ManifestTargetKind,
+    restrict_to: ManifestPermissionSpec,
+    target_span: Span,
+    dependencies: List[DependencyPolicy]
+}
+
+
+record ParsedContents {
+    names: NameTable,
+    entrypoint: NameId,
+    -- Whether assembly wrote the entry function itself, as the test-suite
+    -- runner: no source spells its names, so checking records none of them,
+    -- and test-only features (`mock`, `test` bodies) are enabled.
+    synthesized_entry: Bool,
+    -- `_test_runner.report_event`, when `synthesized_entry` is True.
+    test_harness_reporter: Option[FunctionId],
+    foundation: FoundationModules,
+    -- The exact configured first.brp, when ordinary imports loaded it.
+    first_home: Option[ModuleId],
+    -- The exact configured channel.brp, the one module that may declare a
+    -- builtin trait, when ordinary imports loaded it.
+    channel_home: Option[ModuleId],
+    -- The exact configured terminal/input.brp, terminal/keys.brp, network/tcp.brp and
+    -- network/http_server.brp, when loaded as library modules.
+    terminal_home: Option[ModuleId],
+    keys_home: Option[ModuleId],
+    tcp_home: Option[ModuleId],
+    http_server_home: Option[ModuleId],
+    -- The exact configured workers.brp, service.brp, time.brp and testing.brp, when loaded.
+    workers_home: Option[ModuleId],
+    service_home: Option[ModuleId],
+    time_home: Option[ModuleId],
+    testing_home: Option[ModuleId],
+    -- Present only for manifest-driven builds (`--program` / `blorp test` targets).
+    manifest_policy: Option[ManifestPolicy],
+    builtin_types: List[ParsedBuiltinDeclaration],
+    modules: List[ParsedModuleRow],
+    -- The rows of `modules` again, each once, after the modules it imports
+    -- and after the module whose selections it receives implicitly.
+    dependency_order: List[ParsedModuleRow],
+    -- By module number, what each module receives implicitly.
+    implicit_sources: List[ImplicitSource],
+    declarations: DeclarationInventory,
+    -- The function whose body holds a probe's completion hole, which checking
+    -- reaches first. Compilation has none.
+    completion_body: Option[FunctionId],
+    tests: Option[ProgramTests],
+    end: Span
+}
+
+
+private record ProgramBuilder {
+    names: NameTable,
+    entrypoint: NameId,
+    synthesized_entry: Bool,
+    test_runner_reporter: Option[(ModuleId, NameId)],
+    first_home: Option[ModuleId],
+    channel_home: Option[ModuleId],
+    -- The exact configured testing.brp, when loaded.
+    testing_home: Option[ModuleId],
+    test_sources: List[TestSource],
+    terminal_home: Option[ModuleId],
+    keys_home: Option[ModuleId],
+    tcp_home: Option[ModuleId],
+    http_server_home: Option[ModuleId],
+    workers_home: Option[ModuleId],
+    service_home: Option[ModuleId],
+    time_home: Option[ModuleId],
+    manifest_policy: Option[ManifestPolicy],
+    builtin_types: List[ParsedBuiltinDeclaration],
+    modules: List[ParsedModuleRow],
+    functions: List[ParsedFunctionGroup],
+    traits: List[ParsedTrait],
+    unions: List[ParsedUnion],
+    records: List[ParsedRecord],
+    constants: List[ParsedConstant],
+    templates: List[ParsedTemplate],
+    services: List[ParsedService],
+    -- The root's function whose body holds the completion hole.
+    completion_function: Option[WrittenName]
+}
+
+
+union ParsedAssembly:
+    private Underlying(ProgramBuilder)
+
+
+-- All module syntax shares one complete spelling authority per compilation.
+union ParsedProgram:
+    private Underlying(ParsedContents)
+
+
+pure func parsed_contents(program: ParsedProgram) -> ParsedContents:
+    match program:
+        ParsedProgram.Underlying(contents): contents
+
+
+-- The assembly every program starts from: the seeded names and no modules.
+EMPTY_ASSEMBLY: ParsedAssembly = ParsedAssembly.Underlying({
+    names = PROGRAM_NAMES.names,
+    entrypoint = PROGRAM_NAMES.main,
+    synthesized_entry = False,
+    test_runner_reporter = None,
+    first_home = None,
+    channel_home = None,
+    testing_home = None,
+    test_sources = [],
+    terminal_home = None,
+    keys_home = None,
+    tcp_home = None,
+    http_server_home = None,
+    workers_home = None,
+    service_home = None,
+    time_home = None,
+    manifest_policy = None,
+    builtin_types = [],
+    modules = [],
+    functions = [],
+    traits = [],
+    unions = [],
+    records = [],
+    constants = [],
+    templates = [],
+    services = [],
+    completion_function = None
+})
+
+
+pure func assembly_names(assembly: ParsedAssembly) -> NameTable:
+    match assembly:
+        ParsedAssembly.Underlying(contents): contents.names
+
+
+pure func module_dependency_alias(row: ParsedModuleRow) -> Option[String]:
+    if row.role.is_dependency_module():
+        row.package_name
+    else:
+        None
+
+
+pure func designate_manifest_policy(
+    assembly: ParsedAssembly,
+    policy: ManifestPolicy
+) -> ParsedAssembly:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    ParsedAssembly.Underlying({ builder | manifest_policy = Some(policy) })
+
+
+pure func module_row_canonical_path(row: ParsedModuleRow) -> String:
+    row.canonical_path.get_or(row.stem.stem_text())
+
+
+private pure func library_module_id(
+    modules: List[ParsedModuleRow],
+    module: ModuleId,
+    label: String
+) -> Result[ModuleId, Diagnostic]:
+    match modules.find(pure func(row: ParsedModuleRow) -> Bool:
+        row.module == module
+    ):
+        Some(row):
+            if row.role == LibraryModule:
+                Ok(module)
+            else:
+                Err(source_bundle_error("the ${label} module must be a library module"))
+        None:
+            Err(source_bundle_error("the ${label} module is absent from the source bundle"))
+
+
+private pure func optional_library_module_id(
+    modules: List[ParsedModuleRow],
+    module: Option[ModuleId],
+    label: String
+) -> Result[Option[ModuleId], Diagnostic]:
+    match module:
+        Some(id):
+            modules
+                .library_module_id(id, label)
+                .map(Some)
+        None:
+            Ok(None)
+
+
+-- The library modules that checking knows by their configured path, where loaded.
+-- Loading supplies a path identity, never a module stem or a declaration name.
+pure func designate_homes(
+    assembly: ParsedAssembly,
+    first: Option[ModuleId],
+    channel: Option[ModuleId],
+    terminal: Option[ModuleId],
+    keys: Option[ModuleId],
+    tcp: Option[ModuleId],
+    http_server: Option[ModuleId],
+    workers: Option[ModuleId],
+    service: Option[ModuleId],
+    time: Option[ModuleId],
+    testing: Option[ModuleId]
+) -> Result[ParsedAssembly, Diagnostic]:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    first_home ?= builder.modules.optional_library_module_id(first, "first")
+    channel_home ?= builder.modules.optional_library_module_id(channel, "channel")
+    terminal_home ?= builder.modules.optional_library_module_id(terminal, "terminal/input")
+    keys_home ?= builder.modules.optional_library_module_id(keys, "terminal/keys")
+    tcp_home ?= builder.modules.optional_library_module_id(tcp, "network/tcp")
+
+    http_server_home ?= builder.modules.optional_library_module_id(
+        http_server,
+        "network/http_server"
+    )
+
+    workers_home ?= builder.modules.optional_library_module_id(workers, "workers")
+    service_home ?= builder.modules.optional_library_module_id(service, "service")
+    time_home ?= builder.modules.optional_library_module_id(time, "time")
+    testing_home ?= builder.modules.optional_library_module_id(testing, "testing")
+
+    Ok(
+        ParsedAssembly.Underlying(
+            { builder |
+                first_home = first_home,
+                channel_home = channel_home,
+                terminal_home = terminal_home,
+                keys_home = keys_home,
+                tcp_home = tcp_home,
+                http_server_home = http_server_home,
+                workers_home = workers_home,
+                service_home = service_home,
+                time_home = time_home,
+                testing_home = testing_home
+            }
+        )
+    )
+
+
+private pure func written_value(base: ExpressionBase, span: Span) -> ValueExpression:
+    { base = base, base_span = span, applications = [], parentheses = [], span = span }
+
+
+-- A test belongs in a test file, where its description names it alone.
+private pure func rejected_test(
+    tests: List[ParsedTest],
+    role: ModuleKind,
+    stem: ModuleStem
+) -> Option[Diagnostic]:
+    var seen: Dict[String, Span] = {}
+    var failure: Option[Diagnostic] = None
+
+    for test in tests:
+        match (role, seen.get(test.description)):
+            (TestModule, None):
+                seen = seen.set(test.description, test.description_span)
+            (TestModule, Some(first)):
+                failure = Some(
+                    { diagnostic(
+                        test.description_span,
+                        "this file already has a test named \"${test.description}\"",
+                        "give each test its own description"
+                    ) |
+                        note = Some(PreviousDeclaration(first))
+                    }
+                )
+            _:
+                failure = Some(
+                    diagnostic(
+                        test.start,
+                        "a test belongs in a test file",
+                        "move it to ${stem.stem_text()}${TEST_FILE_SUFFIX}"
+                    )
+                )
+
+        if failure.is_some():
+            break
+
+    failure
+
+
+private pure func is_test_func(group: ParsedFunctionGroup) -> Bool:
+    match group:
+        FreeFunction(function): function.is_for_tests()
+        ImplementationGroup(_, _): False
+
+
+-- Whether a module of this `role` needs `append_tests`.
+pure func holds_test_code(parsed: ParsedModule, role: ModuleKind) -> Bool:
+    contents = parsed.module_contents()
+
+    (role == TestModule)
+        .or(
+            contents.tests
+                .is_empty()
+                .not()
+        )
+        .or(contents.functions.any_match(is_test_func))
+
+
+-- Only the user's own modules hold a `test func`: it serves their tests.
+private pure func refuse_library_test_func(
+    functions: List[ParsedFunctionGroup],
+    role: ModuleKind
+) -> Result[Void, Diagnostic]:
+    match (role.is_user_code(), functions.find(is_test_func)):
+        (False, Some(FreeFunction(function))):
+            noun = if role.is_dependency_module():
+                "a dependency"
+            else:
+                "a library"
+
+            Err(
+                diagnostic(
+                    function.start,
+                    "${noun} cannot declare a `test func`",
+                    "declare it in the module of the program whose tests use it"
+                )
+            )
+        _:
+            Ok(void)
+
+
+-- Adds the test code of `parsed`, the module appended last. Each test becomes a
+-- function that returns `Result[Void, TestStop]`, so that an assert can end it,
+-- under a name no source can spell. It is public because the entry, which belongs to
+-- the first root, refers to it.
+pure func append_tests(
+    assembly: ParsedAssembly,
+    parsed: ParsedModule,
+    path: String,
+    text: String
+) -> Result[ParsedAssembly, Diagnostic]:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    contents = parsed.module_contents()
+
+    row: ParsedModuleRow ?= builder.modules
+        .get(contents.module.module_number())
+        .to_result(source_bundle_error("tests need the module that holds them"))
+
+    _: Void ?= match contents.tests.rejected_test(row.role, row.stem):
+        Some(error): Err(error)
+        None: contents.functions.refuse_library_test_func(row.role)
+
+    internal = COMPILER_SPAN
+    words = builder.names.foundation_words()
+
+    var spellings = ["TestStop", "<failure>"]
+
+    for position in 0..contents.tests.length():
+        spellings = spellings.append("<test ${position}>")
+
+    interned = builder.names.intern_names(spellings)
+
+    ids: (NameId, NameId, List[NameId]) ?= match interned.ids:
+        [first, second, ...others]: Ok((first, second, others))
+        _: Err(source_bundle_error("the names of the tests are missing"))
+
+    (stop_word, recorded_word, function_names) = ids
+
+    return_type: TypeSyntax = AppliedType(
+        { id = words.result_word, span = internal },
+        [
+            AtomicType({ id = builder.names.contextual_words().void_word, span = internal }),
+            QualifiedType(
+                {
+                    module = { id = words.testing_word, span = internal },
+                    name = { id = stop_word, span = internal }
+                },
+                [],
+                internal
+            )
+        ],
+        internal
+    )
+
+    passed = DirectApplication({ id = words.ok_word, span = internal }, [
+        VoidExpression.written_value(internal)
+    ]).written_value(internal)
+
+    var functions = builder.functions
+    var tests: List[FileTest] = []
+    var number: Int = 0
+
+    for source in builder.test_sources:
+        number = number + source.tests.length()
+
+    for (test, name) in contents.tests.zip(function_names):
+        function: WrittenName = { id = name, span = test.description_span }
+
+        functions = functions.append(
+            FreeFunction({
+                start = test.start,
+                module = test.module,
+                visibility = Public,
+                annotation = None,
+                purity = test.purity,
+                test_keyword = Some(test.test_keyword),
+                function_name = function,
+                type_parameters = [],
+                parameters = [],
+                return_type = return_type,
+                gateway = None,
+                statements = test.body.test_statements(),
+                body = ParsedValueBody(passed)
+            })
+        )
+
+        tests = tests.append({
+            number = number,
+            function = function,
+            description = test.description,
+            start = test.start
+        })
+
+        number = number + 1
+
+    source: TestSource = {
+        module = contents.module,
+        path = path,
+        lines = text.line_index(),
+        recorded = recorded_word,
+        tests = tests
+    }
+
+    Ok(
+        ParsedAssembly.Underlying(
+            { builder |
+                names = interned.names,
+                functions = functions,
+                test_sources = builder.test_sources.append(source)
+            }
+        )
+    )
+
+
+-- A test's body has no value, so its last line is a statement like the others.
+private pure func test_statements(body: ParsedBlock) -> List[ParsedStatement]:
+    match body.value:
+        Some(last): body.statements.append(ExpressionStatement(last))
+        None: body.statements
+
+
+private pure func test_functions(
+    rows: List[FunctionRow],
+    sources: List[TestSource]
+) -> List[FunctionId]:
+    var found: List[FunctionId] = []
+
+    for source in sources:
+        names = source.tests.map(pure func(test: FileTest) -> WrittenName:
+            test.function
+        )
+
+        for row in rows:
+            if row.declaration.module == source.module:
+                if names.contains(row.declaration.function_name):
+                    found = found.append(row.id)
+
+    found
+
+
+-- The tests of a root, as `run_tests` takes them. Only a test file has any. Assembly
+-- holds every module's declarations, so a root that is no test file, or has no test,
+-- is rejected here, before the entry names its tests. `named` is how the entry refers to
+-- a function of that root.
+private pure func root_tests(
+    builder: ProgramBuilder,
+    row: ParsedModuleRow,
+    named: pure (WrittenName) -> ExpressionBase
+) -> Result[ValueExpression, Diagnostic]:
+    end = row.end
+
+    test_file = builder.test_sources.find(
+        pure func(source): (source.module == row.module).and(row.role == TestModule)
+    )
+
+    match test_file:
+        Some(file):
+            tests = file.tests.map(pure func(test: FileTest) -> ValueExpression:
+                TupleExpression([
+                    StringExpression("${test.number}").written_value(end),
+                    StringExpression(file.shown_test(test)).written_value(end),
+                    named(test.function).written_value(end)
+                ]).written_value(end)
+            )
+
+            if tests.is_empty():
+                Err(
+                    diagnostic(
+                        end,
+                        "this test file has no tests",
+                        "write one, such as test \"adds two numbers\":"
+                    )
+                )
+            else:
+                Ok(ListExpression(tests).written_value(end))
+        None:
+            Err(
+                diagnostic(
+                    end,
+                    "this file has no tests",
+                    "name it ${row.stem.stem_text()}${TEST_FILE_SUFFIX} and write tests in it, such as test \"adds two numbers\":"
+                )
+            )
+
+
+-- The root's alias for a module it already imports, so one import names that
+-- module; otherwise the entry's own alias, which no source can write.
+private pure func entry_alias(
+    imports: List[ModuleImport],
+    target: ModuleId,
+    unwritable: WrittenName
+) -> WrittenName:
+    match imports.find(pure func(request): request.target == target):
+        Some(request): request.module_alias.get_or(unwritable)
+        None: unwritable
+
+
+-- `func(EVENT): allow Console, FileWrite: RUNNER.report_event(ARGUMENTS, EVENT)`. The
+-- permissions are for showing and recording alone: a test starts with none. It is
+-- written in the entry's call, with no binding, so that they reach nothing else.
+private pure func event_reporter(
+    report_event: ParsedQualified,
+    arguments: WrittenName,
+    event: WrittenName,
+    internal: Span
+) -> ValueExpression:
+    call = QualifiedApplication(report_event, [
+        NameExpression(arguments).written_value(internal),
+        NameExpression(event).written_value(internal)
+    ]).written_value(internal)
+
+    reported = PermissionExpression({
+        kind = AllowScope,
+        items = [
+            CoarsePermissionItem({ permission = Console, span = internal }),
+            CoarsePermissionItem({ permission = FileWrite, span = internal })
+        ],
+        outer_parens = None,
+        body = { statements = [], value = Some(call), span = internal },
+        header_end = internal.start,
+        span = internal
+    }).written_value(internal)
+
+    LambdaExpression({
+        purity = Impure,
+        parameters = [{ binder = NamedBinder(event), annotation = None }],
+        return_type = None,
+        body = BlockBody({ statements = [], value = Some(reported), span = internal }),
+        span = internal
+    }).written_value(internal)
+
+
+-- Test entry is ordinary syntax before the one declaration-ID publication.
+-- These display labels cannot be source identifiers; their issued IDs, never
+-- their spelling or ordinal, select the entry and its private aliases. The
+-- root owns the entry; `grouped` are the later roots in command-line order.
+pure func prepare_test_entry(
+    assembly: ParsedAssembly,
+    grouped: List[ModuleId],
+    library: ModuleId,
+    types: ModuleId
+) -> Result[ParsedAssembly, Diagnostic]:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    root: ParsedModuleRow ?= match builder.modules.get(0):
+        Some(present): Ok(present)
+        None: Err(source_bundle_error("test entry requires a root module"))
+
+    library_row: ParsedModuleRow ?= match builder.modules.get(library.module_number()):
+        Some(present): Ok(present)
+        None: Err(source_bundle_error("test entry requires the configured test library module"))
+
+    _: Void ?= match library_row.role:
+        InternalLibraryModule: Ok(void)
+        _: Err(source_bundle_error("test entry requires the configured test library module"))
+
+    types_row: ParsedModuleRow ?= match builder.modules.get(types.module_number()):
+        Some(present): Ok(present)
+        None: Err(source_bundle_error("test entry requires the foundation types module"))
+
+    _: Void ?= match types_row.role:
+        FoundationTypesModule: Ok(void)
+        _: Err(source_bundle_error("test entry requires the foundation types module"))
+
+    words = builder.names.intern_names([
+        "<test entry>",
+        "<test library>",
+        "_test_runner",
+        "run_tests",
+        "report_event",
+        "<event>",
+        "Int",
+        "<test types>",
+        "_base",
+        "<arguments>",
+        "List",
+        "String"
+    ])
+
+    match words.ids:
+        [entry_id, alias_id, library_name, run_tests_id, report_event_id, event_id, integer_id, types_alias_id, types_name, arguments_id, list_id, string_id]:
+            internal: Span = COMPILER_SPAN
+            library_alias = root.imports.entry_alias(library, { id = alias_id, span = internal })
+            types_alias = root.imports.entry_alias(types, { id = types_alias_id, span = internal })
+            arguments: WrittenName = { id = arguments_id, span = internal }
+
+            var named: List[ModuleImport] = [
+                {
+                    target = library,
+                    path = { origin = LibraryImport, parts = [library_name] },
+                    module_alias = Some(library_alias),
+                    symbols = [],
+                    span = internal
+                },
+                {
+                    target = types,
+                    path = { origin = LibraryImport, parts = [types_name] },
+                    module_alias = Some(types_alias),
+                    symbols = [],
+                    span = internal
+                }
+            ]
+
+            -- The tests of each root, in command-line order, the root's own first. No
+            -- source has the call that runs them, so each points to its own root's end,
+            -- and a diagnostic about a root names the file that it is.
+            var tests: List[ValueExpression] = []
+            var failure: Option[Diagnostic] = None
+
+            match builder.root_tests(root, pure func(name: WrittenName) -> ExpressionBase:
+                NameExpression(name)
+            ):
+                Ok(own): tests = [own]
+                Err(error): failure = Some(error)
+
+            var names = words.names
+
+            for module in grouped:
+                interned = names.intern_names(["<suite ${tests.length()}>"])
+                names = interned.names
+
+                match (builder.modules.get(module.module_number()), interned.ids):
+                    (Some(row), [suite_alias_id]):
+                        suite_alias = root.imports.entry_alias(module, {
+                            id = suite_alias_id,
+                            span = internal
+                        })
+
+                        named = named.append({
+                            target = module,
+                            path = { origin = LibraryImport, parts = [suite_alias_id] },
+                            module_alias = Some(suite_alias),
+                            symbols = [],
+                            span = internal
+                        })
+
+                        match builder.root_tests(
+                            row,
+                            pure func(name: WrittenName) -> ExpressionBase:
+                                QualifiedName({ module = suite_alias, name = name })
+                        ):
+                            Ok(later):
+                                tests = tests.append(later)
+                            Err(error):
+                                if failure.is_none():
+                                    failure = Some(error)
+                    _:
+                        if failure.is_none():
+                            failure = Some(
+                                source_bundle_error(
+                                    "test entry requires each test suite root module"
+                                )
+                            )
+
+            -- Root imports of named modules take the entry's alias; others are added.
+            var imports: List[ModuleImport] = []
+
+            for request in root.imports:
+                var merged = request
+
+                for wanted in named:
+                    if wanted.target == request.target:
+                        merged = { request | module_alias = wanted.module_alias }
+
+                imports = imports.append(merged)
+
+            for wanted in named:
+                if (
+                    root.imports
+                        .any_match(pure func(request): request.target == wanted.target)
+                        .not()
+                ):
+                    imports = imports.append(wanted)
+
+            report_event: ParsedQualified = {
+                module = library_alias,
+                name = { id = report_event_id, span = internal }
+            }
+
+            call = QualifiedApplication(
+                { module = library_alias, name = { id = run_tests_id, span = root.end } },
+                [
+                    NameExpression(arguments).written_value(root.end),
+                    ListExpression(tests).written_value(root.end),
+                    report_event.event_reporter(
+                        arguments,
+                        { id = event_id, span = internal },
+                        internal
+                    )
+                ]
+            ).written_value(root.end)
+
+            texts = TypeSyntax.QualifiedType(
+                { module = types_alias, name = { id = list_id, span = internal } },
+                [
+                    QualifiedType(
+                        { module = types_alias, name = { id = string_id, span = internal } },
+                        [],
+                        internal
+                    )
+                ],
+                internal
+            )
+
+            entry: ParsedFunction = {
+                start = internal,
+                module = ROOT_MODULE_ID,
+                visibility = Private(internal),
+                annotation = None,
+                purity = Impure,
+                test_keyword = None,
+                function_name = { id = entry_id, span = root.end },
+                type_parameters = [],
+                parameters = [
+                    { binder = NamedBinder(arguments), promise = NoPromise, type_name = texts }
+                ],
+                return_type = QualifiedType(
+                    { module = types_alias, name = { id = integer_id, span = internal } },
+                    [],
+                    internal
+                ),
+                gateway = None,
+                statements = [],
+                body = ParsedValueBody(call)
+            }
+
+            -- Namespace consumes functions grouped by module; the implicit root
+            -- declaration belongs at that group's EOF before IDs are issued.
+            var functions: List[ParsedFunctionGroup] = []
+
+            for function in builder.functions:
+                if function.function_group_module() == ROOT_MODULE_ID:
+                    functions = functions.append(function)
+
+            functions = functions.append(FreeFunction(entry))
+
+            for function in builder.functions:
+                if function.function_group_module() != ROOT_MODULE_ID:
+                    functions = functions.append(function)
+
+            match failure:
+                Some(error):
+                    Err(error)
+                None:
+                    Ok(
+                        ParsedAssembly.Underlying(
+                            { builder |
+                                names = names,
+                                entrypoint = entry_id,
+                                synthesized_entry = True,
+                                test_runner_reporter = Some((library, report_event_id)),
+                                modules = builder.modules.set(0, { root | imports = imports }),
+                                functions = functions
+                            }
+                        )
+                    )
+        _:
+            Err(source_bundle_error("test entry names were not issued together"))
+
+
+private REPEATED_IMPORT_HELP: String = "combine the alias and the selected names into one import, such as path as alias: name"
+
+
+-- Pairs each import request with its target, in order. A module imports each
+-- module once (GUIDE, One Import Per Module): an alias and selections share a row.
+private pure func linked_imports(
+    contents: ParsedModuleContents,
+    position: Int,
+    targets: List[ModuleId],
+    linked: List[ModuleImport]
+) -> Result[List[ModuleImport], Diagnostic]:
+    match contents.imports.get(position):
+        None:
+            if position == targets.length():
+                Ok(linked)
+            else:
+                Err(
+                    source_bundle_error(
+                        "source bundle does not supply exactly one target per import"
+                    )
+                )
+        Some(request):
+            match targets.get(position):
+                Some(target):
+                    var earlier: Option[Span] = None
+
+                    for previous in linked:
+                        if previous.target == target:
+                            earlier = Some(previous.span)
+                            break
+
+                    match earlier:
+                        Some(first):
+                            Err(
+                                { diagnostic(
+                                    request.span,
+                                    "module imported more than once",
+                                    REPEATED_IMPORT_HELP
+                                ) |
+                                    note = Some(PreviousDeclaration(first))
+                                }
+                            )
+                        None:
+                            link: ModuleImport = {
+                                target = target,
+                                path = request.path,
+                                module_alias = request.module_alias,
+                                symbols = request.symbols,
+                                span = request.span
+                            }
+
+                            contents.linked_imports(position + 1, targets, linked.append(link))
+                None:
+                    Err(
+                        source_bundle_error(
+                            "source bundle does not supply exactly one target per import"
+                        )
+                    )
+
+
+-- A parsed module with the assembly whose name table lexed it. Only
+-- `parse_next_module` builds one, and `append_module` adds the module to that
+-- same assembly, so its name IDs keep the spellings lexing gave them without
+-- comparing tables.
+private_create record PendingModule {
+    assembly: ParsedAssembly,
+    parsed: ParsedModule
+}
+
+
+-- Lexes and parses `module` against the names `assembly` holds, for
+-- `append_module` to add to that assembly. Only the root of an editor's
+-- completion probe passes a `hole`.
+pure func parse_next_module(
+    assembly: ParsedAssembly,
+    module: ModuleId,
+    source: String,
+    hole: Option[CompletionHole]
+) -> Result[PendingModule, Diagnostic]:
+    origin = module.module_source()
+    names = assembly.assembly_names()
+
+    lexed ?= match hole:
+        Some(present): lex_with_completion_hole(origin, source, names, present)
+        None: lex(origin, source, names).map_err(pure func(rejected): rejected.error)
+
+    parsed ?= lexed.parse_module(module)
+    Ok({ assembly = assembly, parsed = parsed })
+
+
+pure func append_module(
+    pending: PendingModule,
+    targets: List[ModuleId],
+    role: ModuleKind,
+    package_name: Option[String],
+    path: String
+) -> Result[ParsedAssembly, Diagnostic]:
+    append_module_with_canonical_path(pending, targets, role, package_name, path, None)
+
+
+pure func append_module_with_canonical_path(
+    pending: PendingModule,
+    targets: List[ModuleId],
+    role: ModuleKind,
+    package_name: Option[String],
+    path: String,
+    canonical_path: Option[String]
+) -> Result[ParsedAssembly, Diagnostic]:
+    builder = match pending.assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    contents = pending.parsed.module_contents()
+
+    needs_package_name = role.is_dependency_module()
+
+    _: Void ?= if contents.module.module_number() != builder.modules.length():
+        Err(source_bundle_error("parsed module does not have the next source bundle identity"))
+    else if needs_package_name != package_name.is_some():
+        Err(
+            source_bundle_error(
+                "dependency name must be present if and only if module role is a dependency module"
+            )
+        )
+    else:
+        Ok(void)
+
+    -- An empty path has no file name, like `/` and `..`.
+    file = match path.to_path():
+        Ok(file_path): file_path.file_stem()
+        Err(_): None
+
+    stem: ModuleStem ?= match file:
+        Some(present): Ok(present)
+        None: Err(source_bundle_error("module path has no file name"))
+
+    imports ?= contents.linked_imports(0, targets, [])
+    var builtin_types = builder.builtin_types
+
+    for declaration in contents.builtin_types:
+        builtin_types = builtin_types.append({
+            module = contents.module,
+            declaration = declaration.kind
+        })
+
+    -- Only the root's text, lexed with the probe's hole, names one.
+    completion_function = match contents.completion_function:
+        Some(_): contents.completion_function
+        None: builder.completion_function
+
+    Ok(
+        ParsedAssembly.Underlying({
+            names = contents.names,
+            entrypoint = builder.entrypoint,
+            synthesized_entry = builder.synthesized_entry,
+            test_runner_reporter = builder.test_runner_reporter,
+            first_home = builder.first_home,
+            channel_home = builder.channel_home,
+            testing_home = builder.testing_home,
+            test_sources = builder.test_sources,
+            terminal_home = builder.terminal_home,
+            keys_home = builder.keys_home,
+            tcp_home = builder.tcp_home,
+            http_server_home = builder.http_server_home,
+            workers_home = builder.workers_home,
+            service_home = builder.service_home,
+            time_home = builder.time_home,
+            manifest_policy = builder.manifest_policy,
+            builtin_types = builtin_types,
+            modules = builder.modules.append({
+                module = contents.module,
+                role = role,
+                package_name = package_name,
+                canonical_path = canonical_path,
+                stem = stem,
+                imports = imports,
+                end = contents.end
+            }),
+            functions = builder.functions.concat(contents.functions),
+            traits = builder.traits.concat(contents.traits),
+            unions = builder.unions.concat(contents.unions),
+            records = builder.records.concat(contents.records),
+            constants = builder.constants.concat(contents.constants),
+            templates = builder.templates.concat(contents.templates),
+            services = builder.services.concat(contents.services),
+            completion_function = completion_function
+        })
+    )
+
+
+-- Exactly one row has each foundation role; `name` names it in the errors.
+private pure func foundation_row(
+    rows: List[ParsedModuleRow],
+    role: ModuleKind,
+    name: String,
+    root: ParsedModuleRow
+) -> Result[ParsedModuleRow, SealFailure]:
+    match rows.filter(pure func(row: ParsedModuleRow): row.role == role):
+        []:
+            missing = "source bundle has no foundation ${name} module"
+            Err(MalformedBundle({ source_bundle_error(missing) | span = root.end }))
+        [row]:
+            Ok(row)
+        [_, duplicate, ..._]:
+            repeated = "source bundle has more than one foundation ${name} module"
+            Err(MalformedBundle({ source_bundle_error(repeated) | span = duplicate.end }))
+
+
+-- Why a bundle cannot be sealed. The loader renders a cycle: it owns the
+-- modules' display paths.
+union SealFailure:
+    MalformedBundle(Diagnostic)
+    ImportCycle(List[ModuleId], Span)
+
+
+-- Seal-only edges distinguish an implicit source from written imports.
+private union ModuleEdge:
+    ImplicitEdge(ModuleId)
+    ImportEdge(ModuleImport)
+
+
+private fixed record WalkFrame {
+    module: ModuleId,
+    next_edge: Int
+}
+
+
+private fixed union VisitState:
+    Unvisited
+    Active
+    Complete
+
+
+private record ModuleWalk {
+    frames: List[WalkFrame],
+    visits: List[VisitState],
+    explored: List[ParsedModuleRow],
+    failure: Option[SealFailure]
+}
+
+
+-- The active suffix closed by this edge, followed by its target again.
+private pure func cycle_to(frames: List[WalkFrame], target: ModuleId) -> List[ModuleId]:
+    var cycle: List[ModuleId] = []
+
+    for frame in frames:
+        if (
+            cycle
+                .is_empty()
+                .not()
+                .or(frame.module == target)
+        ):
+            cycle = cycle.append(frame.module)
+
+    cycle.append(target)
+
+
+-- Advance one frame, following its edge or publishing its completed row.
+-- Every result updates this walk directly, so the host can consume its lists.
+private pure func walk_step(
+    walk: ModuleWalk,
+    top: WalkFrame,
+    edges: List[ModuleEdge],
+    row: ParsedModuleRow
+) -> ModuleWalk:
+    depth = walk.frames.length() - 1
+
+    match edges.get(top.next_edge):
+        None:
+            { walk |
+                frames = walk.frames.take(depth),
+                visits = walk.visits.set(top.module.module_number(), Complete),
+                explored = walk.explored.append(row)
+            }
+        Some(edge):
+            target = match edge:
+                ImplicitEdge(module): module
+                ImportEdge(request): request.target
+
+            number = target.module_number()
+            advanced = walk.frames.set(depth, { top | next_edge = top.next_edge + 1 })
+            visit: VisitState = walk.visits.get_or(number, Unvisited)
+
+            match visit:
+                Active:
+                    closing = match edge:
+                        ImplicitEdge(_): row.end
+                        ImportEdge(request): request.span
+
+                    { walk |
+                        frames = advanced,
+                        failure = Some(ImportCycle(advanced.cycle_to(target), closing))
+                    }
+                Complete:
+                    { walk | frames = advanced }
+                Unvisited:
+                    { walk |
+                        frames = advanced.append({ module = target, next_edge = 0 }),
+                        visits = walk.visits.set(number, Active)
+                    }
+
+
+-- Library modules receive the methods module except the modules it imports,
+-- which it is built from; a member importing a receiver closes a cycle.
+private pure func implicit_sources(
+    rows: List[ParsedModuleRow],
+    methods: ParsedModuleRow
+) -> List[ImplicitSource]:
+    members = methods.imports.map(pure func(request: ModuleImport) -> ModuleId:
+        request.target
+    )
+
+    var sources: List[ImplicitSource] = []
+
+    for row in rows:
+        source: ImplicitSource = match row.role:
+            UserModule | TestModule | DependencyModule | InternalDependencyModule:
+                PreludeSource
+            LibraryModule | InternalLibraryModule:
+                if members.contains(row.module):
+                    NoSource
+                else:
+                    MethodsSource
+            FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule:
+                NoSource
+
+        sources = sources.append(source)
+
+    sources
+
+
+-- Build the transient edge inventory once, implicit source first. DFS keeps load
+-- and written-import order, publishing each row after its dependencies. Only the
+-- resulting order survives sealing; indices follow the assembly's dense rows.
+private pure func ordered_rows(
+    rows: List[ParsedModuleRow],
+    sources: List[ImplicitSource],
+    foundation: FoundationModules,
+    testing_home: Option[ModuleId]
+) -> Result[List[ParsedModuleRow], SealFailure]:
+    var edges_by_module: List[List[ModuleEdge]] = []
+
+    for row in rows:
+        source = sources.get_or(row.module.module_number(), NoSource)
+
+        var edges: List[ModuleEdge] = match source:
+            PreludeSource: [ImplicitEdge(foundation.prelude)]
+            MethodsSource: [ImplicitEdge(foundation.methods)]
+            NoSource: []
+
+        -- A test file has `testing` in scope, which its source need not import.
+        match (row.role, testing_home):
+            (TestModule, Some(home)): edges = edges.append(ImplicitEdge(home))
+            _: void
+
+        for request in row.imports:
+            edges = edges.append(ImportEdge(request))
+
+        edges_by_module = edges_by_module.append(edges)
+
+    var walk: ModuleWalk = {
+        frames = [],
+        visits = repeat(Unvisited, rows.length()),
+        explored = [],
+        failure = None
+    }
+
+    for start in rows:
+        visit: VisitState = walk.visits.get_or(start.module.module_number(), Unvisited)
+
+        match visit:
+            Unvisited:
+                walk = { walk |
+                    frames = [{ module = start.module, next_edge = 0 }],
+                    visits = walk.visits.set(start.module.module_number(), Active)
+                }
+            Active | Complete:
+                void
+
+        while walk.failure.is_none():
+            match walk.frames.last():
+                Some(top):
+                    match rows.get(top.module.module_number()):
+                        Some(row):
+                            walk = walk.walk_step(
+                                top,
+                                edges_by_module.get_or(top.module.module_number(), []),
+                                row
+                            )
+                        None:
+                            walk = { walk |
+                                failure = Some(
+                                    MalformedBundle(
+                                        source_bundle_error(
+                                            "source bundle is missing an imported module"
+                                        )
+                                    )
+                                )
+                            }
+                None:
+                    break
+
+        if walk.failure.is_some():
+            break
+
+    match walk.failure:
+        Some(stop): Err(stop)
+        None: Ok(walk.explored)
+
+
+pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFailure]:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    root: ParsedModuleRow ?= match builder.modules.get(0):
+        Some(present): Ok(present)
+        None: Err(MalformedBundle(source_bundle_error("source bundle has no root module")))
+
+    types ?= builder.modules.foundation_row(FoundationTypesModule, "types", root)
+    prelude ?= builder.modules.foundation_row(FoundationPreludeModule, "prelude", root)
+    methods ?= builder.modules.foundation_row(FoundationMethodsModule, "methods", root)
+
+    foundation: FoundationModules = {
+        types = types.module,
+        prelude = prelude.module,
+        methods = methods.module
+    }
+
+    sources = builder.modules.implicit_sources(methods)
+
+    _: Void ?= if root.role.is_user_code():
+        Ok(void)
+    else:
+        Err(
+            MalformedBundle(
+                { source_bundle_error("source bundle root must be a user module") |
+                    span = root.end
+                }
+            )
+        )
+
+    -- Walking from each module in load order reports the first cycle
+    -- deterministically, at the import that closes it.
+    ordered ?= builder.modules.ordered_rows(sources, foundation, builder.testing_home)
+
+    issued = issue_inventory(
+        builder.functions,
+        builder.records,
+        builder.unions,
+        builder.constants,
+        builder.traits,
+        builder.templates,
+        builder.services
+    )
+
+    declarations = match (builder.workers_home, builder.names.name_id("WorkerGroup")):
+        (Some(home), Some(name_id)):
+            match (
+                issued
+                    .inventory_unions()
+                    .find(pure func(row: UnionRow) -> Bool:
+                        (row.module == home)
+                            .and(row.kind == ResourceUnion)
+                            .and(row.type_name.id == name_id)
+                    )
+            ):
+                Some(row): issued.designate_worker_group(row.id)
+                None: issued
+        _:
+            issued
+
+    -- A written name's span identifies its declaration in the root. The parser
+    -- named a function it read, so a miss is a fault, not a probe without a hole.
+    holder: Option[Option[FunctionRow]] = builder.completion_function.map(
+        pure func(name: WrittenName) -> Option[FunctionRow]:
+            declarations
+                .inventory_functions()
+                .find(pure func(row: FunctionRow) -> Bool:
+                    row.declaration.function_name.span == name.span
+                )
+    )
+
+    completion_body: Option[FunctionId] ?= match holder:
+        Some(Some(row)): Ok(Some(row.id))
+        Some(None): Err(MalformedBundle(source_bundle_error("the completion hole has no function")))
+        None: Ok(None)
+
+    -- A test file loads testing.brp. Where nothing does, a `test func` cannot assert.
+    tests: Option[ProgramTests] ?= match (builder.testing_home, builder.test_sources):
+        (_, []):
+            Ok(None)
+        (None, test_sources):
+            if test_sources.all_match(pure func(source): source.tests.is_empty()):
+                Ok(None)
+            else:
+                Err(MalformedBundle(source_bundle_error("test files need testing.brp")))
+        (Some(testing), test_sources):
+            Ok(
+                Some({
+                    testing = testing,
+                    sources = test_sources,
+                    functions = declarations
+                        .inventory_functions()
+                        .test_functions(test_sources)
+                })
+            )
+
+    test_harness_reporter: Option[FunctionId] = match builder.test_runner_reporter:
+        None:
+            None
+        Some((runner_module, reporter_name)):
+            declarations
+                .inventory_functions()
+                .find(pure func(row: FunctionRow) -> Bool:
+                    (row.declaration.module == runner_module).and(
+                        row.declaration.function_name.id == reporter_name
+                    )
+                )
+                .map(pure func(row: FunctionRow) -> FunctionId:
+                    row.id
+                )
+
+    Ok(
+        ParsedProgram.Underlying({
+            names = builder.names,
+            entrypoint = builder.entrypoint,
+            synthesized_entry = builder.synthesized_entry,
+            test_harness_reporter = test_harness_reporter,
+            foundation = foundation,
+            first_home = builder.first_home,
+            channel_home = builder.channel_home,
+            terminal_home = builder.terminal_home,
+            keys_home = builder.keys_home,
+            tcp_home = builder.tcp_home,
+            http_server_home = builder.http_server_home,
+            workers_home = builder.workers_home,
+            service_home = builder.service_home,
+            time_home = builder.time_home,
+            testing_home = builder.testing_home,
+            manifest_policy = builder.manifest_policy,
+            builtin_types = builder.builtin_types,
+            modules = builder.modules,
+            dependency_order = ordered,
+            implicit_sources = sources,
+            declarations = declarations,
+            completion_body = completion_body,
+            tests = tests,
+            end = root.end
+        })
+    )

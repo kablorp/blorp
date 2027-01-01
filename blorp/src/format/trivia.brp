@@ -1,0 +1,213 @@
+import:
+    bool: and, or
+    ../common/syntax/source: SourceId
+    ../common/syntax/syntax:
+        Comment,
+        Diagnostic,
+        Span,
+        StringForm(PipeStringForm, PipeTemplateForm),
+        Token,
+        TokenKind(StringStart, StringEnd),
+        internal_error
+
+
+-- What the lexer drops between two tokens, in source order. Comments come
+-- from the lexer; blank lines are found in the gaps between lexed tokens.
+fixed union Trivia:
+    -- A comment after code on its line, which stays at the end of that line.
+    TrailingComment(Span)
+    -- A comment on a line of its own, and its source indentation in the
+    -- lexer's units: one tab or four spaces per level.
+    OwnLineComment(Span, Int)
+    -- A line holding only spaces and tabs, located at its LF.
+    BlankLine(Int)
+    -- A `---` documentation block: whole lines, from its opening fence to the
+    -- end of its closing fence.
+    DocumentationBlock(Span)
+
+
+pure func trivia_start(item: Trivia) -> Int:
+    match item:
+        TrailingComment(span): span.start
+        OwnLineComment(span, _): span.start
+        BlankLine(offset): offset
+        DocumentationBlock(span): span.start
+
+
+-- The bytes the formatter reads in source text, shared by its modules.
+LINE_FEED_BYTE: UInt8 = 10
+SPACE_BYTE: UInt8 = 32
+TAB_BYTE: UInt8 = 9
+MINUS_BYTE: UInt8 = 45
+-- The lexer counts four spaces as one indentation level, as it does one tab.
+private SPACES_PER_LEVEL: Int = 4
+
+
+private pure func byte_is(source: String, offset: Int, expected: UInt8) -> Bool:
+    match source.byte_at(offset):
+        Some(byte): byte == expected
+        None: False
+
+
+private pure func is_blank_byte(source: String, offset: Int) -> Bool:
+    or(source.byte_is(offset, SPACE_BYTE), source.byte_is(offset, TAB_BYTE))
+
+
+-- The start of the line holding `offset`.
+pure func line_start(source: String, offset: Int) -> Int:
+    var start = offset
+
+    while and(
+        start > 0,
+        source
+            .byte_is(start - 1, LINE_FEED_BYTE)
+            .not()
+    ):
+        start = start - 1
+
+    start
+
+
+-- The indentation of the line holding `offset`, in the lexer's units. A
+-- continuation line inside brackets may mix tabs and spaces; each tab is one
+-- level and each four spaces another.
+pure func source_level(source: String, offset: Int) -> Int:
+    var cursor = source.line_start(offset)
+    var tabs = 0
+    var spaces = 0
+
+    while source.is_blank_byte(cursor):
+        if source.byte_is(cursor, TAB_BYTE):
+            tabs = tabs + 1
+        else:
+            spaces = spaces + 1
+
+        cursor = cursor + 1
+
+    tabs + spaces / SPACES_PER_LEVEL
+
+
+-- Whether only spaces and tabs precede `offset` on its line.
+pure func first_on_line(source: String, offset: Int) -> Bool:
+    var cursor = source.line_start(offset)
+
+    while and(cursor < offset, source.is_blank_byte(cursor)):
+        cursor = cursor + 1
+
+    cursor == offset
+
+
+-- A comment's text without the spaces and tabs that may end its line.
+private pure func trimmed_end(source: String, start: Int, end: Int) -> Int:
+    var trimmed = end
+
+    while and(trimmed > start, source.is_blank_byte(trimmed - 1)):
+        trimmed = trimmed - 1
+
+    trimmed
+
+
+-- The comment of `comments` at index `next` if it starts at `cursor`.
+private pure func comment_at(comments: List[Comment], next: Int, cursor: Int) -> Option[Comment]:
+    match comments.get(next):
+        Some(comment):
+            if comment.span.start == cursor:
+                Some(comment)
+            else:
+                None
+        None:
+            None
+
+
+-- The trivia of the gaps between `tokens`, in order. A gap may hold only
+-- spaces, tabs, LFs and the lexer's `comments`; anything else
+-- means a span is wrong, and the formatter stops rather than guess. The one
+-- exception is inside a pipe String with holes: its text tokens leave out
+-- each continuation line's indentation and marker, and it can hold no
+-- comment.
+pure func source_trivia(
+    origin: SourceId,
+    source: String,
+    tokens: List[Token],
+    comments: List[Comment]
+) -> Result[List[Trivia], Diagnostic]:
+    var items: List[Trivia] = []
+    var failure: Option[Diagnostic] = None
+    var cursor = 0
+    var position = 0
+    var next_comment = 0
+    var in_pipe_string: Bool = False
+
+    while and(failure.is_none(), position <= tokens.length()):
+        next: Option[Token] = tokens.get(position)
+
+        gap_end = match next:
+            Some(token): token.span.start
+            None: source.byte_length()
+
+        if in_pipe_string:
+            cursor = cursor.max(gap_end)
+
+        -- Whether the line being read holds anything but spaces so far.
+        var line_has_text = and(
+            cursor > 0,
+            source
+                .byte_is(cursor - 1, LINE_FEED_BYTE)
+                .not()
+        )
+
+        while and(failure.is_none(), cursor < gap_end):
+            if source.is_blank_byte(cursor):
+                cursor = cursor + 1
+            else if source.byte_is(cursor, LINE_FEED_BYTE):
+                if line_has_text.not():
+                    items = items.append(BlankLine(cursor))
+
+                line_has_text = False
+                cursor = cursor + 1
+            else:
+                match comments.comment_at(next_comment, cursor):
+                    Some(comment):
+                        if comment.documentation:
+                            items = items.append(DocumentationBlock(comment.span))
+                        else:
+                            trimmed: Span = {
+                                source = origin,
+                                start = cursor,
+                                end = source.trimmed_end(cursor, comment.span.end)
+                            }
+
+                            item: Trivia = if line_has_text:
+                                TrailingComment(trimmed)
+                            else:
+                                OwnLineComment(trimmed, source.source_level(cursor))
+
+                            items = items.append(item)
+
+                        cursor = comment.span.end
+                        next_comment = next_comment + 1
+                        line_has_text = True
+                    None:
+                        failure = Some(
+                            internal_error(
+                                { source = origin, start = cursor, end = cursor + 1 },
+                                "the formatter found text outside every token, so a token's span is wrong; the file was left unchanged"
+                            )
+                        )
+
+        match next:
+            Some(token):
+                cursor = cursor.max(token.span.end)
+
+                match token.kind:
+                    StringStart(PipeStringForm | PipeTemplateForm(_)): in_pipe_string = True
+                    StringEnd: in_pipe_string = False
+                    _: void
+            None:
+                void
+
+        position = position + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(items)

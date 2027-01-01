@@ -1,0 +1,577 @@
+---
+The Postgres message format, protocol 3.0 (postgresql.org/docs/current/protocol-message-formats.html):
+the bytes the client sends, and whole messages cut from the bytes the server
+sent. Pure: nothing here touches a connection.
+---
+import:
+    binary: append_int32_be, append_uint16_be, append_uint8, int32_be_at, uint16_be_at, uint8_at
+    bytes: Bytes, from_list, String methods
+
+
+-- The type byte of each backend message this client reads, as its ASCII letter.
+private AUTHENTICATION_KIND: Int = 82
+private ERROR_RESPONSE_KIND: Int = 69
+private PARAMETER_STATUS_KIND: Int = 83
+private READY_FOR_QUERY_KIND: Int = 90
+private ROW_DESCRIPTION_KIND: Int = 84
+private DATA_ROW_KIND: Int = 68
+private COMMAND_COMPLETE_KIND: Int = 67
+
+-- Backend messages that carry nothing this client reads: BackendKeyData,
+-- ParseComplete, BindComplete, CloseComplete, NoData, NotificationResponse,
+-- EmptyQueryResponse, PortalSuspended and NoticeResponse. Nothing may depend
+-- on a notice: a client can silence them with `client_min_messages`. The
+-- transaction status comes from ReadyForQuery.
+private IGNORED_KINDS: List[Int] = [75, 49, 50, 51, 110, 65, 73, 115, 78]
+
+-- CopyInResponse, CopyOutResponse and CopyBothResponse: the server starts a COPY.
+private COPY_KINDS: List[Int] = [71, 72, 87]
+
+-- ReadyForQuery's status byte: 'I' (idle), 'T' (in transaction), 'E' (failed transaction).
+private IDLE_STATUS: Int = 73
+private IN_TRANSACTION_STATUS: Int = 84
+private FAILED_TRANSACTION_STATUS: Int = 69
+
+-- SSLRequest: 8-byte startup packet with request code 80877103 (1234 * 65536 + 5679).
+private SSL_REQUEST_CODE: Int = 80877103
+SSL_ACCEPTED: Int = 83
+SSL_REFUSED: Int = 78
+
+-- The type byte of each frontend message this client writes.
+private PASSWORD_MESSAGE_KIND: Int = 112
+private PARSE_KIND: Int = 80
+private BIND_KIND: Int = 66
+private DESCRIBE_KIND: Int = 68
+private EXECUTE_KIND: Int = 69
+private SYNC_KIND: Int = 83
+private TERMINATE_KIND: Int = 88
+
+-- Describe and Close name what they act on by a letter: 'P' is a portal.
+private PORTAL: Int = 80
+
+-- The protocol version 3.0, as major * 65536 + minor.
+private PROTOCOL_VERSION: Int = 196608
+
+-- A parameter or column whose length is this is NULL.
+private NULL_LENGTH: Int = -1
+
+-- Bind's format codes (the protocol's message formats, "Bind"): each parameter
+-- names its own, and results travel as text.
+private TEXT_FORMAT: Int = 0
+private BINARY_FORMAT: Int = 1
+
+-- The type numbers (OIDs) that a Parse declares and a result's columns carry,
+-- from `src/include/catalog/pg_type.dat` in the Postgres source. 0 declares
+-- nothing: the server infers the type.
+INFERRED_TYPE: Int = 0
+JSON_TYPE: Int = 114
+UUID_TYPE: Int = 2950
+UUID_ARRAY_TYPE: Int = 2951
+JSONB_TYPE: Int = 3802
+
+-- The version byte that starts `jsonb`'s binary form, before the JSON text.
+JSONB_VERSION: Int = 1
+
+-- The fields of an error or notice that the client reads: 'C' is the SQLSTATE
+-- and 'M' the message. A field's code of 0 ends the list.
+private SQLSTATE_FIELD: Int = 67
+private MESSAGE_FIELD: Int = 77
+
+-- A message is its type byte, then a length that counts itself (4 bytes) and
+-- the body but not the type byte.
+private TYPE_BYTES: Int = 1
+private LENGTH_BYTES: Int = 4
+
+-- The 2-byte count that starts a RowDescription and a DataRow, and the 4-byte
+-- code that starts an Authentication message's body.
+private COUNT_BYTES: Int = 2
+private AUTHENTICATION_CODE_BYTES: Int = 4
+
+-- Per column of a RowDescription, after its name: the table's OID (4 bytes),
+-- the attribute number (2), the type's OID (4), the size (2), the modifier (4)
+-- and the format (2).
+private BYTES_BEFORE_TYPE: Int = 6
+private BYTES_AFTER_NAME: Int = 18
+
+-- The most a message may hold. Postgres allows a gigabyte; a message is held
+-- whole in memory, so a limit stops a hostile server from filling it.
+MAXIMUM_MESSAGE_BYTES: Int = 16777216
+
+-- The code that starts an Authentication message, for the answers and
+-- requests this client names.
+private AUTHENTICATION_OK: Int = 0
+private AUTHENTICATION_CLEARTEXT: Int = 3
+private AUTHENTICATION_MD5: Int = 5
+private AUTHENTICATION_SASL: Int = 10
+private AUTHENTICATION_SASL_CONTINUE: Int = 11
+private AUTHENTICATION_SASL_FINAL: Int = 12
+
+
+---
+One backend message: its type byte and the body after the length.
+---
+record Frame {
+    kind: Int,
+    body: Bytes
+}
+
+
+---
+What the server has sent and not yet been read: `bytes` from `offset` on. Reading a
+message moves `offset`, so a long run of messages is not copied again for each.
+---
+record Inbox {
+    bytes: Bytes,
+    offset: Int
+}
+
+
+---
+What the front of an inbox holds.
+---
+union Split:
+    -- Fewer bytes than one message, and at least this many more are needed to
+    -- finish the header, or the message once its length is known.
+    Incomplete(Int)
+    -- A length below its own 4 bytes, which no message has.
+    BadLength(Int)
+    -- A length above `MAXIMUM_MESSAGE_BYTES`.
+    TooLarge
+    -- One message, and the offset after it.
+    Complete(Frame, Int)
+
+
+---
+An error or a notice from the server: its SQLSTATE and its message.
+---
+record Report {
+    sqlstate: String,
+    message: String
+}
+
+
+---
+One column of a RowDescription: its name and its type's number.
+---
+record ColumnHeader {
+    name: String,
+    type_number: Int
+}
+
+
+---
+What an Authentication message says during the login.
+---
+union LoginMessage:
+    -- The server is satisfied: the password is right, or none is wanted.
+    LoginAccepted
+    -- The server asks for the password in cleartext.
+    CleartextRequested
+    -- The server asks for an MD5 answer.
+    Md5Requested
+    -- The server offers SASL mechanisms: their names, each ended by a NUL.
+    SaslOffered(Bytes)
+    -- The server's first SCRAM message.
+    SaslChallenge(Bytes)
+    -- The server's last SCRAM message, which holds its signature.
+    SaslSignature(Bytes)
+    -- Any other request, by its code.
+    OtherRequested(Int)
+
+
+---
+The transaction status byte reported by ReadyForQuery.
+---
+fixed union TransactionStatus:
+    -- 'I': not in a transaction block.
+    Idle
+    -- 'T': in an open transaction block.
+    InTransaction
+    -- 'E': in a failed transaction block (statements rejected until ROLLBACK).
+    FailedTransaction
+
+
+---
+How one parameter's bytes travel.
+---
+union WireValue:
+    WireNull
+    InText(String)
+    InBinary(Bytes)
+
+
+---
+One parameter as Parse and Bind write it: the type Parse declares for it, or
+`INFERRED_TYPE`, and its value.
+---
+record WireParameter {
+    type_number: Int,
+    value: WireValue
+}
+
+
+---
+A backend message, read once into the case it is.
+---
+union Message:
+    Authentication(LoginMessage)
+    ErrorResponse(Report)
+    ParameterStatus(String, String)
+    -- Transaction state at the end of a cycle.
+    ReadyForQuery(TransactionStatus)
+    RowDescription(List[ColumnHeader])
+    -- Each column's text, None for NULL.
+    DataRow(List[Option[String]])
+    -- The command tag, such as `UPDATE 3`.
+    CommandComplete(String)
+    -- The server starts a COPY, which this client does not speak.
+    CopyStarted
+    -- One of the messages this client has no use for.
+    Unread
+
+
+pure func split_frame(inbox: Inbox) -> Split:
+    header_missing = TYPE_BYTES + LENGTH_BYTES - (inbox.bytes.length() - inbox.offset)
+
+    match inbox.bytes.uint8_at(inbox.offset):
+        None:
+            Incomplete(header_missing)
+        Some(kind):
+            match inbox.bytes.int32_be_at(inbox.offset + TYPE_BYTES):
+                None:
+                    Incomplete(header_missing)
+                Some(length):
+                    end = inbox.offset + TYPE_BYTES + length
+
+                    if length < LENGTH_BYTES:
+                        BadLength(length)
+                    else if length > MAXIMUM_MESSAGE_BYTES:
+                        TooLarge
+                    else if inbox.bytes.length() < end:
+                        Incomplete(end - inbox.bytes.length())
+                    else:
+                        Complete(
+                            {
+                                kind = kind,
+                                body = inbox.bytes.slice(
+                                    inbox.offset + TYPE_BYTES + LENGTH_BYTES,
+                                    end
+                                )
+                            },
+                            end
+                        )
+
+
+-- The text before the first NUL at or after `start`, and the offset after it.
+private pure func read_cstring(body: Bytes, start: Int) -> Option[(String, Int)]:
+    end ?= body.index_of_byte(0, start)
+
+    text ?= body
+        .slice(start, end)
+        .to_text()
+
+    Some((text, end + 1))
+
+
+-- An error's or notice's fields are a code byte and a text each, up to a code
+-- of 0. A report with no SQLSTATE or no message is not one the server writes.
+private pure func read_report(body: Bytes) -> Option[Report]:
+    var sqlstate: Option[String] = None
+    var message: Option[String] = None
+    var offset = 0
+
+    while (
+        body
+            .uint8_at(offset)
+            .get_or(0)
+        != 0
+    ):
+        code = body
+            .uint8_at(offset)
+            .get_or(0)
+
+        match body.read_cstring(offset + 1):
+            None:
+                break
+            Some((text, next)):
+                if code == SQLSTATE_FIELD:
+                    sqlstate = Some(text)
+                else if code == MESSAGE_FIELD:
+                    message = Some(text)
+
+                offset = next
+
+    found_sqlstate ?= sqlstate
+    found_message ?= message
+    Some({ sqlstate = found_sqlstate, message = found_message })
+
+
+-- One column of a RowDescription at `offset`, and the offset after it.
+private pure func read_header(body: Bytes, offset: Int) -> Option[(ColumnHeader, Int)]:
+    found ?= body.read_cstring(offset)
+    (name, after_name) = found
+    number ?= body.int32_be_at(after_name + BYTES_BEFORE_TYPE)
+    Some(({ name = name, type_number = number }, after_name + BYTES_AFTER_NAME))
+
+
+-- One column of a DataRow at `offset`, None for NULL, and the offset after it.
+-- A length that runs past the message is not one the server writes.
+private pure func read_value(body: Bytes, offset: Int) -> Option[(Option[String], Int)]:
+    length ?= body.int32_be_at(offset)
+    start = offset + LENGTH_BYTES
+
+    if length == NULL_LENGTH:
+        Some((None, start))
+    else if (length < 0).or(start + length > body.length()):
+        None
+    else:
+        body
+            .slice(start, start + length)
+            .to_text()
+            .map(pure func(text: String) -> (Option[String], Int):
+                (Some(text), start + length)
+            )
+
+
+-- A 2-byte count and then that many items, each read at the offset after the last.
+private pure func read_counted(
+    body: Bytes,
+    read_item: pure (Bytes, Int) -> Option[(t, Int)]
+) -> Option[List[t]]:
+    count ?= body.uint16_be_at(0)
+    var items: List[t] = []
+    var offset = COUNT_BYTES
+    var malformed = False
+
+    for _ in 0..count:
+        match read_item(body, offset):
+            None:
+                malformed = True
+                break
+            Some((item, next)):
+                items = items.append(item)
+                offset = next
+
+    if malformed:
+        None
+    else:
+        Some(items)
+
+
+-- A ParameterStatus is a name and a value, as two texts.
+private pure func read_status(body: Bytes) -> Option[Message]:
+    first ?= body.read_cstring(0)
+    (name, after_name) = first
+    second ?= body.read_cstring(after_name)
+    (value, _) = second
+    Some(ParameterStatus(name, value))
+
+
+private pure func read_ready(body: Bytes) -> Option[Message]:
+    status ?= body.uint8_at(0)
+
+    if status == IDLE_STATUS:
+        Some(ReadyForQuery(Idle))
+    else if status == IN_TRANSACTION_STATUS:
+        Some(ReadyForQuery(InTransaction))
+    else if status == FAILED_TRANSACTION_STATUS:
+        Some(ReadyForQuery(FailedTransaction))
+    else:
+        None
+
+
+private pure func read_tag(body: Bytes) -> Option[Message]:
+    found ?= body.read_cstring(0)
+    (tag, _) = found
+    Some(CommandComplete(tag))
+
+
+-- The request or answer that `code` names, with what follows the code.
+private pure func login_message(code: Int, body: Bytes) -> LoginMessage:
+    rest = body.slice(AUTHENTICATION_CODE_BYTES, body.length())
+
+    if code == AUTHENTICATION_OK:
+        LoginAccepted
+    else if code == AUTHENTICATION_CLEARTEXT:
+        CleartextRequested
+    else if code == AUTHENTICATION_MD5:
+        Md5Requested
+    else if code == AUTHENTICATION_SASL:
+        SaslOffered(rest)
+    else if code == AUTHENTICATION_SASL_CONTINUE:
+        SaslChallenge(rest)
+    else if code == AUTHENTICATION_SASL_FINAL:
+        SaslSignature(rest)
+    else:
+        OtherRequested(code)
+
+
+---
+`frame` read as the message it is, or why it cannot be: its type is not one
+this client reads, or its body is not the shape that type has.
+---
+pure func decode_message(frame: Frame) -> Result[Message, String]:
+    body = frame.body
+
+    decoded: Option[Message] = if frame.kind == AUTHENTICATION_KIND:
+        body
+            .int32_be_at(0)
+            .map(pure func(code: Int) -> Message:
+                Authentication(login_message(code, body))
+            )
+    else if frame.kind == ERROR_RESPONSE_KIND:
+        body
+            .read_report()
+            .map(pure func(report: Report) -> Message:
+                ErrorResponse(report)
+            )
+    else if frame.kind == PARAMETER_STATUS_KIND:
+        read_status(body)
+    else if frame.kind == READY_FOR_QUERY_KIND:
+        read_ready(body)
+    else if frame.kind == ROW_DESCRIPTION_KIND:
+        body
+            .read_counted(read_header)
+            .map(pure func(headers: List[ColumnHeader]) -> Message:
+                RowDescription(headers)
+            )
+    else if frame.kind == DATA_ROW_KIND:
+        body
+            .read_counted(read_value)
+            .map(pure func(values: List[Option[String]]) -> Message:
+                DataRow(values)
+            )
+    else if frame.kind == COMMAND_COMPLETE_KIND:
+        read_tag(body)
+    else if COPY_KINDS.contains(frame.kind):
+        Some(CopyStarted)
+    else if IGNORED_KINDS.contains(frame.kind):
+        Some(Unread)
+    else:
+        None
+
+    match decoded:
+        Some(message): Ok(message)
+        None: Err("a message of type ${frame.kind} (ASCII) that this client cannot read")
+
+
+private pure func cstring(text: String) -> Bytes:
+    text
+        .to_bytes()
+        .append_byte(0)
+
+
+private pure func frame_bytes(kind: Int, body: Bytes) -> Bytes:
+    (
+        from_list([])
+            .append_uint8(kind)
+            .append_int32_be(body.length() + LENGTH_BYTES)
+        + body
+    )
+
+
+---
+The first message: the protocol version and the settings that make every
+String UTF-8, every `bytea` hexadecimal and every backslash in a string plain
+text. A NUL in the user or database
+would end its text early and let the rest name another setting, so it is
+refused.
+---
+pure func startup_message(user: String, database: String) -> Result[Bytes, String]:
+    if user.contains("\0"):
+        Err("the user name holds a NUL byte, which the protocol cannot send")
+    else if database.contains("\0"):
+        Err("the database name holds a NUL byte, which the protocol cannot send")
+    else:
+        settings = [
+            ("user", user),
+            ("database", database),
+            ("client_encoding", "UTF8"),
+            ("bytea_output", "hex"),
+            ("standard_conforming_strings", "on")
+        ]
+
+        var body = from_list([]).append_int32_be(PROTOCOL_VERSION)
+
+        for (name, value) in settings:
+            body = body + cstring(name) + cstring(value)
+
+        body = body.append_byte(0)
+        Ok(from_list([]).append_int32_be(body.length() + LENGTH_BYTES) + body)
+
+
+---
+The reply that starts a SASL login: the mechanism's name, then the client's
+first message with its length.
+---
+pure func sasl_initial_response(mechanism: String, first_message: String) -> Bytes:
+    first = first_message.to_bytes()
+
+    frame_bytes(
+        PASSWORD_MESSAGE_KIND,
+        cstring(mechanism) + from_list([]).append_int32_be(first.length()) + first
+    )
+
+
+pure func sasl_response(message: String) -> Bytes:
+    frame_bytes(PASSWORD_MESSAGE_KIND, message.to_bytes())
+
+
+TERMINATE_MESSAGE: Bytes = frame_bytes(TERMINATE_KIND, from_list([]))
+
+
+SSL_REQUEST_MESSAGE: Bytes = from_list([])
+    .append_int32_be(8)
+    .append_int32_be(SSL_REQUEST_CODE)
+
+
+private SYNC_MESSAGE: Bytes = frame_bytes(SYNC_KIND, from_list([]))
+
+
+---
+One statement in one round trip: Parse (the unnamed statement, with a type
+number for each parameter), Bind (the unnamed portal, a format code for each
+parameter, NULL as a length of -1, results as text), Describe, Execute with no
+row limit, and Sync. The extended protocol keeps values apart from the code.
+---
+pure func extended_query(code: String, parameters: List[WireParameter]) -> Bytes:
+    var parse_body = (cstring("") + cstring(code)).append_uint16_be(parameters.length())
+    var bind_body = (cstring("") + cstring("")).append_uint16_be(parameters.length())
+
+    for parameter in parameters:
+        parse_body = parse_body.append_int32_be(parameter.type_number)
+        bind_body = bind_body.append_uint16_be(parameter.value.format_code())
+
+    bind_body = bind_body.append_uint16_be(parameters.length())
+
+    for parameter in parameters:
+        match parameter.value:
+            WireNull:
+                bind_body = bind_body.append_int32_be(NULL_LENGTH)
+            InText(text):
+                value = text.to_bytes()
+                bind_body = bind_body.append_int32_be(value.length()) + value
+            InBinary(value):
+                bind_body = bind_body.append_int32_be(value.length()) + value
+
+    bind_body = bind_body
+        .append_uint16_be(1)
+        .append_uint16_be(TEXT_FORMAT)
+
+    describe = frame_bytes(DESCRIBE_KIND, from_list([]).append_uint8(PORTAL) + cstring(""))
+    execute = frame_bytes(EXECUTE_KIND, cstring("") + from_list([]).append_int32_be(0))
+
+    (
+        frame_bytes(PARSE_KIND, parse_body)
+        + frame_bytes(BIND_KIND, bind_body)
+        + describe
+        + execute
+        + SYNC_MESSAGE
+    )
+
+
+-- A NULL has no bytes, so either code would do.
+private pure func format_code(value: WireValue) -> Int:
+    match value:
+        WireNull | InText(_): TEXT_FORMAT
+        InBinary(_): BINARY_FORMAT

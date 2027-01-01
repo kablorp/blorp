@@ -1,0 +1,215 @@
+---
+Specialization boxes exactly the unions Check classified as containing
+themselves, at every instance, and lays out every other union inline from
+its payloads, a carrier of a boxed union included.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/syntax/syntax: Diagnostic, IntegerFormat(Int64Format)
+    ../../../support/input: parse, setup_diagnostic
+
+
+private pure func specialized_unions(source: String) -> Option[List[specialized.ConcreteUnion]]:
+    match parse(source):
+        Err(_):
+            None
+        Ok(parsed):
+            match check(parsed).map_err(setup_diagnostic):
+                Err(_):
+                    None
+                Ok(checked):
+                    match specialized.specialize(checked):
+                        Err(_): None
+                        Ok(program): Some(specialized.specialized_contents(program).unions)
+
+
+private pure func boxed(layout: specialized.ConcreteUnion) -> Bool:
+    match layout:
+        specialized.BoxedCases(_): True
+        _: False
+
+
+-- A layout's payload that is a union, as that union's catalogue position.
+private pure func union_positions(fields: List[specialized.TypeRef]) -> List[Int]:
+    var positions: List[Int] = []
+
+    for field in fields:
+        match field:
+            specialized.UnionType(id): positions = positions.append(specialized.union_number(id))
+            _: void
+
+    positions
+
+
+pure test func two_self_payloads_are_one_boxed_layout() -> Result[Void, TestFailure]:
+    source: String =
+        |union Tree:
+        |	Leaf
+        |	Node(Tree, Int, Tree)
+        |pure func keep(tree: Tree) -> Int:
+        |	0
+        |func main() -> Int:
+        |	keep(Node(Leaf, 1, Leaf))
+        |
+
+    layouts ?= specialized_unions(source)
+
+    match layouts:
+        [tree]:
+            variants = specialized.union_variants(tree)
+
+            match variants:
+                [[], [specialized.UnionType(left), specialized.IntegerType(Int64Format), specialized.UnionType(right)]]:
+                    assert tree.boxed()
+                    assert specialized.union_number(left) == 0
+                    assert specialized.union_number(right) == 0
+                _:
+                    assert False, "expected the variants [[], [Tree, Int, Tree]], not ${debug.to_string(variants)}"
+        _:
+            assert False, "expected one union layout, not ${layouts.length()}"
+
+    Ok(void)
+
+
+-- Node is boxed; Holder[Node] stays an inline union that owns a pointer to it.
+pure test func a_generic_carrier_stays_inline_around_a_boxed_union() -> Result[Void, TestFailure]:
+    source: String =
+        |union Holder[t]:
+        |	Held(t)
+        |	Empty
+        |union Node:
+        |	Stop(Int)
+        |	Next(Holder[Node])
+        |pure func keep(node: Node) -> Int:
+        |	0
+        |func main() -> Int:
+        |	keep(Next(Held(Stop(1))))
+        |
+
+    layouts ?= specialized_unions(source)
+
+    match layouts:
+        [holder, node]:
+            match holder:
+                specialized.OwningCases(variants):
+                    match variants:
+                        [held, []]:
+                            assert node.boxed()
+                            assert held.union_positions() == [1]
+                        _:
+                            assert False, "expected the variants [[Node], []], not ${debug.to_string(variants)}"
+                _:
+                    assert False, "expected the holder to own, not ${debug.to_string(holder)}"
+        _:
+            assert False, "expected two union layouts, not ${layouts.length()}"
+
+    Ok(void)
+
+
+pure test func each_union_of_a_mutual_cycle_is_boxed() -> Result[Void, TestFailure]:
+    source: String =
+        |union Even:
+        |	Zero
+        |	Next(Odd)
+        |union Odd:
+        |	Back(Even)
+        |pure func keep(value: Even) -> Int:
+        |	0
+        |func main() -> Int:
+        |	keep(Next(Back(Zero)))
+        |
+
+    layouts ?= specialized_unions(source)
+
+    match layouts:
+        [first, second]:
+            assert first.boxed()
+            assert second.boxed()
+        _:
+            assert False, "expected two union layouts, not ${layouts.length()}"
+
+    Ok(void)
+
+
+pure test func every_instance_of_a_generic_recursive_union_is_boxed() -> Result[Void, TestFailure]:
+    source: String =
+        |union Chain[t]:
+        |	End
+        |	Link(t, Chain[t])
+        |pure func keep(numbers: Chain[Int], words: Chain[String]) -> Int:
+        |	0
+        |func main() -> Int:
+        |	keep(Link(1, End), Link("one", End))
+        |
+
+    layouts ?= specialized_unions(source)
+
+    match layouts:
+        [numbers, words]:
+            number_variants = specialized.union_variants(numbers)
+            word_variants = specialized.union_variants(words)
+
+            match (number_variants, word_variants):
+                ([[], [specialized.IntegerType(Int64Format), specialized.UnionType(own_number)]], [[], [specialized.StringType, specialized.UnionType(own_word)]]):
+                    assert numbers.boxed()
+                    assert words.boxed()
+                    assert specialized.union_number(own_number) == 0
+                    assert specialized.union_number(own_word) == 1
+                _:
+                    assert False, "expected self-referencing variants, not ${debug.to_string(number_variants)} and ${debug.to_string(word_variants)}"
+        _:
+            assert False, "expected two union layouts, not ${layouts.length()}"
+
+    Ok(void)
+
+
+-- Count's second variant keeps it a tagged union rather than its payload (rule 8).
+pure test func a_union_holding_a_boxed_union_stays_inline() -> Result[Void, TestFailure]:
+    source: String =
+        |union Nat:
+        |	Zero
+        |	Succ(Nat)
+        |union Count:
+        |	Counted(Nat)
+        |	Uncounted
+        |pure func keep(count: Count) -> Int:
+        |	0
+        |func main() -> Int:
+        |	keep(Counted(Succ(Zero)))
+        |
+
+    layouts ?= specialized_unions(source)
+
+    match layouts:
+        [nat, count]:
+            assert nat.boxed()
+
+            match count:
+                specialized.OwningCases(_): void
+                _: assert False, "expected the carrier to own, not ${debug.to_string(count)}"
+        _:
+            assert False, "expected two union layouts, not ${layouts.length()}"
+
+    Ok(void)
+
+
+pure test "two self payloads are one boxed layout":
+    assert two_self_payloads_are_one_boxed_layout()
+
+
+pure test "a generic carrier stays inline around a boxed union":
+    assert a_generic_carrier_stays_inline_around_a_boxed_union()
+
+
+pure test "each union of a mutual cycle is boxed":
+    assert each_union_of_a_mutual_cycle_is_boxed()
+
+
+pure test "every instance of a generic recursive union is boxed":
+    assert every_instance_of_a_generic_recursive_union_is_boxed()
+
+
+pure test "a union holding a boxed union stays inline":
+    assert a_union_holding_a_boxed_union_stays_inline()

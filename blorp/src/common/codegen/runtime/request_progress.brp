@@ -1,0 +1,159 @@
+---
+The state of each streamed HTTP connection, which its handle names. A handle is a
+generation and a slot, and a generation is never used twice, so a handle that is
+not live when a call begins finds nothing. Slots are in segments that are never
+moved or freed, so a lookup needs no lock; opening and closing take one, for the
+free slots.
+
+One fiber uses a live state, which the compiler will enforce for the exchange
+that holds the handle. Nothing holds a state between a call's check and its use: two
+threads on one live handle cannot corrupt memory, but can see each other's
+connection across a close and reopen.
+---
+
+
+-- The helpers have external linkage: a program may call only some operations, and
+-- a static one that none of them used would fail under -Werror.
+--
+-- The limits: 2^20 live states, in segments of 2^8, each with four counts. A
+-- handle is (generation<<20)|slot, which leaves a generation the other 43 bits of
+-- a positive int64_t, so the largest handle is INT64_MAX.
+REQUEST_PROGRESS_HELPERS_RUNTIME: String =
+    raw
+        |
+        |#include <pthread.h>
+        |#include <stdlib.h>
+        |enum {BLORP_PROGRESS_COUNTS=4,BLORP_PROGRESS_SEGMENT_BITS=8,BLORP_PROGRESS_SLOT_BITS=20};
+        |#define BLORP_PROGRESS_SEGMENT_SLOTS (UINT32_C(1)<<BLORP_PROGRESS_SEGMENT_BITS)
+        |#define BLORP_PROGRESS_SLOTS (UINT32_C(1)<<BLORP_PROGRESS_SLOT_BITS)
+        |#define BLORP_PROGRESS_MAX_GENERATION ((uint64_t)INT64_MAX>>BLORP_PROGRESS_SLOT_BITS)
+        |#define BLORP_PROGRESS_NO_SLOT UINT32_MAX
+        |/* A free slot's generation is 0. What more than one thread can reach is atomic or under the lock, so overlapping uses are no data race. */
+        |struct blorp_request_progress {_Atomic uint64_t generation;void *_Atomic unread;_Atomic int64_t counts[BLORP_PROGRESS_COUNTS];uint32_t next_free;};
+        |pthread_mutex_t blorp_progress_lock=PTHREAD_MUTEX_INITIALIZER;
+        |struct blorp_request_progress *_Atomic blorp_progress_segments[BLORP_PROGRESS_SLOTS/BLORP_PROGRESS_SEGMENT_SLOTS];
+        |uint32_t blorp_progress_slots=0;
+        |uint32_t blorp_progress_free=BLORP_PROGRESS_NO_SLOT;
+        |uint64_t blorp_progress_next_generation=1;
+        |void blorp_progress_enter(void){if(pthread_mutex_lock(&blorp_progress_lock)!=0)abort();}
+        |void blorp_progress_leave(void){(void)pthread_mutex_unlock(&blorp_progress_lock);}
+        |struct blorp_request_progress *blorp_progress_slot(uint32_t slot){
+        |struct blorp_request_progress *segment=atomic_load_explicit(&blorp_progress_segments[slot/BLORP_PROGRESS_SEGMENT_SLOTS],memory_order_acquire);
+        |return segment?&segment[slot%BLORP_PROGRESS_SEGMENT_SLOTS]:NULL;
+        |}
+        |/* Drops one reference to a List[UInt8], or nothing for NULL. A List starts with its count and bytes own nothing, so the layout is not needed. */
+        |void blorp_progress_drop(void *bytes){
+        |if(bytes&&blorp_size_count_subtract((atomic_size_t *)bytes)==1)blorp_memory_release(bytes);
+        |}
+        |uint32_t blorp_progress_slot_of(int64_t handle){return (uint32_t)((uint64_t)handle&(BLORP_PROGRESS_SLOTS-1));}
+        |uint64_t blorp_progress_generation_of(int64_t handle){return (uint64_t)handle>>BLORP_PROGRESS_SLOT_BITS;}
+        |/* The live state of `handle`, or NULL. */
+        |struct blorp_request_progress *blorp_progress_at(int64_t handle){
+        |if(handle<=0||blorp_progress_generation_of(handle)==0)return NULL;
+        |struct blorp_request_progress *progress=blorp_progress_slot(blorp_progress_slot_of(handle));
+        |return progress&&atomic_load_explicit(&progress->generation,memory_order_acquire)==blorp_progress_generation_of(handle)?progress:NULL;
+        |}
+        |
+
+
+PROGRESS_OPEN_RUNTIME: String =
+    raw
+        |/* Under the lock: a slot to open, or BLORP_PROGRESS_NO_SLOT when generations, slots or memory have run out. */
+        |static uint32_t blorp_progress_claim(void){
+        |if(blorp_progress_next_generation>BLORP_PROGRESS_MAX_GENERATION)return BLORP_PROGRESS_NO_SLOT;
+        |uint32_t slot=blorp_progress_free;
+        |if(slot!=BLORP_PROGRESS_NO_SLOT){blorp_progress_free=blorp_progress_slot(slot)->next_free;return slot;}
+        |slot=blorp_progress_slots;
+        |if(slot%BLORP_PROGRESS_SEGMENT_SLOTS==0){
+        |struct blorp_request_progress *segment=slot==BLORP_PROGRESS_SLOTS?NULL:calloc(BLORP_PROGRESS_SEGMENT_SLOTS,sizeof *segment);
+        |if(!segment)return BLORP_PROGRESS_NO_SLOT;
+        |atomic_store_explicit(&blorp_progress_segments[slot/BLORP_PROGRESS_SEGMENT_SLOTS],segment,memory_order_release);
+        |}
+        |blorp_progress_slots++;
+        |return slot;
+        |}
+        |uint8_t blorp_progress_open(int64_t *handle,int64_t *error){
+        |blorp_progress_enter();
+        |const uint32_t slot=blorp_progress_claim();
+        |const uint64_t generation=slot==BLORP_PROGRESS_NO_SLOT?0:blorp_progress_next_generation++;
+        |blorp_progress_leave();
+        |if(slot==BLORP_PROGRESS_NO_SLOT){*error=0;return BLORP_FS_FAILED;}
+        |struct blorp_request_progress *progress=blorp_progress_slot(slot);
+        |/* A put that overlapped the last close can have left bytes here. */
+        |blorp_progress_drop(atomic_exchange(&progress->unread,NULL));
+        |for(int index=0;index<BLORP_PROGRESS_COUNTS;index++)atomic_store(&progress->counts[index],0);
+        |atomic_store_explicit(&progress->generation,generation,memory_order_release);
+        |*handle=(int64_t)((generation<<BLORP_PROGRESS_SLOT_BITS)|slot);
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- Only the caller that moves the generation from the handle's own to 0 lists the
+-- slot, so no slot is listed twice.
+PROGRESS_CLOSE_RUNTIME: String =
+    raw
+        |uint8_t blorp_progress_close(int64_t handle,int64_t *error){
+        |struct blorp_request_progress *progress=blorp_progress_at(handle);
+        |uint64_t generation=blorp_progress_generation_of(handle);
+        |/* Cleared before the slot is listed, and no generation is used twice: a later lookup reads 0 or a newer one. */
+        |if(!progress||!atomic_compare_exchange_strong(&progress->generation,&generation,0)){*error=0;return BLORP_FS_FAILED;}
+        |blorp_progress_drop(atomic_exchange(&progress->unread,NULL));
+        |blorp_progress_enter();
+        |progress->next_free=blorp_progress_free;
+        |blorp_progress_free=blorp_progress_slot_of(handle);
+        |blorp_progress_leave();
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- Keeps one more reference to `data`, counted as the program counts it, since a
+-- constant's List can be given. An empty buffer is kept as none. Each exchange of
+-- `unread` gives its buffer to one caller, so none is released twice.
+pure func progress_put_unread_runtime(byte_list_type: String) -> String:
+    |uint8_t blorp_progress_put_unread(int64_t handle,${byte_list_type} data,int64_t *error){
+    |struct blorp_request_progress *progress=blorp_progress_at(handle);
+    |if(!progress){*error=0;return BLORP_FS_FAILED;}
+    |${byte_list_type} kept=data->length>0?data:NULL;
+    |if(kept)(void)blorp_size_count_add(&kept->references);
+    |blorp_progress_drop(atomic_exchange(&progress->unread,kept));
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |
+
+
+-- Gives the buffer's one kept reference away, so that a reader which appends to it
+-- does so in place, or `empty_bytes` when none is kept. Fails only when the handle
+-- is not live.
+pure func progress_take_unread_runtime(byte_list_type: String, empty_bytes: String) -> String:
+    |uint8_t blorp_progress_take_unread(int64_t handle,${byte_list_type} *data,int64_t *error){
+    |struct blorp_request_progress *progress=blorp_progress_at(handle);
+    |if(!progress){*error=0;return BLORP_FS_FAILED;}
+    |${byte_list_type} unread=atomic_exchange(&progress->unread,NULL);
+    |*data=unread?unread:${empty_bytes};
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |
+
+
+PROGRESS_COUNT_RUNTIME: String =
+    raw
+        |uint8_t blorp_progress_count(int64_t handle,int64_t index,int64_t *value,int64_t *error){
+        |struct blorp_request_progress *progress=blorp_progress_at(handle);
+        |if(!progress||index<0||index>=BLORP_PROGRESS_COUNTS){*error=0;return BLORP_FS_FAILED;}
+        |*value=atomic_load(&progress->counts[index]);
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+PROGRESS_SET_COUNT_RUNTIME: String =
+    raw
+        |uint8_t blorp_progress_set_count(int64_t handle,int64_t index,int64_t value,int64_t *error){
+        |struct blorp_request_progress *progress=blorp_progress_at(handle);
+        |if(!progress||index<0||index>=BLORP_PROGRESS_COUNTS){*error=0;return BLORP_FS_FAILED;}
+        |atomic_store(&progress->counts[index],value);
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |

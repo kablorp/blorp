@@ -1,0 +1,191 @@
+---
+Runs a session against a Postgres server by hand: the login, a query with a row
+reader, an `execute`, a statement the server refuses, and a count read back. It needs the server's table:
+
+    CREATE TABLE orders (id bigint PRIMARY KEY, customer text NOT NULL,
+                         total_cents bigint, note text);
+
+and runs from a project whose `blorp.toml` declares `postgres` as a dependency:
+
+    blorp run --program session PORT USER [PASSWORD_FILE]
+
+where PASSWORD_FILE holds the user's password on its first line, and a user the
+server trusts needs none. The server is on this machine (127.0.0.1). The program
+leaves the table as it found it, and exits 1 when it cannot log in.
+---
+import:
+    console/output: print
+    files/read: read_text
+    network/ip_address: LOOPBACK_IPV4
+    path: to_path
+    postgres:
+        Encryption(Unencrypted),
+        PostgresError,
+        Session,
+        Settings,
+        execute,
+        pgsql,
+        query,
+        session
+    postgres/values: DecodeError, Row, text
+    time: Duration, seconds
+
+
+-- How long the login and each statement may wait for the server.
+private PATIENCE: Duration = seconds(5)
+
+
+record Order {
+    id: Int,
+    customer: String,
+    note: Option[String]
+}
+
+
+pure func to_order(row: Row) -> Result[Order, DecodeError]:
+    id ?= row.int("id")
+    customer ?= row.text("customer")
+    note ?= row.optional("note", text)
+    Ok({ id = id, customer = customer, note = note })
+
+
+pure func show_order(order: Order) -> String:
+    note = order.note.get_or("(no note)")
+    "    order ${order.id} for ${order.customer}: ${note}"
+
+
+pure func read_id(row: Row) -> Result[Int, DecodeError]:
+    row.int("id")
+
+
+pure func read_user(row: Row) -> Result[String, DecodeError]:
+    row.text("who")
+
+
+-- Prints a result: its lines when it succeeded, or the error with its help.
+func show(label: String, outcome: Result[List[String], PostgresError]) -> Void:
+    match outcome:
+        Ok(lines):
+            print("${label}: ${lines.length()} row(s)")
+
+            for line in lines:
+                print(line)
+
+            void
+        Err(error):
+            print("${label}: ${error}")
+
+
+-- A result's size, or the error with its help.
+pure func counted(outcome: Result[List[t], PostgresError]) -> String:
+    match outcome:
+        Ok(found): "${found.length()} row(s)"
+        Err(error): "${error}"
+
+
+-- The rows an `execute` changed, or the error with its help.
+pure func changed(outcome: Result[Int, PostgresError]) -> String:
+    match outcome:
+        Ok(count): "changed ${count} row(s)"
+        Err(error): "${error}"
+
+
+pure func same_error(error: PostgresError) -> PostgresError:
+    error
+
+
+func report(pg: Session) -> Result[Void, PostgresError]:
+    who = pg.query(pgsql"SELECT current_user AS who", read_user, PATIENCE)
+    show("who is logged in", who)
+
+    ids = [1, 2, 3]
+
+    orders = pg.query(
+        pgsql"SELECT id, customer, note FROM orders WHERE id = ANY(${ids}) ORDER BY id",
+        to_order,
+        PATIENCE
+    )
+
+    match orders:
+        Ok(found):
+            print("orders 1 to 3: ${found.length()} row(s)")
+
+            for order in found:
+                print(show_order(order))
+
+            void
+        Err(error):
+            print("orders 1 to 3: ${error}")
+
+    inserted = pg.execute(
+        pgsql"INSERT INTO orders (id, customer) VALUES (${90}, ${"ada"})",
+        PATIENCE
+    )
+
+    print("insert order 90: ${changed(inserted)}")
+
+    refused = pg.query(pgsql"SELECT * FROM no_such_table", read_user, PATIENCE)
+    print("a table that does not exist: ${counted(refused)}")
+
+    read_back = pg.query(pgsql"SELECT id FROM orders WHERE id = ${90}", read_id, PATIENCE)
+    print("order 90 afterwards: ${counted(read_back)}")
+
+    cleaned = pg.execute(pgsql"DELETE FROM orders WHERE id = ${90}", PATIENCE)
+    print("cleanup: ${changed(cleaned)}")
+    Ok(void)
+
+
+-- The password on the file's first line. A file that cannot be read is an
+-- error to print, never an empty password.
+func read_password(file: String) -> Result[String, String]:
+    match to_path(file):
+        Err(error):
+            Err("not a path: ${file}: ${error}")
+        Ok(path):
+            match read_text(path):
+                Ok(contents): Ok(contents.trim())
+                Err(error): Err("cannot read the password file ${file}: ${error}")
+
+
+func use_server(port: Int, user: String, password: Option[String]) -> Int:
+    settings: Settings = {
+        address = LOOPBACK_IPV4,
+        port = port,
+        user = user,
+        password = password,
+        database = "postgres",
+        encryption = Unencrypted,
+        timeout = PATIENCE
+    }
+
+    match session(settings, same_error, report):
+        Ok(_):
+            0
+        Err(error):
+            print("could not use the server: ${error}")
+            1
+
+
+func main(args: List[String]) -> Int:
+    port = args
+        .get(1)
+        .and_then(pure func(word: String) -> Option[Int]:
+            word.parse_int()
+        )
+        .get_or(5432)
+
+    user = args
+        .get(2)
+        .get_or("postgres")
+
+    allow Console, FileRead, Network, Random:
+        match args.get(3):
+            None:
+                use_server(port, user, None)
+            Some(file):
+                match read_password(file):
+                    Ok(password):
+                        use_server(port, user, Some(password))
+                    Err(message):
+                        print(message)
+                        1

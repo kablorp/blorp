@@ -1,0 +1,455 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../../../src/common/analysis/namespace/builtins as builtins
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/syntax/source: SourceFile, label_text
+    ../../../../src/common/syntax/syntax:
+        PlainOperation(IntegerAdd, IntegerSubtract),
+        IntegerFormat(Int64Format)
+    ../../../support/list_update_inputs: lowered_with, UPDATE_OPERATIONS
+    ../../../support/mock_fs: empty_fs, load_program_with_sources_in_fs, add_standard_library_at
+
+
+-- The only loop of a lowered program, with the definition ids of its function.
+private record FoundLoop {
+    loop: lower.LoweredLoop,
+    step: lower.LoweredStep,
+    defined: List[lower.ValueId]
+}
+
+
+private pure func only_loop(source: String) -> Option[FoundLoop]:
+    var found: Option[FoundLoop] = None
+
+    functions = match lowered_with(source, UPDATE_OPERATIONS):
+        Ok(program): lower.lowered_functions(program).functions
+        Err(_): []
+
+    for function in functions:
+        var defined: List[lower.ValueId] = []
+
+        for step in function.steps:
+            match step:
+                lower.Define(definition): defined = defined.append(definition.id)
+                lower.Loop(loop): found = Some({ loop = loop, step = step, defined = defined })
+                lower.Join(_) | lower.PushFrame(_) | lower.PopFrame(_): void
+
+    found
+
+
+private pure func same_values(left: List[lower.ValueId], right: List[lower.ValueId]) -> Bool:
+    var same: Bool = left
+        .length()
+        .equals(right.length())
+
+    var index = 0
+
+    for value in left:
+        match right.get(index):
+            Some(other):
+                same = same.and(lower.value_number(value).equals(lower.value_number(other)))
+            None:
+                same = False
+
+        index = index + 1
+
+    same
+
+
+private pure func initials(loop: lower.LoweredLoop) -> List[lower.ValueId]:
+    loop.headers.map(pure func(header): header.initial)
+
+
+pure test func body_reads_exclude_header_initials() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    limit = 12
+        |    while less_than(length(values), limit):
+        |        values = append(values, 7)
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    found ?= only_loop(body)
+
+    defined = found.defined
+
+    match defined:
+        [empty, limit]:
+            assert same_values(initials(found.loop), [empty])
+            assert same_values(found.loop.body_reads, [limit])
+            assert same_values(lower.step_reads(found.step), [empty, limit])
+        _:
+            assert False, "expected two definitions before the loop, not ${defined.length()}"
+
+    Ok(void)
+
+
+-- A body that itself reads the initial's value publishes that read once.
+pure test func body_read_of_an_initial_value_is_published_once() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    original: List[Int] = []
+        |    var values = original
+        |    while less_than(length(values), 12):
+        |        values = append(values, length(original))
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    found ?= only_loop(body)
+
+    defined = found.defined
+
+    match defined:
+        [original]:
+            assert same_values(initials(found.loop), [original])
+            assert same_values(found.loop.body_reads, [original])
+            assert same_values(lower.step_reads(found.step), [original, original])
+        _:
+            assert False, "expected one definition before the loop, not ${defined.length()}"
+
+    Ok(void)
+
+
+pure test func tail_recursion_loop_publishes_no_body_reads() -> Result[Void, TestFailure]:
+    body: String =
+        |union Step:
+        |    Stop
+        |    Once
+        |@tail_recursive
+        |pure func walk(step: Step, left: Int, right: Int) -> Int:
+        |    match step:
+        |        Stop:
+        |            left
+        |        Once:
+        |            walk(Stop, right, left)
+        |func main() -> Int:
+        |    walk(Once, 7, 9)
+        |
+
+    found ?= only_loop(body)
+
+    assert found.loop.headers.length() == 3
+    assert found.loop.body_reads.is_empty()
+    assert same_values(lower.step_reads(found.step), initials(found.loop))
+    assert same_values(initials(found.loop), found.defined)
+    Ok(void)
+
+
+private ROOT: String = "build/counted-loops-lower/root.brp"
+
+
+private LIBRARY: String = "blorp/standard_library"
+
+
+-- The only loop of the root's function `name`, checked against the standard
+-- library, which receiving loops need.
+private test func loop_of(source: String, name: String) -> Result[lower.LoweredLoop, String]:
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        sources,
+        None
+    ).map_err(pure func(_) -> String:
+        "the source did not load"
+    )
+
+    checked ?= check(loaded.program).map_err(pure func(_) -> String:
+        "the source does not check"
+    )
+
+    program ?= specialized.specialize(checked)
+        .and_then(lower.lower)
+        .map_err(pure func(error) -> String:
+            error.message
+        )
+
+    var found: Result[lower.LoweredLoop, String] = Err("no loop in ${name}")
+
+    for function in lower.lowered_functions(program).functions:
+        if label_text(function.label) == "root.${name}":
+            for step in function.steps:
+                match step:
+                    lower.Loop(loop): found = Ok(loop)
+                    _: void
+
+    found
+
+
+-- Every definition in `steps`, those in join arms included.
+private pure func definitions_in(steps: List[lower.LoweredStep]) -> List[lower.ValueDefinition]:
+    var found: List[lower.ValueDefinition] = []
+
+    for step in steps:
+        match step:
+            lower.Define(definition):
+                found = found.append(definition)
+            lower.Join(join):
+                for arm in join.arms:
+                    found = found.concat(definitions_in(arm.steps))
+            _:
+                void
+
+    found
+
+
+private pure func body_definitions(block: lower.LoopBlock) -> List[lower.ValueDefinition]:
+    var found = definitions_in(block.steps)
+
+    match block.tail:
+        lower.ExitLoop(_):
+            void
+        lower.MatchLoop(matched):
+            for arm in matched.arms:
+                found = found.concat(body_definitions(arm.body))
+
+    found
+
+
+-- The values each back edge of a loop passes to its headers, `continue`'s and
+-- the body's end alike.
+private pure func back_edges(block: lower.LoopBlock) -> List[List[lower.ValueId]]:
+    var found = step_back_edges(block.steps)
+
+    match block.tail:
+        lower.ExitLoop(lower.Recur(values, _)):
+            found = found.append(values)
+        lower.ExitLoop(lower.Break(_)):
+            void
+        lower.MatchLoop(matched):
+            for arm in matched.arms:
+                found = found.concat(back_edges(arm.body))
+
+    found
+
+
+private pure func step_back_edges(steps: List[lower.LoweredStep]) -> List[List[lower.ValueId]]:
+    var found: List[List[lower.ValueId]] = []
+
+    for step in steps:
+        match step:
+            lower.Join(join):
+                for arm in join.arms:
+                    found = found.concat(step_back_edges(arm.steps))
+
+                    match arm.exit:
+                        lower.TransferLoop(_, tail):
+                            found = found.concat(back_edges({ steps = [], tail = tail }))
+                        lower.Yield(_):
+                            void
+            _:
+                void
+
+    found
+
+
+-- The value the body computes as `operation` applied to the first header and
+-- another value.
+private pure func from_first_header(
+    loop: lower.LoweredLoop,
+    operation: builtins.RuntimeOperation[specialized.VariantInstanceId, specialized.TypeRef]
+) -> Option[(lower.ValueId, lower.ValueId)]:
+    var found: Option[(lower.ValueId, lower.ValueId)] = None
+
+    match loop.headers.get(0):
+        None:
+            void
+        Some(header):
+            for definition in body_definitions(loop.body):
+                match definition.operation:
+                    lower.CallValue(specialized.RuntimeFunction(called), [left, right]):
+                        if (called == operation).and(same_values([left], [header.parameter.id])):
+                            found = Some((definition.id, right))
+                    _:
+                        void
+
+    found
+
+
+-- A counted loop's first header is its turn number: both back edges, the one
+-- `continue` takes among them, pass the value one past it.
+private test func counts_on_every_back_edge(
+    source: String,
+    name: String
+) -> Result[Void, TestFailure]:
+    loop ?= loop_of(source, name)
+
+    increment: builtins.RuntimeOperation[specialized.VariantInstanceId, specialized.TypeRef] = builtins.PlainCall(
+        IntegerAdd(Int64Format)
+    )
+
+    match from_first_header(loop, increment):
+        None:
+            assert False, "the body does not step the first header"
+        Some((stepped, _)):
+            edges = back_edges(loop.body)
+            assert edges.length() == 2, "expected `continue` and the body's end"
+
+            for edge in edges:
+                assert edge.length() == loop.headers.length()
+                assert same_values(edge.take(1), [stepped])
+
+    Ok(void)
+
+
+test "a counted while steps its turn on continue and at its end":
+    source: String =
+        |func counted(limit: Int) -> String:
+        |    var remaining = limit
+        |    var text = ""
+        |
+        |    while remaining > 0 index turn:
+        |        remaining = remaining - 1
+        |
+        |        if turn == 1:
+        |            continue
+        |
+        |        text = text + "x"
+        |
+        |    text
+        |
+        |func main() -> Int:
+        |    unused = counted(3)
+        |    0
+        |
+
+    assert counts_on_every_back_edge(source, "counted")
+
+
+test "a counted receiving loop steps its turn on continue and at its end":
+    source: String =
+        |import:
+        |    channel: Channel, ChannelReceiver, ChannelSender, send
+        |
+        |func counted(words: ChannelReceiver[String]) -> Void:
+        |    var text = ""
+        |
+        |    for word in words index turn:
+        |        if turn == 1:
+        |            continue
+        |
+        |        text = text + word
+        |
+        |    void
+        |
+        |func offer(words: ChannelSender[String]) -> Void:
+        |    sent = words.send("a")
+        |    void
+        |
+        |func main() -> Int:
+        |    pipeline words: Channel[String](1):
+        |        offer(words.sender)
+        |        counted(words)
+        |
+        |    0
+        |
+
+    assert counts_on_every_back_edge(source, "counted")
+
+
+private test func range_subtracts_its_start() -> Result[Void, TestFailure]:
+    source: String =
+        |func counted() -> Int:
+        |    var total = 0
+        |
+        |    for _ in 5..8 index turn:
+        |        total = total + turn
+        |
+        |    total
+        |
+        |func main() -> Int:
+        |    counted()
+        |
+
+    loop ?= loop_of(source, "counted")
+
+    subtract: builtins.RuntimeOperation[specialized.VariantInstanceId, specialized.TypeRef] = builtins.PlainCall(
+        IntegerSubtract(Int64Format)
+    )
+
+    match (loop.headers.get(0), from_first_header(loop, subtract)):
+        (Some(item), Some((_, start))): assert same_values([start], [item.initial])
+        _: assert False, "the turn is not the item less the start"
+
+    Ok(void)
+
+
+test "a counted range loop subtracts its start from the item":
+    assert range_subtracts_its_start()
+
+
+-- The list's own index header is the turn number, so naming it adds none.
+private test func list_index_is_its_header() -> Result[Void, TestFailure]:
+    named: String =
+        |func counted(values: List[Int]) -> Int:
+        |    var last = 0
+        |
+        |    for _ in values index turn:
+        |        last = turn
+        |
+        |    last
+        |
+        |func main() -> Int:
+        |    counted([1, 2])
+        |
+
+    unnamed: String =
+        |func counted(values: List[Int]) -> Int:
+        |    var last = 0
+        |
+        |    for _ in values:
+        |        last = 1
+        |
+        |    last
+        |
+        |func main() -> Int:
+        |    counted([1, 2])
+        |
+
+    with_clause ?= loop_of(named, "counted")
+    without_clause ?= loop_of(unnamed, "counted")
+
+    assert with_clause.headers.length() == without_clause.headers.length()
+
+    match with_clause.headers.get(0):
+        Some(index):
+            assert back_edges(with_clause.body).all_match(pure func(edge) -> Bool:
+                edge
+                    .get(1)
+                    .map(pure func(carried) -> Bool:
+                        same_values([carried], [index.parameter.id])
+                    )
+                    .get_or(False)
+            )
+        None:
+            assert False, "a list loop carries its index"
+
+    Ok(void)
+
+
+test "a list loop's index is its own header":
+    assert list_index_is_its_header()
+
+
+pure test "body reads exclude header initials while step reads keep them":
+    assert body_reads_exclude_header_initials()
+
+
+pure test "a body read of an initial value is published once":
+    assert body_read_of_an_initial_value_is_published_once()
+
+
+pure test "tail-recursion loops publish no body reads":
+    assert tail_recursion_loop_publishes_no_body_reads()

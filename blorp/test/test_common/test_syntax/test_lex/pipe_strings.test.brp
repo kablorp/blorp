@@ -1,0 +1,186 @@
+import:
+    int64 as int_ops
+    string as string_ops
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/utils/text as text_utils
+    ./traces: trace
+
+
+-- The host reads `${` in a quoted String as interpolation; the source under
+-- test is built from two halves.
+private pure func opener() -> String:
+    text_utils.concat("$", "{")
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names):
+        Ok(_):
+            False
+        Err(failure):
+            match int_ops.equals(failure.error.span.start, start):
+                False:
+                    False
+                True:
+                    match int_ops.equals(failure.error.span.end, end):
+                        False:
+                            False
+                        True:
+                            match string_ops.equals(failure.error.message, message):
+                                False: False
+                                True: string_ops.equals(failure.error.help, help)
+
+
+-- A `|` first on a code line starts a pipe String: each line's text after
+-- its marker, joined with LF, with no escapes. The token ends before the
+-- last line's LF, which remains the line's Newline.
+pure test "pipe lines join with LF":
+    assert string_ops.equals(trace("|a\n|b\n"), "pipe=a\nb@0:5\nLF@5:6\nEOF@6:6")
+
+
+pure test "trailing empty marker line ends the value with LF":
+    assert string_ops.equals(trace("|a\n|\n"), "pipe=a\n@0:4\nLF@4:5\nEOF@5:5")
+
+
+pure test "double marker is one bar":
+    assert string_ops.equals(trace("||a\n"), "pipe=|a@0:3\nLF@3:4\nEOF@4:4")
+
+
+pure test "backslashes, quotes and tabs are verbatim":
+    assert string_ops.equals(trace("|a\\n\"\t'\n"), "pipe=a\\n\"\t'@0:7\nLF@7:8\nEOF@8:8")
+
+
+pure test "empty pipe line at end of source":
+    assert string_ops.equals(trace("|"), "pipe=@0:1\nLF@1:1\nEOF@1:1")
+
+
+pure test "marker indentation must match the first line":
+    assert string_ops.equals(
+        trace("|a\n\t|b"),
+        "pipe=a@0:2\nLF@2:3\nINDENT@3:4\npipe=b@4:6\nLF@6:6\nDEDENT@6:6\nEOF@6:6"
+    )
+
+
+-- The same indentation width with different bytes is not a continuation;
+-- the one-space line is then an ordinary line with invalid indentation.
+pure test "continuation needs the same indentation bytes":
+    assert rejects(
+        "f\n\t|a\n |b",
+        6,
+        7,
+        "invalid indentation",
+        "use tabs only, or spaces in groups of four; do not mix tabs and spaces"
+    )
+
+
+pure test "pipe string may follow a header line":
+    assert string_ops.equals(
+        trace("f:\n\t|a\n\t|b\n"),
+        "name=f@0:1\n:@1:2\nLF@2:3\nINDENT@3:4\npipe=a\nb@4:10\nLF@10:11\nDEDENT@11:11\nEOF@11:11"
+    )
+
+
+-- `raw` ending a line above deeper marker lines starts a raw block:
+-- `||` stays two bytes and `${` is text. The token starts at `raw`.
+pure test "raw block keeps double markers and openers":
+    source = text_utils.concat(text_utils.concat("raw\n\t|#a\n\t||b", opener()), "\n\t|\n")
+
+    assert string_ops.equals(
+        trace(source),
+        text_utils.concat(
+            text_utils.concat("raw=#a\n|b", opener()),
+            "\n@0:18\nLF@18:19\nEOF@19:19"
+        )
+    )
+
+
+pure test "raw word without marker line is an identifier":
+    assert string_ops.equals(
+        trace("raw\n0"),
+        "name=raw@0:3\nLF@3:4\ninteger=0@4:5\nLF@5:5\nEOF@5:5"
+    )
+
+
+pure test "raw word may carry trailing spaces":
+    assert string_ops.equals(trace("raw  \n    |a\n"), "raw=a@0:12\nLF@12:13\nEOF@13:13")
+
+
+-- Markers at the word's own indentation are a String after its line, as they
+-- are after any other name.
+pure test "raw markers at the word's indentation are a pipe String after it":
+    assert string_ops.equals(
+        trace("raw  \n|a\n"),
+        "name=raw@0:3\nLF@5:6\npipe=a@6:8\nLF@8:9\nEOF@9:9"
+    )
+
+
+pure test "raw ending a line after other code above deeper markers is a raw block":
+    assert string_ops.equals(
+        trace("x = raw\n    |a $\{b}\n"),
+        "name=x@0:1\n=@2:3\nraw=a $\{b}@4:19\nLF@19:20\nEOF@20:20"
+    )
+
+
+pure test "a raw block may be an argument":
+    assert string_ops.equals(
+        trace("f(raw\n    |a\n)\n"),
+        "name=f@0:1\n(@1:2\nraw=a@2:12\n)@13:14\nLF@14:15\nEOF@15:15"
+    )
+
+
+pure test "a raw block may end a block":
+    assert string_ops.equals(
+        trace("f:\n    x = raw\n        |a\ny\n"),
+        "name=f@0:1\n:@1:2\nLF@2:3\nINDENT@3:7\nname=x@7:8\n=@9:10\nraw=a@11:25\nLF@25:26\nDEDENT@26:26\nname=y@26:27\nLF@27:28\nEOF@28:28"
+    )
+
+
+pure test "raw touching a quote is rejected":
+    assert rejects(
+        "raw\"x\"",
+        0,
+        3,
+        "`raw` starts a raw block only at the end of a line",
+        "end the line with `raw` and indent `|` lines below it, or write `$\\{` in a String for a literal `$\{`"
+    )
+
+
+pure test "a word that starts with raw above deeper markers is a template opening":
+    assert string_ops.equals(
+        trace("raw_sql\n    |a\n"),
+        "pipe-template-start=raw_sql@0:7\nsegment=a@13:14\nstring-end@14:14\nLF@14:15\nEOF@15:15"
+    )
+
+
+pure test "pipe interpolation has flat source located tokens":
+    assert string_ops.equals(
+        trace(text_utils.concat(text_utils.concat("|a", opener()), "b}\n")),
+        "string-start@0:1\nsegment=a@1:2\nhole-open@2:4\nname=b@4:5\nhole-close@5:6\nstring-end@6:6\nLF@6:7\nEOF@7:7"
+    )
+
+
+pure test "control byte in a pipe line is rejected":
+    assert rejects(
+        "|a\u{1}\n",
+        2,
+        3,
+        "unsupported raw byte in String literal",
+        "use printable text and fixed escapes for control bytes"
+    )
+
+
+pure test "CR in a pipe line is rejected":
+    assert rejects(
+        "|a\r\n",
+        2,
+        3,
+        "unsupported raw byte in String literal",
+        "use printable text and fixed escapes for control bytes"
+    )

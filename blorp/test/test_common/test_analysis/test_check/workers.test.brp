@@ -1,0 +1,594 @@
+---
+Checking, permissions, builtin restrictions, import hints, and lent-handle /
+`PermitRun` / `WorkerTask` capture rules for `workers` (`WorkerGroup`,
+`workers`, `run`, `launch`, `each`, `map`).
+---
+import:
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: Diagnostics, COMPILER_SPAN, diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/workers-check/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+private CUSTOM_LIB: String = "blorp/standard_library/workers_probe.brp"
+
+
+private test func diagnose_with(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, Diagnostics]:
+    sources = [{ path = ROOT, contents = source }].concat(extra)
+
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        sources,
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(COMPILER_SPAN, "sources did not load", "check paths"),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void:
+                    void
+                )
+                .map_err(render_failure)
+
+
+private test func accepts(source: String) -> Bool:
+    diagnose_with(source, []).is_ok()
+
+
+private test func rejects_lib(
+    import_name: String,
+    lib_source: String,
+    message: String,
+    help: String
+) -> Bool:
+    root = "import:\n    workers_probe: ${import_name}\nfunc main() -> Int:\n    0\n"
+
+    match diagnose_with(root, [{ path = CUSTOM_LIB, contents = lib_source }]):
+        Err(d): (d.first.message == message).and(d.first.help == help)
+        Ok(_): False
+
+
+test "workers module provides WorkerGroup, workers, run, launch, each and map":
+    source: String =
+        |import:
+        |    workers: WorkerGroup, each, launch, map, run, workers
+        |
+        |func double(value: Int) -> Int:
+        |    value * 2
+        |
+        |func show(value: Int) -> Void:
+        |    print(value.to_string())
+        |
+        |func main() -> Int:
+        |    allow Console:
+        |        workers(2, func(group: WorkerGroup) -> Int:
+        |            doubled = group.map([1, 2, 3], double)
+        |            group.each(doubled, show)
+        |            ran = group.run(func() -> Int: double(4))
+        |            group.launch(func() -> Void: show(ran))
+        |            doubled.length() + ran
+        |        )
+        |
+
+    assert accepts(source)
+
+
+test "unimported workers gives the workers import hint":
+    source: String =
+        |func main() -> Int:
+        |    [[workers]](2, func(g) -> Int: 0)
+        |
+
+    assert rejects(source, "unknown function `workers`", "import it: workers: workers")
+
+
+test "user modules cannot declare workers builtins":
+    open_src = "func bad(limit: Int, body: scoped (Int) -> t) -> t:\n    builtin([[\"workers.with_workers\"]])\nfunc main() -> Int:\n    0\n"
+    run_src = "func bad(handle: Int, work: () -> t) -> t:\n    builtin([[\"workers.run\"]])\nfunc main() -> Int:\n    0\n"
+    launch_src = "func bad(handle: Int, work: () -> Void) -> Void:\n    builtin([[\"workers.launch\"]])\nfunc main() -> Int:\n    0\n"
+    each_src = "func bad(values: List[a], handle: Int, work: (a) -> Void) -> Void:\n    builtin([[\"workers.each\"]])\nfunc main() -> Int:\n    0\n"
+    map_src = "func bad(values: List[a], handle: Int, transform: (a) -> b) -> List[b]:\n    builtin([[\"workers.map\"]])\nfunc main() -> Int:\n    0\n"
+
+    assert rejects(
+        open_src,
+        "workers.with_workers is private to the standard library",
+        "import workers: workers and call workers(limit, body)"
+    )
+
+    assert rejects(
+        run_src,
+        "workers.run is private to the standard library",
+        "call run on a WorkerGroup from workers(limit, body)"
+    )
+
+    assert rejects(
+        launch_src,
+        "workers.launch is private to the standard library",
+        "call launch on a WorkerGroup from workers(limit, body)"
+    )
+
+    assert rejects(
+        each_src,
+        "workers.each is private to the standard library",
+        "call each on a WorkerGroup from workers(limit, body)"
+    )
+
+    assert rejects(
+        map_src,
+        "workers.map is private to the standard library",
+        "call map on a WorkerGroup from workers(limit, body)"
+    )
+
+
+test "library modules declare workers natives and reject bad contracts":
+    root = "import:\n    workers_probe: good_open, good_run, good_launch, good_each, good_map\nfunc main() -> Int:\n    0\n"
+    base = "import:\n    _base: Int, List, Void\n"
+
+    good_lib = "${base}func good_open(limit: Int, body: scoped (Int) -> t) -> t:\n    builtin(\"workers.with_workers\")\nfunc good_run(handle: Int, work: () -> t) -> t:\n    builtin(\"workers.run\")\nfunc good_launch(handle: Int, work: () -> Void) -> Void:\n    builtin(\"workers.launch\")\nfunc good_each(values: List[a], handle: Int, f: (a) -> Void) -> Void:\n    builtin(\"workers.each\")\nfunc good_map(values: List[a], handle: Int, f: (a) -> b) -> List[b]:\n    builtin(\"workers.map\")\n"
+    bad_map = "${base}func bad_map(values: List[a], handle: Int, f: pure (a) -> b) -> List[b]:\n    builtin(\"workers.map\")\n"
+    bad_each = "${base}func bad_each(values: List[a], handle: Int, f: (a) -> Int) -> Int:\n    builtin(\"workers.each\")\n"
+    bad_launch = "${base}func bad_launch(handle: Int, work: () -> Int) -> Int:\n    builtin(\"workers.launch\")\n"
+
+    assert diagnose_with(root, [{ path = CUSTOM_LIB, contents = good_lib }])
+        .is_ok()
+        .and(
+            rejects_lib(
+                "bad_map",
+                bad_map,
+                "builtin declaration does not match its runtime contract",
+                "declare native_map as an impure function with List[a], Int and (a) -> b parameters returning List[b]"
+            )
+        )
+        .and(
+            rejects_lib(
+                "bad_each",
+                bad_each,
+                "builtin declaration does not match its runtime contract",
+                "declare native_each as an impure function with List[a], Int and (a) -> Void parameters returning Void"
+            )
+        )
+        .and(
+            rejects_lib(
+                "bad_launch",
+                bad_launch,
+                "builtin declaration does not match its runtime contract",
+                "declare native_launch as an impure nongeneric function with Int and () -> Void parameters returning Void"
+            )
+        )
+
+
+test "run, launch, each and map require callback permissions at the call site":
+    header = "import:\n    files/read: read_text\n    path: Path\n    workers: WorkerGroup, each, launch, map, run, workers\nfunc fetch(p: Path) -> String:\n    match read_text(p):\n        Ok(text): text\n        Err(_): \"\"\nfunc shout(s: String) -> Void:\n    print(s)\n"
+
+    assert rejects(
+        "${header}func main() -> Int:\n    paths: List[Path] = []\n    [[workers]](4, func(g: WorkerGroup) -> Int:\n        g.map(paths, fetch).length()\n    )\n",
+        "`workers` requires permission `FileRead(files/read.read_text)`, which is not allowed here",
+        "wrap this call in `allow FileRead(files/read.read_text):`, or `allow FileRead:` for every FileRead operation"
+    )
+
+    assert rejects(
+        "${header}func main() -> Int:\n    [[workers]](4, func(g: WorkerGroup) -> Int:\n        g.each([\"a\"], shout)\n        0\n    )\n",
+        "`workers` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert rejects(
+        "${header}func main() -> Int:\n    [[workers]](4, func(g: WorkerGroup) -> Int:\n        g.run(func() -> Void: shout(\"hi\"))\n        0\n    )\n",
+        "`workers` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert rejects(
+        "${header}func main() -> Int:\n    [[workers]](4, func(g: WorkerGroup) -> Int:\n        g.launch(func() -> Void: shout(\"hi\"))\n        0\n    )\n",
+        "`workers` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert accepts(
+        "${header}func main() -> Int:\n    paths: List[Path] = []\n    allow Console, FileRead(files/read.read_text):\n        workers(4, func(g: WorkerGroup) -> Int:\n            g.each([\"a\"], shout)\n            g.run(func() -> Void: shout(\"r\"))\n            g.launch(func() -> Void: shout(\"l\"))\n            g.map(paths, fetch).length()\n        )\n"
+    )
+
+
+test "lists of callables, returned closures, generics, disallow and allow enforce permissions":
+    header = "import:\n    workers: WorkerGroup, each, map, run, workers\n"
+    hi_header = "${header}func hi() -> Void:\n    print(\"hi\")\n"
+    make_header = "${header}func make_printer(word: String) -> () -> Void:\n    func() -> Void: print(word)\n"
+    trait_header = "${header}trait Speaker:\n    func speak(self: Self) -> Void\nrecord Person { name: String }\nimplements Speaker for Person:\n    func speak(self: Person) -> Void:\n        print(self.name)\nfunc greet_each[t: Speaker](items: List[t]) -> Void:\n    workers(2, func(g: WorkerGroup) -> Void:\n        g.each(items, func(item: t) -> Void: item.speak())\n    )\n"
+
+    assert rejects(
+        "${hi_header}func main() -> Int:\n    actions: List[() -> Void] = [hi]\n    [[workers]](2, func(g: WorkerGroup) -> Int:\n        g.each(actions, func(a: () -> Void) -> Void: a())\n        0\n    )\n",
+        "`workers` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert rejects(
+        "${make_header}func main() -> Int:\n    printers = workers(2, func(g: WorkerGroup) -> List[() -> Void]:\n        g.map([\"a\"], make_printer)\n    )\n    match printers.get(0):\n        Some(f): [[f]]()\n        None: void\n    0\n",
+        "callback requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert rejects(
+        "${make_header}func main() -> Int:\n    f = workers(2, func(g: WorkerGroup) -> () -> Void:\n        g.run(func() -> () -> Void: make_printer(\"a\"))\n    )\n    [[f]]()\n    0\n",
+        "callback requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert rejects(
+        "${trait_header}func main() -> Int:\n    people: List[Person] = [{ name = \"a\" }]\n    [[greet_each]](people)\n    0\n",
+        "`greet_each` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    assert rejects(
+        "${header}func main() -> Int:\n    allow Console:\n        disallow Console:\n            [[workers]](2, func(g: WorkerGroup) -> Void:\n                g.each([\"a\"], print)\n            )\n    0\n",
+        "`workers` requires permission `Console(console/output.print)`, which is disallowed here",
+        "remove `Console` from `disallow`, or move this call outside it"
+    )
+
+    assert rejects(
+        "${header}func main() -> Int:\n    allow Clock:\n        [[workers]](2, func(g: WorkerGroup) -> Void:\n            g.each([\"a\"], func(s: String) -> Void:\n                allow Console:\n                    print(s)\n            )\n        )\n    0\n",
+        "`workers` uses `allow Console`, which is not allowed inside `allow Clock`",
+        "move this call outside `allow Clock`, or add `Console` to the enclosing `allow`"
+    )
+
+
+test "PermitRun admits local resources and rejects WorkerGroup, channel ends and scoped callables":
+    run_resource =
+        |import:
+        |    files/read: ReadError, Reader, read_chunk, reader
+        |    path: to_path
+        |    workers: WorkerGroup, run, workers
+        |
+        |func main() -> Int:
+        |    allow FileRead:
+        |        workers(2, func(group: WorkerGroup) -> Int:
+        |            match "/tmp/none".to_path():
+        |                Ok(p):
+        |                    r = reader(
+        |                        p,
+        |                        pure func(err: ReadError) -> ReadError: err,
+        |                        func(input: Reader) -> Result[Int, ReadError]:
+        |                            group.run(func() -> Result[Int, ReadError]:
+        |                                match read_chunk(input):
+        |                                    Ok(_): Ok(0)
+        |                                    Err(err): Err(err)
+        |                            )
+        |                    )
+        |                    0
+        |                Err(_):
+        |                    0
+        |        )
+        |
+
+    run_nested_group =
+        |import:
+        |    workers: WorkerGroup, run, workers
+        |
+        |func main() -> Int:
+        |    workers(2, func(outer: WorkerGroup) -> Int:
+        |        workers(2, func(inner: WorkerGroup) -> Int:
+        |            inner.run([[func() -> Int: outer.run(func() -> Int: 1)]])
+        |        )
+        |    )
+        |
+
+    run_channel_sender =
+        |import:
+        |    channel: ChannelSender, send
+        |    workers: WorkerGroup, run, workers
+        |
+        |func offer(out: ChannelSender[Int]) -> Bool:
+        |    workers(2, func(group: WorkerGroup) -> Bool:
+        |        group.run([[func() -> Bool: out.send(1)]])
+        |    )
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    run_captured_scoped =
+        |import:
+        |    workers: WorkerGroup, run, workers
+        |
+        |func wrap(cb: scoped () -> Int) -> Int:
+        |    workers(2, func(group: WorkerGroup) -> Int:
+        |        group.run([[func() -> Int: cb()]])
+        |    )
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    run_forwarded_scoped =
+        |import:
+        |    workers: WorkerGroup, run, workers
+        |
+        |func wrap(cb: scoped () -> Int) -> Int:
+        |    workers(2, func(group: WorkerGroup) -> Int:
+        |        group.run([[cb]])
+        |    )
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    run_direct_scoped =
+        |import:
+        |    workers: WorkerGroup, run
+        |
+        |func wrap(group: WorkerGroup, cb: scoped () -> Int) -> Int:
+        |    group.run([[cb]])
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert accepts(run_resource)
+
+    assert rejects(
+        run_nested_group,
+        "run holds a permit while running, so its work cannot use outer, a WorkerGroup: holding one permit while waiting for another can deadlock",
+        "call outer.run or outer.launch outside the work passed to run"
+    )
+
+    assert rejects(
+        run_channel_sender,
+        "run holds a permit while running, so its work cannot use out, a sender: waiting on a channel while holding a permit can deadlock",
+        "send before or after run"
+    )
+
+    assert rejects(
+        run_captured_scoped,
+        "run holds a permit while running, so its work cannot call cb: cb is scoped and might wait on a channel or worker group",
+        "call cb outside run, or pass run a function that captures only plain values and local resources"
+    )
+
+    assert rejects(
+        run_forwarded_scoped,
+        "run holds a permit while running, so its work cannot be a scoped callable: it might wait on a channel or worker group",
+        "call the scoped callable outside run, or pass run a function that captures only plain values and local resources"
+    )
+
+    assert rejects(
+        run_direct_scoped,
+        "run holds a permit while running, so its work cannot be cb: cb is scoped and might wait on a channel or worker group",
+        "call cb outside run, or pass run a function that captures only plain values and local resources"
+    )
+
+
+test "WorkerTask refuses resources, WorkerGroup and scoped callables":
+    reader_prefix = "import:\n    files/read: ReadError, Reader, read_chunk, reader\n    path: to_path\n    workers: WorkerGroup, each, launch, map, workers\nfunc main() -> Int:\n    allow FileRead:\n        workers(2, func(group: WorkerGroup) -> Int:\n            match \"/tmp/none\".to_path():\n                Ok(p):\n                    r = reader(p, pure func(err: ReadError) -> ReadError: err, func(input: Reader) -> Result[Int, ReadError]:\n"
+    reader_suffix = "                    )\n                    0\n                Err(_):\n                    0\n        )\n"
+    resource_map = "${reader_prefix}                        Ok(group.map([1, 2], [[func(_: Int) -> Int:\n                            chunk = read_chunk(input)\n                            0]]\n                        ).length())\n${reader_suffix}"
+    resource_launch = "${reader_prefix}                        group.launch([[func() -> Void:\n                            chunk = read_chunk(input)\n                            void]]\n                        )\n                        Ok(0)\n${reader_suffix}"
+
+    nested_group_launch =
+        |import:
+        |    workers: WorkerGroup, launch, workers
+        |
+        |func main() -> Int:
+        |    workers(2, func(group: WorkerGroup) -> Int:
+        |        group.launch([[func() -> Void:
+        |            group.launch(func() -> Void: void)]]
+        |        )
+        |        0
+        |    )
+        |
+
+    nested_group_map =
+        |import:
+        |    workers: WorkerGroup, map, workers
+        |
+        |func main() -> Int:
+        |    workers(2, func(outer: WorkerGroup) -> Int:
+        |        workers(2, func(inner: WorkerGroup) -> Int:
+        |            inner.map([1], [[func(_: Int) -> Int: outer.map([1], pure func(x: Int) -> Int: x).length()]]).length()
+        |        )
+        |    )
+        |
+
+    scoped_each =
+        |import:
+        |    workers: WorkerGroup, each, workers
+        |
+        |func wrap(cb: scoped () -> Void) -> Void:
+        |    workers(2, func(group: WorkerGroup) -> Void:
+        |        group.each([1], [[func(_: Int) -> Void: cb()]])
+        |    )
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(
+        resource_map,
+        "this transform captures input, a resource, but map runs the transform on another fiber while holding a permit",
+        "open what the transform needs inside it, or pass it plain values"
+    )
+
+    assert rejects(
+        resource_launch,
+        "this work captures input, a resource, but launch runs the work on another fiber while holding a permit",
+        "open what the work needs inside it, or pass it plain values"
+    )
+
+    assert rejects(
+        nested_group_launch,
+        "this work captures group, a WorkerGroup, but launch runs the work on another fiber while holding a permit: waiting for another permit can deadlock",
+        "use group outside launch, and pass the work plain values"
+    )
+
+    assert rejects(
+        nested_group_map,
+        "this transform captures outer, a WorkerGroup, but map runs the transform on another fiber while holding a permit: waiting for another permit can deadlock",
+        "use outer outside map, and pass the transform plain values"
+    )
+
+    assert rejects(
+        scoped_each,
+        "this work captures cb, a scoped callable, but each runs the work on another fiber while holding a permit",
+        "open what the work needs inside it, or pass it plain values"
+    )
+
+
+test "WorkerGroup is admitted in concurrent and first blocks and refused where lent handles cannot go":
+    blocks_ok =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |    workers: WorkerGroup, launch, map, run, workers
+        |
+        |func main() -> Int:
+        |    allow Clock:
+        |        workers(4, func(group: WorkerGroup) -> Int:
+        |            concurrent:
+        |                a = group.run(func() -> Int: 1)
+        |                b = group.map([2, 3], pure func(x: Int) -> Int: x).length()
+        |            r = first:
+        |                timeout(milliseconds(50))
+        |                group.run(func() -> Int: 4)
+        |            c = match r:
+        |                Finished(v): v
+        |                Timeout: 0
+        |            a + b + c
+        |        )
+        |
+
+    return_group =
+        |import:
+        |    workers: WorkerGroup
+        |
+        |func leak(group: WorkerGroup) -> [[WorkerGroup]]:
+        |    group
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    inferred_group =
+        |import:
+        |    workers: WorkerGroup, workers
+        |
+        |func main() -> Int:
+        |    kept = [[workers]](2, func(group: WorkerGroup) -> WorkerGroup: group)
+        |    0
+        |
+
+    store_in_list =
+        |import:
+        |    workers: WorkerGroup, workers
+        |
+        |func main() -> Int:
+        |    workers(2, func(group: WorkerGroup) -> Int:
+        |        kept = [[[group]]]
+        |        0
+        |    )
+        |
+
+    wrap_in_resource =
+        |import:
+        |    workers: WorkerGroup
+        |
+        |resource union Box:
+        |    private Wrap([[WorkerGroup]])
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    pure_capture =
+        |import:
+        |    workers: WorkerGroup, workers
+        |
+        |func take(f: pure () -> Int) -> Int:
+        |    f()
+        |
+        |func main() -> Int:
+        |    workers(2, func(group: WorkerGroup) -> Int:
+        |        take([[pure func() -> Int:
+        |            kept = group
+        |            0]]
+        |        )
+        |    )
+        |
+
+    match_outside =
+        |import:
+        |    workers: WorkerGroup, workers
+        |
+        |func main() -> Int:
+        |    workers(2, func(group: WorkerGroup) -> Int:
+        |        match [[group]]:
+        |            _: 0
+        |    )
+        |
+
+    construct_outside =
+        |import:
+        |    workers: WorkerGroup
+        |
+        |func main() -> Int:
+        |    kept = WorkerGroup.[[Underlying]](0)
+        |    0
+        |
+
+    assert accepts(blocks_ok)
+
+    assert rejects(
+        return_group,
+        "the worker group WorkerGroup cannot be returned",
+        "use WorkerGroup inside workers(limit, body) and return an ordinary value instead"
+    )
+
+    assert rejects(
+        inferred_group,
+        "generic parameters and containers cannot mention the worker group WorkerGroup",
+        "the inferred type here is WorkerGroup; pass WorkerGroup directly to an impure function instead"
+    )
+
+    assert rejects(
+        store_in_list,
+        "generic parameters and containers cannot mention the worker group WorkerGroup",
+        "the inferred type here is List[WorkerGroup]; pass WorkerGroup directly to an impure function instead"
+    )
+
+    assert rejects(
+        wrap_in_resource,
+        "the worker group WorkerGroup cannot be stored",
+        "a resource union holds a declared resource, not a WorkerGroup: pass the WorkerGroup directly to functions that use it"
+    )
+
+    assert rejects(
+        pure_capture,
+        "pure closures cannot capture the worker group WorkerGroup",
+        "remove pure from the closure: using a WorkerGroup is impure"
+    )
+
+    assert rejects(
+        match_outside,
+        "WorkerGroup can be matched only in module workers",
+        "use the functions workers exports"
+    )
+
+    assert rejects(
+        construct_outside,
+        "WorkerGroup.Underlying is private to module workers",
+        "only workers creates WorkerGroup values, and it exports no function that returns one"
+    )

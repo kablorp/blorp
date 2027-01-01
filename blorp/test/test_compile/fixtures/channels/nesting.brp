@@ -1,0 +1,554 @@
+---
+Pipeline and ensemble blocks inside and around the other concurrency forms
+(STREAMS_AND_CHANNELS_PLAN.md, "Every concurrency form, nested both ways"),
+and cancels through each. Each case prints one line and flushes it.
+---
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send, receive
+    console/output: flush
+    first: First(Finished, Timeout), simulate
+    time: milliseconds, seconds, sleep
+    workers: WorkerGroup, launch, map, run, workers
+
+
+union Event:
+    Tick(Option[Int])
+    Sent(Bool)
+
+
+union Side:
+    Left(Option[Int])
+    Right(Option[Int])
+
+
+func count_up(count: Int, out: ChannelSender[Int]) -> Void:
+    for value in 0..count:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+func endless(out: ChannelSender[Int]) -> Void:
+    var next = 1
+
+    while out.send(next):
+        next = next + 1
+
+    void
+
+
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+
+    for value in values:
+        total = total + value
+
+    total
+
+
+func take(count: Int, values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var taken = 0
+
+    while taken < count:
+        match values.receive():
+            Some(value):
+                total = total + value
+                taken = taken + 1
+            None:
+                taken = count
+
+    total
+
+
+func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    for value in values:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+-- A whole block, whose value is the sum of 0 to count - 1.
+func block_sum(count: Int) -> Int:
+    pipeline numbers: Channel[Int](2):
+        count_up(count, numbers.sender)
+        total = sum_all(numbers)
+
+    total
+
+
+-- A block whose reader never stops, so only a cancel ends it.
+func never_ends() -> Int:
+    pipeline numbers: Channel[Int](2):
+        endless(numbers.sender)
+        total = sum_all(numbers)
+
+    total
+
+
+-- Sends from a first: work branch until the deadline or the readers stop it.
+func send_in_race(out: ChannelSender[Int]) -> Void:
+    raced = first:
+        timeout(seconds(10))
+        count_up(10, out)
+
+    void
+
+
+-- Sends 1, 2, 3 and on, each by a commit, until a send is refused or the
+-- line is cancelled, when its race is decided before its offer.
+func endless_commits(out: ChannelSender[Int]) -> Void:
+    var next = 1
+    var sending = True
+
+    while sending:
+        sent = first:
+            timeout(seconds(10))
+            out.send(next)
+
+        sending = match sent:
+            Finished(True): True
+            _: False
+
+        next = next + 1
+
+    void
+
+
+-- A work branch's value, which wins only when no commit can.
+func forty_two() -> Option[Int]:
+    sleep(milliseconds(1))
+    Some(42)
+
+
+-- The sum of both channels, racing a receive on each while both are open.
+func merge_two(left: ChannelReceiver[Int], right: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var left_open = True
+    var right_open = True
+
+    while left_open.or(right_open):
+        got: First[Side] = if left_open.and(right_open):
+            first:
+                Left(left.receive())
+                Right(right.receive())
+        else if left_open:
+            first:
+                Left(left.receive())
+        else:
+            first:
+                Right(right.receive())
+
+        match got:
+            Finished(Left(Some(value))) | Finished(Right(Some(value))): total = total + value
+            Finished(Left(None)): left_open = False
+            Finished(Right(None)): right_open = False
+            Timeout: void
+
+    total
+
+
+-- An inner block's reader races its own channel against the outer block's.
+func merge_inner(outer: ChannelReceiver[Int]) -> Int:
+    pipeline inner: Channel[Int](1):
+        count_up(5, inner.sender)
+        total = merge_two(outer, inner)
+
+    total
+
+
+func say(line: String) -> Void:
+    print(line)
+    flush()
+
+
+-- Sends once, then sleeps an hour between sends, so only a cancel ends it.
+func sleepy(out: ChannelSender[Int]) -> Void:
+    while out.send(1):
+        sleep(seconds(3600))
+
+    void
+
+
+-- A block in a concurrent task; tasks in a writer line share its sender and
+-- tasks in a reader line read its channel; a stopped reader cancels a writer
+-- line's nested tasks.
+func concurrent_nesting() -> Void:
+    concurrent:
+        inside = block_sum(10)
+        beside = block_sum(5)
+
+    pipeline numbers: Channel[Int](4):
+        concurrent:
+            count_up(100, numbers.sender)
+            count_up(100, numbers.sender)
+
+        concurrent:
+            left = sum_all(numbers)
+            right = sum_all(numbers)
+
+    pipeline endless_pair: Channel[Int](2):
+        concurrent:
+            endless(endless_pair.sender)
+            endless(endless_pair.sender)
+
+        some = take(3, endless_pair)
+
+    say("concurrent: ${inside} ${beside} ${left + right} ${some > 0}")
+
+
+-- A block in a work branch, a deadline that cancels a branch's endless block,
+-- and a line whose function sends from a work branch.
+func first_nesting() -> Void:
+    won = first:
+        timeout(seconds(10))
+        block_sum(4)
+
+    lost = first:
+        timeout(milliseconds(20))
+        never_ends()
+
+    pipeline numbers: Channel[Int](0):
+        send_in_race(numbers.sender)
+        total = sum_all(numbers)
+
+    won_text = match won:
+        Finished(value): "finished ${value}"
+        Timeout: "timeout"
+
+    lost_text = match lost:
+        Finished(_): "finished"
+        Timeout: "timeout"
+
+    say("first: ${won_text} ${lost_text} ${total}")
+
+
+-- A block in simulate's body under several seeds, and simulate in a line.
+func simulate_nesting() -> Void:
+    var sums = ""
+
+    for seed in 1..4:
+        sums = "${sums} ${simulate(seed, func() -> Int: block_sum(20))}"
+
+    pipeline numbers: Channel[Int](1):
+        count_up(3, numbers.sender)
+        total = sum_all(numbers)
+
+        simulated = simulate(9, func() -> Int:
+            block_sum(3)
+        )
+
+    say("simulate:${sums} ${total} ${simulated}")
+
+
+-- An inner block's line sends on the outer block's channel, and the inner
+-- writer is cancelled with the outer line that holds it.
+func stream_nesting() -> Void:
+    pipeline outer: Channel[Int](1):
+        pipeline inner: Channel[Int](1):
+            count_up(10, inner.sender)
+            relay(inner, outer.sender)
+
+        total = sum_all(outer)
+
+    pipeline stopped: Channel[Int](1):
+        pipeline inner: Channel[Int](1):
+            endless(inner.sender)
+            relay(inner, stopped.sender)
+
+        first_two = take(2, stopped)
+
+    say("stream: ${total} ${first_two}")
+
+
+func nap_mapped(out: ChannelSender[Int]) -> Void:
+    concurrent:
+        sleepy(out)
+        sleepy(out)
+        sleepy(out)
+
+    void
+
+
+func total_of(values: List[Int]) -> Int:
+    var total = 0
+
+    for value in values:
+        total = total + value
+
+    total
+
+
+-- `WorkerGroup` callbacks hold blocks and branches, and a pipeline line can
+-- open a `WorkerGroup` and forward plain values to it while `concurrent:`
+-- shares a line's sender or receiver.
+func workers_nesting() -> Void:
+    blocks = workers(3, func(group: WorkerGroup) -> Int:
+        group
+            .map([10, 5, 3], func(count: Int) -> Int:
+                block_sum(count)
+            )
+            .total_of()
+    )
+
+    raced = workers(2, func(group: WorkerGroup) -> Int:
+        group
+            .map([4, 6], func(count: Int) -> Int:
+                won = first:
+                    timeout(seconds(10))
+                    block_sum(count)
+
+                match won:
+                    Finished(value): value
+                    Timeout: 0
+            )
+            .total_of()
+    )
+
+    pipeline numbers: Channel[Int](4):
+        concurrent:
+            count_up(100, numbers.sender)
+            count_up(100, numbers.sender)
+
+        sums = workers(2, func(group: WorkerGroup) -> Int:
+            var acc = 0
+
+            for value in numbers:
+                acc = (
+                    acc
+                    + group.run(func() -> Int:
+                        value
+                    )
+                )
+
+            acc
+        )
+
+    pipeline napping: Channel[Int](2):
+        concurrent:
+            sleepy(napping.sender)
+            sleepy(napping.sender)
+            sleepy(napping.sender)
+            sleepy(napping.sender)
+
+        first_nap = take(1, napping)
+
+    pipeline mapped: Channel[Int](2):
+        nap_mapped(mapped.sender)
+        first_map = take(1, mapped)
+
+    say("workers: ${blocks} ${raced} ${sums} ${first_nap} ${first_map}")
+
+
+-- Ends only when cancelled, so its channel never has a value.
+func quiet_writer(out: ChannelSender[Int]) -> Void:
+    sleep(seconds(10))
+
+
+func event_text(raced: First[Event]) -> String:
+    match raced:
+        Finished(Sent(sent)): "sent ${sent}"
+        Finished(Tick(Some(value))): "tick ${value}"
+        Finished(Tick(None)): "tick none"
+        Timeout: "timeout"
+
+
+-- Commits and work in one race, numbered together: with nothing to
+-- receive, a send with room wins at index 1, and work at index 2.
+func mixed_races(quiet: ChannelReceiver[Int], room: ChannelSender[Int]) -> Void:
+    sent: First[Event] = first:
+        Tick(quiet.receive())
+        Sent(room.send(5))
+        Tick(forty_two())
+
+    ticked: First[Event] = first:
+        Tick(quiet.receive())
+        Tick(quiet.receive())
+        Tick(forty_two())
+
+    say("mixed: ${sent.event_text()} ${ticked.event_text()}")
+
+
+-- Commits and work in one race; a race over an inner and an outer block's
+-- channels; and a line of commit races that its reader's stop cancels.
+func commit_nesting() -> Void:
+    pipeline quiet: Channel[Int](0), room: Channel[Int](1):
+        quiet_writer(quiet.sender)
+        mixed_races(quiet, room.sender)
+        received = sum_all(room)
+
+    pipeline outer: Channel[Int](1):
+        count_up(5, outer.sender)
+        merged = merge_inner(outer)
+
+    pipeline stopped: Channel[Int](0):
+        endless_commits(stopped.sender)
+        first_two = take(2, stopped)
+
+    say("commits: ${received} ${merged} ${first_two}")
+
+
+-- Tasks whose only effect is a receiving loop run as fibers, not on pool
+-- threads, at every thread count.
+func drain_two(values: ChannelReceiver[Int], more: ChannelReceiver[Int]) -> Int:
+    concurrent:
+        left = if True:
+            var total = 0
+
+            for item in values:
+                total = total + item
+
+            total
+        else:
+            0
+
+        right = if True:
+            var total = 0
+
+            for item in more:
+                total = total + item
+
+            total
+        else:
+            0
+
+    left + right
+
+
+func receiving_tasks() -> Void:
+    pipeline numbers: Channel[Int](0), others: Channel[Int](0):
+        count_up(1000, numbers.sender)
+        count_up(1000, others.sender)
+        drained = drain_two(numbers, others)
+
+    say("drained: ${drained}")
+
+
+-- An ensemble block's value, or -1 for a deadlock.
+func value_of(outcome: Result[Int, Deadlock]) -> Int:
+    match outcome:
+        Ok(value): value
+        Err(_): -1
+
+
+-- Sends 0 to count - 1, each after the last one's acknowledgement, until a
+-- send is refused or `count` is reached.
+func count_acked(count: Int, out: ChannelSender[Int], acks: ChannelReceiver[Int]) -> Void:
+    var next = 0
+    var sending = True
+
+    while sending.and(next != count):
+        sending = out.send(next)
+        acked = acks.receive()
+        next = next + 1
+
+    void
+
+
+-- The sum of the values received, acknowledging each.
+func sum_acked(values: ChannelReceiver[Int], acks: ChannelSender[Int]) -> Int:
+    var total = 0
+
+    for value in values:
+        total = total + value
+        acked = acks.send(1)
+
+    total
+
+
+-- Buffers `count` counted Strings, then waits for an acknowledgement its
+-- reader, asleep for an hour, never sends: only a cancel ends the block, and
+-- its channel then drops the Strings still buffered.
+func channel_naps(count: Int) -> Int:
+    outcome = ensemble names: Channel[String](4), acks: Channel[Int](1):
+        buffer_then_wait(count, names.sender, acks)
+        value = nap_then_read(names, acks.sender)
+        yield value
+
+    outcome.value_of()
+
+
+func buffer_then_wait(count: Int, out: ChannelSender[String], acks: ChannelReceiver[Int]) -> Void:
+    for index in 0..count:
+        sent = out.send("name ${index}")
+
+    acked = acks.receive()
+    void
+
+
+func nap_then_read(names: ChannelReceiver[String], acks: ChannelSender[Int]) -> Int:
+    sleep(seconds(3600))
+
+    match names.receive():
+        Some(name):
+            acked = acks.send(1)
+            name.byte_length()
+        None:
+            0
+
+
+-- An ensemble block whose value is the sum of 0 to count - 1.
+func channel_sum(count: Int) -> Int:
+    outcome = ensemble numbers: Channel[Int](1), acks: Channel[Int](1):
+        count_acked(count, numbers.sender, acks)
+        value = sum_acked(numbers, acks.sender)
+        yield value
+
+    outcome.value_of()
+
+
+-- An ensemble block in a concurrent task, in an ensemble line and in a pipeline
+-- line; a pipeline block in an ensemble line; and a deadline that cancels a work
+-- branch's endless ensemble block.
+func channel_nesting() -> Void:
+    concurrent:
+        inside = channel_sum(10)
+        beside = channel_sum(5)
+
+    in_channel = ensemble numbers: Channel[Int](1), acks: Channel[Int](1):
+        count_acked(channel_sum(4), numbers.sender, acks)
+        value = sum_acked(numbers, acks.sender)
+        yield value
+
+    pipeline numbers: Channel[Int](1):
+        count_up(channel_sum(3), numbers.sender)
+        in_stream = sum_all(numbers)
+
+    stream_inside = ensemble numbers: Channel[Int](1), acks: Channel[Int](1):
+        count_acked(block_sum(4), numbers.sender, acks)
+        value = sum_acked(numbers, acks.sender)
+        yield value
+
+    lost = first:
+        timeout(milliseconds(20))
+        channel_naps(2)
+
+    lost_text = match lost:
+        Finished(_): "finished"
+        Timeout: "timeout"
+
+    say(
+        "channel: ${inside} ${beside} ${in_channel.value_of()} ${in_stream} ${stream_inside.value_of()} ${lost_text}"
+    )
+
+
+func main() -> Void:
+    allow Console, Clock:
+        concurrent_nesting()
+        first_nesting()
+        simulate_nesting()
+        stream_nesting()
+        workers_nesting()
+        commit_nesting()
+        receiving_tasks()
+        channel_nesting()

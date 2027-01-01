@@ -1,0 +1,1949 @@
+---
+One completed-body admission validates synchronous loans before Check publishes
+its products. Binding/capture facts live only for this lexical walk; ordinary
+callable types and all downstream representations remain unchanged. A default
+that a resource type inherits is walked again with its Self read as that
+resource.
+---
+import:
+    list: repeat
+    ../../syntax/names: NameId
+    ../../syntax/syntax:
+        ParameterPromise(HeldPromise, NoPromise, ScopedPromise),
+        ParsedBinder(NamedBinder, DiscardBinder),
+        Span,
+        Purity(Pure, Impure)
+    ../ids: DeclarationInventory, FunctionId, TraitMethodId, function_number, variant_owner
+    ../namespace/namespace:
+        TypeHead(PrimitiveHead, ListHead, ChannelEndHead, ChannelHead, UnionHead, RecordHead)
+    ./declarations: Substitution, TypeRef methods
+    ./errors as errors:
+        CheckError,
+        LentType(DeclaredResource, ChannelEnd, WorkerGroupHandle, ServiceHandle),
+        ResourceUse,
+        resource_error,
+        scoped_error,
+        service_error,
+        Option methods
+    ./expressions: CallTargetPurity(PureTarget, ImpureTarget), ResolvedBody, call_target_purity
+    ./model as model:
+        AcceptedImplementation,
+        AcceptedTraits,
+        FunctionSignature,
+        TypeRef,
+        TypeUse,
+        binding_number,
+        block_captures,
+        child_expressions,
+        lambda_number,
+        capture_number,
+        callable_owner,
+        callable_position,
+        fiber_block_tasks,
+        race_commit_operands,
+        race_operands,
+        race_tasks,
+        method_identity,
+        method_receiver
+    ./resource_types: TypeRef methods, declared_lent, declared_resource, first_mentioned, refuse
+    ./signatures: AcceptedFunction
+
+
+private record LentSelf {
+    substitution: Substitution,
+    resource_type: model.AggregateId
+}
+
+
+-- The library functions check designates, resolved once from their modules.
+record DesignatedFunctions {
+    -- Called with the first resource of a race branch, which they may take.
+    race_safe_resources: List[FunctionId],
+    -- Runs inline on the caller's fiber while holding a WorkerGroup permit (`workers.run`).
+    permit_runs: List[FunctionId],
+    -- Runs on WorkerGroup fibers while holding a permit (`workers.launch`, `each`, `map`).
+    worker_tasks: List[FunctionId],
+    -- Runs per-connection server tasks and joins them before returning (`serve`, `serve_at`,
+    -- `serve_http`, `serve_http_streamed` and their `_at`).
+    service_tasks: List[FunctionId]
+}
+
+
+-- A program that loads none of the designating modules.
+NO_DESIGNATED_FUNCTIONS: DesignatedFunctions = {
+    race_safe_resources = [],
+    permit_runs = [],
+    worker_tasks = [],
+    service_tasks = []
+}
+
+
+private record Admission {
+    inventory: DeclarationInventory,
+    functions: List[AcceptedFunction],
+    traits: AcceptedTraits,
+    designated: DesignatedFunctions,
+    lambdas: List[model.LambdaRow],
+    -- Set while an inherited default is walked again: its Self, as the resource.
+    lent_self: Option[LentSelf]
+}
+
+
+-- Who runs a closure, which decides what it may capture.
+private fixed union ClosureRunner:
+    -- A block's task or rest: joined before the block ends.
+    BlockWork
+    -- `workers.run`: runs inline on the caller's fiber while holding a permit.
+    PermitRun
+    -- `workers.launch`, `each`, `map`: runs on WorkerGroup fibers while holding a permit.
+    WorkerTask
+    -- `serve`, `serve_http`, `serve_http_streamed` and their `_at`: per-connection task joined before return.
+    ServiceTask
+    -- `service.hold` or a `held` parameter body (Rule H).
+    HeldBody
+    -- Any other argument: the callee may keep it.
+    KeptArgument
+
+
+-- Loan class carried by a binding or capture during one body walk.
+private fixed union BindingLoan:
+    PlainLoan
+    ScopedLoan
+    HeldLoan
+    HeldHandleLoan
+
+
+private pure func is_callable_loan(loan: BindingLoan) -> Bool:
+    match loan:
+        ScopedLoan | HeldLoan: True
+        PlainLoan | HeldHandleLoan: False
+
+
+private pure func merge_loan(left: BindingLoan, right: BindingLoan) -> BindingLoan:
+    match (left, right):
+        (PlainLoan, other) | (other, PlainLoan): other
+        (ScopedLoan, _) | (_, ScopedLoan): ScopedLoan
+        (HeldLoan, _) | (_, HeldLoan): HeldLoan
+        (HeldHandleLoan, HeldHandleLoan): HeldHandleLoan
+
+
+private record Facts {
+    bindings: List[BindingLoan],
+    definitions: List[model.BindingDefinition],
+    captures: List[BindingLoan]
+}
+
+
+-- A default that an implementation for a resource inherits, read from its
+-- `TraitDefault` member: the method, the body it names, and the
+-- implementation that reports a misuse.
+fixed record ResourceDefault {
+    resource_type: model.AggregateId,
+    method: TraitMethodId,
+    default_body: FunctionId,
+    implementation: Span
+}
+
+
+-- Derived once from the accepted implementations: each default one for a
+-- resource inherits.
+pure func resource_defaults(
+    implementations: List[AcceptedImplementation],
+    inventory: DeclarationInventory
+) -> Result[List[ResourceDefault], CheckError]:
+    var rows: List[ResourceDefault] = []
+    var failure: Option[CheckError] = None
+
+    for implementation in implementations:
+        lent: Result[Option[model.AggregateId], CheckError] = match implementation.receiver_head:
+            model.NamedHead(UnionHead(id)):
+                union_type = model.UnionAggregate(id)
+                union_type.declared_resource(inventory, implementation.span)
+            -- Check refuses an implementation for a channel end.
+            model.NamedHead(PrimitiveHead(_) | ListHead | ChannelEndHead(_) | ChannelHead | RecordHead(_)):
+                Ok(None)
+            model.TupleHead(_):
+                Ok(None)
+
+        match lent:
+            Ok(Some(resource_type)):
+                for member in implementation.methods:
+                    match member.body:
+                        model.TraitDefault(function):
+                            rows = rows.append({
+                                resource_type = resource_type,
+                                method = member.method,
+                                default_body = function,
+                                implementation = implementation.span
+                            })
+                        model.AuthoredMethod(_) | model.StructuralEquality(_, _):
+                            void
+                        -- A tuple is no resource.
+                        model.TupleEquality(_, _):
+                            void
+            Ok(None):
+                void
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(rows)
+
+
+-- Admits a completed body's loans, then walks it again for each resource that
+-- inherits it as a default, reading its Self as that resource: the first walk
+-- saw Self rigid, so it could not see the loan.
+pure func admit_resource_body(
+    body: ResolvedBody,
+    id: FunctionId,
+    signature: FunctionSignature,
+    functions: List[AcceptedFunction],
+    traits: AcceptedTraits,
+    designated: DesignatedFunctions,
+    inventory: DeclarationInventory,
+    inherited: List[ResourceDefault]
+) -> Result[Void, CheckError]:
+    base: Admission = {
+        inventory = inventory,
+        functions = functions,
+        traits = traits,
+        designated = designated,
+        lambdas = body.lambdas,
+        lent_self = None
+    }
+
+    var admitted = base.admit_body_loans(body, signature)
+
+    for row in inherited:
+        if (
+            admitted
+                .is_ok()
+                .and(row.default_body == id)
+        ):
+            lent: LentSelf = {
+                substitution = {
+                    owner = model.FunctionDeclaration(id),
+                    values = [model.NominalType(row.resource_type, [])]
+                },
+                resource_type = row.resource_type
+            }
+
+            admitted = match ({ base | lent_self = Some(lent) }).admit_body_loans(body, signature):
+                Ok(_): Ok(void)
+                Err(error): Err(error.as_lent_default(row))
+
+    admitted
+
+
+-- A loan rule the second walk broke is reported at the implementation.
+private pure func as_lent_default(error: CheckError, row: ResourceDefault) -> CheckError:
+    match error.lent_misuse(row.resource_type):
+        Ok(misuse):
+            resource_error(
+                row.implementation,
+                errors.InheritedDefault({
+                    resource_type = row.resource_type,
+                    method = row.method,
+                    misuse = misuse,
+                    at = error.span
+                })
+            )
+        Err(passed):
+            passed
+
+
+pure func admit_resource_constant(
+    value: model.CheckedExpr,
+    bindings: List[model.BindingDefinition],
+    lambdas: List[model.LambdaRow],
+    functions: List[AcceptedFunction],
+    traits: AcceptedTraits,
+    designated: DesignatedFunctions,
+    inventory: DeclarationInventory
+) -> Result[Void, CheckError]:
+    admission: Admission = {
+        inventory = inventory,
+        functions = functions,
+        traits = traits,
+        designated = designated,
+        lambdas = lambdas,
+        lent_self = None
+    }
+
+    facts: Facts = {
+        bindings = repeat(PlainLoan, bindings.length()),
+        definitions = bindings,
+        captures = []
+    }
+
+    admission
+        .admit_expression(value, facts)
+        .map(pure func(_): void)
+
+
+private pure func admit_body_loans(
+    admission: Admission,
+    body: ResolvedBody,
+    signature: FunctionSignature
+) -> Result[Void, CheckError]:
+    definitions = body.bindings.definitions
+    _: Void ?= admission.admit_lent_types(definitions, signature.purity, signature.return_type)
+    bindings ?= admission.seed_parameters(definitions)
+    facts: Facts = { bindings = bindings, definitions = definitions, captures = [] }
+    completed ?= admission.admit_statements(body.statements, facts)
+    admission.admit_body(body.body, completed, signature.return_type.value_type == model.VoidType)
+
+
+-- The type as this walk reads it: in a second walk, with Self as the resource.
+private pure func viewed(
+    admission: Admission,
+    value_type: TypeRef,
+    span: Span
+) -> Result[TypeRef, CheckError]:
+    match admission.lent_self:
+        None: Ok(value_type)
+        Some(lent): value_type.substitute_type(lent.substitution, span)
+
+
+-- Elaboration admitted written types (`resolve_type`) and refused a pure
+-- lambda's resource parameter (`lambda_scope`) with Self rigid. In a second
+-- walk each binding's type and the result are admitted again as if written,
+-- and a pure body's parameters again cannot be the resource.
+private pure func admit_lent_types(
+    admission: Admission,
+    bindings: List[model.BindingDefinition],
+    purity: Purity,
+    result: TypeUse
+) -> Result[Void, CheckError]:
+    var admitted: Result[Void, CheckError] = Ok(void)
+
+    if admission.lent_self.is_some():
+        admitted = admission.admit_written(result.value_type, result.span, None)
+
+        pure_parameter: Option[ResourceUse] = match purity:
+            Pure: Some(errors.ResourcePureParameter)
+            Impure: None
+
+        for definition in bindings:
+            whole: Option[ResourceUse] = match definition.origin:
+                model.ParameterBinding(_) | model.CallableParameterBinding(_): pure_parameter
+                model.BodyLocal | model.MatchCapture | model.BlockChannelEnd: None
+
+            if admitted.is_ok():
+                admitted = admission.admit_written(definition.value_type, definition.span, whole)
+
+    admitted
+
+
+private pure func admit_written(
+    admission: Admission,
+    value_type: TypeRef,
+    span: Span,
+    whole: Option[ResourceUse]
+) -> Result[Void, CheckError]:
+    seen ?= admission.viewed(value_type, span)
+    seen.admit_as_written(admission.inventory, span, whole)
+
+
+-- A scoped or held parameter's binding starts with its promise; every other
+-- binding starts plain.
+private pure func seed_parameters(
+    admission: Admission,
+    definitions: List[model.BindingDefinition]
+) -> Result[List[BindingLoan], CheckError]:
+    var bindings: List[BindingLoan] = repeat(PlainLoan, definitions.length())
+    var failure: Option[CheckError] = None
+    var position = 0
+
+    for definition in definitions:
+        match definition.origin:
+            model.CallableParameterBinding(parameter):
+                match admission.promised(parameter, definition.span):
+                    Ok(ScopedPromise(_)): bindings = bindings.set(position, ScopedLoan)
+                    Ok(HeldPromise(_)): bindings = bindings.set(position, HeldLoan)
+                    Ok(NoPromise): void
+                    Err(error): failure = Some(error)
+            model.ParameterBinding(_) | model.BodyLocal | model.MatchCapture | model.BlockChannelEnd:
+                void
+
+        if failure.is_some():
+            break
+
+        position = position + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(bindings)
+
+
+-- Signature acceptance admits `scoped` / `held` only on a declared function's
+-- callable parameter, so its parsed promise is the parameter's promise.
+private pure func promised(
+    admission: Admission,
+    parameter: model.CallableParameterId,
+    span: Span
+) -> Result[ParameterPromise, CheckError]:
+    owner = parameter.callable_owner()
+
+    function ?= admission.functions
+        .get(owner.function_number())
+        .or_checker_invariant(span, errors.InvalidFunctionContract)
+
+    written ?= function.declaration.parameters
+        .get(parameter.callable_position())
+        .or_checker_invariant(span, errors.InvalidFunctionContract)
+
+    Ok(written.promise)
+
+
+private pure func admit_statements(
+    admission: Admission,
+    statements: List[model.CheckedStatement],
+    facts: Facts
+) -> Result[Facts, CheckError]:
+    var admitted: Result[Facts, CheckError] = Ok(facts)
+
+    for statement in statements:
+        match admitted:
+            Ok(current): admitted = admission.admit_statement(statement, current)
+            Err(_): break
+
+    admitted
+
+
+private pure func admit_statement(
+    admission: Admission,
+    statement: model.CheckedStatement,
+    facts: Facts
+) -> Result[Facts, CheckError]:
+    match statement:
+        model.InitializeBinding(id, value) | model.ReassignBinding(id, value):
+            admission.admit_binding(id, value, facts)
+        model.DiscardExpression(value):
+            admission
+                .admit_expression(value, facts)
+                .map(pure func(_): facts)
+        model.ScopedStatements(scope):
+            admission.admit_statements(scope.statements, facts)
+        model.FrameStatements(scope):
+            admission
+                .admit_statements(scope.setup, facts)
+                .and_then(pure func(after_setup) -> Result[Facts, CheckError]:
+                    admission.admit_statements(scope.statements, after_setup)
+                )
+        model.RunWhile(loop):
+            admission
+                .admit_expression(loop.condition, facts)
+                .and_then(pure func(_) -> Result[Facts, CheckError]:
+                    admission.admit_statements(loop.body, facts)
+                )
+                .map(pure func(_): facts)
+        model.RunFor(loop):
+            -- A list's storage is held by the loop; a receiver is lent to it, as
+            -- it is to `receive`, whose operand this admits the same way.
+            iterated: Result[Void, CheckError] = match loop.iteration:
+                model.ListIteration(value, _):
+                    admission.admit_storage([value], facts)
+                model.ChannelReceiverIteration(value, _, _):
+                    admission.admit_operand(model.ValueOperand(value), facts)
+                model.AscendingIntRange(start, end, _):
+                    admission.admit_storage([start, end], facts)
+
+            iterated
+                .and_then(pure func(_) -> Result[Facts, CheckError]:
+                    admission.admit_statements(loop.body, facts)
+                )
+                .map(pure func(_): facts)
+        model.BreakSourceLoop(_) | model.ContinueSourceLoop(_):
+            Ok(facts)
+
+
+-- No binding holds a resource, and only an immutable one holds a scoped/held callable.
+private pure func admit_binding(
+    admission: Admission,
+    id: model.BindingId,
+    value: model.CheckedExpr,
+    facts: Facts
+) -> Result[Facts, CheckError]:
+    loan ?= admission.admit_expression(value, facts)
+
+    definition ?= facts.definitions
+        .get(id.binding_number())
+        .or_checker_invariant(value.span, errors.InvalidInferenceWorklist)
+
+    stored ?= admission.viewed(value.value_type, value.span)
+
+    _: Void ?= stored.refuse_resource(admission.inventory, value.span, errors.ResourceStorage)
+
+    if (
+        loan
+            .is_callable_loan()
+            .and(definition.mutable)
+    ):
+        Err(scoped_error(value.span, errors.ScopedStorage))
+    else:
+        Ok({ facts | bindings = facts.bindings.set(id.binding_number(), loan) })
+
+
+private pure func admit_body(
+    admission: Admission,
+    body: model.CheckedBody,
+    facts: Facts,
+    discard: Bool
+) -> Result[Void, CheckError]:
+    match body:
+        model.CheckedValueBody(exit):
+            admission.admit_exit(exit, facts, discard)
+        model.CheckedMatchBody(matched):
+            match admission.admit_match_root(matched.scrutinee, facts):
+                Err(error):
+                    Err(error)
+                Ok(root_loan):
+                    var admitted: Result[Void, CheckError] = Ok(void)
+
+                    for arm in matched.arms:
+                        if admitted.is_ok():
+                            admitted = admission
+                                .facts_with_match_inputs(
+                                    arm.inputs,
+                                    root_loan,
+                                    matched.scrutinee.span,
+                                    facts
+                                )
+                                .and_then(pure func(arm_facts) -> Result[Facts, CheckError]:
+                                    admission.admit_statements(arm.statements, arm_facts)
+                                )
+                                .and_then(
+                                    pure func(completed): admission.admit_exit(
+                                        arm.body,
+                                        completed,
+                                        discard
+                                    )
+                                )
+
+                    admitted
+
+
+private pure func admit_exit(
+    admission: Admission,
+    exit: model.CheckedExit,
+    facts: Facts,
+    discard: Bool
+) -> Result[Void, CheckError]:
+    match exit:
+        model.ReturnExpression(value):
+            admission.admit_return(value, facts, discard)
+        model.RecurWith(_, span):
+            Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+
+
+-- Root Void normalization runs after admission. Its tail expression is a
+-- discard, while constructions within it still cannot store loans.
+private pure func admit_return(
+    admission: Admission,
+    value: model.CheckedExpr,
+    facts: Facts,
+    discard: Bool
+) -> Result[Void, CheckError]:
+    loan ?= admission.admit_expression(value, facts)
+    returned ?= admission.viewed(value.value_type, value.span)
+
+    if discard:
+        Ok(void)
+    else if loan.is_callable_loan():
+        Err(scoped_error(value.span, errors.ScopedResult))
+    else:
+        returned.refuse_resource(admission.inventory, value.span, errors.ResourceResult)
+
+
+-- Check rejects matching a callable, and a resource outside its declaring
+-- module, and admission rejects a construction that could hold a loan before
+-- it reaches the root. A root that is a resource union is the one resource a
+-- match reads: its module's match selects on the erased handle, which is plain
+-- data, and the match makes no binding that holds the resource, so every
+-- pattern binding keeps its unscoped fact.
+private pure func admit_match_root(
+    admission: Admission,
+    scrutinee: model.CheckedExpr,
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    loan ?= admission.admit_expression(scrutinee, facts)
+    matched ?= admission.viewed(scrutinee.value_type, scrutinee.span)
+    whole ?= matched.as_resource(admission.inventory, scrutinee.span)
+    held ?= matched.mentioned_resource(admission.inventory, scrutinee.span)
+
+    around_resource = whole
+        .is_none()
+        .and(held.is_some())
+
+    if (
+        loan
+            .is_callable_loan()
+            .or(around_resource)
+    ):
+        Err(errors.checker_invariant(scrutinee.span, errors.LoanInMatchRoot))
+    else:
+        Ok(loan)
+
+
+-- Propagates `HeldHandleLoan` from a held resource-union scrutinee onto any
+-- `ServiceHandle`-typed pattern capture in an arm so unwrapping `tx_db` cannot
+-- escape its held handle into a child fiber or nested service start.
+private pure func facts_with_match_inputs(
+    admission: Admission,
+    inputs: List[model.BindingId],
+    root_loan: BindingLoan,
+    span: Span,
+    facts: Facts
+) -> Result[Facts, CheckError]:
+    if root_loan != HeldHandleLoan:
+        Ok(facts)
+    else:
+        var updated = facts
+        var failure: Option[CheckError] = None
+
+        for input_id in inputs:
+            match facts.definitions.get(input_id.binding_number()):
+                Some(def):
+                    lent_res: Result[Option[LentType], CheckError] = admission
+                        .viewed(def.value_type, def.span)
+                        .and_then(pure func(seen): seen.as_resource(admission.inventory, def.span))
+
+                    match lent_res:
+                        Ok(Some(ServiceHandle(_))):
+                            updated = { updated |
+                                bindings = updated.bindings.set(
+                                    input_id.binding_number(),
+                                    HeldHandleLoan
+                                )
+                            }
+                        Ok(_):
+                            void
+                        Err(error):
+                            failure = Some(error)
+                            break
+                None:
+                    failure = Some(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+                    break
+
+        match failure:
+            Some(error): Err(error)
+            None: Ok(updated)
+
+
+private pure func admit_join(
+    admission: Admission,
+    joined: model.CheckedJoin,
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    root_loan ?= admission.admit_match_root(joined.scrutinee, facts)
+    var admitted: Result[BindingLoan, CheckError] = Ok(PlainLoan)
+
+    for arm in joined.arms:
+        match admitted:
+            Ok(loan):
+                admitted = admission
+                    .facts_with_match_inputs(arm.inputs, root_loan, joined.scrutinee.span, facts)
+                    .and_then(pure func(arm_facts) -> Result[Facts, CheckError]:
+                        admission.admit_statements(arm.statements, arm_facts)
+                    )
+                    .and_then(pure func(completed) -> Result[BindingLoan, CheckError]:
+                        admission.admit_expression(arm.value, completed)
+                    )
+                    .map(pure func(value): merge_loan(loan, value))
+            Err(_):
+                break
+
+    admitted
+
+
+private pure func admit_storage(
+    admission: Admission,
+    values: List[model.CheckedExpr],
+    facts: Facts
+) -> Result[Void, CheckError]:
+    var admitted: Result[Void, CheckError] = Ok(void)
+
+    for value in values:
+        if admitted.is_ok():
+            admitted = admission.admit_stored(value, facts)
+
+    admitted
+
+
+private pure func admit_stored(
+    admission: Admission,
+    value: model.CheckedExpr,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    loan ?= admission.admit_expression(value, facts)
+    stored ?= admission.viewed(value.value_type, value.span)
+
+    _: Void ?= stored.refuse_resource(admission.inventory, value.span, errors.ResourceStorage)
+
+    if loan.is_callable_loan():
+        Err(scoped_error(value.span, errors.ScopedStorage))
+    else:
+        Ok(void)
+
+
+-- Final generic actuals and resource identities first coexist here without
+-- adding declaration inventories throughout elaboration's inference state.
+private pure func admit_type_arguments(
+    admission: Admission,
+    arguments: List[model.TypeRef],
+    span: Span
+) -> Result[Void, CheckError]:
+    var admitted: Result[Void, CheckError] = Ok(void)
+
+    for argument in arguments:
+        if admitted.is_ok():
+            admitted = admission
+                .viewed(argument, span)
+                .and_then(
+                    pure func(seen): seen
+                        .mentioned_resource(admission.inventory, span)
+                        .refuse(span, errors.ResourceInferredType(seen))
+                )
+
+    admitted
+
+
+-- A method's receiver is Self, not a type argument a generic body could keep:
+-- every body that receives a resource as Self is walked with it in view.
+private pure func admit_receiver(
+    admission: Admission,
+    receiver: TypeRef,
+    span: Span
+) -> Result[Void, CheckError]:
+    seen ?= admission.viewed(receiver, span)
+    whole ?= seen.as_resource(admission.inventory, span)
+
+    match whole:
+        Some(_): Ok(void)
+        None: admission.admit_type_arguments([receiver], span)
+
+
+private pure func admit_choice(
+    admission: Admission,
+    choice: model.CallableChoice,
+    span: Span,
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    match choice:
+        model.StoredCallable(value):
+            admission.admit_expression(value, facts)
+        model.ForwardedCallable(parameter):
+            admission
+                .promised(parameter, span)
+                .map(pure func(promise) -> BindingLoan:
+                    match promise:
+                        ScopedPromise(_): ScopedLoan
+                        HeldPromise(_): HeldLoan
+                        NoPromise: PlainLoan
+                )
+        model.NamedCallable(_, arguments):
+            admission
+                .admit_type_arguments(arguments, span)
+                .map(pure func(_): PlainLoan)
+        model.VariantCallable(variant, arguments):
+            model.UnionAggregate(variant.variant_owner())
+                .declared_lent(admission.inventory, span)
+                .refuse(span, errors.ResourceResult)
+                .and_then(pure func(_) -> Result[BindingLoan, CheckError]:
+                    admission
+                        .admit_type_arguments(arguments, span)
+                        .map(pure func(_): PlainLoan)
+                )
+        model.MethodCallable(method):
+            admission
+                .admit_receiver(method.method_receiver(), span)
+                .map(pure func(_): PlainLoan)
+        model.LambdaCallable(id, environment):
+            admission
+                .admit_closure(id, environment, KeptArgument, False, span, facts)
+                .map(pure func(held) -> BindingLoan:
+                    match held:
+                        Some(_): ScopedLoan
+                        None: PlainLoan
+                )
+
+
+-- The first capture that is lent or a scoped/held callable forbidden by `runner`,
+-- if the closure has one. When `seed_held_handle` is True (a `service.hold` or
+-- `held`-parameter lambda), any `ServiceHandle` parameter of the lambda is seeded
+-- as `HeldHandleLoan` so it cannot escape into child fibers or nested `start`s.
+private pure func admit_closure(
+    admission: Admission,
+    id: model.LambdaId,
+    environment: List[model.CheckedExpr],
+    runner: ClosureRunner,
+    seed_held_handle: Bool,
+    span: Span,
+    facts: Facts
+) -> Result[Option[errors.CapturedBinding], CheckError]:
+    lambda ?= admission.checked_lambda_row(id, span)
+
+    var captures: List[BindingLoan] = []
+    var first_held: Option[(Int, errors.CapturedKind)] = None
+    var captured_lent: Option[LentType] = None
+    var captured_resource: Option[(model.AggregateId, Int)] = None
+    var captured_held_handle_pos: Option[Int] = None
+    var captured_callable_pos: Option[Int] = None
+    var failure: Option[CheckError] = None
+
+    for value in environment:
+        match admission.admit_expression(value, facts):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(captured):
+                whole: Result[Option[LentType], CheckError] = admission
+                    .viewed(value.value_type, value.span)
+                    .and_then(pure func(seen): seen.as_resource(admission.inventory, value.span))
+
+                match whole:
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(held):
+                        if captured_lent.is_none():
+                            captured_lent = held
+
+                        match (captured_resource, held):
+                            (None, Some(DeclaredResource(nominal))):
+                                captured_resource = Some((nominal, captures.length()))
+                            _:
+                                void
+
+                        if (
+                            captured_held_handle_pos
+                                .is_none()
+                                .and(captured == HeldHandleLoan)
+                        ):
+                            captured_held_handle_pos = Some(captures.length())
+
+                        if (
+                            captured_callable_pos
+                                .is_none()
+                                .and(captured.is_callable_loan())
+                        ):
+                            captured_callable_pos = Some(captures.length())
+
+                        match (first_held, held.captured_kind(captured, runner)):
+                            (None, Some(found)): first_held = Some((captures.length(), found))
+                            _: void
+
+                        captures = captures.append(captured)
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    -- A task may run at once with its block's code, so it captures neither a
+    -- resource, a held service handle, nor a scoped/held callable.
+    _: Void ?= match (lambda.origin, lambda.purity, captured_resource, admission.lent_self):
+        (model.BlockTask, _, Some((captured, _)), Some(_)):
+            Err(
+                resource_error(
+                    span,
+                    errors.MisusedResource(DeclaredResource(captured), errors.ResourceTaskCapture)
+                )
+            )
+        (model.BlockTask, _, Some((_, position)), None):
+            lambda.captures.refuse_capture(Some(position), errors.TaskResource, span)
+        (model.BlockTask, _, None, _):
+            match captured_held_handle_pos:
+                Some(pos):
+                    lambda.captures.refuse_capture(Some(pos), errors.TaskResource, span)
+                None:
+                    lambda.captures.refuse_capture(
+                        captured_callable_pos,
+                        errors.TaskScopedCallable,
+                        span
+                    )
+        (model.WrittenLambda, _, _, _) | (model.BlockRest, _, _, _):
+            Ok(void)
+
+    _: Void ?= match (lambda.origin, lambda.purity, captured_lent):
+        (model.WrittenLambda, Pure, Some(lent)):
+            Err(resource_error(span, errors.MisusedResource(lent, errors.ResourcePureCapture)))
+        _:
+            Ok(void)
+
+    -- A task's value is what its binding names, not a function's result.
+    value_use = match lambda.origin:
+        model.BlockTask: errors.ResourceTaskValue
+        model.WrittenLambda | model.BlockRest: errors.ResourceResult
+
+    _: Void ?= admission.admit_lambda(lambda, captures, seed_held_handle, value_use)
+
+    match first_held:
+        None:
+            Ok(None)
+        Some((position, kind)):
+            lambda.captures
+                .get(position)
+                .or_checker_invariant(span, errors.InvalidInferenceWorklist)
+                .map(pure func(capture) -> Option[errors.CapturedBinding]:
+                    Some({ name = capture.name, kind = kind })
+                )
+
+
+-- What a kept closure is reported to hold for a capture that is `held` with
+-- `loan`; None when `runner` permits the capture (Appendix A capture matrix).
+private pure func captured_kind(
+    held: Option[LentType],
+    loan: BindingLoan,
+    runner: ClosureRunner
+) -> Option[errors.CapturedKind]:
+    match (held, loan):
+        (Some(DeclaredResource(_)), _):
+            match runner:
+                PermitRun | HeldBody: None
+                BlockWork | ServiceTask | WorkerTask | KeptArgument: Some(errors.CapturedResource)
+        (Some(ChannelEnd(direction, _)), _):
+            match runner:
+                BlockWork:
+                    None
+                ServiceTask | PermitRun | WorkerTask | HeldBody | KeptArgument:
+                    Some(errors.CapturedChannelEnd(direction))
+        (Some(WorkerGroupHandle(_)), _):
+            match runner:
+                BlockWork | ServiceTask: None
+                PermitRun | WorkerTask | HeldBody | KeptArgument: Some(errors.CapturedWorkerGroup)
+        (Some(ServiceHandle(_)), HeldHandleLoan):
+            match runner:
+                PermitRun:
+                    None
+                BlockWork | ServiceTask | WorkerTask | HeldBody | KeptArgument:
+                    Some(errors.CapturedHeldHandle)
+        (Some(ServiceHandle(_)), _):
+            match runner:
+                BlockWork | ServiceTask | WorkerTask | PermitRun: None
+                HeldBody | KeptArgument: Some(errors.CapturedServiceHandle)
+        (None, ScopedLoan):
+            Some(errors.CapturedScopedCallable)
+        (None, HeldLoan):
+            match runner:
+                PermitRun | HeldBody:
+                    None
+                BlockWork | ServiceTask | WorkerTask | KeptArgument:
+                    Some(errors.CapturedHeldCallable)
+        (None, PlainLoan) | (None, HeldHandleLoan):
+            None
+
+
+private pure func checked_lambda_row(
+    admission: Admission,
+    id: model.LambdaId,
+    span: Span
+) -> Result[model.CheckedLambda, CheckError]:
+    row ?= admission.lambdas
+        .get(id.lambda_number())
+        .or_checker_invariant(span, errors.InvalidInferenceWorklist)
+
+    match row:
+        model.CheckedLambdaRow(value, _):
+            Ok(value)
+        model.CollectingLambda(_):
+            Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+
+
+-- The capture at `position`, if any, rejected under `rule` at its first use.
+private pure func refuse_capture(
+    captures: List[model.CheckedCapture],
+    position: Option[Int],
+    rule: errors.TaskRule,
+    span: Span
+) -> Result[Void, CheckError]:
+    match position.map(pure func(index) -> Option[model.CheckedCapture]:
+        captures.get(index)
+    ):
+        Some(Some(capture)):
+            first_use = capture.value_type.span
+            Err(errors.concurrency_error(first_use, errors.TaskRejection(rule, capture.name)))
+        Some(None):
+            Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+        None:
+            Ok(void)
+
+
+private pure func seed_held_handle_loans(
+    admission: Admission,
+    bindings: List[model.BindingDefinition]
+) -> Result[List[BindingLoan], CheckError]:
+    var binding_loans: List[BindingLoan] = repeat(PlainLoan, bindings.length())
+    var failure: Option[CheckError] = None
+    var pos = 0
+
+    for def in bindings:
+        match def.origin:
+            model.ParameterBinding(_):
+                checked_lent: Result[Option[errors.LentType], CheckError] = admission
+                    .viewed(def.value_type, def.span)
+                    .and_then(pure func(seen): seen.as_resource(admission.inventory, def.span))
+
+                match checked_lent:
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(Some(ServiceHandle(_))):
+                        binding_loans = binding_loans.set(pos, HeldHandleLoan)
+                    Ok(_):
+                        void
+            _:
+                void
+
+        pos = pos + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(binding_loans)
+
+
+-- `value_use` is where the lambda's value would put a lent type.
+private pure func admit_lambda(
+    admission: Admission,
+    lambda: model.CheckedLambda,
+    captures: List[BindingLoan],
+    seed_held_handle: Bool,
+    value_use: errors.ResourceUse
+) -> Result[Void, CheckError]:
+    result = lambda.return_type
+    returned ?= admission.viewed(result.value_type, result.span)
+    _: Void ?= returned.refuse_resource(admission.inventory, result.span, value_use)
+
+    _: Void ?= admission.admit_lent_types(lambda.bindings, lambda.purity, result)
+
+    binding_loans: List[BindingLoan] ?= if seed_held_handle:
+        admission.seed_held_handle_loans(lambda.bindings)
+    else:
+        Ok(repeat(PlainLoan, lambda.bindings.length()))
+
+    facts: Facts = { bindings = binding_loans, definitions = lambda.bindings, captures = captures }
+
+    completed ?= admission.admit_statements(lambda.statements, facts)
+    admission.admit_body(lambda.body, completed, lambda.return_type.value_type == model.VoidType)
+
+
+private pure func admit_call(
+    admission: Admission,
+    call: model.CheckedCall,
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    match call.target:
+        model.StartService(service_start):
+            admission
+                .admit_service_start(service_start, call.operands, facts)
+                .map(pure func(_): PlainLoan)
+        model.ServiceHold(_):
+            admission
+                .admit_service_hold(call.operands, call.span, facts)
+                .map(pure func(_): PlainLoan)
+        model.ServiceRunLoop(_):
+            admission
+                .admit_service_run_loop(call.operands, facts)
+                .map(pure func(_): PlainLoan)
+        _:
+            var admitted: Result[Void, CheckError] = match call.target:
+                model.UserFunction(_, arguments):
+                    admission.admit_type_arguments(arguments, call.span)
+                model.TraitMethod(method):
+                    admission.admit_receiver(method.method_receiver(), call.span)
+                model.ValueCall(value):
+                    admission
+                        .admit_expression(value, facts)
+                        .map(pure func(_): void)
+                -- A callable type carries no promise, and a runtime operation takes
+                -- only values; the loop below admits their operands.
+                model.CallableParameter(_) | model.RuntimeFunction(_):
+                    Ok(void)
+                model.RunTask(task):
+                    admission.admit_task(task, facts)
+                model.JoinTasks(left, right):
+                    admission
+                        .admit_task(left, facts)
+                        .and_then(pure func(_) -> Result[Void, CheckError]:
+                            admission.admit_task(right, facts)
+                        )
+                model.StartFibers(block):
+                    var each: Result[Void, CheckError] = Ok(void)
+
+                    for task in block.fiber_block_tasks():
+                        each = each.and_then(pure func(_) -> Result[Void, CheckError]:
+                            admission.admit_task(task, facts)
+                        )
+
+                    each
+                model.StartChannelBlock(block):
+                    var each: Result[Void, CheckError] = Ok(void)
+
+                    for task in block.lines:
+                        each = each.and_then(pure func(_) -> Result[Void, CheckError]:
+                            admission.admit_task(task, facts)
+                        )
+
+                    each
+                model.RaceTasks(race):
+                    var each: Result[Void, CheckError] = Ok(void)
+
+                    for task in race.race_tasks():
+                        each = each.and_then(pure func(_) -> Result[Void, CheckError]:
+                            admission.admit_race_task(task, facts)
+                        )
+
+                    -- A commit's operands are values the race reads where it stands.
+                    for value in race.race_commit_operands():
+                        each = each.and_then(pure func(_) -> Result[Void, CheckError]:
+                            admission.admit_operand(model.ValueOperand(value), facts)
+                        )
+
+                    each
+                model.StartService(_) | model.ServiceHold(_) | model.ServiceRunLoop(_):
+                    Ok(void)
+
+            for operand in call.operands:
+                if admitted.is_ok():
+                    admitted = admission.admit_operand(operand, facts)
+
+            admitted.map(pure func(_): PlainLoan)
+
+
+private pure func admit_service_start(
+    admission: Admission,
+    service_start: model.ServiceStartCall,
+    operands: List[model.CheckedCallOperand],
+    facts: Facts
+) -> Result[Void, CheckError]:
+    trailing = if service_start.start_error.is_some():
+        2
+    else:
+        1
+
+    param_count = operands.length() - trailing
+    var admitted: Result[Void, CheckError] = Ok(void)
+    var idx = 0
+
+    for operand in operands:
+        if admitted.is_err():
+            break
+
+        if idx < param_count:
+            match operand:
+                model.ValueOperand(arg):
+                    admitted = match admission.admit_expression(arg, facts):
+                        Err(error):
+                            Err(error)
+                        Ok(PlainLoan):
+                            Ok(void)
+                        Ok(HeldHandleLoan):
+                            Err(
+                                service_error(
+                                    arg.span,
+                                    "cannot pass a held service handle into `.start(...)`",
+                                    "pass an unheld outer service handle instead of the handle bound by `.hold(...)`"
+                                )
+                            )
+                        Ok(ScopedLoan) | Ok(HeldLoan):
+                            Err(scoped_error(arg.span, errors.ScopedArgument))
+                model.CallableOperand(_, _, span):
+                    admitted = Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+        else if idx == operands.length() - 1:
+            -- Trailing `body` is `scoped`: check its interior, allowing all captures.
+            match operand:
+                model.CallableOperand(_, model.LambdaCallable(id, env), span):
+                    admitted = admission
+                        .admit_closure(id, env, KeptArgument, False, span, facts)
+                        .map(pure func(_): void)
+                model.CallableOperand(_, choice, span):
+                    admitted = admission
+                        .admit_choice(choice, span, facts)
+                        .map(pure func(_): void)
+                model.ValueOperand(arg):
+                    admitted = admission
+                        .admit_expression(arg, facts)
+                        .map(pure func(_): void)
+        else:
+            -- Optional `on_error` is `pure` and cannot capture lent or scoped values.
+            match operand:
+                model.CallableOperand(parameter, choice, span):
+                    admitted = admission.admit_unscoped_callable(
+                        parameter,
+                        choice,
+                        KeptArgument,
+                        span,
+                        facts
+                    )
+                model.ValueOperand(arg):
+                    admitted = admission.admit_stored(arg, facts)
+
+        idx = idx + 1
+
+    admitted
+
+
+private pure func admit_service_hold(
+    admission: Admission,
+    operands: List[model.CheckedCallOperand],
+    span: Span,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    match operands:
+        [model.ValueOperand(handle), model.CallableOperand(param, choice, body_span)]:
+            admission
+                .admit_expression(handle, facts)
+                .and_then(pure func(_) -> Result[Void, CheckError]:
+                    admission.admit_unscoped_callable(param, choice, HeldBody, body_span, facts)
+                )
+        _:
+            Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+
+
+private pure func admit_service_run_loop(
+    admission: Admission,
+    operands: List[model.CheckedCallOperand],
+    facts: Facts
+) -> Result[Void, CheckError]:
+    var admitted: Result[Void, CheckError] = Ok(void)
+
+    for operand in operands:
+        if admitted.is_err():
+            break
+
+        admitted = match operand:
+            model.ValueOperand(arg):
+                admission
+                    .admit_expression(arg, facts)
+                    .map(pure func(_): void)
+            model.CallableOperand(_, model.LambdaCallable(id, env), span):
+                admission
+                    .admit_closure(id, env, KeptArgument, False, span, facts)
+                    .map(pure func(_): void)
+            model.CallableOperand(_, choice, span):
+                admission
+                    .admit_choice(choice, span, facts)
+                    .map(pure func(_): void)
+
+    admitted
+
+
+-- A block's task is unscoped, so it holds nothing scoped. A task's own
+-- capture is rejected at its first use, and a rest's only forwards its tasks'.
+private pure func admit_task(
+    admission: Admission,
+    task: model.BlockTask,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    match admission.admit_closure(task.lambda, task.captures, BlockWork, False, task.span, facts):
+        Ok(Some(_)): Err(scoped_error(task.span, errors.ScopedArgument))
+        Ok(None): Ok(void)
+        Err(error): Err(error)
+
+
+-- Precedence ranks for lent-resource `first:` branch checks (Conditions 2 > 3 > 4a > 4b > 5).
+private RANK_NON_CALL_USE: Int = 1
+private RANK_BAD_RESOURCE_CALL: Int = 2
+private RANK_RESOURCE_LOOP: Int = 3
+private RANK_SECOND_RESOURCE_CALL: Int = 4
+private RANK_IMPURE_WORK: Int = 5
+
+
+private record RaceBranchScan {
+    fault: Option[CheckError],
+    violation: Option[(Int, CheckError)],
+    resource_calls: Int
+}
+
+
+private record RaceBranch {
+    admission: Admission,
+    lambda: model.CheckedLambda,
+    resource_captures: List[Bool]
+}
+
+
+private fixed union CaptureLookup:
+    NotResourceCapture
+    ResourceCapture(NameId)
+    MissingCapture
+
+
+private pure func record_fault(scan: RaceBranchScan, span: Span) -> RaceBranchScan:
+    match scan.fault:
+        Some(_):
+            scan
+        None:
+            { scan | fault = Some(errors.checker_invariant(span, errors.InvalidInferenceWorklist)) }
+
+
+private pure func record_violation(
+    scan: RaceBranchScan,
+    rank: Int,
+    span: Span,
+    rejection: errors.ConcurrencyError
+) -> RaceBranchScan:
+    replace: Bool = match scan.violation:
+        None: True
+        Some((existing, _)): rank < existing
+
+    if replace:
+        { scan | violation = Some((rank, errors.concurrency_error(span, rejection))) }
+    else:
+        scan
+
+
+private pure func lookup_capture(branch: RaceBranch, id: model.CaptureId) -> CaptureLookup:
+    index = id.capture_number()
+
+    match (branch.resource_captures.get(index), branch.lambda.captures.get(index)):
+        (Some(True), Some(capture)): ResourceCapture(capture.name)
+        (Some(False), Some(_)): NotResourceCapture
+        _: MissingCapture
+
+
+-- `first:` branches admit at most one call to a designated cancel-safe resource
+-- function (`terminal/input.read_input`, `terminal/keys.read_events`,
+-- `network/tcp.serve`, `network/http_server.serve_http` or `serve_http_streamed`), outside any loop,
+-- with pure surrounding evaluation (FIBERS_PLAN.md, 5k). Branches capturing no resource take the fast path
+-- directly to `admit_lambda`.
+private pure func admit_race_task(
+    admission: Admission,
+    task: model.BlockTask,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    var captures: List[BindingLoan] = []
+    var resource_captures: List[Bool] = []
+    var any_resource: Bool = False
+    var held_handle_pos: Option[Int] = None
+    var callable_loan_pos: Option[Int] = None
+    var failure: Option[CheckError] = None
+
+    for value in task.captures:
+        match admission.admit_expression(value, facts):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(captured):
+                whole: Result[Option[LentType], CheckError] = admission
+                    .viewed(value.value_type, value.span)
+                    .and_then(pure func(seen): seen.as_resource(admission.inventory, value.span))
+
+                match whole:
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(held):
+                        -- A branch joins before its block returns, so it may
+                        -- hold a channel end, WorkerGroup, or unheld ServiceHandle.
+                        declared: Bool = match held:
+                            Some(DeclaredResource(_)):
+                                True
+                            Some(ChannelEnd(_, _)) | Some(WorkerGroupHandle(_)) | Some(ServiceHandle(_)) | None:
+                                False
+
+                        if (
+                            held_handle_pos
+                                .is_none()
+                                .and(captured == HeldHandleLoan)
+                        ):
+                            held_handle_pos = Some(captures.length())
+
+                        if (
+                            callable_loan_pos
+                                .is_none()
+                                .and(captured.is_callable_loan())
+                        ):
+                            callable_loan_pos = Some(captures.length())
+
+                        captures = captures.append(captured)
+                        resource_captures = resource_captures.append(declared)
+                        any_resource = any_resource.or(declared)
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    lambda ?= admission.checked_lambda_row(task.lambda, task.span)
+
+    -- Condition 1: scoped/held callable or held service handle capture is rejected before resource checks.
+    _: Void ?= lambda.captures.refuse_capture(
+        callable_loan_pos,
+        errors.TaskScopedCallable,
+        task.span
+    )
+
+    _: Void ?= lambda.captures.refuse_capture(held_handle_pos, errors.TaskResource, task.span)
+
+    _: Void ?= if any_resource:
+        branch: RaceBranch = {
+            admission = admission,
+            lambda = lambda,
+            resource_captures = resource_captures
+        }
+
+        empty: RaceBranchScan = { fault = None, violation = None, resource_calls = 0 }
+        var scan = branch.scan_race_stmts(lambda.statements, False, empty)
+
+        scan = match lambda.body:
+            model.CheckedValueBody(model.ReturnExpression(value)):
+                branch.scan_race_expr(value, False, scan)
+            model.CheckedValueBody(model.RecurWith(_, span)):
+                scan.record_fault(span)
+            model.CheckedMatchBody(matched):
+                var current = branch.scan_race_expr(matched.scrutinee, False, scan)
+
+                for arm in matched.arms:
+                    after_arm = branch.scan_race_stmts(arm.statements, False, current)
+
+                    current = match arm.body:
+                        model.ReturnExpression(value):
+                            branch.scan_race_expr(value, False, after_arm)
+                        model.RecurWith(_, span):
+                            after_arm.record_fault(span)
+
+                current
+
+        match (scan.fault, scan.violation, admission.lent_self):
+            (Some(fault), _, _):
+                Err(fault)
+            (None, Some((_, error)), Some(lent)):
+                Err(
+                    resource_error(
+                        error.span,
+                        errors.MisusedResource(
+                            DeclaredResource(lent.resource_type),
+                            errors.ResourceTaskCapture
+                        )
+                    )
+                )
+            (None, Some((_, error)), None):
+                Err(error)
+            (None, None, _):
+                Ok(void)
+    else:
+        Ok(void)
+
+    admission.admit_lambda(lambda, captures, False, errors.ResourceBranchValue)
+
+
+private pure func scan_race_stmts(
+    branch: RaceBranch,
+    statements: List[model.CheckedStatement],
+    in_loop: Bool,
+    initial: RaceBranchScan
+) -> RaceBranchScan:
+    var scan = initial
+
+    for statement in statements:
+        if scan.fault.is_some():
+            break
+
+        scan = match statement:
+            model.InitializeBinding(_, value) | model.ReassignBinding(_, value) | model.DiscardExpression(value):
+                branch.scan_race_expr(value, in_loop, scan)
+            model.ScopedStatements(scope):
+                branch.scan_race_stmts(scope.statements, in_loop, scan)
+            model.FrameStatements(scope):
+                branch.scan_race_stmts(
+                    scope.statements,
+                    in_loop,
+                    branch.scan_race_stmts(scope.setup, in_loop, scan)
+                )
+            model.RunWhile(loop):
+                branch.scan_race_stmts(
+                    loop.body,
+                    True,
+                    branch.scan_race_expr(loop.condition, True, scan)
+                )
+            model.RunFor(loop):
+                after_header = match loop.iteration:
+                    model.ListIteration(iterable, _) | model.ChannelReceiverIteration(iterable, _, _):
+                        branch.scan_race_expr(iterable, in_loop, scan)
+                    model.AscendingIntRange(start, end, _):
+                        branch.scan_race_expr(
+                            end,
+                            in_loop,
+                            branch.scan_race_expr(start, in_loop, scan)
+                        )
+
+                branch.scan_race_stmts(loop.body, True, after_header)
+            model.BreakSourceLoop(_) | model.ContinueSourceLoop(_):
+                scan
+
+    scan
+
+
+private pure func scan_race_exprs(
+    branch: RaceBranch,
+    values: List[model.CheckedExpr],
+    in_loop: Bool,
+    initial: RaceBranchScan
+) -> RaceBranchScan:
+    var scan = initial
+
+    for value in values:
+        if scan.fault.is_some():
+            break
+
+        scan = branch.scan_race_expr(value, in_loop, scan)
+
+    scan
+
+
+private pure func scan_race_expr(
+    branch: RaceBranch,
+    value: model.CheckedExpr,
+    in_loop: Bool,
+    scan: RaceBranchScan
+) -> RaceBranchScan:
+    match value.form:
+        model.ReadCapture(id):
+            match branch.lookup_capture(id):
+                ResourceCapture(name):
+                    scan.record_violation(
+                        RANK_NON_CALL_USE,
+                        value.span,
+                        errors.TaskRejection(errors.TaskResource, name)
+                    )
+                NotResourceCapture:
+                    scan
+                MissingCapture:
+                    scan.record_fault(value.span)
+        model.InvokeFunction(call):
+            branch.scan_race_call(call, in_loop, scan)
+        model.Match(joined):
+            var current = branch.scan_race_expr(joined.scrutinee, in_loop, scan)
+
+            for arm in joined.arms:
+                current = branch.scan_race_expr(
+                    arm.value,
+                    in_loop,
+                    branch.scan_race_stmts(arm.statements, in_loop, current)
+                )
+
+            current
+        model.PermissionScope(scope):
+            branch.scan_race_expr(
+                scope.value,
+                in_loop,
+                branch.scan_race_stmts(scope.statements, in_loop, scan)
+            )
+        model.FrameScope(scope):
+            branch.scan_race_expr(
+                scope.value,
+                in_loop,
+                branch.scan_race_stmts(
+                    scope.statements,
+                    in_loop,
+                    branch.scan_race_stmts(scope.setup, in_loop, scan)
+                )
+            )
+        _:
+            branch.scan_race_exprs(value.form.child_expressions(), in_loop, scan)
+
+
+private pure func scan_race_call(
+    branch: RaceBranch,
+    call: model.CheckedCall,
+    in_loop: Bool,
+    initial: RaceBranchScan
+) -> RaceBranchScan:
+    target_children: List[model.CheckedExpr] = match call.target:
+        model.ValueCall(callee):
+            [callee]
+        model.RunTask(task):
+            task.captures
+        model.JoinTasks(left, right):
+            left.captures.concat(right.captures)
+        model.StartFibers(block):
+            block
+                .fiber_block_tasks()
+                .block_captures()
+        model.StartChannelBlock(block):
+            block.lines.block_captures()
+        model.RaceTasks(race):
+            race.race_operands()
+        model.UserFunction(_, _) | model.TraitMethod(_) | model.CallableParameter(_) | model.RuntimeFunction(_) | model.StartService(_) | model.ServiceHold(_) | model.ServiceRunLoop(_):
+            []
+
+    var scan = branch.scan_race_exprs(target_children, in_loop, initial)
+    var first_resource_arg: Option[NameId] = None
+
+    for operand in call.operands:
+        if scan.fault.is_some():
+            break
+
+        match operand:
+            model.ValueOperand(arg):
+                match arg.form:
+                    model.ReadCapture(id):
+                        match branch.lookup_capture(id):
+                            ResourceCapture(name):
+                                if first_resource_arg.is_none():
+                                    first_resource_arg = Some(name)
+                            NotResourceCapture:
+                                void
+                            MissingCapture:
+                                scan = scan.record_fault(arg.span)
+                    _:
+                        scan = branch.scan_race_expr(arg, in_loop, scan)
+            model.CallableOperand(_, choice, _):
+                scan = branch.scan_race_exprs(
+                    model.MakeCallable(choice).child_expressions(),
+                    in_loop,
+                    scan
+                )
+
+    match first_resource_arg:
+        Some(resource_name):
+            designated: Bool = match call.target:
+                model.UserFunction(id, _):
+                    branch.admission.designated.race_safe_resources.contains(id)
+                _:
+                    False
+
+            if designated.not():
+                callee: Option[errors.ImpureCallee] = match call.target:
+                    model.UserFunction(id, _): Some(errors.CalledFunction(id))
+                    model.TraitMethod(method): Some(errors.CalledMethod(method.method_identity()))
+                    _: None
+
+                scan = scan.record_violation(
+                    RANK_BAD_RESOURCE_CALL,
+                    call.span,
+                    errors.FirstResourceCall(callee, resource_name)
+                )
+
+            if in_loop:
+                scan = scan.record_violation(
+                    RANK_RESOURCE_LOOP,
+                    call.span,
+                    errors.FirstResourceLoop
+                )
+
+            scan = { scan | resource_calls = scan.resource_calls + 1 }
+
+            if scan.resource_calls > 1:
+                scan = scan.record_violation(
+                    RANK_SECOND_RESOURCE_CALL,
+                    call.span,
+                    errors.FirstResourceSecondCall
+                )
+
+            scan
+        None:
+            if scan.fault.is_some():
+                scan
+            else:
+                match call.call_target_purity(
+                    branch.admission.functions,
+                    branch.admission.traits,
+                    True
+                ):
+                    Err(error):
+                        { scan | fault = Some(error) }
+                    Ok(PureTarget):
+                        scan
+                    Ok(ImpureTarget(callee)):
+                        scan.record_violation(
+                            RANK_IMPURE_WORK,
+                            call.span,
+                            errors.FirstResourceImpureWork(callee)
+                        )
+
+
+-- Only a declared callee's scoped/held parameter may receive a matching callable.
+private pure func admit_operand(
+    admission: Admission,
+    operand: model.CheckedCallOperand,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    match operand:
+        model.ValueOperand(value):
+            match admission.admit_expression(value, facts):
+                Ok(ScopedLoan) | Ok(HeldLoan): Err(scoped_error(value.span, errors.ScopedArgument))
+                Ok(PlainLoan) | Ok(HeldHandleLoan): Ok(void)
+                Err(error): Err(error)
+        model.CallableOperand(parameter, choice, span):
+            admission.admit_callable_operand(parameter, choice, span, facts)
+
+
+private pure func admit_callable_operand(
+    admission: Admission,
+    parameter: model.CallableParameterId,
+    choice: model.CallableChoice,
+    span: Span,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    promise ?= admission.promised(parameter, span)
+
+    match promise:
+        ScopedPromise(_):
+            match choice:
+                model.LambdaCallable(id, environment):
+                    admission
+                        .admit_closure(id, environment, KeptArgument, False, span, facts)
+                        .map(pure func(_): void)
+                _:
+                    admission
+                        .admit_choice(choice, span, facts)
+                        .map(pure func(_): void)
+        HeldPromise(_):
+            admission.admit_unscoped_callable(parameter, choice, HeldBody, span, facts)
+        NoPromise:
+            admission.admit_unscoped_callable(
+                parameter,
+                choice,
+                admission.runner_of(parameter),
+                span,
+                facts
+            )
+
+
+private pure func admit_unscoped_callable(
+    admission: Admission,
+    parameter: model.CallableParameterId,
+    choice: model.CallableChoice,
+    runner: ClosureRunner,
+    span: Span,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    culprit = match choice:
+        model.StoredCallable(value): value.span
+        _: span
+
+    held: Result[Option[errors.KeptHolding], CheckError] = match choice:
+        model.LambdaCallable(id, environment):
+            admission
+                .admit_closure(id, environment, runner, runner == HeldBody, span, facts)
+                .map(pure func(captured) -> Option[errors.KeptHolding]:
+                    captured.map(errors.HoldsCapture)
+                )
+        _:
+            admission
+                .admit_choice(choice, span, facts)
+                .map(pure func(loan) -> Option[errors.KeptHolding]:
+                    forbidden: Bool = match (loan, runner):
+                        (ScopedLoan, _): True
+                        (HeldLoan, PermitRun) | (HeldLoan, HeldBody): False
+                        (HeldLoan, _): True
+                        (PlainLoan, _) | (HeldHandleLoan, _): False
+
+                    admission.scoped_argument_holding(choice, forbidden)
+                )
+
+    match held:
+        Err(error):
+            Err(error)
+        Ok(None):
+            Ok(void)
+        Ok(Some(holding)):
+            Err(
+                scoped_error(
+                    culprit,
+                    errors.KeptArgument({
+                        parameter = parameter,
+                        runner = kept_runner(runner),
+                        holding = holding
+                    })
+                )
+            )
+
+
+private pure func kept_runner(runner: ClosureRunner) -> errors.KeptRunner:
+    match runner:
+        PermitRun: errors.KeptByPermitRun
+        WorkerTask: errors.KeptByWorkerTask
+        ServiceTask: errors.KeptByServiceTask
+        HeldBody: errors.KeptByHeldBody
+        BlockWork | KeptArgument: errors.KeptByCallee
+
+
+-- A callback passed to a designated WorkerGroup or server operation follows its
+-- runner rules; any other argument may be kept by its callee.
+private pure func runner_of(
+    admission: Admission,
+    parameter: model.CallableParameterId
+) -> ClosureRunner:
+    owner = parameter.callable_owner()
+
+    if admission.designated.permit_runs.contains(owner):
+        PermitRun
+    else if admission.designated.worker_tasks.contains(owner):
+        WorkerTask
+    else if admission.designated.service_tasks.contains(owner):
+        ServiceTask
+    else:
+        KeptArgument
+
+
+private pure func forwarded_name(
+    admission: Admission,
+    parameter: model.CallableParameterId
+) -> Option[NameId]:
+    function ?= admission.functions.get(
+        parameter
+            .callable_owner()
+            .function_number()
+    )
+
+    written ?= function.declaration.parameters.get(parameter.callable_position())
+
+    match written.binder:
+        NamedBinder(name): Some(name.id)
+        DiscardBinder(_): None
+
+
+-- A scoped argument that is no closure literal. A forwarded parameter has a written
+-- name; a stored callable's capture is not known here, since a binding's facts are only
+-- whether it is scoped.
+private pure func scoped_argument_holding(
+    admission: Admission,
+    choice: model.CallableChoice,
+    holds_scoped: Bool
+) -> Option[errors.KeptHolding]:
+    forwarded: Option[NameId] = match choice:
+        model.ForwardedCallable(parameter): admission.forwarded_name(parameter)
+        _: None
+
+    match (holds_scoped, forwarded):
+        (False, _): None
+        (True, Some(name)): Some(errors.HoldsNamedScopedArgument(name))
+        (True, None): Some(errors.HoldsScopedArgument)
+
+
+private pure func admit_expression(
+    admission: Admission,
+    value: model.CheckedExpr,
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    match value.form:
+        model.ReadBinding(id):
+            facts.bindings
+                .get(id.binding_number())
+                .or_checker_invariant(value.span, errors.InvalidInferenceWorklist)
+        model.ReadCapture(id):
+            facts.captures
+                .get(id.capture_number())
+                .or_checker_invariant(value.span, errors.InvalidInferenceWorklist)
+        model.MakeCallable(choice):
+            admission.admit_choice(choice, value.span, facts)
+        model.InvokeFunction(call):
+            admission.admit_call(call, facts)
+        model.Match(joined):
+            admission
+                .admit_join(joined, facts)
+                .map(pure func(loan) -> BindingLoan:
+                    if value.value_type == model.VoidType:
+                        PlainLoan
+                    else:
+                        loan
+                )
+        model.PermissionScope(scope):
+            admission
+                .admit_statements(scope.statements, facts)
+                .and_then(pure func(completed) -> Result[BindingLoan, CheckError]:
+                    admission.admit_expression(scope.value, completed)
+                )
+                .map(pure func(loan) -> BindingLoan:
+                    if value.value_type == model.VoidType:
+                        PlainLoan
+                    else:
+                        loan
+                )
+        model.FrameScope(scope):
+            admission
+                .admit_statements(scope.setup, facts)
+                .and_then(pure func(after_setup) -> Result[Facts, CheckError]:
+                    admission.admit_statements(scope.statements, after_setup)
+                )
+                .and_then(pure func(completed) -> Result[BindingLoan, CheckError]:
+                    admission.admit_expression(scope.value, completed)
+                )
+                .map(pure func(loan) -> BindingLoan:
+                    if value.value_type == model.VoidType:
+                        PlainLoan
+                    else:
+                        loan
+                )
+        model.ConstructVariant(_, children):
+            admission.admit_variant_construction(value, children, facts)
+        model.ConstructList(children) | model.ConstructTuple(children):
+            admission.admit_construction(value, children, facts)
+        model.ConstructRecord(_, fields):
+            admission.admit_construction(value, fields.map(pure func(field): field.value), facts)
+        model.UpdateRecord(_, update):
+            admission.admit_construction(
+                value,
+                [update.base].concat(update.replacements.map(pure func(field): field.value)),
+                facts
+            )
+        model.ReadRecordField(child, _) | model.ReadTupleElement(child, _):
+            admission
+                .admit_expression(child, facts)
+                .map(pure func(_): PlainLoan)
+        -- A constant holds no resource (constant_annotations), so no loan.
+        model.LiteralVoid | model.LiteralInteger(_) | model.LiteralFloat(_) | model.LiteralString(_) | model.ReadConstant(_):
+            Ok(PlainLoan)
+
+
+-- A resource union's construction is the one place a lent resource is held by
+-- another value: each payload may be a lent resource, and the union is lent as they
+-- are. A scoped or held callable is refused, because a `match` binds the payload as
+-- an ordinary value, which could be kept. A wrapper over a held service handle
+-- propagates `HeldHandleLoan`.
+private pure func admit_variant_construction(
+    admission: Admission,
+    value: model.CheckedExpr,
+    children: List[model.CheckedExpr],
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    constructed ?= admission.viewed(value.value_type, value.span)
+    whole ?= constructed.as_resource(admission.inventory, value.span)
+
+    match whole:
+        Some(DeclaredResource(_)) | Some(WorkerGroupHandle(_)) | Some(ServiceHandle(_)):
+            var admitted: Result[BindingLoan, CheckError] = Ok(PlainLoan)
+
+            for child in children:
+                match admitted:
+                    Ok(loan):
+                        admitted = admission
+                            .admit_expression(child, facts)
+                            .and_then(pure func(child_loan) -> Result[BindingLoan, CheckError]:
+                                if child_loan.is_callable_loan():
+                                    Err(scoped_error(child.span, errors.ScopedPayload))
+                                else if child_loan == HeldHandleLoan:
+                                    Ok(HeldHandleLoan)
+                                else:
+                                    Ok(loan)
+                            )
+                    Err(_):
+                        break
+
+            admitted
+        Some(ChannelEnd(_, _)) | None:
+            admission.admit_construction(value, children, facts)
+
+
+-- An inferred container type has no written type-use boundary: `[consume]`
+-- would otherwise hide a resource-taking callable in a List. A construction
+-- is never scoped, and none of its children may hold a loan.
+private pure func admit_construction(
+    admission: Admission,
+    value: model.CheckedExpr,
+    children: List[model.CheckedExpr],
+    facts: Facts
+) -> Result[BindingLoan, CheckError]:
+    constructed ?= admission.viewed(value.value_type, value.span)
+
+    _: Void ?= constructed
+        .type_children()
+        .first_mentioned(admission.inventory, value.span)
+        .refuse(value.span, errors.ResourceInferredType(constructed))
+
+    _: Void ?= admission.admit_storage(children, facts)
+    Ok(PlainLoan)

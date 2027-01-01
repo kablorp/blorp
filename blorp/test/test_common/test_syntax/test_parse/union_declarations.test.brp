@@ -1,0 +1,373 @@
+import:
+    bool: and
+    testing: TestFailure
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES, name_spelling
+    ../../../../src/common/syntax/parse: ParsedModule, module_contents, module_names, parse_module
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        DiagnosticNote(PreviousDeclaration),
+        ParsedUnion,
+        UnionKind(OrdinaryUnion, FixedUnion),
+        Visibility(Public, Private),
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant)
+
+
+private pure func parsed(source: String) -> Result[ParsedModule, Diagnostic]:
+    match lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names):
+        Err(failure): Err(failure.error)
+        Ok(tokens): parse_module(tokens, ROOT_MODULE_ID)
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match parsed(source):
+        Ok(_):
+            False
+        Err(error):
+            and(
+                and(
+                    error.span.source == module_source(ROOT_MODULE_ID),
+                    and(error.span.start == start, error.span.end == end)
+                ),
+                and(and(error.message == message, error.help == help), error.note.is_none())
+            )
+
+
+private pure func is_private(declaration: ParsedUnion) -> Bool:
+    match declaration.visibility:
+        Public: False
+        Private(_): True
+
+
+-- `union` and `fixed union` both declare a union, public or private, in
+-- source order; only the second records that it was written `fixed`.
+pure test func union_and_fixed_union_declare_unions() -> Result[Void, TestFailure]:
+    source = "union First:\n    A\nprivate union Second:\n    B\nfixed union Third:\n    C\nprivate fixed union Fourth:\n    D\n"
+
+    module ?= parsed(source)
+    names = module_names(module)
+    unions = module_contents(module).unions
+
+    match unions:
+        [first, second, third, fourth]:
+            assert name_spelling(names, first.type_name.id) == Some("First")
+
+            assert first
+                .is_private()
+                .not()
+
+            assert name_spelling(names, second.type_name.id) == Some("Second")
+            assert second.is_private()
+            assert name_spelling(names, third.type_name.id) == Some("Third")
+
+            assert third
+                .is_private()
+                .not()
+
+            assert name_spelling(names, fourth.type_name.id) == Some("Fourth")
+            assert fourth.is_private()
+            assert first.kind == OrdinaryUnion
+            assert second.kind == OrdinaryUnion
+            assert third.kind == FixedUnion
+            assert fourth.kind == FixedUnion
+        _:
+            assert False, "expected 4 unions, not ${unions.length()}"
+
+    Ok(void)
+
+
+pure test func union_declares_type_parameters() -> Result[Void, TestFailure]:
+    module ?= parsed("union Box[t]:\n    Full(t)\n    Empty\n")
+    unions = module_contents(module).unions
+
+    match unions:
+        [declaration]: assert declaration.type_parameters.length() == 1
+        _: assert False, "expected 1 union, not ${unions.length()}"
+
+    Ok(void)
+
+
+-- `fixed` is contextual, so a function may still be named `fixed`.
+pure test func fixed_remains_a_function_name() -> Result[Void, TestFailure]:
+    module ?= parsed("func fixed() -> Int:\n    1\n")
+
+    assert module_contents(module).functions.length() == 1
+    Ok(void)
+
+
+-- `private` before a variant is read as its mark, keeping the keyword's
+-- span; an unmarked variant is public as written.
+pure test func a_variant_may_be_marked_private() -> Result[Void, TestFailure]:
+    module ?= parsed("union UserId:\n    private Underlying(Int)\n    Other\n")
+    unions = module_contents(module).unions
+
+    match unions:
+        [declaration]:
+            variants = declaration.variants
+
+            match variants:
+                [marked, unmarked]:
+                    match marked.visibility:
+                        HiddenVariant(mark):
+                            assert mark.start == 18
+                            assert mark.end == 25
+                        _:
+                            assert False, "expected a hidden variant, not ${debug.to_string(marked.visibility)}"
+
+                    assert unmarked.visibility == PublicVariant
+                    assert marked.fields.length() == 1
+                _:
+                    assert False, "expected 2 variants, not ${variants.length()}"
+        _:
+            assert False, "expected 1 union, not ${unions.length()}"
+
+    Ok(void)
+
+
+-- The second variant of one name is reported, with a note at the first.
+pure test func a_union_rejects_a_duplicate_variant() -> Result[Void, TestFailure]:
+    error ?= testing.expect_err(
+        parsed("union UserId:\n    Underlying(Int)\n    Underlying\n").map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    match error.note:
+        Some(PreviousDeclaration(first)):
+            assert first.start == 18
+            assert first.end == 28
+        _:
+            assert False, "expected a note at the first variant, not ${debug.to_string(error.note)}"
+
+    assert error.span.start == 38
+    assert error.span.end == 48
+    assert error.message == "UserId already has a variant named Underlying"
+    assert error.help == "rename one of them"
+    Ok(void)
+
+
+pure test func a_variant_may_be_marked_private_create() -> Result[Void, TestFailure]:
+    module ?= parsed("union Validated[a]:\n    private_create Valid(a)\n    Invalid(String)\n")
+    unions = module_contents(module).unions
+
+    match unions:
+        [declaration]:
+            variants = declaration.variants
+
+            match variants:
+                [marked, unmarked]:
+                    match marked.visibility:
+                        PrivateCreateVariant(mark):
+                            assert mark.start == 24
+                            assert mark.end == 38
+                        _:
+                            assert False, "expected a private_create variant, not ${debug.to_string(marked.visibility)}"
+
+                    assert unmarked.visibility == PublicVariant
+                    assert marked.fields.length() == 1
+                _:
+                    assert False, "expected 2 variants, not ${variants.length()}"
+        _:
+            assert False, "expected 1 union, not ${unions.length()}"
+
+    Ok(void)
+
+
+pure test func a_payload_free_variant_may_be_marked_private_create() -> Result[Void, TestFailure]:
+    module ?= parsed("union Auth:\n    private_create Authenticated\n    Guest\n")
+    unions = module_contents(module).unions
+
+    match unions:
+        [declaration]:
+            variants = declaration.variants
+
+            match variants:
+                [marked, _]:
+                    match marked.visibility:
+                        PrivateCreateVariant(_):
+                            void
+                        _:
+                            assert False, "expected a private_create variant, not ${debug.to_string(marked.visibility)}"
+
+                    assert marked.fields.is_empty()
+                _:
+                    assert False, "expected 2 variants, not ${variants.length()}"
+        _:
+            assert False, "expected 1 union, not ${unions.length()}"
+
+    Ok(void)
+
+
+pure test func private_create_remains_an_ordinary_identifier() -> Result[Void, TestFailure]:
+    module ?= parsed("func private_create(private_create: Int) -> Int:\n    private_create\n")
+
+    assert module_contents(module).functions.length() == 1
+    Ok(void)
+
+
+pure test "union and fixed union declare unions":
+    assert union_and_fixed_union_declare_unions()
+
+
+-- A fixed union is stored inline at one known size, so it has no type
+-- parameters; the whole written list is reported.
+pure test "fixed union rejects type parameters":
+    assert rejects(
+        "fixed union Box[t, u]:\n    Full(t)\n    Empty\n",
+        15,
+        21,
+        "a fixed union cannot declare type parameters",
+        "remove fixed to declare an ordinary generic union, or remove the type parameters"
+    )
+
+
+pure test "union declares type parameters":
+    assert union_declares_type_parameters()
+
+
+pure test "fixed remains a function name":
+    assert fixed_remains_a_function_name()
+
+
+-- At column 1 `fixed:` is still read as a constant, which must be upper-snake.
+pure test "fixed at column 1 is a constant name in the wrong form":
+    assert rejects(
+        "fixed: Int = 1\n",
+        0,
+        5,
+        "a constant is written in UPPER_SNAKE_CASE",
+        "write `FIXED`"
+    )
+
+
+pure test "private fixed requires record or union":
+    assert rejects(
+        "private fixed Choice:\n    First\n",
+        14,
+        20,
+        "expected 'record' or 'union' after 'fixed'",
+        "write fixed record Name { field: Int } or fixed union Choice:"
+    )
+
+
+pure test "fixed requires record or union":
+    assert rejects(
+        "fixed Choice:\n    First\n",
+        6,
+        12,
+        "expected 'record' or 'union' after 'fixed'",
+        "write fixed record Name { field: Int } or fixed union Choice:"
+    )
+
+
+pure test "union header requires a colon":
+    assert rejects(
+        "union Choice\n    First\n",
+        12,
+        13,
+        "expected ':' after the union type name",
+        "write union Choice: or union Box[t]:"
+    )
+
+
+pure test "a variant may be marked private":
+    assert a_variant_may_be_marked_private()
+
+
+pure test "a union rejects a duplicate variant":
+    assert a_union_rejects_a_duplicate_variant()
+
+
+pure test "a variant cannot share its union's name":
+    assert rejects(
+        "union UserId:\n    UserId(Int)\n",
+        18,
+        24,
+        "variant UserId shares its union's name",
+        "name the variant, for example UserId.Underlying, so that UserId always means the type"
+    )
+
+
+-- A private union's variants are already private, so the mark is reported.
+pure test "a private union's variant carries no private mark":
+    assert rejects(
+        "private union Step:\n    Stay\n    private Shift\n",
+        33,
+        40,
+        "Step is private, so its variants already are",
+        "remove private from Shift"
+    )
+
+
+pure test "a variant may be marked private_create":
+    assert a_variant_may_be_marked_private_create()
+
+
+pure test "a payload-free variant may be marked private_create":
+    assert a_payload_free_variant_may_be_marked_private_create()
+
+
+pure test "a private union's variant carries no private_create mark":
+    assert rejects(
+        "private union Step:\n    Stay\n    private_create Shift\n",
+        33,
+        47,
+        "Step is private, so its variants already are",
+        "remove private_create from Shift"
+    )
+
+
+pure test "a variant cannot be both private and private_create":
+    both_message = "a variant cannot be both private and private_create"
+    both_help = "use private to hide the variant completely, or private_create to allow matching elsewhere"
+
+    assert rejects("union U:\n    private private_create A\n", 21, 35, both_message, both_help)
+        .and(rejects("union U:\n    private_create private A\n", 28, 35, both_message, both_help))
+        .and(
+            rejects(
+                "union U:\n    private_create private_create A\n",
+                28,
+                42,
+                "duplicate private_create on variant",
+                "remove the extra private_create"
+            )
+        )
+
+
+pure test "private_create remains an ordinary identifier":
+    assert private_create_remains_an_ordinary_identifier()
+
+
+pure test "private_create at declaration level is rejected":
+    assert rejects(
+        "private_create union Choice:\n    First\n",
+        0,
+        14,
+        "private_create applies only to records and union variants",
+        "mark each variant that only this module may build, as in private_create Valid(String)"
+    )
+        .and(
+            rejects(
+                "private private_create union Choice:\n    First\n",
+                8,
+                22,
+                "private_create applies only to records and union variants",
+                "mark each variant that only this module may build, as in private_create Valid(String)"
+            )
+        )
+        .and(
+            rejects(
+                "private_create: Int = 1\n",
+                0,
+                14,
+                "a constant is written in UPPER_SNAKE_CASE",
+                "write `PRIVATE_CREATE`"
+            )
+        )

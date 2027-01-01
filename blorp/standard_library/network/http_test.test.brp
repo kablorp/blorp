@@ -1,0 +1,1216 @@
+---
+Zero-permission unit tests for `network/http_test`: `RequestBuilder`,
+`RequestError`, `serve_request`, `serve_session`, `serve_raw`, and handler
+integrations with `routing`, `postgres/pool.fake_postgres_pool`, `mock`
+services, `mock http_client.send`, and `workers` + `first.simulate`.
+---
+import:
+    bytes: Bytes, from_list, String methods
+    first: simulate
+    json: Json(Object, Text), integer
+    list: repeat
+    network/http:
+        BAD_REQUEST,
+        CONTENT_TOO_LARGE,
+        CREATED,
+        DEFAULT_LIMITS,
+        Field,
+        Framing(Chunked, Length, NoBody),
+        GET,
+        HEAD,
+        MessageFault(BodyTooLarge, ExcessChunkFraming, HeaderSectionTooLarge, TooManyFields),
+        Method,
+        NO_CONTENT,
+        NOT_MODIFIED,
+        OK,
+        OPTIONS,
+        POST,
+        REQUEST_HEADER_FIELDS_TOO_LARGE,
+        RESET_CONTENT,
+        ReadOutcome(Complete),
+        Rejection(InvalidMessage, MissingHost, TargetTooLong),
+        Response,
+        Status,
+        URI_TOO_LONG,
+        Version(Http10, Http11),
+        find_field,
+        find_field_values,
+        is_server_wide,
+        read_request_head,
+        to_fields
+    network/http_client as http_client: HttpRequest, HttpResponse
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, ServerSettings
+    network/http_test:
+        BodyJsonError(InvalidJson, NotUtf8),
+        DEFAULT_RAW_OPTIONS,
+        RawExchange,
+        RawOptions,
+        RecordedResponse,
+        RequestBuilder,
+        RequestError(
+            AsteriskWithoutOptions,
+            ChunkedOnHttp10,
+            InvalidHeaderName,
+            InvalidHeaderValue,
+            InvalidHost,
+            InvalidTarget,
+            ManagedHeader,
+            RepeatedHost,
+            UnsupportedExpectation
+        ),
+        body_json,
+        body_text,
+        build,
+        get_header,
+        get_header_values,
+        serve_raw,
+        serve_raw_with,
+        serve_request,
+        serve_request_with,
+        serve_session,
+        serve_session_with,
+        test_request,
+        with_body,
+        with_chunked,
+        with_expect_continue,
+        with_header,
+        with_headers,
+        with_host,
+        with_json,
+        with_peer,
+        with_persistent,
+        with_query,
+        with_secured,
+        with_text,
+        with_version,
+        written_text
+    network/ip_address: LOOPBACK_IPV4, LOOPBACK_IPV6, to_ip_address
+    postgres: pgsql
+    postgres/pool:
+        FakeOutcome(FakeRows),
+        PostgresPool,
+        fake_postgres_pool,
+        fake_row,
+        fake_rule,
+        fake_statements,
+        once,
+        query,
+        with_params
+    postgres/values: DecodeError, PgParameter(Value), PgValue, Row, int
+    routing: Endpoint, Routed(Answered, Found), on, routed
+    service: ActionStep(Reply)
+    testing: TestFailure
+    time: from_unix_seconds, milliseconds, seconds
+    url: to_url
+    workers as worker_pool: WorkerGroup, workers
+
+
+private pure func text_response(status: Status, text: String) -> Response:
+    {
+        status = status,
+        fields = to_fields([("content-type", "text/plain")]).get_or([]),
+        body = text.to_bytes()
+    }
+
+
+private pure func echo_answer(req: Request) -> Response:
+    summary = "${req.head.method} ${req.head.target} peer=${req.peer} body=${req.body.to_text().get_or("<bin>")}"
+    text_response(OK, summary)
+
+
+pure test func builder_defaults_and_targets() -> Result[Void, TestFailure]:
+    req ?= test_request(GET, "/orders?limit=10").build()
+    assert req.head.method == GET
+    assert req.head.target.scheme == "http"
+    assert req.head.target.path == "/orders"
+    assert req.head.target.query == Some("limit=10")
+    assert req.head.version == Http11
+    assert req.head.persistent
+    assert req.head.framing == NoBody
+    assert req.head.expects_continue.not()
+    assert find_field(req.head.fields, "host") == Some("localhost")
+    assert req.peer == LOOPBACK_IPV4
+    assert req.body.is_empty()
+
+    -- Asterisk target with OPTIONS.
+    star ?= test_request(OPTIONS, "*").build()
+    assert is_server_wide(star.head)
+
+    -- Absolute http/https URLs: default port stripping, secured flag, and empty-path rules.
+    https_req ?= test_request(GET, "https://api.example.com:443/v1/items").build()
+    assert https_req.head.target.scheme == "https"
+    assert find_field(https_req.head.fields, "host") == Some("api.example.com")
+    assert https_req.head.target.path == "/v1/items"
+
+    custom_port ?= test_request(GET, "http://api.example.com:8080").build()
+    assert custom_port.head.target.scheme == "http"
+    assert find_field(custom_port.head.fields, "host") == Some("api.example.com:8080")
+    assert custom_port.head.target.path == "/"
+    assert is_server_wide(custom_port.head).not()
+
+    opt_wide ?= test_request(OPTIONS, "http://api.example.com:8080").build()
+    assert is_server_wide(opt_wide.head)
+    assert find_field(opt_wide.head.fields, "host") == Some("api.example.com:8080")
+
+    opt_query ?= test_request(OPTIONS, "http://api.example.com:8080?a=1").build()
+    assert is_server_wide(opt_query.head).not()
+    assert opt_query.head.target.path == "/"
+    assert opt_query.head.target.query == Some("a=1")
+
+    -- Explicit with_secured and with_host override URL defaults.
+    overridden ?= test_request(GET, "https://old.example.com/p")
+        .with_secured(False)
+        .with_host("new.example.com:9000")
+        .build()
+
+    assert overridden.head.target.scheme == "http"
+    assert find_field(overridden.head.fields, "host") == Some("new.example.com:9000")
+    Ok(void)
+
+
+pure test "RequestBuilder defaults and targets":
+    assert builder_defaults_and_targets()
+
+
+pure test func builder_query_headers_and_body_modifiers() -> Result[Void, TestFailure]:
+    -- Query edge cases: empty list no-op, bare '?', existing '?', plain path, chaining.
+    q_empty ?= test_request(GET, "/orders")
+        .with_query([])
+        .build()
+
+    assert q_empty.head.target.query == None
+
+    q_bare ?= test_request(GET, "/orders?")
+        .with_query([("a", "1"), ("b", "two words")])
+        .build()
+
+    assert q_bare.head.target.query == Some("a=1&b=two+words")
+
+    q_join ?= test_request(GET, "/orders?x=0")
+        .with_query([("y", "1")])
+        .with_query([("z", "2")])
+        .build()
+
+    assert q_join.head.target.query == Some("x=0&y=1&z=2")
+
+    -- Headers: case-lowering, duplicates, client Date, Host setter vs with_header("Host"), Expect.
+    h_req ?= test_request(POST, "/items")
+        .with_header("Host", "first.example")
+        .with_host("override.example")
+        .with_headers([
+            ("X-Tag", "one"),
+            ("x-tag", "two"),
+            ("Date", "Thu, 01 Jan 1970 00:00:00 GMT")
+        ])
+        .with_header("Expect", "100-CONTINUE")
+        .with_text("hello")
+        .with_peer(LOOPBACK_IPV6)
+        .build()
+
+    assert find_field(h_req.head.fields, "host") == Some("override.example")
+    assert find_field_values(h_req.head.fields, "x-tag") == ["one", "two"]
+    assert find_field(h_req.head.fields, "date") == Some("Thu, 01 Jan 1970 00:00:00 GMT")
+    assert h_req.head.expects_continue
+    assert h_req.head.framing == Length(5)
+    assert h_req.body == "hello".to_bytes()
+    assert h_req.peer == LOOPBACK_IPV6
+
+    -- Expect on empty body or Http10 keeps expects_continue False per RFC 9110.
+    no_body_exp ?= test_request(GET, "/")
+        .with_expect_continue()
+        .build()
+
+    assert no_body_exp.head.expects_continue.not()
+
+    http10_exp ?= test_request(POST, "/")
+        .with_version(Http10)
+        .with_text("hi")
+        .with_expect_continue()
+        .build()
+
+    assert http10_exp.head.version == Http10
+    assert http10_exp.head.persistent.not()
+    assert http10_exp.head.expects_continue.not()
+
+    -- Persistence overrides on Http10 and Http11.
+    p10 ?= test_request(GET, "/")
+        .with_version(Http10)
+        .with_persistent(True)
+        .build()
+
+    assert p10.head.persistent
+
+    p11 ?= test_request(GET, "/")
+        .with_persistent(False)
+        .build()
+
+    assert p11.head.persistent.not()
+
+    -- with_json default content-type is order-independent; with_text/with_body clear it.
+    payload: Json = Object({ "ok" => integer(1) })
+
+    json_default ?= test_request(POST, "/j")
+        .with_json(payload)
+        .build()
+
+    assert find_field(json_default.head.fields, "content-type") == Some("application/json")
+    assert json_default.body == "{\"ok\":1}".to_bytes()
+
+    json_custom_before ?= test_request(POST, "/j")
+        .with_header("Content-Type", "application/vnd.custom+json")
+        .with_json(payload)
+        .build()
+
+    assert (
+        find_field_values(json_custom_before.head.fields, "content-type")
+        == ["application/vnd.custom+json"]
+    )
+
+    json_custom_after ?= test_request(POST, "/j")
+        .with_json(payload)
+        .with_header("content-type", "application/merge-patch+json")
+        .build()
+
+    assert (
+        find_field_values(json_custom_after.head.fields, "content-type")
+        == ["application/merge-patch+json"]
+    )
+
+    cleared_text ?= test_request(POST, "/j")
+        .with_json(payload)
+        .with_text("plain")
+        .build()
+
+    assert find_field(cleared_text.head.fields, "content-type") == None
+    assert cleared_text.body == "plain".to_bytes()
+
+    cleared_body ?= test_request(POST, "/j")
+        .with_json(payload)
+        .with_body("raw".to_bytes())
+        .build()
+
+    assert find_field(cleared_body.head.fields, "content-type") == None
+    assert cleared_body.body == "raw".to_bytes()
+
+    -- Chunked framing on Http11.
+    chunked ?= test_request(POST, "/c")
+        .with_text("part")
+        .with_chunked()
+        .build()
+
+    assert chunked.head.framing == Chunked
+    Ok(void)
+
+
+pure test "RequestBuilder modifiers, JSON content-type, persistence, and framing":
+    assert builder_query_headers_and_body_modifiers()
+
+
+pure test "RequestBuilder error variants and first-time-user messages":
+    assert test_request(GET, "orders").build() == Err(InvalidTarget("orders"))
+
+    assert (
+        "${RequestError.InvalidTarget("orders")}"
+        == "invalid request target 'orders': write an origin-form path starting with '/' such as '/orders?limit=10', '*' for OPTIONS, or an http/https URL without user info or fragment"
+    )
+
+    assert test_request(GET, "/a#frag").build() == Err(InvalidTarget("/a#frag"))
+
+    assert (
+        test_request(GET, "http://user@example.com/a").build()
+        == Err(InvalidTarget("http://user@example.com/a"))
+    )
+
+    assert (
+        test_request(OPTIONS, "*")
+            .with_query([("a", "1")])
+            .build()
+        == Err(InvalidTarget("*"))
+    )
+
+    assert test_request(GET, "*").build() == Err(AsteriskWithoutOptions)
+
+    assert (
+        "${RequestError.AsteriskWithoutOptions}"
+        == "request target '*' is only valid with OPTIONS: use OPTIONS, or pass a path starting with '/' such as '/'"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_host("bad/host")
+            .build()
+        == Err(InvalidHost("bad/host"))
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_host("")
+            .build()
+        == Err(InvalidHost(""))
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_host("u@example.com")
+            .build()
+        == Err(InvalidHost("u@example.com"))
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_host("example.com:abc")
+            .build()
+        == Err(InvalidHost("example.com:abc"))
+    )
+
+    assert test_request(GET, "/")
+        .with_host("[::1]:8080")
+        .build()
+        .is_ok()
+
+    assert (
+        test_request(GET, "/")
+            .with_header("x-a", "héllo")
+            .build()
+        == Err(InvalidHeaderValue("x-a", "héllo"))
+    )
+
+    assert (
+        "${RequestError.InvalidHost("bad/host")}"
+        == "invalid Host 'bad/host': write 'host' or 'host:port' with no scheme, path, query, fragment, or user info"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Host", "a.test")
+            .with_header("host", "b.test")
+            .build()
+        == Err(RepeatedHost)
+    )
+
+    assert (
+        "${RequestError.RepeatedHost}"
+        == "more than one Host header was added: set the host once with .with_host(...) or .with_header(\"Host\", ...)"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Bad Name", "v")
+            .build()
+        == Err(InvalidHeaderName("Bad Name"))
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("", "v")
+            .build()
+        == Err(InvalidHeaderName(""))
+    )
+
+    assert (
+        "${RequestError.InvalidHeaderName("Bad Name")}"
+        == "invalid header name 'Bad Name': a header name must be one or more ASCII token characters"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("x-a", " leading")
+            .build()
+        == Err(InvalidHeaderValue("x-a", " leading"))
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("x-a", "bad\r\nline")
+            .build()
+        == Err(InvalidHeaderValue("x-a", "bad\r\nline"))
+    )
+
+    assert (
+        "${RequestError.InvalidHeaderValue("x-a", "bad")}"
+        == "invalid value for header 'x-a': values must be visible ASCII with optional inner spaces or tabs and no control characters or leading/trailing whitespace; use serve_raw for raw wire bytes"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Content-Length", "5")
+            .build()
+        == Err(ManagedHeader("content-length"))
+    )
+
+    assert (
+        "${RequestError.ManagedHeader("content-length")}"
+        == "header 'content-length' is managed by the builder: set body content with .with_body(...), .with_text(...), or .with_json(...), or use serve_raw to test malformed framing"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Transfer-Encoding", "chunked")
+            .build()
+        == Err(ManagedHeader("transfer-encoding"))
+    )
+
+    assert (
+        "${RequestError.ManagedHeader("transfer-encoding")}"
+        == "header 'transfer-encoding' is managed by the builder: use .with_chunked(), or use serve_raw to test malformed framing"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Connection", "close")
+            .build()
+        == Err(ManagedHeader("connection"))
+    )
+
+    assert (
+        "${RequestError.ManagedHeader("connection")}"
+        == "header 'connection' is managed by the builder: use .with_persistent(True/False), or use serve_raw to test raw connection headers"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Upgrade", "h2c")
+            .build()
+        == Err(ManagedHeader("upgrade"))
+    )
+
+    assert (
+        "${RequestError.ManagedHeader("upgrade")}"
+        == "header 'upgrade' is managed by the builder; use serve_raw to send raw wire bytes"
+    )
+
+    assert (
+        test_request(GET, "/")
+            .with_header("Expect", "200-ok")
+            .build()
+        == Err(UnsupportedExpectation("200-ok"))
+    )
+
+    assert (
+        "${RequestError.UnsupportedExpectation("200-ok")}"
+        == "unsupported Expect value '200-ok': only '100-continue' is supported; use serve_raw to test 417 Expectation Failed"
+    )
+
+    assert (
+        test_request(POST, "/")
+            .with_version(Http10)
+            .with_chunked()
+            .build()
+        == Err(ChunkedOnHttp10)
+    )
+
+    assert (
+        "${RequestError.ChunkedOnHttp10}"
+        == "Transfer-Encoding: chunked is not allowed in HTTP/1.0 (RFC 9112): use Http11 or omit .with_chunked()"
+    )
+
+
+test func serve_request_wire_semantics() -> Result[Void, TestFailure]:
+    -- Basic response with repeated headers, deterministic Date, and JSON decoding.
+    req ?= test_request(POST, "/echo")
+        .with_text("hi")
+        .build()
+
+    res = serve_request(req, func(r: Request) -> Response:
+        fields = to_fields([
+            ("content-type", "application/json"),
+            ("set-cookie", "a=1"),
+            ("set-cookie", "b=2")
+        ]).get_or([])
+
+        {
+            status = CREATED,
+            fields = fields,
+            body = "{\"got\":\"${r.body.to_text().get_or("")}\"}".to_bytes()
+        }
+    )
+
+    assert res.status == CREATED
+    assert res.get_header("Content-Type") == Some("application/json")
+    assert res.get_header_values("Set-Cookie") == ["a=1", "b=2"]
+    assert res.get_header("Date") == Some("Thu, 01 Jan 1970 00:00:00 GMT")
+    assert res.get_header("X-Missing") == None
+    assert res.get_header_values("X-Missing") == []
+    assert res.body_text() == Some("{\"got\":\"hi\"}")
+    assert res.kept_open
+    assert res.sent_continue.not()
+    assert res.rejection == None
+
+    doc ?= res.body_json()
+    assert doc == Object({ "got" => Text("hi") })
+
+    -- BodyJsonError cases: NotUtf8 and InvalidJson.
+    bad_utf8 = serve_request(req, func(_: Request) -> Response:
+        { status = OK, fields = [], body = from_list([255, 254]) }
+    )
+
+    assert bad_utf8.body_text() == None
+    assert bad_utf8.body_json() == Err(NotUtf8)
+    assert "${BodyJsonError.NotUtf8}" == "response body is not valid UTF-8"
+
+    bad_json = serve_request(req, func(_: Request) -> Response:
+        text_response(OK, "{not json")
+    )
+
+    match bad_json.body_json():
+        Err(InvalidJson(err)):
+            assert "${BodyJsonError.InvalidJson(err)}".starts_with(
+                "response body is not valid JSON: "
+            )
+        _:
+            assert False, "expected InvalidJson"
+
+    -- HEAD strips wire body while preserving Content-Length.
+    head_req ?= test_request(HEAD, "/doc").build()
+
+    head_res = serve_request(head_req, func(_: Request) -> Response:
+        text_response(OK, "123456")
+    )
+
+    assert head_res.status == OK
+    assert head_res.body.is_empty()
+    assert head_res.get_header("content-length") == Some("6")
+
+    -- 204, 205, 304 wire framing.
+    get_req ?= test_request(GET, "/doc").build()
+
+    r204 = serve_request(get_req, func(_: Request) -> Response:
+        text_response(NO_CONTENT, "drop")
+    )
+
+    assert r204.status == NO_CONTENT
+    assert r204.body.is_empty()
+    assert r204.get_header("content-length") == None
+
+    r205 = serve_request(get_req, func(_: Request) -> Response:
+        text_response(RESET_CONTENT, "drop")
+    )
+
+    assert r205.status == RESET_CONTENT
+    assert r205.body.is_empty()
+    assert r205.get_header("content-length") == Some("0")
+
+    r304 = serve_request(get_req, func(_: Request) -> Response:
+        text_response(NOT_MODIFIED, "drop")
+    )
+
+    assert r304.status == NOT_MODIFIED
+    assert r304.body.is_empty()
+    assert r304.get_header("content-length") == None
+
+    -- Chunked upload + Expect: 100-continue.
+    exp_req ?= test_request(POST, "/upload")
+        .with_text("chunk-data")
+        .with_chunked()
+        .with_expect_continue()
+        .build()
+
+    exp_res = serve_request(exp_req, echo_answer)
+    assert exp_res.status == OK
+    assert exp_res.sent_continue
+
+    assert exp_res.raw
+        .to_text()
+        .get_or("")
+        .starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
+
+    assert (
+        exp_res.body_text()
+        == Some("POST http://localhost/upload peer=127.0.0.1 body=chunk-data")
+    )
+
+    -- Empty chunked body.
+    empty_chunked ?= test_request(POST, "/empty")
+        .with_chunked()
+        .build()
+
+    empty_res = serve_request(empty_chunked, echo_answer)
+    assert empty_res.status == OK
+    assert empty_res.body_text() == Some("POST http://localhost/empty peer=127.0.0.1 body=")
+
+    -- Mutated `{ req | body = ... }` re-emits accurate Content-Length without desyncing.
+    mutated = { get_req | body = "mutated-body".to_bytes() }
+    mut_res = serve_request(mutated, echo_answer)
+    assert mut_res.status == OK
+    assert mut_res.body_text() == Some("GET http://localhost/doc peer=127.0.0.1 body=mutated-body")
+
+    -- Secured (https) requests preserve scheme through serve_request (absolute URL,
+    -- with_secured(True), and OPTIONS *).
+    https_url_req ?= test_request(GET, "https://api.example.com/v1").build()
+    https_url_res = serve_request(https_url_req, echo_answer)
+    assert https_url_res.body_text() == Some("GET https://api.example.com/v1 peer=127.0.0.1 body=")
+
+    secured_req ?= test_request(GET, "/secret")
+        .with_secured(True)
+        .build()
+
+    secured_res = serve_request(secured_req, echo_answer)
+    assert secured_res.body_text() == Some("GET https://localhost/secret peer=127.0.0.1 body=")
+
+    secured_star ?= test_request(OPTIONS, "*")
+        .with_secured(True)
+        .build()
+
+    star_res = serve_request(secured_star, func(r: Request) -> Response:
+        text_response(OK, "${r.head.target.scheme}:${is_server_wide(r.head)}")
+    )
+
+    assert star_res.body_text() == Some("https:True")
+
+    -- HTTP/1.0 closes by default and stays open with with_persistent(True);
+    -- an HTTP/1.0 absolute-form Request without Host also round-trips cleanly.
+    http10_req ?= test_request(GET, "/v10")
+        .with_version(Http10)
+        .build()
+
+    r10 = serve_request(http10_req, echo_answer)
+    assert r10.status == OK
+    assert r10.kept_open.not()
+    assert r10.get_header("connection") == Some("close")
+
+    http10_keep ?= test_request(GET, "/v10")
+        .with_version(Http10)
+        .with_persistent(True)
+        .build()
+
+    r10_keep = serve_request(http10_keep, echo_answer)
+    assert r10_keep.status == OK
+    assert r10_keep.kept_open
+
+    match read_request_head(
+        "GET http://old.example/path HTTP/1.0\r\n\r\n".to_bytes(),
+        0,
+        0,
+        False,
+        DEFAULT_LIMITS
+    ):
+        Complete(abs10_head, _):
+            abs10_res = serve_request(
+                { head = abs10_head, body = from_list([]), peer = LOOPBACK_IPV4 },
+                echo_answer
+            )
+
+            assert abs10_res.status == OK
+            assert abs10_res.body_text() == Some("GET http://old.example/path peer=127.0.0.1 body=")
+        _:
+            assert False, "expected HTTP/1.0 absolute-form head"
+
+    -- Server strips response OWNED_NAMES (client Date / Content-Length echoed back)
+    -- and emits its own Date and Content-Length.
+    owned_req ?= test_request(POST, "/owned")
+        .with_header("Date", "Wed, 01 Jan 2025 00:00:00 GMT")
+        .with_text("1234567890")
+        .build()
+
+    owned_res = serve_request(owned_req, func(r: Request) -> Response:
+        { status = OK, fields = r.head.fields, body = "ok".to_bytes() }
+    )
+
+    assert owned_res.get_header("date") == Some("Thu, 01 Jan 1970 00:00:00 GMT")
+    assert owned_res.get_header("content-length") == Some("2")
+    assert owned_res.get_header_values("date") == ["Thu, 01 Jan 1970 00:00:00 GMT"]
+
+    -- Responses larger than JOINED_CONTENT_BYTES (16_384) split-send intact.
+    big_body = repeat("x", 20_000).join("")
+
+    big_res = serve_request(get_req, func(_: Request) -> Response:
+        text_response(OK, big_body)
+    )
+
+    assert big_res.status == OK
+    assert big_res.body_text() == Some(big_body)
+
+    -- Zero request_timeout does not spuriously time out a body-bearing request in memory.
+    zero_timeout: ServerSettings = { DEFAULT_SERVER_SETTINGS | request_timeout = milliseconds(0) }
+    zt_res = serve_request_with(req, zero_timeout, echo_answer)
+    assert zt_res.status == OK
+    assert zt_res.body_text() == Some("POST http://localhost/echo peer=127.0.0.1 body=hi")
+
+    -- Non-ASCII obs-text header value from read_request_head survives serialize_request.
+    obs_wire = (
+        "GET /obs HTTP/1.1\r\nHost: h\r\nX-Obs: a".to_bytes()
+        + from_list([233])
+        + "b\r\n\r\n".to_bytes()
+    )
+
+    match read_request_head(obs_wire, 0, 0, False, DEFAULT_LIMITS):
+        Complete(obs_head, _):
+            obs_res = serve_request(
+                { head = obs_head, body = from_list([]), peer = LOOPBACK_IPV4 },
+                func(r: Request) -> Response:
+                    matched = (
+                        find_field(r.head.fields, "x-obs")
+                        == find_field(obs_head.fields, "x-obs")
+                    )
+
+                    text_response(OK, "${matched}")
+            )
+
+            assert obs_res.body_text() == Some("True")
+        _:
+            assert False, "expected obs-text request head"
+
+    Ok(void)
+
+
+test "serve_request exercises HEAD, 204/205/304, 100-continue, chunked, JSON, and mutated body":
+    assert serve_request_wire_semantics()
+
+
+test func serve_request_limits_and_continue_rejections() -> Result[Void, TestFailure]:
+    tight_body: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+        limits = { DEFAULT_LIMITS | body_bytes = 4 }
+    }
+
+    -- Content-Length > body_bytes with Expect: 100-continue refuses 413 WITHOUT sending 100.
+    big_cl ?= test_request(POST, "/up")
+        .with_text("123456")
+        .with_expect_continue()
+        .build()
+
+    r413 = serve_request_with(big_cl, tight_body, echo_answer)
+    assert r413.status == CONTENT_TOO_LARGE
+    assert r413.sent_continue.not()
+    assert r413.kept_open.not()
+    assert r413.rejection == Some(InvalidMessage(BodyTooLarge))
+
+    -- Chunked + Expect: 100-continue + oversized body sends 100 AND refuses 413.
+    big_chunked ?= test_request(POST, "/up")
+        .with_text("123456")
+        .with_chunked()
+        .with_expect_continue()
+        .build()
+
+    r413_chunked = serve_request_with(big_chunked, tight_body, echo_answer)
+    assert r413_chunked.status == CONTENT_TOO_LARGE
+    assert r413_chunked.sent_continue
+    assert r413_chunked.kept_open.not()
+    assert r413_chunked.rejection == Some(InvalidMessage(BodyTooLarge))
+
+    assert r413_chunked.raw
+        .to_text()
+        .get_or("")
+        .starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 413 ")
+
+    -- Target longer than server limits (even > DEFAULT_LIMITS) builds cleanly and hits 414.
+    long_target = "/" + repeat("a", 9_000).join("")
+    req414 ?= test_request(GET, long_target).build()
+    r414 = serve_request(req414, echo_answer)
+    assert r414.status == URI_TOO_LONG
+    assert r414.rejection == Some(TargetTooLong)
+    assert r414.kept_open.not()
+
+    -- Too many headers hits 431.
+    tight_fields: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+        limits = { DEFAULT_LIMITS | header_fields = 2 }
+    }
+
+    req431 ?= test_request(GET, "/")
+        .with_header("x-a", "1")
+        .with_header("x-b", "2")
+        .build()
+
+    r431 = serve_request_with(req431, tight_fields, echo_answer)
+    assert r431.status == REQUEST_HEADER_FIELDS_TOO_LARGE
+    assert r431.rejection == Some(InvalidMessage(TooManyFields))
+
+    -- Oversized header section hits 431.
+    tight_head: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+        limits = { DEFAULT_LIMITS | header_section_bytes = 20 }
+    }
+
+    req_big_head ?= test_request(GET, "/")
+        .with_header("x-long", "12345678901234567890")
+        .build()
+
+    r431_size = serve_request_with(req_big_head, tight_head, echo_answer)
+    assert r431_size.status == REQUEST_HEADER_FIELDS_TOO_LARGE
+    assert r431_size.rejection == Some(InvalidMessage(HeaderSectionTooLarge))
+    Ok(void)
+
+
+test "serve_request_with enforces 413, 414, 431, and chunked 100-continue rejection":
+    assert serve_request_limits_and_continue_rejections()
+
+
+test func serve_session_lifecycle() -> Result[Void, TestFailure]:
+    assert serve_session([], echo_answer) == []
+
+    peer_ip ?= to_ip_address("10.0.0.7")
+
+    r1 ?= test_request(POST, "/first")
+        .with_peer(peer_ip)
+        .with_text("one")
+        .with_expect_continue()
+        .build()
+
+    r2 ?= test_request(GET, "/second")
+        .with_secured(True)
+        .build()
+
+    r3 ?= test_request(GET, "/close")
+        .with_persistent(False)
+        .build()
+
+    r4 ?= test_request(GET, "/never-reached").build()
+
+    turns = serve_session([r1, r2, r3, r4], echo_answer)
+    assert turns.length() == 3
+
+    t1 ?= turns.get(0)
+    assert t1.status == OK
+    assert t1.sent_continue
+    assert t1.kept_open
+    assert t1.body_text() == Some("POST http://localhost/first peer=10.0.0.7 body=one")
+
+    t2 ?= turns.get(1)
+    assert t2.status == OK
+    assert t2.sent_continue.not()
+    assert t2.kept_open
+    assert t2.get_header("connection") == None
+    assert t2.body_text() == Some("GET https://localhost/second peer=10.0.0.7 body=")
+
+    t3 ?= turns.get(2)
+    assert t3.status == OK
+    assert t3.kept_open.not()
+    assert t3.get_header("connection") == Some("close")
+    assert t3.body_text() == Some("GET http://localhost/close peer=10.0.0.7 body=")
+
+    -- Verify requests after Connection: close truly never run `answer`.
+    (counted_turns, calls) = mock (
+        AuthService = testing.mock_stateful(0, pure func(n: Int, _: AuthAction) -> (Int, AuthReply):
+            (n + 1, Allowed("${n + 1}"))
+        )
+    ):
+        with AuthService.start() as counter:
+            rs = serve_session([r3, r4], func(r: Request) -> Response:
+                count_text = match counter.call(Verify("turn")):
+                    Some(Allowed(s)): s
+                    _: "0"
+
+                text_response(OK, "${r.head.target.path}#${count_text}")
+            )
+
+            total = match counter.call(Verify("check")):
+                Some(Allowed(s)): s
+                _: "0"
+
+            (rs, total)
+
+    assert counted_turns.length() == 1
+    assert calls == "2"
+
+    -- Rejection mid-session also stops later requests from running.
+    tight: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+        limits = { DEFAULT_LIMITS | body_bytes = 2 }
+    }
+
+    bad ?= test_request(POST, "/too-big")
+        .with_text("12345")
+        .build()
+
+    after_rej = serve_session_with([r2, bad, r4], tight, echo_answer)
+    assert after_rej.length() == 2
+
+    assert (
+        after_rej
+            .get(1)
+            .map(pure func(r: RecordedResponse): r.status)
+        == Some(CONTENT_TOO_LARGE)
+    )
+
+    Ok(void)
+
+
+test "serve_session reuses connection, tracks per-turn 100-continue, and stops on close or rejection":
+    assert serve_session_lifecycle()
+
+
+test func serve_raw_behaviors() -> Result[Void, TestFailure]:
+    -- Empty wire input closes cleanly with no response or rejection.
+    empty = serve_raw("".to_bytes(), DEFAULT_SERVER_SETTINGS, echo_answer)
+    assert empty.written.is_empty()
+    assert empty.rejections == []
+    assert empty.written_text() == Some("")
+
+    -- Malformed HTTP (missing Host) produces 400 and records rejection with peer.
+    bad = serve_raw("GET / HTTP/1.1\r\n\r\n".to_bytes(), DEFAULT_SERVER_SETTINGS, echo_answer)
+    assert bad.rejections == [(MissingHost, LOOPBACK_IPV4)]
+
+    assert bad
+        .written_text()
+        .get_or("")
+        .starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    -- Pipelined requests in one buffer return both answers.
+    pipelined = "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+    pipe_res = serve_raw(pipelined.to_bytes(), DEFAULT_SERVER_SETTINGS, echo_answer)
+
+    pipe_text = pipe_res
+        .written_text()
+        .get_or("")
+
+    assert pipe_res.rejections == []
+    assert pipe_text.contains("GET http://h/a")
+    assert pipe_text.contains("GET http://h/b")
+
+    -- Custom RawOptions: peer, clock = None (no Date), custom clock, closing = True.
+    peer_ip ?= to_ip_address("192.0.2.9")
+
+    no_date_opts: RawOptions = { peer = peer_ip, clock = None, closing = False }
+
+    no_date = serve_raw_with(
+        "GET /x HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(),
+        DEFAULT_SERVER_SETTINGS,
+        no_date_opts,
+        echo_answer
+    )
+
+    no_date_text = no_date
+        .written_text()
+        .get_or("")
+
+    assert no_date_text.contains("peer=192.0.2.9")
+
+    assert no_date_text
+        .contains("date:")
+        .not()
+
+    closing_opts: RawOptions = { DEFAULT_RAW_OPTIONS |
+        clock = Some(from_unix_seconds(86_400)),
+        closing = True
+    }
+
+    closed = serve_raw_with(
+        pipelined.to_bytes(),
+        DEFAULT_SERVER_SETTINGS,
+        closing_opts,
+        echo_answer
+    )
+
+    closed_text = closed
+        .written_text()
+        .get_or("")
+
+    assert closed_text.contains("date: Fri, 02 Jan 1970 00:00:00 GMT\r\n")
+    assert closed_text.contains("connection: close\r\n")
+    assert closed_text.contains("GET http://h/a")
+
+    assert closed_text
+        .contains("GET http://h/b")
+        .not()
+
+    Ok(void)
+
+
+test "serve_raw and serve_raw_with handle empty input, rejections, pipelining, clock, and closing":
+    assert serve_raw_behaviors()
+
+
+-- The server's read of a whole body totals the framing of its chunks.
+test "a body of one-byte chunks with padded extensions is answered 400":
+    head = "POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    for length in [128, 1_024]:
+        chunk = "1;${repeat("b", length - 2).join("")}\r\nx\r\n"
+        body = repeat(chunk, 5_000).join("")
+        wire = "${head}${body}0\r\n\r\n"
+        padded = serve_raw(wire.to_bytes(), DEFAULT_SERVER_SETTINGS, echo_answer)
+
+        assert padded.rejections == [(InvalidMessage(ExcessChunkFraming), LOOPBACK_IPV4)]
+
+        assert padded
+            .written_text()
+            .get_or("")
+            .starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    honest = repeat("1\r\nx\r\n", 200_000).join("")
+    wire = "${head}${honest}0\r\n\r\n"
+    read = serve_raw(wire.to_bytes(), DEFAULT_SERVER_SETTINGS, echo_answer)
+
+    assert read.rejections == []
+
+
+-- Zero-permission integration with `routing`, `fake_postgres_pool`, `mock` service,
+-- `mock http_client.send`, and `workers.map` + `first.simulate`.
+
+private union AuthAction:
+    Verify(String)
+
+
+private union AuthReply:
+    Allowed(String)
+    Denied
+
+
+private service AuthService():
+    workers = 1
+    init = func(): 0
+
+    on action = func(s: Int, _: AuthAction) -> ActionStep[Int, AuthReply]:
+        Reply(s, Denied)
+
+
+private union OrderRoute:
+    CreateOrder
+    FanOut
+
+
+private pure func order_endpoint(path: List[String]) -> Option[Endpoint[OrderRoute]]:
+    match path:
+        ["orders"]: Some(on(POST, OrderRoute.CreateOrder))
+        ["fanout"]: Some(on(GET, OrderRoute.FanOut))
+        _: None
+
+
+private pure func read_order_id(row: Row) -> Result[Int, DecodeError]:
+    row.int("id")
+
+
+private func handle_order_request(pool: PostgresPool, auth: AuthService, req: Request) -> Response:
+    match req.routed(order_endpoint):
+        Answered(response):
+            response
+        Found(OrderRoute.CreateOrder):
+            token = find_field(req.head.fields, "authorization").get_or("")
+
+            match auth.call(Verify(token)):
+                Some(Allowed(user)):
+                    match pool.query(
+                        pgsql"INSERT INTO orders (owner, item) VALUES (${user}, ${req.body.to_text().get_or("")}) RETURNING id",
+                        read_order_id,
+                        seconds(5)
+                    ):
+                        Ok([id]):
+                            {
+                                status = CREATED,
+                                fields = to_fields([("content-type", "application/json")]).get_or(
+                                    []
+                                ),
+                                body = "{\"id\":${id}}".to_bytes()
+                            }
+                        _:
+                            text_response(BAD_REQUEST, "db error")
+                _:
+                    text_response(BAD_REQUEST, "denied")
+        Found(OrderRoute.FanOut):
+            text_response(OK, "ok")
+
+
+test func zero_permission_service_postgres_and_routing_integration() -> Result[Void, TestFailure]:
+    req ?= test_request(POST, "/orders")
+        .with_header("authorization", "Bearer tok_123")
+        .with_text("widget")
+        .build()
+
+    (res, stmt_count) = mock (
+        AuthService = pure func(action: AuthAction) -> AuthReply:
+            match action:
+                Verify("Bearer tok_123"): Allowed("ada")
+                Verify(_): Denied
+    ):
+        with (
+            AuthService.start() as auth,
+            fake_postgres_pool([
+                fake_rule("INSERT INTO orders", FakeRows([fake_row([("id", PgValue.Integer(42))])]))
+                    .with_params([Value(PgValue.Text("ada")), Value(PgValue.Text("widget"))])
+                    .once()
+            ]) as pool
+        ):
+            answered = serve_request(req, func(r: Request) -> Response:
+                handle_order_request(pool, auth, r)
+            )
+
+            (
+                answered,
+                pool
+                    .fake_statements()
+                    .length()
+            )
+
+    assert stmt_count == 1
+    assert res.status == CREATED
+    assert res.get_header("content-type") == Some("application/json")
+    doc ?= res.body_json()
+    assert doc == Object({ "id" => integer(42) })
+    Ok(void)
+
+
+test "zero-permission handler integration with routing, fake_postgres_pool, and mock service":
+    assert zero_permission_service_postgres_and_routing_integration()
+
+
+private func fetch_upstream_handler(req: Request) -> Response:
+    match "https://upstream.example/data".to_url():
+        Ok(target):
+            upstream_req = http_client.http_request(GET, target)
+
+            match http_client.send(upstream_req):
+                Ok(reply):
+                    text_response(
+                        reply.status,
+                        reply.body
+                            .to_text()
+                            .get_or("")
+                    )
+                Err(_):
+                    text_response(BAD_REQUEST, "upstream failed")
+        Err(_):
+            text_response(BAD_REQUEST, "bad url")
+
+
+test func zero_permission_http_client_mock_integration() -> Result[Void, TestFailure]:
+    req ?= test_request(GET, "/proxy").build()
+    expected_url ?= "https://upstream.example/data".to_url()
+
+    res = mock (
+        http_client.send = pure func(
+            outgoing: HttpRequest
+        ) -> Result[HttpResponse, http_client.HttpError]:
+            Ok({
+                status = OK,
+                fields = [],
+                body = "mocked:${outgoing.url.path}".to_bytes(),
+                url = expected_url
+            })
+    ):
+        serve_request(req, fetch_upstream_handler)
+
+    assert res.status == OK
+    assert res.body_text() == Some("mocked:/data")
+    Ok(void)
+
+
+test "zero-permission handler integration with mock http_client.send":
+    assert zero_permission_http_client_mock_integration()
+
+
+private func parallel_worker_handler(group: WorkerGroup, req: Request) -> Response:
+    doubled = worker_pool.map(group, [1, 2, 3], pure func(n: Int) -> Int:
+        n * 10
+    )
+
+    parts = doubled.map(pure func(n: Int) -> String:
+        "${n}"
+    )
+
+    text_response(OK, "${req.head.target.path}:${parts.join(",")}")
+
+
+test func zero_permission_workers_under_simulate_integration() -> Result[Void, TestFailure]:
+    req ?= test_request(GET, "/fanout").build()
+
+    res = simulate(7, func() -> RecordedResponse:
+        with workers(2) as group:
+            serve_request(req, func(r: Request) -> Response:
+                parallel_worker_handler(group, r)
+            )
+    )
+
+    assert res.status == OK
+    assert res.body_text() == Some("/fanout:10,20,30")
+    Ok(void)
+
+
+test "zero-permission handler integration with workers.map under first.simulate":
+    assert zero_permission_workers_under_simulate_integration()

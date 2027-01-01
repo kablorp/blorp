@@ -1,0 +1,182 @@
+import:
+    process: Captured
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting
+    ./probe_cache: cached_probe
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CHILD_TIMEOUT_MS: Int = 10000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/peak_heap_test.c"
+
+
+-- The probe's "allocation" and "resize" modes each allocate twice and release
+-- both. The peak is the 100 and 200 bytes "allocation" holds at once, and the
+-- 400 bytes "resize" grows one allocation to.
+private TWO_BALANCED: String = "blorp: leak check: 2 allocs, 2 releases, 0 leaked, 0 bytes\n"
+private ALLOCATION_PEAK: String = "blorp: peak heap: 300 bytes\n"
+private RESIZE_PEAK: String = "blorp: peak heap: 400 bytes\n"
+
+
+-- The "threads" mode's eight threads allocate 2,001 times each and release
+-- all of it. All eight hold one block of 100 bytes at once, 800 bytes, but a
+-- thread adds its bytes to the shared total only once they move by more than
+-- the fold threshold, 1 MiB, so each thread's peak is its own 100 bytes.
+private THREADS_REPORT: String =
+    |blorp: leak check: 16008 allocs, 16008 releases, 0 leaked, 0 bytes
+    |blorp: peak heap: 100 bytes
+    |
+
+
+private IDLE_REPORT: String =
+    |blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes
+    |blorp: peak heap: 0 bytes
+    |
+
+
+-- The memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS.
+private STRICT_LEAK_EXIT_STATUS: Int = 99
+
+
+-- The "unreleased" mode keeps its one allocation of 100 bytes, and the
+-- "static_off_base" mode leaves one static object off its base count.
+private UNRELEASED_REPORT: String =
+    |blorp: leak check: 1 allocs, 0 releases, 1 leaked, 100 bytes
+    |blorp: peak heap: 100 bytes
+    |
+
+
+private STATIC_REPORT: String = "blorp: leak check: unbalanced static objects: 1\n" + IDLE_REPORT
+
+
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
+        executable = directory + "/peak_heap_probe"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-pthread",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            PROBE_SOURCE,
+            "-o",
+            executable
+        ])
+
+        built ?= run_expecting("peak heap native build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("peak heap native build: " + built.stderr)
+
+
+-- Runs the probe in `mode` with `leak_check` as BLORP_LEAK_CHECK.
+private func run_probe(
+    executable: String,
+    mode: String,
+    leak_check: Option[String],
+    status: Int
+) -> Result[Captured, String]:
+    probe ?= isolated(executable, [mode])
+
+    run_expecting(
+        "peak heap " + mode,
+        { probe | environment = probe.environment.set("BLORP_LEAK_CHECK", leak_check) },
+        CHILD_TIMEOUT_MS,
+        status
+    )
+
+
+private func expect(label: String, actual: String, expected: String) -> Result[Void, String]:
+    if actual.equals(expected):
+        Ok(void)
+    else:
+        Err(label + ": expected [" + expected + "] got [" + actual + "]")
+
+
+private func outcome(
+    executable: String,
+    mode: String,
+    leak_check: Option[String],
+    status: Int,
+    stderr: String
+) -> Result[Void, String]:
+    run ?= run_probe(executable, mode, leak_check, status)
+    _ ?= expect(mode + " stdout", run.stdout, "")
+    expect(mode + " stderr", run.stderr, stderr)
+
+
+private func check_outcome(
+    mode: String,
+    leak_check: Option[String],
+    status: Int,
+    stderr: String
+) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("peak_heap", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(outcome(executable, mode, leak_check, status, stderr))
+
+
+test "an allocation that reaches the peak sets it":
+    assert check_outcome("allocation", Some("strict"), 0, TWO_BALANCED + ALLOCATION_PEAK)
+
+
+test "a resize that grows past the peak sets it":
+    assert check_outcome("resize", Some("strict"), 0, TWO_BALANCED + RESIZE_PEAK)
+
+
+test "a run that allocates nothing reports a zero peak":
+    assert check_outcome("idle", Some("strict"), 0, IDLE_REPORT)
+
+
+test "threads below the fold threshold count exactly and share no bytes":
+    assert check_outcome("threads", Some("strict"), 0, THREADS_REPORT)
+
+
+test "without the strict check the peak is not printed":
+    assert check_outcome("resize", None, 0, "")
+
+
+test "the strict check reports an allocation never released and fails":
+    assert check_outcome("unreleased", Some("strict"), STRICT_LEAK_EXIT_STATUS, UNRELEASED_REPORT)
+
+
+test "the quiet check prints nothing when everything balances":
+    assert check_outcome("resize", Some("quiet"), 0, "")
+
+
+test "the quiet check reports an allocation never released and fails":
+    assert check_outcome("unreleased", Some("quiet"), STRICT_LEAK_EXIT_STATUS, UNRELEASED_REPORT)
+
+
+test "the quiet check reports an unbalanced static object and fails":
+    assert check_outcome("static_off_base", Some("quiet"), STRICT_LEAK_EXIT_STATUS, STATIC_REPORT)
+
+
+test "without a check an allocation never released is not reported":
+    assert check_outcome("unreleased", None, 0, "")
+
+
+test "a check by another name is refused":
+    assert check_outcome(
+        "idle",
+        Some("loud"),
+        1,
+        "error: BLORP_LEAK_CHECK must be 'strict', 'quiet' or unset\n"
+    )

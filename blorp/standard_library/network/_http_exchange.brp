@@ -1,0 +1,392 @@
+-- The HTTP/1.1 connection exchange loop shared by `network/http_server` (over
+-- TCP with real clocks and cancellation) and `network/http_test` (in memory,
+-- with zero OS permissions).
+--
+-- Callbacks are passed as individual inline `scoped` parameters threading a
+-- linear transport state `s` so `serve_http` specializes `s = Void` to direct
+-- static C calls with zero closure-environment heap allocations.
+import:
+    _base: Int, Void, Bool(True, False), Option, Result(Ok, Err)
+    bytes: Bytes, from_list
+    network/_reading:
+        Reading(Read, Refused, DeadlinePassed, CutOff),
+        read_body_with_clock,
+        receive_until_read_with_clock,
+        unread_from
+    network/http:
+        CONTINUE_RESPONSE,
+        Exchange,
+        Framing(NoBody),
+        Limits,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        Rejection,
+        RequestHead,
+        Response,
+        WrittenResponse,
+        keeps_connection,
+        read_request_head,
+        write_rejection,
+        write_response
+    network/ip_address: IpAddress
+    network/tcp: ConnectionError, Received
+    time: Duration, Instant, milliseconds
+
+
+-- How long a closing server reads what the client still sends, so that its reset
+-- does not destroy the last response (RFC 9112, section 9.6): Go's `rstAvoidanceDelay`.
+LINGER_TIMEOUT: Duration = milliseconds(500)
+
+
+-- The most content a response sends with its head, as one piece. Below it a second
+-- send costs more than the copy: sending every response in two took the server 5.6%
+-- more CPU per kept-alive GET. Above it, the content is not copied, so a slow reader
+-- of a large response holds one copy of it, not two.
+JOINED_CONTENT_BYTES: Int = 16_384
+
+
+private EMPTY_BYTES: Bytes = from_list([])
+
+
+-- Internal mirror of `network/http_server.ServerSettings`, keeping `_http_exchange`
+-- independent of `http_server` so there is no circular import.
+record ExchangeConfig {
+    limits: Limits,
+    idle_timeout: Duration,
+    request_timeout: Duration,
+    send_timeout: Duration,
+    on_rejection: (Rejection, IpAddress) -> Void
+}
+
+
+-- What the wait for a request's head gave, each case with the transport state after it.
+-- The state is inside the case, not beside it in a tuple, which would cost every request
+-- an allocation; so it is in `BodyStep` too.
+union NextHead[s]:
+    -- The head, the bytes received, where the content starts in them, and the deadline
+    -- for the whole request.
+    HeadRead(s, RequestHead, Bytes, Int, Duration)
+    -- The connection is over: no whole head came in time, or a refused one was answered.
+    NoMore(s)
+
+
+-- What reading a request's whole content gave.
+union BodyStep[s]:
+    -- The content, the bytes received, and where the next request starts in them.
+    BodyRead(s, Bytes, Bytes, Int)
+    BodyRefused(s, Rejection)
+    Stop(s)
+
+
+-- Waits for the next head and reads it, in `request_timeout` from when the connection
+-- was accepted, if this is its first (`opened`), and otherwise from the head's first
+-- bytes. `buffered` from `start` is what has arrived and not been read: with nothing
+-- there, the wait for a second request is `idle_timeout`. A refused head is answered.
+func next_head(
+    initial: s,
+    config: ExchangeConfig,
+    peer: IpAddress,
+    opened: Bool,
+    buffered: Bytes,
+    start: Int,
+    receive_chunk: scoped (s, Duration) -> Result[(s, Received), ConnectionError],
+    send_bytes: scoped (s, Bytes, Duration) -> (s, Result[Void, ConnectionError]),
+    elapsed_of: scoped (s) -> Duration,
+    wall_clock: scoped (s) -> Option[Instant],
+    is_secured: scoped (s) -> Bool,
+    on_refuse: scoped (s, Rejection, IpAddress) -> s
+) -> NextHead[s]:
+    var state = initial
+    var received = EMPTY_BYTES
+    var offset = 0
+    var deadline = milliseconds(0)
+    var got_bytes = False
+
+    if opened:
+        deadline = elapsed_of(state) + config.request_timeout
+
+        match receive_chunk(state, config.request_timeout):
+            Ok((after_recv, Received.Chunk(bytes))):
+                state = after_recv
+                received = bytes
+                got_bytes = True
+            Ok((after_recv, _)):
+                state = after_recv
+            Err(_):
+                void
+    else if start < buffered.length():
+        received = buffered
+        offset = start
+        deadline = elapsed_of(state) + config.request_timeout
+        got_bytes = True
+    else:
+        match receive_chunk(state, config.idle_timeout):
+            Ok((after_recv, Received.Chunk(bytes))):
+                state = after_recv
+                received = bytes
+                deadline = elapsed_of(after_recv) + config.request_timeout
+                got_bytes = True
+            Ok((after_recv, _)):
+                state = after_recv
+            Err(_):
+                void
+
+    if got_bytes.not():
+        NoMore(state)
+    else:
+        secured = is_secured(state)
+
+        match read_request_head(received, offset, offset, secured, config.limits):
+            Complete(head, used):
+                HeadRead(state, head, received, offset + used, deadline)
+            Rejected(rejection):
+                NoMore(refuse(state, config, peer, rejection, send_bytes, wall_clock, on_refuse))
+            Incomplete:
+                match receive_until_read_with_clock(
+                    receive_chunk,
+                    elapsed_of,
+                    state,
+                    received,
+                    offset,
+                    deadline,
+                    pure func(
+                        bytes: Bytes,
+                        head_start: Int,
+                        previous: Int
+                    ) -> ReadOutcome[RequestHead, Rejection]:
+                        read_request_head(bytes, head_start, previous, secured, config.limits)
+                ):
+                    Ok((after_read, Read(head, buffer, after))):
+                        HeadRead(after_read, head, buffer, after, deadline)
+                    Ok((after_read, Refused(rejection))):
+                        NoMore(
+                            refuse(
+                                after_read,
+                                config,
+                                peer,
+                                rejection,
+                                send_bytes,
+                                wall_clock,
+                                on_refuse
+                            )
+                        )
+                    Ok((after_read, DeadlinePassed | CutOff(_) | Reading.Cancelled)):
+                        NoMore(after_read)
+                    Err(_):
+                        NoMore(state)
+
+
+-- Reads the whole content of `head`'s request, which begins at `start` in `received`, by
+-- `deadline`, and sends a 100 first if the client waits for one. A refused body is not
+-- answered here.
+func read_whole_body(
+    initial: s,
+    head: RequestHead,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    limits: Limits,
+    send_timeout: Duration,
+    receive_chunk: scoped (s, Duration) -> Result[(s, Received), ConnectionError],
+    send_bytes: scoped (s, Bytes, Duration) -> (s, Result[Void, ConnectionError]),
+    elapsed_of: scoped (s) -> Duration,
+    on_continue: scoped (s) -> s
+) -> BodyStep[s]:
+    var state = initial
+
+    match head.framing:
+        NoBody:
+            BodyRead(state, EMPTY_BYTES, received, start)
+        _:
+            var interim_ok = True
+
+            if head.expects_continue:
+                match send_bytes(state, CONTINUE_RESPONSE, send_timeout):
+                    (sent_state, send_outcome):
+                        if send_outcome.is_ok():
+                            state = on_continue(sent_state)
+                        else:
+                            state = sent_state
+                            interim_ok = False
+
+            if interim_ok.not():
+                Stop(state)
+            else:
+                match read_body_with_clock(
+                    receive_chunk,
+                    elapsed_of,
+                    state,
+                    head.framing,
+                    received,
+                    start,
+                    deadline,
+                    limits,
+                    Rejection.InvalidMessage
+                ):
+                    Ok((after_read, Read(body, buffer, after))):
+                        BodyRead(after_read, body, buffer, after)
+                    Ok((after_read, Refused(rejection))):
+                        BodyRefused(after_read, rejection)
+                    Ok((after_read, DeadlinePassed | CutOff(_) | Reading.Cancelled)):
+                        Stop(after_read)
+                    Err(_):
+                        Stop(state)
+
+
+---
+Runs the HTTP/1.1 connection exchange loop over caller-provided transport, clock,
+and observation hooks, returning the final transport state after `finish_close`.
+---
+func exchange_over(
+    initial: s,
+    config: ExchangeConfig,
+    peer: IpAddress,
+    answer: scoped (RequestHead, Bytes, IpAddress) -> Response,
+    receive_chunk: scoped (s, Duration) -> Result[(s, Received), ConnectionError],
+    send_bytes: scoped (s, Bytes, Duration) -> (s, Result[Void, ConnectionError]),
+    elapsed_of: scoped (s) -> Duration,
+    wall_clock: scoped (s) -> Option[Instant],
+    is_closing: scoped (s) -> Bool,
+    is_secured: scoped (s) -> Bool,
+    on_continue: scoped (s) -> s,
+    on_refuse: scoped (s, Rejection, IpAddress) -> s,
+    on_response: scoped (s, Bool) -> s,
+    finish_close: scoped (s, Duration) -> s
+) -> s:
+    var state = initial
+    var opened = True
+    var buffered = EMPTY_BYTES
+    var start = 0
+
+    while True:
+        next = next_head(
+            state,
+            config,
+            peer,
+            opened,
+            buffered,
+            start,
+            receive_chunk,
+            send_bytes,
+            elapsed_of,
+            wall_clock,
+            is_secured,
+            on_refuse
+        )
+
+        -- `next` holds what of `buffered` is unread, so nothing read is held past here.
+        opened = False
+        buffered = EMPTY_BYTES
+        start = 0
+        var keep_open = False
+
+        match next:
+            NoMore(after_head):
+                state = after_head
+            HeadRead(after_head, head, received, content_start, deadline):
+                match read_whole_body(
+                    after_head,
+                    head,
+                    received,
+                    content_start,
+                    deadline,
+                    config.limits,
+                    config.send_timeout,
+                    receive_chunk,
+                    send_bytes,
+                    elapsed_of,
+                    on_continue
+                ):
+                    Stop(after_body):
+                        state = after_body
+                    BodyRefused(after_body, rejection):
+                        state = refuse(
+                            after_body,
+                            config,
+                            peer,
+                            rejection,
+                            send_bytes,
+                            wall_clock,
+                            on_refuse
+                        )
+                    BodyRead(after_body, body, after_body_buf, after):
+                        state = after_body
+
+                        -- Trim unread bytes before `answer` so a large request buffer is
+                        -- not held across handler execution and response send.
+                        match unread_from(after_body_buf, after):
+                            (kept, next_start):
+                                -- A buffer read to its end is dropped now: the next
+                                -- wait may last `idle_timeout`.
+                                if next_start < kept.length():
+                                    buffered = kept
+                                    start = next_start
+
+                        response = answer(head, body, peer)
+
+                        exchange_state: Exchange = {
+                            head = head,
+                            body_read = True,
+                            closing = is_closing(state)
+                        }
+
+                        match send_response(
+                            state,
+                            write_response(response, exchange_state, wall_clock(state)),
+                            config.send_timeout,
+                            send_bytes,
+                            elapsed_of
+                        ):
+                            (after_send, Ok(_)):
+                                keep = keeps_connection(exchange_state)
+                                state = on_response(after_send, keep)
+                                keep_open = keep
+                            (after_send, Err(_)):
+                                state = after_send
+
+        if keep_open.not():
+            break
+
+    finish_close(state, LINGER_TIMEOUT)
+
+
+-- Answers a refused request, dated by `wall_clock`, notifies callbacks, and returns
+-- the updated transport state.
+func refuse(
+    state: s,
+    config: ExchangeConfig,
+    peer: IpAddress,
+    rejection: Rejection,
+    send_bytes: scoped (s, Bytes, Duration) -> (s, Result[Void, ConnectionError]),
+    wall_clock: scoped (s) -> Option[Instant],
+    on_refuse: scoped (s, Rejection, IpAddress) -> s
+) -> s:
+    (after_send, _) = send_bytes(
+        state,
+        write_rejection(rejection, wall_clock(state)),
+        config.send_timeout
+    )
+
+    on_rejection = config.on_rejection
+    on_rejection(rejection, peer)
+    on_refuse(after_send, rejection, peer)
+
+
+-- Sends the response within `timeout` in all: content up to `JOINED_CONTENT_BYTES` in
+-- one send with the head (with zero `elapsed_of` calls), and larger content in a send
+-- of its own so that a slow reader of a large response holds one copy of it, not two.
+func send_response(
+    state: s,
+    written: WrittenResponse,
+    timeout: Duration,
+    send_bytes: scoped (s, Bytes, Duration) -> (s, Result[Void, ConnectionError]),
+    elapsed_of: scoped (s) -> Duration
+) -> (s, Result[Void, ConnectionError]):
+    if written.content.length() <= JOINED_CONTENT_BYTES:
+        send_bytes(state, written.head + written.content, timeout)
+    else:
+        deadline = elapsed_of(state) + timeout
+        (after_head, head_outcome) = send_bytes(state, written.head, timeout)
+
+        match head_outcome:
+            Ok(_): send_bytes(after_head, written.content, deadline - elapsed_of(after_head))
+            Err(failure): (after_head, Err(failure))

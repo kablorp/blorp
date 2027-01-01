@@ -1,0 +1,1823 @@
+---
+Tests for the `postgres` package's session, against a scripted server on
+loopback: a listener that plays a fixed script of messages, checks the bytes
+the client sent, and answers as a Postgres server would. Nothing here needs a
+real Postgres; the package's example runs against one by hand. The server's
+messages are written here, apart from the package's own reader, so a message
+the package misreads is a failure and not an agreement.
+---
+import:
+    base64: to_base64
+    binary: append_int16_be, append_int32_be, append_uint8, int32_be_at
+    bytes: Bytes, from_list, String methods
+    first: First(Finished)
+    float64: is_nan
+    hex: to_hex
+    json: Json, parse, render
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        ConnectError(PermissionDenied, Refused),
+        Connection,
+        ListenError,
+        Listener,
+        Received(Chunk),
+        local_port,
+        receive,
+        send,
+        serve,
+        listener_on_any_port
+    postgres:
+        Encryption(Unencrypted),
+        PgSql,
+        PostgresError(
+            CannotConnect,
+            ConnectionLost,
+            CopyNotSupported,
+            InvalidSettings,
+            LoginRefused,
+            MessageTooLarge,
+            ProtocolViolation,
+            Rejected,
+            ServerEnded,
+            ServerNotVerified,
+            Timeout,
+            TlsFailed,
+            TlsRefused,
+            TransactionOpen,
+            Undecodable,
+            UnsupportedLogin,
+            Unwritable
+        ),
+        Session,
+        Settings,
+        execute,
+        pgsql,
+        query,
+        session
+    postgres/scram:
+        client_final,
+        client_first,
+        read_server_first,
+        salted_password,
+        server_final_matches
+    postgres/values: Column, DecodeError(MissingColumn), PgValue, Row, int, json, optional, uuid
+    sha256: Sha256Digest, hmac_sha256, sha256
+    time: Duration, milliseconds, seconds, sleep
+    uuid: Uuid, to_bytes, to_uuid
+
+
+-- How long the script and the client wait for each other. A case that passes
+-- never waits this long, so it is generous for a loaded machine.
+private PATIENCE: Duration = seconds(30)
+
+-- The most a case may take, which a hung script would otherwise be.
+private RACE_LIMIT: Duration = seconds(120)
+
+-- The salt and iteration count of the scripted SCRAM server, as Postgres's
+-- own defaults go.
+private SALT: Bytes = from_list([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+private ITERATIONS: Int = 4096
+
+-- The SQLSTATE of a script's own complaint, which reaches the client as the
+-- error it is.
+private SCRIPT_FAILED: String = "XX999"
+
+
+-- What the scripted server's messages are made of, written without the
+-- package's own code: a type byte, a length counting itself, a body.
+private pure func frame(kind: Int, body: Bytes) -> Bytes:
+    (
+        from_list([])
+            .append_uint8(kind)
+            .append_int32_be(body.length() + 4)
+        + body
+    )
+
+
+private pure func ended(text: String) -> Bytes:
+    text
+        .to_bytes()
+        .append_byte(0)
+
+
+private pure func authentication(code: Int, rest: Bytes) -> Bytes:
+    frame(82, from_list([]).append_int32_be(code) + rest)
+
+
+private pure func setting(name: String, value: String) -> Bytes:
+    frame(83, ended(name) + ended(value))
+
+
+private pure func completed(tag: String) -> Bytes:
+    frame(67, ended(tag))
+
+
+private pure func report(kind: Int, sqlstate: String, message: String) -> Bytes:
+    fields = (
+        from_list([83])
+        + ended("ERROR")
+        + from_list([67])
+        + ended(sqlstate)
+        + from_list([77])
+        + ended(message)
+        + from_list([0])
+    )
+
+    frame(kind, fields)
+
+
+private pure func error_message(sqlstate: String, message: String) -> Bytes:
+    report(69, sqlstate, message)
+
+
+private pure func notice(sqlstate: String, message: String) -> Bytes:
+    report(78, sqlstate, message)
+
+
+private pure func description(columns: List[(String, Int)]) -> Bytes:
+    var body = from_list([]).append_int16_be(columns.length())
+
+    for (name, type_number) in columns:
+        body = (
+            body
+            + ended(name)
+            + from_list([])
+                .append_int32_be(0)
+                .append_int16_be(0)
+                .append_int32_be(type_number)
+                .append_int16_be(-1)
+                .append_int32_be(-1)
+                .append_int16_be(0)
+        )
+
+    frame(84, body)
+
+
+private pure func data_row(values: List[Option[String]]) -> Bytes:
+    var body = from_list([]).append_int16_be(values.length())
+
+    for value in values:
+        match value:
+            None:
+                body = body.append_int32_be(-1)
+            Some(text):
+                body = (
+                    body.append_int32_be(
+                        text
+                            .to_bytes()
+                            .length()
+                    )
+                    + text.to_bytes()
+                )
+
+    frame(68, body)
+
+
+private READY: Bytes = frame(90, from_list([73]))
+
+
+-- What a server says to a client it has accepted: AuthenticationOk, the
+-- settings it reports, a BackendKeyData and ReadyForQuery.
+private LOGGED_IN: Bytes = (
+    authentication(0, from_list([]))
+    + setting("client_encoding", "UTF8")
+    + setting("standard_conforming_strings", "on")
+    + setting("server_version", "18.6")
+    + frame(75, from_list([0, 0, 0, 7, 1, 2, 3, 4]))
+    + READY
+)
+
+
+-- The messages of one statement that returns no rows, as the server answers it.
+private pure func done(tag: String) -> Bytes:
+    done_with(tag, IDLE)
+
+
+-- The same, ending with ReadyForQuery saying `status`.
+private pure func done_with(tag: String, status: Int) -> Bytes:
+    (
+        frame(49, from_list([]))
+        + frame(50, from_list([]))
+        + frame(110, from_list([]))
+        + completed(tag)
+        + frame(90, from_list([]).append_uint8(status))
+    )
+
+
+-- What the client must send, written out from the protocol's own description.
+private pure func startup(user: String) -> Bytes:
+    body = (
+        from_list([]).append_int32_be(196608)
+        + ended("user")
+        + ended(user)
+        + ended("database")
+        + ended("postgres")
+        + ended("client_encoding")
+        + ended("UTF8")
+        + ended("bytea_output")
+        + ended("hex")
+        + ended("standard_conforming_strings")
+        + ended("on")
+        + from_list([0])
+    )
+
+    from_list([]).append_int32_be(body.length() + 4) + body
+
+
+-- One parameter as the client must send it: the type number Parse declares for
+-- it, Bind's format code, and its bytes, or None for NULL.
+private record Sent {
+    type_number: Int,
+    format: Int,
+    bytes: Option[Bytes]
+}
+
+
+-- Type numbers and format codes, as the protocol and `pg_type.dat` give them.
+private INFERRED: Int = 0
+private JSON_COLUMN: Int = 114
+private UUID: Int = 2950
+private UUID_ARRAY: Int = 2951
+private JSONB: Int = 3802
+private AS_TEXT: Int = 0
+private AS_BINARY: Int = 1
+
+
+private pure func text_parameter(text: Option[String]) -> Sent:
+    {
+        type_number = INFERRED,
+        format = AS_TEXT,
+        bytes = text.map(pure func(content: String) -> Bytes:
+            content.to_bytes()
+        )
+    }
+
+
+-- Parse, Bind, Describe, Execute and Sync, with `parameters` as Parse and Bind
+-- carry them.
+private pure func typed_statement_bytes(code: String, parameters: List[Sent]) -> Bytes:
+    var types = from_list([]).append_int16_be(parameters.length())
+    var formats = from_list([]).append_int16_be(parameters.length())
+    var values = from_list([]).append_int16_be(parameters.length())
+
+    for parameter in parameters:
+        types = types.append_int32_be(parameter.type_number)
+        formats = formats.append_int16_be(parameter.format)
+
+        match parameter.bytes:
+            None: values = values.append_int32_be(-1)
+            Some(value): values = values.append_int32_be(value.length()) + value
+
+    parsed = frame(80, ended("") + ended(code) + types)
+
+    bind = frame(
+        66,
+        (
+            ended("")
+            + ended("")
+            + formats
+            + values
+            + from_list([])
+                .append_int16_be(1)
+                .append_int16_be(0)
+        )
+    )
+
+    (
+        parsed
+        + bind
+        + frame(68, from_list([80]) + ended(""))
+        + frame(69, ended("") + from_list([0, 0, 0, 0]))
+        + frame(83, from_list([]))
+    )
+
+
+-- A statement whose parameters are all text of types left to the server.
+private pure func statement_bytes(code: String, parameters: List[Option[String]]) -> Bytes:
+    typed_statement_bytes(code, parameters.map(text_parameter))
+
+
+private pure func plain_statement(code: String) -> Bytes:
+    statement_bytes(code, [])
+
+
+-- One step of a scripted server.
+private union Step:
+    -- The client's next bytes are exactly these.
+    Expect(Bytes)
+    -- The client's next message, whatever it holds.
+    Hear
+    Say(Bytes)
+    -- Sends in pieces of this many bytes, each its own send.
+    SayInPieces(Bytes, Int)
+    -- Answers a SCRAM login as a server that knows this password would,
+    -- checking the client's proof. A server that is not honest signs with a
+    -- key it does not have.
+    ScramServer(String, Bool)
+    -- Waits, so that what was sent is likely to reach the client before what
+    -- follows. Nothing a case asserts depends on it: the client reads the same
+    -- bytes whether they arrive together or apart, so the pause only makes the
+    -- separate receives likely, and a case passes either way.
+    Pause
+    -- Says nothing more, and holds the connection open until the client ends it.
+    Stay
+
+
+-- Receives until `heard` holds `count` bytes, or the client has gone.
+private func hear(connection: Connection, heard: Bytes, count: Int) -> Bytes:
+    if heard.length() >= count:
+        heard
+    else:
+        match connection.receive(PATIENCE):
+            Ok(Chunk(data)): hear(connection, heard + data, count)
+            _: heard
+
+
+-- The client's next whole message and what followed it.
+private func hear_message(connection: Connection, heard: Bytes) -> (Bytes, Bytes):
+    head = hear(connection, heard, 5)
+
+    total = (
+        1
+        + head
+            .int32_be_at(1)
+            .get_or(4)
+    )
+
+    got = hear(connection, head, total)
+    (got.slice(0, total), got.slice(total, got.length()))
+
+
+private func say_in_pieces(connection: Connection, data: Bytes, size: Int) -> Void:
+    if data.length() > 0:
+        sent = connection.send(data.slice(0, size), PATIENCE)
+        say_in_pieces(connection, data.slice(size, data.length()), size)
+
+
+private func stay(connection: Connection) -> Void:
+    match connection.receive(PATIENCE):
+        Ok(Chunk(_)): stay(connection)
+        _: void
+
+
+-- The script's own complaint, sent in place of the answer the client was owed,
+-- so that the client's result shows what went wrong.
+private func complain(connection: Connection, wanted: Bytes, got: Bytes) -> Void:
+    text = "the client sent ${got.to_hex()} where ${wanted.to_hex()} was expected"
+    sent = connection.send(error_message(SCRIPT_FAILED, text) + READY, PATIENCE)
+    void
+
+
+private pure func xor_bytes(left: Bytes, right: Bytes) -> Bytes:
+    var mixed: List[UInt8] = []
+
+    for index in 0..left.length():
+        mixed = mixed.append(
+            left
+                .get_or(index, 0)
+                .bit_xor(right.get_or(index, 0))
+        )
+
+    from_list(mixed)
+
+
+-- The server's side of a SCRAM exchange, from the client's first message to the
+-- server's signature. What is left of the client's bytes comes back.
+private func scram_server(
+    connection: Connection,
+    password: String,
+    honest: Bool,
+    heard: Bytes
+) -> Bytes:
+    (initial, after_initial) = hear_message(connection, heard)
+
+    -- The message is the type, the length, the mechanism and its NUL (14
+    -- bytes), a 4-byte length and the client-first message.
+    client_first_text = initial
+        .slice(23, initial.length())
+        .to_text()
+        .get_or("")
+
+    bare = client_first_text
+        .strip_prefix("n,,")
+        .get_or("")
+
+    nonce = (
+        bare
+            .split("r=")
+            .get(1)
+            .get_or("")
+        + "SERVERNONCE"
+    )
+
+    server_first = "r=${nonce},s=${SALT.to_base64()},i=${ITERATIONS}"
+    sent = connection.send(authentication(11, server_first.to_bytes()), PATIENCE)
+    (final, rest) = hear_message(connection, after_initial)
+
+    sent_final = final
+        .slice(5, final.length())
+        .to_text()
+        .get_or("")
+
+    without_proof = "c=biws,r=${nonce}"
+    auth_message = "${bare},${server_first},${without_proof}".to_bytes()
+    salted = salted_password(password, SALT, ITERATIONS)
+
+    client_key = salted
+        .hmac_sha256("Client Key".to_bytes())
+        .to_bytes()
+
+    signature = client_key
+        .sha256()
+        .to_bytes()
+        .hmac_sha256(auth_message)
+        .to_bytes()
+
+    proof = xor_bytes(client_key, signature).to_base64()
+
+    server_key = salted
+        .hmac_sha256("Server Key".to_bytes())
+        .to_bytes()
+
+    key = if honest:
+        server_key
+    else:
+        client_key
+
+    server_signature = key
+        .hmac_sha256(auth_message)
+        .to_bytes()
+        .to_base64()
+
+    if sent_final == "${without_proof},p=${proof}":
+        said = connection.send(authentication(12, "v=${server_signature}".to_bytes()), PATIENCE)
+        rest
+    else:
+        said = connection.send(error_message("28P01", "password authentication failed"), PATIENCE)
+        rest
+
+
+private func play(connection: Connection, steps: List[Step], heard: Bytes) -> Void:
+    match steps.get(0):
+        None:
+            void
+        Some(step):
+            later = steps.drop(1)
+
+            match step:
+                Say(data):
+                    sent = connection.send(data, PATIENCE)
+                    play(connection, later, heard)
+                SayInPieces(data, size):
+                    say_in_pieces(connection, data, size)
+                    play(connection, later, heard)
+                Hear:
+                    (_, rest) = hear_message(connection, heard)
+                    play(connection, later, rest)
+                ScramServer(password, honest):
+                    play(connection, later, scram_server(connection, password, honest, heard))
+                Pause:
+                    sleep(milliseconds(300))
+                    play(connection, later, heard)
+                Stay:
+                    stay(connection)
+                Expect(wanted):
+                    got = hear(connection, heard, wanted.length())
+
+                    if got.slice(0, wanted.length()) == wanted:
+                        play(connection, later, got.slice(wanted.length(), got.length()))
+                    else:
+                        complain(connection, wanted, got)
+
+
+-- What the client does in a case, in order, and what each call came to.
+private union Call:
+    -- The rows of a statement, each written as `name=value` pairs.
+    Select(PgSql)
+    -- The same, read by a reader that wants an Int column named `id`.
+    SelectIds(PgSql)
+    -- The same, read with `uuid`, `json` and `optional` over each.
+    SelectTyped(PgSql)
+    Change(PgSql)
+    -- The call, waiting only SHORT_WAIT for the server: the call of a case whose
+    -- server stops answering. Every other call waits PATIENCE.
+    Impatient(Call)
+
+
+private record Case {
+    -- Short, so a failure names the case.
+    name: String,
+    steps: List[Step],
+    user: String,
+    password: Option[String],
+    database: String,
+    calls: List[Call],
+    -- One text for each call, or the one text of a login that did not finish.
+    expected: List[String]
+}
+
+
+-- The wait of the call whose server stops answering.
+private SHORT_WAIT: Duration = seconds(1)
+
+
+private pure func show_real(number: Float) -> String:
+    if number.is_nan():
+        "NaN"
+    else:
+        "${number}"
+
+
+private pure func show_value(value: PgValue) -> String:
+    match value:
+        PgValue.Null: "NULL"
+        PgValue.Integer(number): "${number}"
+        PgValue.Real(number): show_real(number)
+        PgValue.Text(text): "'${text}'"
+        PgValue.Boolean(flag): "${flag}"
+        PgValue.Binary(data): "0x${data.to_hex()}"
+        PgValue.Uuid(id): "uuid ${id}"
+        PgValue.Json(text): "json ${text}"
+
+
+private pure func show_row(row: Row) -> Result[String, DecodeError]:
+    Ok(
+        row.columns
+            .map(pure func(column: Column) -> String:
+                "${column.name}=${show_value(column.value)}"
+            )
+            .join(" ")
+    )
+
+
+private pure func read_typed(row: Row) -> Result[String, DecodeError]:
+    id ?= row.uuid("id")
+    details ?= row.json("details")
+    parent ?= row.optional("parent", uuid)
+    extra ?= row.optional("extra", json)
+
+    shown_parent = match parent:
+        Some(found): "${found}"
+        None: "none"
+
+    shown_extra = match extra:
+        Some(found): found.render()
+        None: "none"
+
+    Ok("${id} ${details.render()} ${shown_parent} ${shown_extra}")
+
+
+private pure func read_id(row: Row) -> Result[String, DecodeError]:
+    row
+        .int("id")
+        .map(pure func(id: Int) -> String:
+            "${id}"
+        )
+
+
+-- An error as the case's expectation writes it: the variant, with the text only
+-- where the text is the point.
+private pure func show_error(error: PostgresError) -> String:
+    match error:
+        CannotConnect(_): "cannot connect"
+        LoginRefused(sqlstate, message): "login refused ${sqlstate} ${message}"
+        UnsupportedLogin(text): "unsupported login: ${text}"
+        ServerNotVerified: "server not verified"
+        Rejected(sqlstate, message): "rejected ${sqlstate} ${message}"
+        Unwritable(_): "unwritable"
+        Timeout: "timeout"
+        ConnectionLost: "connection lost"
+        ProtocolViolation(what): "protocol violation: ${what}"
+        Undecodable(refusal): "undecodable: ${refusal}"
+        InvalidSettings(what): "invalid settings: ${what}"
+        ServerEnded(sqlstate, message): "server ended ${sqlstate} ${message}"
+        MessageTooLarge: "message too large"
+        CopyNotSupported: "copy not supported"
+        TransactionOpen: "transaction open"
+        TlsRefused: "tls refused"
+        TlsFailed(reason): "tls failed: ${reason}"
+
+
+private pure func show_outcome(outcome: Result[String, PostgresError]) -> String:
+    match outcome:
+        Ok(text): text
+        Err(error): show_error(error)
+
+
+private func perform(pg: Session, call: Call, timeout: Duration) -> Result[String, PostgresError]:
+    match call:
+        Select(request):
+            pg
+                .query(request, show_row, timeout)
+                .map(pure func(rows: List[String]) -> String:
+                    "[${rows.join("; ")}]"
+                )
+        SelectIds(request):
+            pg
+                .query(request, read_id, timeout)
+                .map(pure func(ids: List[String]) -> String:
+                    "ids ${ids.join(",")}"
+                )
+        SelectTyped(request):
+            pg
+                .query(request, read_typed, timeout)
+                .map(pure func(rows: List[String]) -> String:
+                    rows.join("; ")
+                )
+        Change(request):
+            pg
+                .execute(request, timeout)
+                .map(pure func(count: Int) -> String:
+                    "changed ${count}"
+                )
+        Impatient(inner):
+            perform(pg, inner, SHORT_WAIT)
+
+
+private pure func same_error(error: PostgresError) -> PostgresError:
+    error
+
+
+private func observe(port: Int, case: Case) -> Result[Void, String]:
+    settings: Settings = {
+        address = LOOPBACK_IPV4,
+        port = port,
+        user = case.user,
+        password = case.password,
+        database = case.database,
+        encryption = Unencrypted,
+        timeout = PATIENCE
+    }
+
+    outcome = session(
+        settings,
+        same_error,
+        func(pg: Session) -> Result[List[String], PostgresError]:
+            Ok(shown_calls(pg, case))
+    )
+
+    observed = match outcome:
+        Ok(shown): shown
+        Err(error): [show_error(error)]
+
+    if observed == case.expected:
+        Ok(void)
+    else:
+        Err("${case.name}: saw ${observed.join(" | ")}, expected ${case.expected.join(" | ")}")
+
+
+private func shown_calls(pg: Session, case: Case) -> List[String]:
+    var shown: List[String] = []
+
+    for call in case.calls:
+        shown = shown.append(show_outcome(perform(pg, call, PATIENCE)))
+
+    shown
+
+
+-- Plays the case's script on a listener of the system's choosing, and runs the
+-- client against it. Whichever finishes first ends the other: a client that
+-- is done cancels the script, and a script that is done leaves the client to
+-- finish by itself. So the script's steps after the client's last call are not
+-- checked: `serve` never returns and its handler returns Void, so a script has
+-- no way to hand back a verdict once the client has gone. Each case ends with
+-- the call whose result shows the last step it wants checked was reached.
+private func race(listener: Listener, case: Case) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Result[Void, String]] = first:
+        timeout(RACE_LIMIT)
+
+        Ok(
+            listener.serve(1, func(connection: Connection) -> Void:
+                play(connection, case.steps, from_list([]))
+            )
+        )
+
+        observe(port, case)
+
+    match outcome:
+        Finished(result): result
+        First.Timeout: Err("${case.name}: neither the script nor the client finished")
+
+
+private pure func listen_failed(error: ListenError) -> String:
+    "${error}"
+
+
+private func run_case(case: Case) -> Result[Void, String]:
+    listener_on_any_port(
+        LOOPBACK_IPV4,
+        listen_failed,
+        func(listener: Listener) -> Result[Void, String]:
+            race(listener, case)
+    )
+
+
+-- Runs every case, and returns the first that fails.
+private func run_cases(cases: List[Case]) -> Result[Void, String]:
+    var failed: Option[String] = None
+
+    for case in cases:
+        match run_case(case):
+            Ok(_):
+                void
+            Err(text):
+                failed = Some(text)
+                break
+
+    match failed:
+        Some(text): Err(text)
+        None: Ok(void)
+
+
+private pure func case_of(
+    name: String,
+    password: Option[String],
+    steps: List[Step],
+    calls: List[Call],
+    expected: List[String]
+) -> Case:
+    {
+        name = name,
+        steps = steps,
+        user = "app",
+        password = password,
+        database = "postgres",
+        calls = calls,
+        expected = expected
+    }
+
+
+-- The case's first call is the one whose server stops answering, and it alone
+-- waits briefly.
+private pure func stalling(case: Case) -> Case:
+    match case.calls.get(0):
+        None:
+            case
+        Some(stalled):
+            calls: List[Call] = [Impatient(stalled)].concat(case.calls.drop(1))
+            { case | calls = calls }
+
+
+-- A login that the script answers with `reply`.
+private pure func login_case(
+    name: String,
+    password: Option[String],
+    reply: List[Step],
+    expected: String
+) -> Case:
+    case_of(name, password, [Expect(startup("app"))].concat(reply), [], [expected])
+
+
+private pure func scram_offer(mechanisms: List[String]) -> Bytes:
+    authentication(
+        10,
+        (
+            mechanisms.fold(from_list([]), pure func(all: Bytes, name: String) -> Bytes:
+                all + ended(name)
+            )
+            + from_list([0])
+        )
+    )
+
+
+private SCRAM_OFFER: Bytes = scram_offer(["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"])
+
+
+-- A first SCRAM message whose nonce, salt and iterations are as given.
+private pure func challenge(nonce: String, iterations: String) -> Bytes:
+    authentication(11, "r=${nonce},s=${SALT.to_base64()},i=${iterations}".to_bytes())
+
+
+pure test "the SCRAM exchange of RFC 7677's test vector comes out as the RFC writes it":
+    nonce = "rOprNGfwEbeRWgbNEkqO"
+    combined = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+    server_first = "r=${combined},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
+    assert client_first("user", nonce) == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+
+    match read_server_first(server_first, nonce):
+        Err(reason):
+            assert False, reason
+        Ok(parsed):
+            answer = client_final("user", "pencil", nonce, server_first, parsed)
+
+            assert (
+                answer.message
+                == "c=biws,r=${combined},p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+            )
+
+            assert server_final_matches(
+                "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
+                answer.expected_server_signature
+            )
+
+            assert server_final_matches(
+                "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=",
+                answer.expected_server_signature
+            ).not()
+
+
+pure test "a server's first message is refused unless it extends the nonce and asks a sane count":
+    salt = "W22ZaJ0SNY7soEsUEjb6gQ=="
+
+    assert (
+        read_server_first("r=abc,s=${salt},i=4096", "abc")
+        == Err("the server's nonce does not extend the client's")
+    )
+
+    assert (
+        read_server_first("r=xyz123,s=${salt},i=4096", "abc")
+        == Err("the server's nonce does not extend the client's")
+    )
+
+    assert (
+        read_server_first("r=abc123,s=${salt},i=100001", "abc")
+        == Err("the server asks for 100001 iterations, and this client does 1 to 100000")
+    )
+
+    assert (
+        read_server_first("r=abc123,s=${salt},i=0", "abc")
+        == Err("the server asks for 0 iterations, and this client does 1 to 100000")
+    )
+
+    assert (
+        read_server_first("r=abc123,s=,i=4096", "abc")
+        == Err("the server's salt is empty or not base64")
+    )
+
+    assert (
+        read_server_first("r=abc123,s=${salt}", "abc")
+        == Err("the server's first message is not `r=`, `s=` and `i=`")
+    )
+
+    assert read_server_first("r=abc123,s=${salt},i=1", "abc").is_ok()
+
+
+pure test "a user name with = or , is written as RFC 5802 asks":
+    assert client_first("a=b,c", "n") == "n,,n=a=3Db=2Cc,r=n"
+
+
+pure test "every error teaches its fix":
+    errors: List[PostgresError] = [
+        CannotConnect(Refused),
+        CannotConnect(PermissionDenied),
+        LoginRefused("28P01", "password authentication failed for user \"app\""),
+        UnsupportedLogin("a login this client does not speak"),
+        ServerNotVerified,
+        Rejected("23505", "duplicate key value violates unique constraint"),
+        Timeout,
+        ConnectionLost,
+        ProtocolViolation("a message of length 2"),
+        Undecodable(MissingColumn("id")),
+        InvalidSettings("the user name holds a NUL byte, which the protocol cannot send"),
+        ServerEnded("57P01", "terminating connection due to administrator command"),
+        MessageTooLarge,
+        CopyNotSupported,
+        TransactionOpen,
+        TlsRefused,
+        TlsFailed("handshake failed")
+    ]
+
+    texts = errors.map(pure func(error: PostgresError) -> String:
+        "${error}"
+    )
+
+    assert (
+        texts
+        == [
+            "cannot connect to the server: nothing is listening on that port; start the server, or check the port\nhelp: check the address and port in Settings, that the server is running, and that the program allows Network",
+            "cannot connect to the server: permission denied\nhelp: check the address and port in Settings against any predicate given to `Network(network/tcp.connection if ...)`",
+            "the server refused the login (28P01): password authentication failed for user \"app\"\nhelp: check the user, password and database in Settings against the server's pg_hba.conf",
+            "a login this client does not speak",
+            "the server did not prove that it knows the password\nhelp: check that the address and port are the server you meant, since another program may be answering",
+            "the server rejected the statement (23505): duplicate key value violates unique constraint\nhelp: the session is still usable; the SQLSTATE names the cause, listed in the Postgres manual's appendix A",
+            "the server did not answer within the timeout, so the statement may or may not have run, and the session is ended\nhelp: raise the timeout, or open a new session; do not retry a write unless it is safe to run twice",
+            "the connection was lost or the task cancelled, so the statement may or may not have run, and the session is ended\nhelp: open a new session; do not retry a write unless it is safe to run twice",
+            "the server sent what the Postgres protocol does not allow: a message of length 2\nhelp: check that the address is a Postgres server and not a proxy or another service",
+            "a row was not what the reader expected: the row has no column \"id\"\nhelp: check the name against the query's SELECT list, where `SELECT total AS total_cents` names it `total_cents`",
+            "the user name holds a NUL byte, which the protocol cannot send\nhelp: remove the NUL byte from Settings",
+            "the server ended the session (57P01): terminating connection due to administrator command\nhelp: open a new session",
+            "the result holds a value larger than the 16 MiB this client reads, and the session is ended\nhelp: select less in one statement, such as a slice of the value with substring, or fewer rows",
+            "the statement starts a COPY, which this client does not support, and the session is ended\nhelp: use INSERT with parameters to write rows, and SELECT to read them",
+            "the statement opened a transaction outside `postgres/pool.transaction`, so the session is ended and nothing the transaction held is kept\nhelp: use `postgres/pool.transaction` for multi-statement transactions, or write a single self-contained statement",
+            "the server declined the TLS upgrade (`N` to SSLRequest)\nhelp: enable ssl on the server, or use Encryption.Unencrypted only on a trusted local network",
+            "TLS failed: handshake failed\nhelp: check the host name in Encryption.Tls, the server's certificate chain, and that the server supports TLS 1.3"
+        ]
+    )
+
+
+-- 1e308 * 10 overflows to the IEEE 754 infinity, which Blorp has no literal for.
+private INFINITY: Float = 1.0e308 * 10.0
+
+
+-- A case that starts with a successful login, then the steps.
+private pure func session_case(
+    name: String,
+    steps: List[Step],
+    calls: List[Call],
+    expected: List[String]
+) -> Case:
+    case_of(name, None, [Expect(startup("app")), Say(LOGGED_IN)].concat(steps), calls, expected)
+
+
+-- What a server says to a statement: its description and rows, then the tag.
+private pure func rows_reply(
+    columns: List[(String, Int)],
+    rows: List[List[Option[String]]],
+    tag: String
+) -> Bytes:
+    var data = frame(49, from_list([])) + frame(50, from_list([])) + description(columns)
+
+    for row in rows:
+        data = data + data_row(row)
+
+    data + completed(tag) + READY
+
+
+private pure func one_row(value: String) -> Bytes:
+    rows_reply([("one", 23)], [[Some(value)]], "SELECT 1")
+
+
+private SELECT_ONE: PgSql = pgsql"SELECT 1"
+private SELECT_TWO: PgSql = pgsql"SELECT 2"
+private UPDATE_ORDER: PgSql = pgsql"UPDATE orders SET note = 'x'"
+
+
+-- A statement's code as the client sends it, and the server's answer.
+private pure func asked(code: String, reply: Bytes) -> List[Step]:
+    [Expect(plain_statement(code)), Say(reply)]
+
+
+test "a login with no password, a SCRAM login and a login in pieces of one byte":
+    allow Network, Clock, Random:
+        assert (
+            run_cases([
+                session_case("no password", asked("SELECT 1", one_row("1")), [Select(SELECT_ONE)], [
+                    "[one=1]"
+                ]),
+                case_of(
+                    "SCRAM-SHA-256",
+                    Some("correct horse"),
+                    [
+                        Expect(startup("app")),
+                        Say(SCRAM_OFFER),
+                        ScramServer("correct horse", True),
+                        Say(LOGGED_IN),
+                        Expect(plain_statement("SELECT 1")),
+                        Say(one_row("1"))
+                    ],
+                    [Select(SELECT_ONE)],
+                    ["[one=1]"]
+                ),
+                case_of(
+                    "login in pieces of one byte",
+                    None,
+                    [
+                        Expect(startup("app")),
+                        SayInPieces(LOGGED_IN, 1),
+                        Expect(plain_statement("SELECT 1")),
+                        Say(one_row("1"))
+                    ],
+                    [Select(SELECT_ONE)],
+                    ["[one=1]"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a wrong password and a server that cannot prove its own":
+    allow Network, Clock, Random:
+        assert (
+            run_cases([
+                login_case(
+                    "wrong password",
+                    Some("wrong"),
+                    [Say(SCRAM_OFFER), ScramServer("right", True)],
+                    "login refused 28P01 password authentication failed"
+                ),
+                login_case(
+                    "wrong server signature",
+                    Some("right"),
+                    [Say(SCRAM_OFFER), ScramServer("right", False)],
+                    "server not verified"
+                ),
+                login_case(
+                    "the server refuses the login",
+                    None,
+                    [
+                        Say(
+                            error_message(
+                                "28P01",
+                                "password authentication failed for user \"app\""
+                            )
+                        )
+                    ],
+                    "login refused 28P01 password authentication failed for user \"app\""
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a login this client does not speak is refused with the fix":
+    allow Network, Clock, Random:
+        assert (
+            run_cases([
+                login_case(
+                    "cleartext",
+                    None,
+                    [Say(authentication(3, from_list([])))],
+                    "unsupported login: the server asked for the password in cleartext, which this client will not send\nhelp: set the user's method in pg_hba.conf to scram-sha-256, so that the password never crosses the network"
+                ),
+                login_case(
+                    "MD5",
+                    None,
+                    [Say(authentication(5, from_list([1, 2, 3, 4])))],
+                    "unsupported login: the server asked for an MD5 login, which this client does not speak\nhelp: set password_encryption to scram-sha-256 on the server, set the user's password again, and use scram-sha-256 in pg_hba.conf"
+                ),
+                login_case(
+                    "GSS",
+                    None,
+                    [Say(authentication(7, from_list([])))],
+                    "unsupported login: the server asked for authentication method 7, which this client does not speak\nhelp: use scram-sha-256 in pg_hba.conf"
+                ),
+                login_case(
+                    "only channel binding offered",
+                    Some("pw"),
+                    [Say(scram_offer(["SCRAM-SHA-256-PLUS"]))],
+                    "unsupported login: the server offers no login this client speaks: SCRAM-SHA-256 without channel binding\nhelp: set password_encryption to scram-sha-256 on the server, and set the user's password again"
+                ),
+                login_case(
+                    "a password is needed",
+                    None,
+                    [Say(SCRAM_OFFER)],
+                    "unsupported login: the server asks for a password and Settings has none\nhelp: set `password = Some(...)` in Settings"
+                ),
+                login_case(
+                    "a password that is not ASCII",
+                    Some("p\u{e4}ssword"),
+                    [Say(SCRAM_OFFER)],
+                    "unsupported login: the password is not ASCII, and this client does not implement SASLprep (RFC 4013), which SCRAM asks for\nhelp: use a password of ASCII characters"
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a login the server runs out of order is a protocol violation":
+    allow Network, Clock, Random:
+        assert (
+            run_cases([
+                login_case(
+                    "a nonce that does not extend ours",
+                    Some("pw"),
+                    [Say(SCRAM_OFFER), Hear, Say(challenge("short", "4096"))],
+                    "protocol violation: the server's nonce does not extend the client's"
+                ),
+                login_case(
+                    "login accepted before the server proved itself",
+                    Some("pw"),
+                    [Say(SCRAM_OFFER), Hear, Say(authentication(0, from_list([])))],
+                    "protocol violation: a login message out of turn, such as an end to the login before the server proved that it knows the password"
+                ),
+                login_case(
+                    "ReadyForQuery before the login finished",
+                    None,
+                    [Say(READY)],
+                    "protocol violation: ReadyForQuery before the login finished"
+                ),
+                login_case(
+                    "text that is not UTF-8",
+                    None,
+                    [
+                        Say(
+                            (
+                                authentication(0, from_list([]))
+                                + setting("client_encoding", "LATIN1")
+                                + READY
+                            )
+                        )
+                    ],
+                    "protocol violation: the server reports client_encoding LATIN1, and this client reads UTF8"
+                ),
+                login_case(
+                    "strings whose backslashes escape",
+                    None,
+                    [
+                        Say(
+                            (
+                                authentication(0, from_list([]))
+                                + setting("standard_conforming_strings", "off")
+                                + READY
+                            )
+                        )
+                    ],
+                    "protocol violation: the server reports standard_conforming_strings off, and this client reads strings with it on"
+                ),
+                login_case(
+                    "a message too short to be one",
+                    None,
+                    [Say(from_list([90, 0, 0, 0, 2]))],
+                    "protocol violation: a message of length 2"
+                ),
+                login_case(
+                    "a message of a type this client does not read",
+                    None,
+                    [Say(frame(89, from_list([])))],
+                    "protocol violation: a message of type 89 (ASCII) that this client cannot read"
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "every column type reads as the PgValue the server's type number names":
+    allow Network, Clock, Random:
+        columns = [
+            ("a", 21),
+            ("b", 23),
+            ("c", 20),
+            ("d", 26),
+            ("e", 700),
+            ("f", 701),
+            ("g", 16),
+            ("h", 16),
+            ("i", 17),
+            ("j", 25),
+            ("k", 1700),
+            ("l", 1007),
+            ("m", 23)
+        ]
+
+        values = [
+            Some("-7"),
+            Some("42"),
+            Some("9223372036854775807"),
+            Some("1259"),
+            Some("1.5"),
+            Some("-Infinity"),
+            Some("t"),
+            Some("f"),
+            Some("\\x00ff"),
+            Some("hello"),
+            Some("12.50"),
+            Some("{1,2}"),
+            None
+        ]
+
+        shown = "a=-7 b=42 c=9223372036854775807 d=1259 e=1.5 f=${-INFINITY} g=True h=False i=0x00ff j='hello' k='12.50' l='{1,2}' m=NULL"
+
+        assert (
+            run_cases([
+                session_case(
+                    "one row of every type",
+                    asked("SELECT 1", rows_reply(columns, [values], "SELECT 1")),
+                    [Select(SELECT_ONE)],
+                    ["[${shown}]"]
+                ),
+                session_case(
+                    "no rows, then two",
+                    asked("SELECT 1", rows_reply([("one", 23)], [], "SELECT 0")).concat(
+                        asked(
+                            "SELECT 2",
+                            rows_reply([("one", 23)], [[Some("1")], [Some("2")]], "SELECT 2")
+                        )
+                    ),
+                    [Select(SELECT_ONE), Select(SELECT_TWO)],
+                    ["[]", "[one=1; one=2]"]
+                ),
+                session_case(
+                    "NaN and Infinity",
+                    asked(
+                        "SELECT 1",
+                        rows_reply(
+                            [("a", 701), ("b", 700)],
+                            [[Some("NaN"), Some("Infinity")]],
+                            "SELECT 1"
+                        )
+                    ),
+                    [Select(SELECT_ONE)],
+                    ["[a=NaN b=${INFINITY}]"]
+                ),
+                session_case(
+                    "text that is not its column's type",
+                    asked("SELECT 1", rows_reply([("a", 23)], [[Some("4x")]], "SELECT 1")),
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    [
+                        "protocol violation: the server sent `4x` for column \"a\", whose type number 23 does not read it",
+                        "connection lost"
+                    ]
+                ),
+                session_case(
+                    "more values than columns",
+                    asked(
+                        "SELECT 1",
+                        rows_reply([("a", 23)], [[Some("1"), Some("2")]], "SELECT 1")
+                    ),
+                    [Select(SELECT_ONE)],
+                    ["protocol violation: a row of 2 columns under a description of 1"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a reply in any pieces, and messages the server sent unasked, leave the next call a clean stream":
+    allow Network, Clock, Random:
+        reply = one_row("1")
+        unasked = setting("TimeZone", "UTC") + notice("00000", "a notice")
+
+        assert (
+            run_cases([
+                session_case(
+                    "a reply one byte at a time",
+                    [Expect(plain_statement("SELECT 1")), SayInPieces(reply, 1)],
+                    [Select(SELECT_ONE)],
+                    ["[one=1]"]
+                ),
+                session_case(
+                    "a reply in pieces of seven bytes, twice",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        SayInPieces(reply, 7),
+                        Expect(plain_statement("SELECT 1")),
+                        SayInPieces(reply, 7)
+                    ],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["[one=1]", "[one=1]"]
+                ),
+                session_case(
+                    "messages unasked before, inside and glued after ReadyForQuery",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        Say(unasked + reply + unasked),
+                        Expect(plain_statement("SELECT 1")),
+                        Say(unasked + reply)
+                    ],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["[one=1]", "[one=1]"]
+                ),
+                session_case(
+                    "a message begun after ReadyForQuery and finished by the next send",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        Say(reply + unasked.slice(0, 5)),
+                        Pause,
+                        Say(unasked.slice(5, unasked.length())),
+                        Expect(plain_statement("SELECT 1")),
+                        Say(reply)
+                    ],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["[one=1]", "[one=1]"]
+                ),
+                stalling(
+                    session_case(
+                        "a message begun after ReadyForQuery that never finishes",
+                        [
+                            Expect(plain_statement("SELECT 1")),
+                            Say(reply + unasked.slice(0, 5)),
+                            Stay
+                        ],
+                        [Select(SELECT_ONE), Select(SELECT_ONE)],
+                        ["timeout", "connection lost"]
+                    )
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a statement the server refuses, and one that cannot be written, leave the session usable":
+    allow Network, Clock, Random:
+        missing: Option[String] = None
+        ids = [1, 2]
+        bound = pgsql"SELECT ${7}, ${"ada"}, ${missing}, ${ids}"
+        quoted = pgsql"SELECT '${1}'"
+        with_nul = pgsql"SELECT ${"a\0b"}"
+
+        assert (
+            run_cases([
+                session_case(
+                    "an error before any row",
+                    asked(
+                        "SELECT * FROM nope",
+                        error_message("42P01", "relation \"nope\" does not exist") + READY
+                    ).concat(asked("SELECT 1", one_row("1"))),
+                    [Select(pgsql"SELECT * FROM nope"), Select(SELECT_ONE)],
+                    ["rejected 42P01 relation \"nope\" does not exist", "[one=1]"]
+                ),
+                session_case(
+                    "an error after CommandComplete",
+                    asked(
+                        "UPDATE orders SET note = 'x'",
+                        (
+                            completed("UPDATE 1")
+                            + error_message("23505", "a deferred constraint failed")
+                            + READY
+                        )
+                    ).concat(asked("SELECT 1", one_row("1"))),
+                    [Change(UPDATE_ORDER), Select(SELECT_ONE)],
+                    ["rejected 23505 a deferred constraint failed", "[one=1]"]
+                ),
+                session_case(
+                    "two errors, of which the first is reported",
+                    asked(
+                        "SELECT 1",
+                        (
+                            error_message("22012", "division by zero")
+                            + error_message("XX000", "the second")
+                            + READY
+                        )
+                    ),
+                    [Select(SELECT_ONE)],
+                    ["rejected 22012 division by zero"]
+                ),
+                session_case(
+                    "statements that cannot be written send nothing",
+                    asked("SELECT 1", one_row("1")),
+                    [Select(quoted), Select(with_nul), Select(SELECT_ONE)],
+                    ["unwritable", "unwritable", "[one=1]"]
+                ),
+                session_case(
+                    "parameters travel as text, NULL as a length of -1",
+                    [
+                        Expect(
+                            statement_bytes("SELECT $1, $2, $3, $4", [
+                                Some("7"),
+                                Some("ada"),
+                                None,
+                                Some("{\"1\",\"2\"}")
+                            ])
+                        ),
+                        Say(one_row("1"))
+                    ],
+                    [Select(bound)],
+                    ["[one=1]"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "execute reports the server's count, and a reader's refusal is the call's error":
+    allow Network, Clock, Random:
+        returning = rows_reply([("id", 20)], [[Some("1")], [Some("2")]], "INSERT 0 2")
+        no_id = rows_reply([("other", 20)], [[Some("1")], [Some("2")]], "SELECT 2")
+        missing_text = "undecodable: the row has no column \"id\"\nhelp: check the name against the query's SELECT list, where `SELECT total AS total_cents` names it `total_cents`"
+
+        assert (
+            run_cases([
+                session_case(
+                    "counts",
+                    asked("SELECT 1", done("UPDATE 3"))
+                        .concat(asked("SELECT 1", done("INSERT 0 5")))
+                        .concat(asked("SELECT 1", done("CREATE TABLE")))
+                        .concat(asked("SELECT 1", returning)),
+                    [
+                        Change(SELECT_ONE),
+                        Change(SELECT_ONE),
+                        Change(SELECT_ONE),
+                        Change(SELECT_ONE)
+                    ],
+                    ["changed 3", "changed 5", "changed 0", "changed 2"]
+                ),
+                session_case(
+                    "a reader that reads",
+                    asked(
+                        "SELECT 1",
+                        rows_reply([("id", 20)], [[Some("1")], [Some("2")]], "SELECT 2")
+                    ),
+                    [SelectIds(SELECT_ONE)],
+                    ["ids 1,2"]
+                ),
+                session_case(
+                    "a reader that refuses the first row",
+                    asked("SELECT 1", no_id).concat(asked("SELECT 1", one_row("1"))),
+                    [SelectIds(SELECT_ONE), Select(SELECT_ONE)],
+                    [missing_text, "[one=1]"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a session out of step is ended: Timeout, then ConnectionLost on every later call":
+    allow Network, Clock, Random:
+        reply = one_row("1")
+
+        assert (
+            run_cases([
+                stalling(
+                    session_case(
+                        "a server that stops answering",
+                        [Expect(plain_statement("SELECT 1")), Stay],
+                        [Select(SELECT_ONE), Select(SELECT_ONE), Change(SELECT_ONE)],
+                        ["timeout", "connection lost", "connection lost"]
+                    )
+                ),
+                stalling(
+                    session_case(
+                        "a server that stops in the middle of a message",
+                        [Expect(plain_statement("SELECT 1")), Say(reply.slice(0, 7)), Stay],
+                        [Select(SELECT_ONE), Select(SELECT_ONE)],
+                        ["timeout", "connection lost"]
+                    )
+                ),
+                session_case(
+                    "a server that closes in the middle of a message",
+                    [Expect(plain_statement("SELECT 1")), Say(reply.slice(0, 10))],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["connection lost", "connection lost"]
+                ),
+                session_case(
+                    "a server that sends a message of a type this client does not read",
+                    [Expect(plain_statement("SELECT 1")), Say(frame(89, from_list([]))), Stay],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    [
+                        "protocol violation: a message of type 89 (ASCII) that this client cannot read",
+                        "connection lost"
+                    ]
+                ),
+                session_case(
+                    "a server that sends a login message mid-statement",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        Say(authentication(0, from_list([]))),
+                        Stay
+                    ],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    [
+                        "protocol violation: a login message in the middle of a statement",
+                        "connection lost"
+                    ]
+                ),
+                session_case(
+                    "a statement after which the server reads backslashes as escapes",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        Say(
+                            (
+                                frame(49, from_list([]))
+                                + frame(50, from_list([]))
+                                + frame(110, from_list([]))
+                                + completed("SET")
+                                + setting("standard_conforming_strings", "off")
+                                + READY
+                            )
+                        ),
+                        Stay
+                    ],
+                    [Change(SELECT_ONE), Select(SELECT_ONE)],
+                    [
+                        "protocol violation: the server reports standard_conforming_strings off, and this client reads strings with it on",
+                        "connection lost"
+                    ]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a port nobody listens on is CannotConnect":
+    allow Network, Clock, Random:
+        port = listener_on_any_port(
+            LOOPBACK_IPV4,
+            listen_failed,
+            func(listener: Listener) -> Result[Int, String]:
+                Ok(listener.local_port())
+        )
+
+        settings: Settings = {
+            address = LOOPBACK_IPV4,
+            port = port.get_or(0),
+            user = "app",
+            password = None,
+            database = "postgres",
+            encryption = Unencrypted,
+            timeout = PATIENCE
+        }
+
+        outcome = session(settings, same_error, func(pg: Session) -> Result[Int, PostgresError]:
+            Ok(1)
+        )
+
+        assert outcome == Err(CannotConnect(Refused))
+
+
+-- ReadyForQuery's status byte: 'I' idle, 'T' in a transaction, 'E' in a failed one.
+private IDLE: Int = 73
+private IN_TRANSACTION: Int = 84
+private FAILED: Int = 69
+
+
+-- The same message, `count` times over, in a number of steps that is only
+-- logarithmic in `count`.
+private pure func repeated(piece: Bytes, count: Int) -> Bytes:
+    if count <= 1:
+        piece
+    else:
+        half = repeated(piece, count / 2)
+
+        if count % 2 == 0:
+            half + half
+        else:
+            half + half + piece
+
+
+-- A NoticeResponse with no fields: the smallest message the server may send
+-- unasked, six bytes.
+private SMALL_MESSAGE: Bytes = frame(78, from_list([0]))
+private MANY_SMALL_MESSAGES: Int = 100000
+
+
+test "a hundred thousand small messages, before and after ReadyForQuery, are read in a loop":
+    allow Network, Clock, Random:
+        crowd = repeated(SMALL_MESSAGE, MANY_SMALL_MESSAGES)
+
+        assert (
+            run_cases([
+                case_of(
+                    "a crowd before the login's ReadyForQuery and after it",
+                    None,
+                    [
+                        Expect(startup("app")),
+                        Say(authentication(0, from_list([])) + crowd + READY + crowd)
+                    ],
+                    [],
+                    []
+                ),
+                session_case(
+                    "a crowd before, inside and after a statement's ReadyForQuery",
+                    [Expect(plain_statement("SELECT 1")), Say(crowd + one_row("1") + crowd)],
+                    [Select(SELECT_ONE)],
+                    ["[one=1]"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a NUL in the user or the database is refused before anything is sent":
+    allow Network, Clock, Random:
+        quiet = case_of("a user with a NUL", None, [], [], [])
+
+        assert (
+            run_cases([
+                { quiet |
+                    user = "app\0x",
+                    expected = [
+                        "invalid settings: the user name holds a NUL byte, which the protocol cannot send"
+                    ]
+                },
+                { quiet |
+                    database = "db\0x",
+                    expected = [
+                        "invalid settings: the database name holds a NUL byte, which the protocol cannot send"
+                    ]
+                }
+            ])
+            == Ok(void)
+        )
+
+
+test "a result too large to read, and a COPY, end the session with their own errors":
+    allow Network, Clock, Random:
+        too_large = from_list([68]).append_int32_be(20000000)
+
+        assert (
+            run_cases([
+                session_case(
+                    "a message above the cap",
+                    [Expect(plain_statement("SELECT 1")), Say(too_large), Stay],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["message too large", "connection lost"]
+                ),
+                session_case(
+                    "a statement that starts COPY ... TO STDOUT",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        Say(frame(72, from_list([0, 0, 0]))),
+                        Stay
+                    ],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["copy not supported", "connection lost"]
+                ),
+                session_case(
+                    "a statement that starts COPY ... FROM STDIN",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        Say(frame(71, from_list([0, 0, 0]))),
+                        Stay
+                    ],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["copy not supported", "connection lost"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "an error the server sends before it closes the connection is the answer":
+    allow Network, Clock, Random:
+        fatal = error_message("57P01", "terminating connection due to administrator command")
+
+        assert (
+            run_cases([
+                session_case(
+                    "a FATAL error and then the end of the connection",
+                    [Expect(plain_statement("SELECT 1")), Say(fatal)],
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    [
+                        "server ended 57P01 terminating connection due to administrator command",
+                        "connection lost"
+                    ]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "a statement that leaves the server in a transaction ends the session with TransactionOpen":
+    allow Network, Clock, Random:
+        assert (
+            run_cases([
+                session_case(
+                    "BEGIN through execute",
+                    asked("BEGIN", done_with("BEGIN", IN_TRANSACTION)),
+                    [Change(pgsql"BEGIN"), Select(SELECT_ONE)],
+                    ["transaction open", "connection lost"]
+                ),
+                session_case(
+                    "BEGIN through execute, then an INSERT that is never sent",
+                    asked("BEGIN", done_with("BEGIN", IN_TRANSACTION)),
+                    [Change(pgsql"BEGIN"), Change(UPDATE_ORDER)],
+                    ["transaction open", "connection lost"]
+                ),
+                session_case(
+                    "a statement answered with the status of a failed transaction",
+                    asked("SELECT 1", done_with("SELECT 1", FAILED)),
+                    [Change(SELECT_ONE), Select(SELECT_ONE)],
+                    ["transaction open", "connection lost"]
+                ),
+                session_case(
+                    "a rejected statement that leaves a failed transaction",
+                    asked(
+                        "SELECT 1",
+                        (
+                            error_message("42P01", "no such table")
+                            + frame(90, from_list([]).append_uint8(FAILED))
+                        )
+                    ),
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    ["transaction open", "connection lost"]
+                ),
+                session_case(
+                    "COMMIT with no transaction open is a no-op and Ok",
+                    asked("COMMIT", done("COMMIT")).concat(asked("SELECT 1", one_row("1"))),
+                    [Change(pgsql"COMMIT"), Select(SELECT_ONE)],
+                    ["changed 0", "[one=1]"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "one large message sent in many small pieces is read whole":
+    allow Network, Clock, Random:
+        big = repeated(from_list([120]), 300000)
+            .to_text()
+            .get_or("")
+
+        assert (
+            run_cases([
+                session_case(
+                    "a 300,000 byte value in sends of 16 bytes",
+                    [
+                        Expect(plain_statement("SELECT 1")),
+                        SayInPieces(rows_reply([("big", 25)], [[Some(big)]], "SELECT 1"), 16)
+                    ],
+                    [Select(SELECT_ONE)],
+                    ["[big='${big}']"]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+private SAMPLE_UUID: String = "0190a5d4-8c3e-7b21-9f00-2ad5c1e6b7f8"
+
+
+test "a Uuid and a Json are declared and sent in binary, and their NULLs keep their types":
+    allow Network, Clock, Random:
+        match (to_uuid(SAMPLE_UUID), parse("{\"a\":\"b\"}")):
+            (Ok(id), Ok(document)):
+                no_id: Option[Uuid] = None
+                no_document: Option[Json] = None
+                ids = [id, id]
+
+                request = pgsql"SELECT ${id}, ${document}, ${"ada"}, ${no_id}, ${no_document}, ${ids}"
+
+                sent: List[Sent] = [
+                    { type_number = UUID, format = AS_BINARY, bytes = Some(id.to_bytes()) },
+                    {
+                        type_number = JSONB,
+                        format = AS_BINARY,
+                        -- jsonb's binary form is the version byte 1, then the text.
+                        bytes = Some(from_list([1]) + "{\"a\":\"b\"}".to_bytes())
+                    },
+                    text_parameter(Some("ada")),
+                    { type_number = UUID, format = AS_TEXT, bytes = None },
+                    { type_number = JSONB, format = AS_TEXT, bytes = None },
+                    {
+                        type_number = UUID_ARRAY,
+                        format = AS_TEXT,
+                        bytes = Some("{\"${SAMPLE_UUID}\",\"${SAMPLE_UUID}\"}".to_bytes())
+                    }
+                ]
+
+                assert (
+                    run_cases([
+                        session_case(
+                            "typed and untyped parameters together",
+                            [
+                                Expect(
+                                    typed_statement_bytes("SELECT $1, $2, $3, $4, $5, $6", sent)
+                                ),
+                                Say(one_row("1"))
+                            ],
+                            [Select(request)],
+                            ["[one=1]"]
+                        )
+                    ])
+                    == Ok(void)
+                )
+            _:
+                assert False, "the sample values did not parse"
+
+
+test "uuid, json and jsonb columns read back as Uuid and Json":
+    allow Network, Clock, Random:
+        columns = [("id", UUID), ("details", JSONB), ("parent", UUID), ("extra", JSON_COLUMN)]
+
+        rows = [
+            [Some(SAMPLE_UUID), Some("{\"a\": [1, 2.50]}"), None, None],
+            [Some(SAMPLE_UUID), Some("null"), Some(SAMPLE_UUID), Some("[true]")]
+        ]
+
+        shown = "${SAMPLE_UUID} {\"a\":[1,2.50]} none none; ${SAMPLE_UUID} null ${SAMPLE_UUID} [true]"
+
+        assert (
+            run_cases([
+                session_case(
+                    "typed columns",
+                    asked("SELECT 1", rows_reply(columns, rows, "SELECT 2")),
+                    [SelectTyped(SELECT_ONE)],
+                    [shown]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "stored JSON that json.parse refuses fails its read, and the session goes on":
+    allow Network, Clock, Random:
+        columns = [("id", UUID), ("details", JSON_COLUMN)]
+        stored = [[Some(SAMPLE_UUID), Some("{\"a\":1,\"a\":2}")]]
+
+        assert (
+            run_cases([
+                session_case(
+                    "a repeated name",
+                    asked("SELECT 1", rows_reply(columns, stored, "SELECT 1")).concat(
+                        asked("SELECT 2", one_row("2"))
+                    ),
+                    [SelectTyped(SELECT_ONE), Select(SELECT_TWO)],
+                    [
+                        "undecodable: column \"details\" holds JSON that json.parse refuses: duplicate object name\nhelp: select `details::jsonb`, which keeps the last of each repeated name, or `details::text` to read it as written",
+                        "[one=2]"
+                    ]
+                )
+            ])
+            == Ok(void)
+        )
+
+
+test "uuid column text that does not read is a protocol violation that ends the session":
+    allow Network, Clock, Random:
+        assert (
+            run_cases([
+                session_case(
+                    "a uuid column",
+                    asked("SELECT 1", rows_reply([("a", UUID)], [[Some("12")]], "SELECT 1")),
+                    [Select(SELECT_ONE), Select(SELECT_ONE)],
+                    [
+                        "protocol violation: the server sent `12` for column \"a\", whose type number 2950 does not read it",
+                        "connection lost"
+                    ]
+                )
+            ])
+            == Ok(void)
+        )

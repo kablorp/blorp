@@ -1,0 +1,2127 @@
+import:
+    dict: empty, Dict methods
+    environment/current_directory: get_current_directory, CurrentDirectoryError
+    files/entry: EntryKind(File, Directory), entry_kind
+    files/read: ReadError, read_text
+    path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, is_within, parent, to_path
+    uint8: to_int
+    -- The one import that leaves src/: the module is generated into the build
+    -- directory by Make and never tracked, so a library edit shows once in a diff.
+    -- Build it first with `make -C blorp compiler`.
+    ../../../../build/generated/embedded_library: EMBEDDED_LIBRARY_PATHS, embedded_library_file
+    ../../syntax/names: NameId, NameTable
+    ../../syntax/parse: ParsedModule, ParsedImport, ImportOrigin(RelativeImport, LibraryImport)
+    ../../syntax/source:
+        ModuleId,
+        is_internal_to,
+        ModuleKind(
+            UserModule,
+            TestModule,
+            LibraryModule,
+            InternalLibraryModule,
+            DependencyModule,
+            InternalDependencyModule,
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule
+        ),
+        ModuleSource,
+        SourceFile,
+        SourceInputs,
+        FOUNDATION_PRELUDE_MODULE_ID,
+        FOUNDATION_METHODS_MODULE_ID,
+        FOUNDATION_TYPES_MODULE_ID,
+        is_dependency_module,
+        is_standard_library,
+        is_test_file,
+        module_id,
+        ROOT_MODULE_ID
+    ../../syntax/syntax:
+        CompletionHole,
+        Diagnostic,
+        Span,
+        COMPILER_SPAN,
+        diagnostic,
+        internal_error,
+        or_internal_error,
+        path_error
+    ../../utils/results: translated_list
+    ../assemble:
+        EMPTY_MANIFEST_PERMISSIONS,
+        ParsedAssembly,
+        ParsedProgram,
+        SealFailure(MalformedBundle, ImportCycle),
+        EMPTY_ASSEMBLY,
+        append_module_with_canonical_path,
+        append_tests,
+        designate_homes,
+        designate_manifest_policy,
+        holds_test_code,
+        parse_next_module
+    ./manifest:
+        DeclaredDependency,
+        DependencyRoot,
+        MANIFEST_FILENAME,
+        ManifestLoadContext,
+        ResolvedManifestProgram,
+        ResolvedManifestTest,
+        directory_prefix,
+        resolve_all_manifest_tests_with_cache,
+        resolve_manifest_program_with_cache,
+        resolve_manifest_test_with_cache
+    ./package_archive: PackageArchive, PackageFile, source_files_only
+
+
+-- Every module file ends in this; a name without it is a folder or another file.
+private LIBRARY_SUFFIX: String = ".brp"
+
+private FOUNDATION_TYPES_PATH: String = "_base.brp"
+
+private FOUNDATION_PRELUDE_PATH: String = "prelude.brp"
+
+private FOUNDATION_LIBRARY_PRELUDE_PATH: String = "_library_prelude.brp"
+
+private LIBRARY_TEST_RUNNER_PATH: String = "_test_runner.brp"
+
+private LIBRARY_FIRST_PATH: String = "first.brp"
+
+private LIBRARY_CHANNEL_PATH: String = "channel.brp"
+
+private LIBRARY_TESTING_PATH: String = "testing.brp"
+
+private LIBRARY_TERMINAL_PATH: String = "terminal/input.brp"
+
+private LIBRARY_KEYS_PATH: String = "terminal/keys.brp"
+
+private LIBRARY_TCP_PATH: String = "network/tcp.brp"
+
+private LIBRARY_HTTP_SERVER_PATH: String = "network/http_server.brp"
+
+private LIBRARY_WORKERS_PATH: String = "workers.brp"
+
+private LIBRARY_SERVICE_PATH: String = "service.brp"
+
+private LIBRARY_TIME_PATH: String = "time.brp"
+
+private LIBRARY_ROOT_NAME: String = "the library root"
+
+private PACKAGE_SRC_SEGMENT: String = "src"
+
+
+record LoadedProgram {
+    sources: SourceInputs,
+    program: ParsedProgram
+}
+
+
+record LoadFailure {
+    sources: SourceInputs,
+    diagnostic: Diagnostic
+}
+
+
+-- Caller path admission is distinct from failures while loading a program.
+union SourceLoadFailure:
+    DuplicateSourcePath(String)
+    SourcePathContainsNul(String)
+    SourcePathEmpty
+    LoadingFailed(LoadFailure)
+
+
+-- Caller-supplied contents keyed by normalized absolute path. Only
+-- `source_overrides` builds a non-empty one, so every key is NUL-free,
+-- normalized and unique.
+private union SourceOverrides:
+    Underlying(Dict[String, String])
+
+
+private NO_SOURCE_OVERRIDES: SourceOverrides = SourceOverrides.Underlying(empty())
+
+
+private pure func failure(modules: List[ModuleSource], error: Diagnostic) -> LoadFailure:
+    { sources = { modules = modules, manifest = None }, diagnostic = error }
+
+
+private pure func manifest_failure(
+    modules: List[ModuleSource],
+    manifest: Option[SourceFile],
+    error: Diagnostic
+) -> LoadFailure:
+    { sources = { modules = modules, manifest = manifest }, diagnostic = error }
+
+
+-- Where the library comes from, as the command line wrote it.
+union LibrarySource:
+    -- The copy built into the compiler.
+    EmbeddedLibrary
+    -- A directory, absolute or relative to the working directory.
+    LibraryDirectory(String)
+
+
+-- What --library-root chooses.
+pure func library_source(library_root: Option[String]) -> LibrarySource:
+    match library_root:
+        Some(root): LibraryDirectory(root)
+        None: EmbeddedLibrary
+
+
+-- Why the configured library root could not form a layout.
+union LayoutError:
+    InvalidLibraryRoot(PathError)
+
+
+-- The paths of the embedded library's files below its root, in byte order.
+EMBEDDED_LIBRARY_FILES: List[String] = EMBEDDED_LIBRARY_PATHS
+
+
+-- The text of the embedded library file at `relative` below the library root,
+-- None for a path the library does not list. The lookup is by exact text.
+pure func embedded_library_text(relative: String) -> Option[String]:
+    embedded_library_file(relative)
+
+
+-- The root of embedded library paths in diagnostics. Angle-bracket names
+-- cannot equal absolute paths Load resolves on disk.
+private EMBEDDED_LIBRARY_ROOT: String = "<standard library>"
+
+
+private record LibraryContents {
+    root: Path,
+    -- The root and a separator, so a path under the root starts with it.
+    prefix: String,
+    types_path: Path,
+    prelude_path: Path,
+    methods_path: Path,
+    test_runner_path: Path,
+    first_path: Path,
+    channel_path: Path,
+    testing_path: Path,
+    terminal_path: Path,
+    keys_path: Path,
+    tcp_path: Path,
+    http_server_path: Path,
+    workers_path: Path,
+    service_path: Path,
+    time_path: Path
+}
+
+
+-- The variants differ in where the text is read from. Both hold their paths:
+-- the embedded one is rooted at EMBEDDED_LIBRARY_ROOT, so its modules get paths
+-- under it.
+private union LibraryChoice:
+    -- Library and foundation modules under a directory.
+    ReadFromDirectory(LibraryContents)
+    -- The embedded copy.
+    ReadFromEmbedded(LibraryContents)
+
+
+private union DependenciesChoice:
+    NoDependenciesLayout
+    ManifestDependenciesLayout(List[DependencyRoot], List[String])
+    CheckPackageDependenciesLayout(DependencyRoot)
+
+
+-- The configured library and dependency roots are the only authority for module
+-- roles. Only library_layout builds one.
+union LibraryLayout:
+    private Underlying(LibraryChoice, DependenciesChoice)
+
+
+-- A written path lies under the working directory unless it is absolute. Path
+-- `join` puts an absolute child under its base, so the loader decides here.
+private pure func resolved_path(working_directory: Path, written: Path) -> Path:
+    if written.is_absolute():
+        path_ops.normalize(written)
+    else:
+        path_ops.normalize(path_ops.join(working_directory, written))
+
+
+private pure func root_contents(root: Path) -> Result[LibraryContents, PathError]:
+    types_file ?= FOUNDATION_TYPES_PATH.to_path()
+    prelude_file ?= FOUNDATION_PRELUDE_PATH.to_path()
+    methods_file ?= FOUNDATION_LIBRARY_PRELUDE_PATH.to_path()
+    test_runner_file ?= LIBRARY_TEST_RUNNER_PATH.to_path()
+    first_file ?= LIBRARY_FIRST_PATH.to_path()
+    channel_file ?= LIBRARY_CHANNEL_PATH.to_path()
+    testing_file ?= LIBRARY_TESTING_PATH.to_path()
+    terminal_file ?= LIBRARY_TERMINAL_PATH.to_path()
+    keys_file ?= LIBRARY_KEYS_PATH.to_path()
+    tcp_file ?= LIBRARY_TCP_PATH.to_path()
+    http_server_file ?= LIBRARY_HTTP_SERVER_PATH.to_path()
+    workers_file ?= LIBRARY_WORKERS_PATH.to_path()
+    service_file ?= LIBRARY_SERVICE_PATH.to_path()
+    time_file ?= LIBRARY_TIME_PATH.to_path()
+
+    Ok({
+        root = root,
+        prefix = directory_prefix(root),
+        types_path = path_ops.join(root, types_file),
+        prelude_path = path_ops.join(root, prelude_file),
+        methods_path = path_ops.join(root, methods_file),
+        test_runner_path = path_ops.join(root, test_runner_file),
+        first_path = path_ops.join(root, first_file),
+        channel_path = path_ops.join(root, channel_file),
+        testing_path = path_ops.join(root, testing_file),
+        terminal_path = path_ops.join(root, terminal_file),
+        keys_path = path_ops.join(root, keys_file),
+        tcp_path = path_ops.join(root, tcp_file),
+        http_server_path = path_ops.join(root, http_server_file),
+        workers_path = path_ops.join(root, workers_file),
+        service_path = path_ops.join(root, service_file),
+        time_path = path_ops.join(root, time_file)
+    })
+
+
+private pure func layout_contents(layout: LibraryLayout) -> LibraryContents:
+    match layout:
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _) | LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+            contents
+
+
+private pure func layout_dependencies(layout: LibraryLayout) -> DependenciesChoice:
+    match layout:
+        LibraryLayout.Underlying(_, dependencies): dependencies
+
+
+-- Directory roots are joined to the working directory and normalized here, like
+-- every path passed to module_role.
+pure func library_layout(
+    source: LibrarySource,
+    working_directory: Path
+) -> Result[LibraryLayout, LayoutError]:
+    root: Path ?= match source:
+        EmbeddedLibrary:
+            match EMBEDDED_LIBRARY_ROOT.to_path():
+                Ok(path): Ok(path)
+                Err(error): Err(InvalidLibraryRoot(error))
+        LibraryDirectory(written):
+            match written.to_path():
+                Ok(path): Ok(working_directory.resolved_path(path))
+                Err(error): Err(InvalidLibraryRoot(error))
+
+    contents: LibraryContents ?= match root_contents(root):
+        Ok(present): Ok(present)
+        Err(error): Err(InvalidLibraryRoot(error))
+
+    library_choice: LibraryChoice = match source:
+        EmbeddedLibrary: ReadFromEmbedded(contents)
+        LibraryDirectory(_): ReadFromDirectory(contents)
+
+    Ok(LibraryLayout.Underlying(library_choice, NoDependenciesLayout))
+
+
+private func attach_dependencies(
+    layout: LibraryLayout,
+    dependencies: List[DependencyRoot],
+    all_declared: List[DeclaredDependency]
+) -> Result[LibraryLayout, Diagnostic]:
+    var problem: Option[Diagnostic] = None
+
+    -- Reject shadowing eagerly at the manifest declaration so unused shadowing
+    -- aliases cannot hide and shadowing a prelude module blames `blorp.toml`.
+    -- Virtual `<dep:<alias>>/src/` roots are disjoint by alias from disk paths,
+    -- the standard library, and each other (including same-hash aliases).
+    for declared in all_declared:
+        if layout.library_has_name(declared.name):
+            problem = Some(
+                diagnostic(
+                    declared.span,
+                    "dependency alias `${declared.name}` shadows a standard library module",
+                    "rename the dependency alias in blorp.toml so bare imports are unambiguous"
+                )
+            )
+
+            break
+
+    match problem:
+        Some(err):
+            Err(err)
+        None:
+            declared_names = all_declared.map(pure func(d: DeclaredDependency) -> String:
+                d.name
+            )
+
+            match layout:
+                LibraryLayout.Underlying(lib, _):
+                    Ok(
+                        LibraryLayout.Underlying(
+                            lib,
+                            ManifestDependenciesLayout(dependencies, declared_names)
+                        )
+                    )
+
+
+private SLASH_BYTE: Int = 47
+private UNDERSCORE_BYTE: Int = 95
+
+
+-- Whether any path component from `start` onward starts with `_`, marking
+-- an internal module.
+private pure func has_internal_segment(path_text: String, start: Int) -> Bool:
+    var at_segment_start: Bool = True
+    var found: Bool = False
+    var index = start
+
+    while index < path_text.byte_length():
+        match path_text.byte_at(index):
+            Some(byte):
+                code = byte.to_int()
+
+                if at_segment_start.and(code == UNDERSCORE_BYTE):
+                    found = True
+                    break
+                else:
+                    at_segment_start = code == SLASH_BYTE
+            None:
+                break
+
+        index = index + 1
+
+    found
+
+
+private pure func dependency_for_path(layout: LibraryLayout, path: Path) -> Option[DependencyRoot]:
+    match layout_dependencies(layout):
+        NoDependenciesLayout:
+            None
+        ManifestDependenciesLayout(deps, _):
+            text = path.to_string()
+            deps.find(pure func(dep: DependencyRoot): text.starts_with(dep.virtual_prefix))
+        CheckPackageDependenciesLayout(dep):
+            if (
+                path
+                    .to_string()
+                    .starts_with(dep.virtual_prefix)
+            ):
+                Some(dep)
+            else:
+                None
+
+
+pure func dependency_name(layout: LibraryLayout, path: Path) -> Option[String]:
+    dependency_for_path(layout, path).map(pure func(dep): dep.name)
+
+
+-- Decides the role of a normalized path, whether it was queued by an import or
+-- named on the command line. The application root is the caller's concern: it
+-- is a user module wherever it lives, and only foundation roles are rejected.
+pure func module_role(layout: LibraryLayout, path: Path) -> ModuleKind:
+    contents = layout_contents(layout)
+
+    if path == contents.types_path:
+        FoundationTypesModule
+    else if path == contents.prelude_path:
+        FoundationPreludeModule
+    else if path == contents.methods_path:
+        FoundationMethodsModule
+    else:
+        text = path.to_string()
+
+        if text.starts_with(contents.prefix):
+            if has_internal_segment(text, contents.prefix.byte_length()):
+                InternalLibraryModule
+            else:
+                LibraryModule
+        else:
+            match dependency_for_path(layout, path):
+                Some(dep):
+                    if has_internal_segment(text, dep.virtual_prefix.byte_length()):
+                        InternalDependencyModule
+                    else:
+                        DependencyModule
+                None:
+                    UserModule
+
+
+-- A library file's path below the layout's root, by `module_role`'s prefix:
+-- `console/output.brp` for `<standard library>/console/output.brp`, the
+-- path an editor names the file by. None for a path outside the library.
+pure func library_relative_path(layout: LibraryLayout, path: Path) -> Option[Path]:
+    prefix = layout_contents(layout).prefix
+    text = path.to_string()
+
+    relative: Option[String] = if text.starts_with(prefix):
+        text.byte_slice(prefix.byte_length(), text.byte_length())
+    else:
+        None
+
+    match relative.map(to_path):
+        Some(Ok(inside)): Some(inside)
+        Some(Err(_)) | None: None
+
+
+private func join_parts(
+    directory: Path,
+    parts: List[NameId],
+    position: Int,
+    names: NameTable,
+    layout: LibraryLayout,
+    site: Span
+) -> Result[Path, Diagnostic]:
+    match parts.get(position):
+        None:
+            Ok(directory)
+        Some(part):
+            match (
+                names
+                    .name_spelling(part)
+                    .or_internal_error(
+                        COMPILER_SPAN,
+                        "import path references an invalid spelling identity"
+                    )
+            ):
+                Ok(spelling):
+                    -- A spelling is an identifier, so it is a nonempty component.
+                    match spelling.to_path():
+                        Ok(component):
+                            stem = path_ops.join(directory, component)
+
+                            if layout.stem_is_ambiguous(stem):
+                                Err(ambiguous_stem_diagnostic(stem, site))
+                            else:
+                                stem.join_parts(parts, position + 1, names, layout, site)
+                        Err(error):
+                            Err(
+                                internal_error(
+                                    COMPILER_SPAN,
+                                    "import path has a spelling that is not a path: ${error}"
+                                )
+                            )
+                Err(error):
+                    Err(error)
+
+
+-- `a.brp` beside the folder `a/` would make the import `a` or `a/b` read two
+-- ways, so an import path that passes through such a name is refused.
+pure func ambiguous_stem_diagnostic(stem: Path, site: Span) -> Diagnostic:
+    diagnostic(
+        site,
+        "${stem}${LIBRARY_SUFFIX} sits beside the folder ${stem}/, so the import path names both a module and a folder",
+        "rename one of them; a module that belongs with the folder can move into it"
+    )
+
+
+-- Whether the embedded paths hold both a module file and a folder for `stem`,
+-- which is relative to the library root. Embedded paths are the files, so a
+-- folder exists when some path starts with `stem/`.
+pure func embedded_stem_is_ambiguous(paths: List[String], stem: String) -> Bool:
+    folder = "${stem}/"
+
+    paths
+        .contains("${stem}${LIBRARY_SUFFIX}")
+        .and(paths.any_match(pure func(path): path.starts_with(folder)))
+
+
+private pure func check_embedded_prefix_ambiguity(
+    prefix: String,
+    paths: List[String],
+    stem: String
+) -> Option[Bool]:
+    if stem.starts_with(prefix):
+        stem
+            .byte_slice(prefix.byte_length(), stem.byte_length())
+            .map(pure func(relative): embedded_stem_is_ambiguous(paths, relative))
+    else:
+        None
+
+
+-- The embedded library's answer for `stem`, which is None when the layout does
+-- not embed it: a directory layout, or a user module's path.
+pure func embedded_stem_ambiguity(
+    layout: LibraryLayout,
+    paths: List[String],
+    stem: String
+) -> Option[Bool]:
+    match layout:
+        LibraryLayout.Underlying(ReadFromDirectory(_), _):
+            None
+        LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+            check_embedded_prefix_ambiguity(contents.prefix, paths, stem)
+
+
+private pure func check_dep_stem_ambiguity(dep: DependencyRoot, stem: String) -> Option[Bool]:
+    stem
+        .byte_slice(dep.virtual_prefix.byte_length(), stem.byte_length())
+        .map(pure func(relative: String) -> Bool:
+            file_path = "${PACKAGE_SRC_SEGMENT}/${relative}${LIBRARY_SUFFIX}"
+            folder = "${PACKAGE_SRC_SEGMENT}/${relative}/"
+
+            dep.files
+                .any_match(pure func(f: PackageFile) -> Bool:
+                    f.relpath == file_path
+                )
+                .and(
+                    dep.files.any_match(pure func(f: PackageFile) -> Bool:
+                        f.relpath.starts_with(folder)
+                    )
+                )
+        )
+
+
+-- In-memory dependency packages' answer for `stem`, or None outside dependency roots.
+private pure func dependency_stem_ambiguity(layout: LibraryLayout, stem: String) -> Option[Bool]:
+    match layout_dependencies(layout):
+        NoDependenciesLayout:
+            None
+        ManifestDependenciesLayout(deps, _):
+            match deps.find(pure func(dep: DependencyRoot) -> Bool:
+                stem.starts_with(dep.virtual_prefix)
+            ):
+                None: None
+                Some(dep): check_dep_stem_ambiguity(dep, stem)
+        CheckPackageDependenciesLayout(dep):
+            if stem.starts_with(dep.virtual_prefix):
+                check_dep_stem_ambiguity(dep, stem)
+            else:
+                None
+
+
+-- Whether `stem` names both a module file and a folder, which would make an
+-- import path through it (`a`, `a/b`) read two ways. On disk a folder counts
+-- even if it holds no module; the embedded and cached dependency copies record
+-- only files, so there a folder counts only when it holds one.
+private func stem_is_ambiguous(layout: LibraryLayout, stem: Path) -> Bool:
+    stem_text = stem.to_string()
+
+    match embedded_stem_ambiguity(layout, EMBEDDED_LIBRARY_PATHS, stem_text):
+        Some(ambiguous):
+            ambiguous
+        None:
+            match dependency_stem_ambiguity(layout, stem_text):
+                Some(ambiguous):
+                    ambiguous
+                None:
+                    match module_file(stem):
+                        Ok(file):
+                            match file.entry_kind():
+                                Ok(Some(File)):
+                                    match stem.entry_kind():
+                                        Ok(Some(Directory)): True
+                                        _: False
+                                _:
+                                    False
+                        Err(_):
+                            False
+
+
+-- The module file beside the folder `stem`.
+private pure func module_file(stem: Path) -> Result[Path, PathError]:
+    "${stem}${LIBRARY_SUFFIX}".to_path()
+
+
+private func library_has_name(layout: LibraryLayout, name: String) -> Bool:
+    match layout:
+        LibraryLayout.Underlying(ReadFromEmbedded(_), _):
+            folder = "${name}/"
+
+            EMBEDDED_LIBRARY_PATHS
+                .contains("${name}${LIBRARY_SUFFIX}")
+                .or(EMBEDDED_LIBRARY_PATHS.any_match(pure func(path): path.starts_with(folder)))
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _):
+            match name.to_path():
+                Err(_):
+                    False
+                Ok(component):
+                    stem = path_ops.join(contents.root, component)
+
+                    has_file = match module_file(stem):
+                        Ok(file): file.entry_kind() == Ok(Some(File))
+                        Err(_): False
+
+                    has_file.or(stem.entry_kind() == Ok(Some(Directory)))
+
+
+private pure func part_spelling(names: NameTable, id: NameId) -> Result[String, Diagnostic]:
+    names
+        .name_spelling(id)
+        .or_internal_error(COMPILER_SPAN, "import path references an invalid spelling identity")
+
+
+private func package_import_stem(
+    src_dir: Path,
+    first: String,
+    entry_name: String,
+    parts: List[NameId],
+    names: NameTable,
+    layout: LibraryLayout,
+    site: Span
+) -> Result[Path, Diagnostic]:
+    match parts.get(1):
+        None:
+            match entry_name.to_path():
+                Err(error):
+                    Err(internal_error(COMPILER_SPAN, "package entry name is not a path: ${error}"))
+                Ok(component):
+                    stem = path_ops.join(src_dir, component)
+
+                    if layout.stem_is_ambiguous(stem):
+                        Err(ambiguous_stem_diagnostic(stem, site))
+                    else:
+                        Ok(stem)
+        Some(second_id):
+            match names.part_spelling(second_id):
+                Err(error):
+                    Err(error)
+                Ok(second):
+                    if second == PACKAGE_SRC_SEGMENT:
+                        match (
+                            parts
+                                .drop(2)
+                                .translated_list(
+                                    pure func(id: NameId) -> Result[String, Diagnostic]:
+                                        names.part_spelling(id)
+                                )
+                        ):
+                            Err(error):
+                                Err(error)
+                            Ok(tail_spellings):
+                                help = if tail_spellings.is_empty():
+                                    "write `${first}` or `${first}/<module>` instead of `${first}/src`"
+                                else if tail_spellings == [entry_name]:
+                                    "write `${first}` instead of `${first}/src/${entry_name}`"
+                                else:
+                                    joined = tail_spellings.join("/")
+                                    "write `${first}/${joined}` instead of `${first}/src/${joined}`"
+
+                                Err(diagnostic(site, "package imports omit `src/`", help))
+                    else if (parts.length() == 2).and(second == entry_name):
+                        Err(
+                            diagnostic(
+                                site,
+                                "redundant package entry import ${first}/${entry_name}",
+                                "import ${first} directly instead of ${first}/${entry_name}"
+                            )
+                        )
+                    else:
+                        src_dir.join_parts(parts, 1, names, layout, site)
+
+
+private func resolve_bare_import_first(
+    importer: Path,
+    first: String,
+    parts: List[NameId],
+    names: NameTable,
+    layout: LibraryLayout,
+    site: Span
+) -> Result[Path, Diagnostic]:
+    _: Void ?= match layout_dependencies(layout):
+        CheckPackageDependenciesLayout(checked):
+            if first == checked.name:
+                Err(
+                    diagnostic(
+                        site,
+                        "package `${checked.name}` cannot import itself by bare name `${first}`",
+                        "use a relative import such as `./<module>` inside the package so callers can alias it"
+                    )
+                )
+            else:
+                Ok(void)
+        NoDependenciesLayout | ManifestDependenciesLayout(_, _):
+            Ok(void)
+
+    dep_hit: Option[DependencyRoot] = match layout_dependencies(layout):
+        NoDependenciesLayout | CheckPackageDependenciesLayout(_):
+            None
+        ManifestDependenciesLayout(deps, _):
+            deps.find(pure func(d: DependencyRoot): d.name == first)
+
+    match dep_hit:
+        Some(dep):
+            dep_src_text = dep.virtual_prefix
+                .strip_suffix("/")
+                .get_or(dep.virtual_prefix)
+
+            match dep_src_text.to_path():
+                Ok(dep_src_dir):
+                    dep_src_dir.package_import_stem(
+                        first,
+                        dep.entry_name,
+                        parts,
+                        names,
+                        layout,
+                        site
+                    )
+                Err(error):
+                    Err(
+                        internal_error(
+                            COMPILER_SPAN,
+                            "dependency source root is not a path: ${error}"
+                        )
+                    )
+        None:
+            unlisted_dep: Bool = match layout_dependencies(layout):
+                NoDependenciesLayout | CheckPackageDependenciesLayout(_):
+                    False
+                ManifestDependenciesLayout(_, all_declared):
+                    all_declared
+                        .contains(first)
+                        .and(
+                            layout
+                                .library_has_name(first)
+                                .not()
+                        )
+
+            if unlisted_dep:
+                if (
+                    layout
+                        .module_role(importer)
+                        .is_dependency_module()
+                ):
+                    imp_name = layout
+                        .dependency_name(importer)
+                        .get_or("<unknown>")
+
+                    Err(
+                        diagnostic(
+                            site,
+                            "dependency `${imp_name}` cannot import another dependency `${first}`",
+                            "dependencies may import only standard library modules"
+                        )
+                    )
+                else:
+                    Err(
+                        diagnostic(
+                            site,
+                            "dependency `${first}` is not listed in this target's `dependencies` in blorp.toml",
+                            "add \"${first}\" to this program or test's `dependencies` list in blorp.toml"
+                        )
+                    )
+            else:
+                layout_contents(layout).root.join_parts(parts, 0, names, layout, site)
+
+
+private func bare_import_stem(
+    importer: Path,
+    parts: List[NameId],
+    names: NameTable,
+    layout: LibraryLayout,
+    site: Span
+) -> Result[Path, Diagnostic]:
+    deps_active: Bool = match layout_dependencies(layout):
+        NoDependenciesLayout: False
+        ManifestDependenciesLayout(_, _) | CheckPackageDependenciesLayout(_): True
+
+    if deps_active.not():
+        layout_contents(layout).root.join_parts(parts, 0, names, layout, site)
+    else:
+        match parts.get(0):
+            None:
+                Err(internal_error(COMPILER_SPAN, "bare import path has no segments"))
+            Some(first_id):
+                match names.part_spelling(first_id):
+                    Err(error):
+                        Err(error)
+                    Ok(first):
+                        resolve_bare_import_first(importer, first, parts, names, layout, site)
+
+
+-- This projection belongs to source loading, where filesystem paths are needed.
+-- Semantic import resolution receives ModuleId targets instead of these strings.
+func import_path(
+    importer: Path,
+    request: ParsedImport,
+    names: NameTable,
+    layout: LibraryLayout
+) -> Result[Path, Diagnostic]:
+    directory ?= match request.path.origin:
+        LibraryImport:
+            bare_import_stem(importer, request.path.parts, names, layout, request.span)
+        RelativeImport(parents):
+            var base = path_ops.parent(importer)
+            var remaining = parents
+
+            while remaining > 0:
+                base = path_ops.parent(base)
+                remaining = remaining - 1
+
+            match dependency_for_path(layout, importer):
+                Some(dep):
+                    base_text = base.to_string()
+
+                    inside_dep = ("${base_text}/" == dep.virtual_prefix).or(
+                        base_text.starts_with(dep.virtual_prefix)
+                    )
+
+                    if inside_dep:
+                        base.join_parts(request.path.parts, 0, names, layout, request.span)
+                    else:
+                        Err(
+                            diagnostic(
+                                request.span,
+                                "dependency modules cannot import user modules",
+                                "move shared code into the dependency or pass it as a function argument"
+                            )
+                        )
+                None:
+                    base.join_parts(request.path.parts, 0, names, layout, request.span)
+
+    -- Already normal: the importer and roots are normalized, relative parents
+    -- are resolved with parent on that normal path, and the parser admits only
+    -- identifier parts, so normalizing again would only reallocate.
+    match module_file(directory):
+        Ok(file): Ok(file)
+        Err(error): Err(internal_error(COMPILER_SPAN, "import path is not a path: ${error}"))
+
+
+-- The site is the import that discovered the file; designated inputs have none.
+-- The role is fixed when queued and is its only authority.
+-- A root is shown as the caller wrote it, any other file by its path.
+private record RequestedModule {
+    id: ModuleId,
+    path: Path,
+    written: Option[String],
+    role: ModuleKind,
+    site: Option[Span]
+}
+
+
+private pure func designated(id: ModuleId, path: Path, role: ModuleKind) -> RequestedModule:
+    { id = id, path = path, written = None, role = role, site = None }
+
+
+private pure func root_module(id: ModuleId, path: Path, written: String) -> RequestedModule:
+    role: ModuleKind = if path.is_test_file():
+        TestModule
+    else:
+        UserModule
+
+    { designated(id, path, role) | written = Some(written) }
+
+
+private pure func display_path(requested: RequestedModule) -> String:
+    match requested.written:
+        Some(written): written
+        None: requested.path.to_string()
+
+
+-- Return the first queued module with this path.
+private pure func known_module(
+    requests: List[RequestedModule],
+    path: Path
+) -> Option[RequestedModule]:
+    var known: Option[RequestedModule] = None
+
+    for request in requests:
+        if request.path == path:
+            known = Some(request)
+            break
+
+    known
+
+
+-- Where a module's text comes from. Library/foundation modules of an embedded
+-- library and verified dependency modules are served from memory without
+-- re-reading disk.
+private union ModuleStore:
+    DiskFile
+    EmbeddedLibraryFile(String)
+    CachedDependencyFile(Option[String])
+
+
+private pure func dependency_file_contents(
+    layout: LibraryLayout,
+    path: Path
+) -> Result[Option[String], Diagnostic]:
+    match dependency_for_path(layout, path):
+        None:
+            Err(
+                internal_error(
+                    COMPILER_SPAN,
+                    "a dependency module has a path outside any configured dependency root"
+                )
+            )
+        Some(dep):
+            text = path.to_string()
+
+            match text.byte_slice(dep.virtual_prefix.byte_length(), text.byte_length()):
+                None:
+                    Ok(None)
+                Some(relative):
+                    relpath = "${PACKAGE_SRC_SEGMENT}/${relative}"
+
+                    Ok(
+                        dep.files
+                            .find(pure func(f: PackageFile) -> Bool:
+                                f.relpath == relpath
+                            )
+                            .map(pure func(f: PackageFile) -> String:
+                                f.text
+                            )
+                    )
+
+
+private pure func module_store(
+    layout: LibraryLayout,
+    role: ModuleKind,
+    path: Path
+) -> Result[ModuleStore, Diagnostic]:
+    if role.is_standard_library():
+        match layout:
+            LibraryLayout.Underlying(ReadFromDirectory(_), _):
+                Ok(DiskFile)
+            LibraryLayout.Underlying(ReadFromEmbedded(_), _):
+                match layout.library_relative_path(path):
+                    Some(inside):
+                        Ok(EmbeddedLibraryFile(inside.to_string()))
+                    None:
+                        Err(
+                            internal_error(
+                                COMPILER_SPAN,
+                                "a library module of the embedded layout has a path outside the embedded root"
+                            )
+                        )
+    else if role.is_dependency_module():
+        match dependency_file_contents(layout, path):
+            Ok(contents): Ok(CachedDependencyFile(contents))
+            Err(error): Err(error)
+    else:
+        Ok(DiskFile)
+
+
+-- The failure to read a module. `reason` is the file system's description of
+-- the path, or "path: no such file" for an embedded file.
+private pure func unreadable(reason: String, site: Option[Span], role: ModuleKind) -> Diagnostic:
+    message = "could not read module ${reason}"
+
+    match site:
+        Some(import_site):
+            diagnostic(
+                import_site,
+                message,
+                "check the import path and provide a readable .brp file under its source root"
+            )
+        None:
+            help = if role.is_standard_library():
+                "check that --library-root names a directory that holds the standard library"
+            else:
+                "check the path and provide a readable .brp file"
+
+            path_error(COMPILER_SPAN, message, help)
+
+
+-- Supplied contents win over the disk, including empty or malformed ones.
+private func read_override_or_disk(
+    current: RequestedModule,
+    overrides: SourceOverrides
+) -> Result[String, Diagnostic]:
+    match overrides:
+        SourceOverrides.Underlying(sources):
+            match sources.get(current.path.to_string()):
+                Some(contents):
+                    Ok(contents)
+                None:
+                    match current.path.read_text():
+                        Ok(contents):
+                            Ok(contents)
+                        Err(error):
+                            Err(unreadable("${current.path}: ${error}", current.site, current.role))
+
+
+private func read_module(
+    layout: LibraryLayout,
+    current: RequestedModule,
+    overrides: SourceOverrides
+) -> Result[String, Diagnostic]:
+    store ?= module_store(layout, current.role, current.path)
+
+    match store:
+        DiskFile:
+            read_override_or_disk(current, overrides)
+        CachedDependencyFile(Some(contents)):
+            Ok(contents)
+        CachedDependencyFile(None):
+            Err(unreadable("${current.path}: ${ReadError.NotFound}", current.site, current.role))
+        EmbeddedLibraryFile(relative):
+            match embedded_library_file(relative):
+                Some(contents):
+                    Ok(contents)
+                None:
+                    Err(
+                        unreadable(
+                            "${current.path}: ${ReadError.NotFound}",
+                            current.site,
+                            current.role
+                        )
+                    )
+
+
+-- Everything loading threads through the queue. Each queued file yields exactly
+-- one row, so the row count is the next file's queue position.
+private record LoadState {
+    layout: LibraryLayout,
+    overrides: SourceOverrides,
+    -- The root's completion hole, when the load is an editor's probe.
+    completion_hole: Option[CompletionHole],
+    manifest: Option[SourceFile],
+    requests: List[RequestedModule],
+    assembly: ParsedAssembly,
+    modules: List[ModuleSource]
+}
+
+
+-- The imports of one module resolved in written order. Every import yields
+-- exactly one target, so the target count is the next import's position.
+private record ImportCursor {
+    layout: LibraryLayout,
+    importer: RequestedModule,
+    names: NameTable,
+    imports: List[ParsedImport],
+    requests: List[RequestedModule],
+    targets: List[ModuleId]
+}
+
+
+-- Enforces the module import admission matrix uniformly for bare and relative imports.
+private pure func import_diagnostic(
+    importer: ModuleKind,
+    importer_package: Option[String],
+    target: ModuleKind,
+    target_package: Option[String],
+    span: Span
+) -> Option[Diagnostic]:
+    match target:
+        FoundationPreludeModule:
+            Some(
+                diagnostic(
+                    span,
+                    "the prelude cannot be imported explicitly",
+                    "remove this import; user modules receive the prelude automatically"
+                )
+            )
+        FoundationMethodsModule:
+            Some(
+                diagnostic(
+                    span,
+                    "_library_prelude cannot be imported explicitly",
+                    "remove this import; library modules receive its methods automatically"
+                )
+            )
+        FoundationTypesModule:
+            if importer.is_dependency_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "dependency modules cannot import _base",
+                        "remove this import; dependency modules receive the prelude automatically"
+                    )
+                )
+            else:
+                None
+        LibraryModule:
+            None
+        InternalLibraryModule:
+            if target.is_internal_to(importer):
+                Some(
+                    diagnostic(
+                        span,
+                        "internal standard library modules cannot be imported",
+                        "use a public standard library module instead"
+                    )
+                )
+            else:
+                None
+        DependencyModule:
+            if importer.is_standard_library():
+                Some(
+                    diagnostic(
+                        span,
+                        "the standard library cannot import dependencies",
+                        "standard library modules may only import other standard library modules"
+                    )
+                )
+            else if (
+                importer
+                    .is_dependency_module()
+                    .and(importer_package != target_package)
+            ):
+                imp_name = importer_package.get_or("<unknown>")
+                tgt_name = target_package.get_or("<unknown>")
+
+                Some(
+                    diagnostic(
+                        span,
+                        "dependency `${imp_name}` cannot import another dependency `${tgt_name}`",
+                        "dependencies may import only standard library modules"
+                    )
+                )
+            else:
+                None
+        InternalDependencyModule:
+            if (
+                importer
+                    .is_dependency_module()
+                    .and(importer_package == target_package)
+                    .and(target_package.is_some())
+            ):
+                None
+            else:
+                dep = target_package.get_or("<unknown>")
+
+                Some(
+                    diagnostic(
+                        span,
+                        "internal dependency modules cannot be imported",
+                        "use a public module of dependency `${dep}` instead"
+                    )
+                )
+        UserModule | TestModule:
+            if importer.is_standard_library():
+                Some(
+                    diagnostic(
+                        span,
+                        "a library module cannot import a user module",
+                        "library modules may import only other library modules and _base"
+                    )
+                )
+            else if importer.is_dependency_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "dependency modules cannot import user modules",
+                        "move shared code into the dependency or pass it as a function argument"
+                    )
+                )
+            else:
+                None
+
+
+-- A permitted import yields its request: the queued one, or a new request with
+-- its layout role. The root is queued first, as a user module wherever it lives.
+private pure func import_allowed(
+    cursor: ImportCursor,
+    known: Option[RequestedModule],
+    path: Path,
+    span: Span
+) -> Result[RequestedModule, Diagnostic]:
+    role = match known:
+        Some(queued): queued.role
+        None: cursor.layout.module_role(path)
+
+    importer_package: Option[String] = if cursor.importer.role.is_dependency_module():
+        cursor.layout.dependency_name(cursor.importer.path)
+    else:
+        None
+
+    target_package: Option[String] = if role.is_dependency_module():
+        cursor.layout.dependency_name(path)
+    else:
+        None
+
+    match import_diagnostic(cursor.importer.role, importer_package, role, target_package, span):
+        Some(error):
+            Err(error)
+        None:
+            match known:
+                Some(queued):
+                    Ok(queued)
+                None:
+                    match module_id(cursor.requests.length()):
+                        Some(id): Ok({ designated(id, path, role) | site = Some(span) })
+                        None: Err(internal_error(COMPILER_SPAN, "module inventory is too large"))
+
+
+private func resolve_imports(cursor: ImportCursor) -> Result[ImportCursor, Diagnostic]:
+    match cursor.imports.get(cursor.targets.length()):
+        None:
+            Ok(cursor)
+        Some(request):
+            match cursor.importer.path.import_path(request, cursor.names, cursor.layout):
+                Ok(path):
+                    known = cursor.requests.known_module(path)
+
+                    match cursor.import_allowed(known, path, request.span):
+                        Ok(target):
+                            requests = match known:
+                                Some(_): cursor.requests
+                                None: cursor.requests.append(target)
+
+                            resolve_imports(
+                                { cursor |
+                                    requests = requests,
+                                    targets = cursor.targets.append(target.id)
+                                }
+                            )
+                        Err(error):
+                            Err(error)
+                Err(error):
+                    Err(error)
+
+
+-- Parse one file, resolve its imports, and add it to the assembly.
+private func link_module(
+    state: LoadState,
+    current: RequestedModule,
+    contents: String
+) -> Result[LoadState, Diagnostic]:
+    hole = if current.id == ROOT_MODULE_ID:
+        state.completion_hole
+    else:
+        None
+
+    pending ?= state.assembly.parse_next_module(current.id, contents, hole)
+    parsed = pending.parsed
+
+    resolved ?= resolve_imports({
+        layout = state.layout,
+        importer = current,
+        names = parsed.module_names(),
+        imports = parsed.module_imports(),
+        requests = state.requests,
+        targets = []
+    })
+
+    owner_package: Option[String] = if current.role.is_dependency_module():
+        state.layout.dependency_name(current.path)
+    else:
+        None
+
+    path_text = current.path.to_string()
+    canonical_path = module_canonical_path(state.layout, current.role, path_text)
+
+    appended ?= pending.append_module_with_canonical_path(
+        resolved.targets,
+        current.role,
+        owner_package,
+        path_text,
+        canonical_path
+    )
+
+    assembly: ParsedAssembly ?= if parsed.holds_test_code(current.role):
+        appended.append_tests(parsed, current.display_path(), contents)
+    else:
+        Ok(appended)
+
+    Ok({ state | requests = resolved.requests, assembly = assembly })
+
+
+private pure func has_slash_between(text: String, start: Int, end: Int) -> Bool:
+    var index = start
+    var found = False
+
+    while (index < end).and(found.not()):
+        found = match text.byte_at(index):
+            Some(byte): byte.to_int() == SLASH_BYTE
+            None: False
+
+        index = index + 1
+
+    found
+
+
+private pure func module_canonical_path(
+    layout: LibraryLayout,
+    role: ModuleKind,
+    path_text: String
+) -> Option[String]:
+    match role:
+        LibraryModule | InternalLibraryModule:
+            prefix = layout_contents(layout).prefix
+
+            if path_text.starts_with(prefix):
+                start = prefix.byte_length()
+                has_suffix = path_text.ends_with(LIBRARY_SUFFIX)
+
+                end = if has_suffix:
+                    path_text.byte_length() - LIBRARY_SUFFIX.byte_length()
+                else:
+                    path_text.byte_length()
+
+                -- Single-segment library files share their canonical path with `row.stem`;
+                -- omit the duplicate String so `module_row_canonical_path` reuses `row.stem`.
+                if has_suffix.and(has_slash_between(path_text, start, end).not()):
+                    None
+                else:
+                    path_text.byte_slice(start, end)
+            else:
+                None
+        _:
+            None
+
+
+-- Readable bytes stay in the failure's sources even when parsing fails, so the
+-- diagnostic has a source to render against.
+private func load_module(
+    state: LoadState,
+    current: RequestedModule
+) -> Result[LoadState, LoadFailure]:
+    match state.layout.read_module(current, state.overrides):
+        Err(error):
+            Err(manifest_failure(state.modules, state.manifest, error))
+        Ok(contents):
+            with_source = { state |
+                modules = state.modules.append({
+                    path = current.display_path(),
+                    contents = contents,
+                    role = current.role
+                })
+            }
+
+            match with_source.link_module(current, contents):
+                Err(error): Err(manifest_failure(with_source.modules, with_source.manifest, error))
+                Ok(linked): Ok(linked)
+
+
+-- Recursion depth is the module count, which follows the program's files. The host
+-- handles tens of thousands of frames (30,000 ran, 50,000 overflowed the stack).
+private func load_queue(state: LoadState) -> Result[LoadState, LoadFailure]:
+    match state.requests.get(state.modules.length()):
+        None:
+            Ok(state)
+        Some(current):
+            match state.load_module(current):
+                Ok(next): next.load_queue()
+                Err(error): Err(error)
+
+
+private union LoadMode:
+    ApplicationInput
+    -- The written paths of the test suite roots after the first, in order.
+    TestSuiteInput(List[String])
+
+
+private record LoadedLibraryFile {
+    id: ModuleId,
+    state: LoadState
+}
+
+
+-- Queue an exact configured-library path after ordinary loading, so existing
+-- source IDs never move. A local file or alias spelling cannot supply it.
+private func load_library_file(
+    state: LoadState,
+    path: Path
+) -> Result[LoadedLibraryFile, LoadFailure]:
+    known = state.requests.known_module(path)
+
+    id: ModuleId ?= match known:
+        Some(request):
+            Ok(request.id)
+        None:
+            match module_id(state.requests.length()):
+                Some(present):
+                    Ok(present)
+                None:
+                    Err(
+                        manifest_failure(
+                            state.modules,
+                            state.manifest,
+                            internal_error(
+                                COMPILER_SPAN,
+                                "library module identity exceeds the source inventory"
+                            )
+                        )
+                    )
+
+    pending: LoadState = match known:
+        Some(_):
+            state
+        None:
+            role = state.layout.module_role(path)
+            { state | requests = state.requests.append(designated(id, path, role)) }
+
+    loaded ?= pending.load_queue()
+    Ok({ id = id, state = loaded })
+
+
+private func load_test_entry(
+    state: LoadState,
+    grouped: List[RequestedModule]
+) -> Result[LoadState, LoadFailure]:
+    library ?= state.load_library_file(layout_contents(state.layout).test_runner_path)
+    loaded = library.state
+
+    match loaded.assembly.prepare_test_entry(
+        grouped.map(pure func(request): request.id),
+        library.id,
+        FOUNDATION_TYPES_MODULE_ID
+    ):
+        Err(error): Err(manifest_failure(loaded.modules, loaded.manifest, error))
+        Ok(assembly): Ok({ loaded | assembly = assembly })
+
+
+-- A test file has `testing` in scope, which its source need not import.
+private func load_testing(state: LoadState) -> Result[LoadState, LoadFailure]:
+    library ?= state.load_library_file(layout_contents(state.layout).testing_path)
+    Ok(library.state)
+
+
+private IMPORT_CYCLE_HELP: String = "move the declarations both modules need into a third module that both import"
+
+
+-- Source rows follow module ordinals, so each module in a cycle has a display path.
+private pure func display_paths(
+    sources: SourceInputs,
+    cycle: List[ModuleId],
+    paths: List[String]
+) -> Result[List[String], Diagnostic]:
+    match cycle.get(paths.length()):
+        None:
+            Ok(paths)
+        Some(module):
+            match (
+                sources.modules
+                    .get(module.module_number())
+                    .or_internal_error(
+                        COMPILER_SPAN,
+                        "import cycle names a module without a source"
+                    )
+            ):
+                Ok(file): sources.display_paths(cycle, paths.append(file.path))
+                Err(error): Err(error)
+
+
+-- The shell queries once; this projection owns failure before any source is read.
+pure func working_directory_result(
+    result: Result[Path, CurrentDirectoryError]
+) -> Result[Path, LoadFailure]:
+    match result:
+        Ok(directory):
+            Ok(directory)
+        Err(error):
+            Err(
+                failure(
+                    [],
+                    path_error(
+                        COMPILER_SPAN,
+                        "could not determine current directory: ${error}",
+                        "run the compiler from an accessible working directory"
+                    )
+                )
+            )
+
+
+-- Every queued path has one identity, role, read, and parse in this invocation.
+func load_program(root_path: String, library: LibrarySource) -> Result[LoadedProgram, LoadFailure]:
+    root ?= usable_root(root_path)
+    directory ?= get_current_directory().working_directory_result()
+
+    root_path.load_input(
+        root,
+        library,
+        ApplicationInput,
+        directory,
+        NO_SOURCE_OVERRIDES,
+        None,
+        None
+    )
+
+
+func load_test_program(
+    root_path: String,
+    grouped_paths: List[String],
+    library: LibrarySource
+) -> Result[LoadedProgram, LoadFailure]:
+    root ?= usable_root(root_path)
+    directory ?= get_current_directory().working_directory_result()
+
+    root_path.load_input(
+        root,
+        library,
+        TestSuiteInput(grouped_paths),
+        directory,
+        NO_SOURCE_OVERRIDES,
+        None,
+        None
+    )
+
+
+private CHECK_SYNTHETIC_ROOT: String = "<dep-check>/main.brp"
+
+private CHECK_SYNTHETIC_MAIN: String = "func main() -> Int:\n    0\n"
+
+
+private pure func queue_dependency_check_modules(
+    layout: LibraryLayout,
+    dep: DependencyRoot,
+    base_requests: List[RequestedModule]
+) -> Result[List[RequestedModule], LoadFailure]:
+    var queued = base_requests
+    var problem: Option[LoadFailure] = None
+
+    for file in dep.files:
+        match file.relpath.strip_prefix("${PACKAGE_SRC_SEGMENT}/"):
+            None:
+                problem = Some(
+                    failure(
+                        [],
+                        internal_error(
+                            COMPILER_SPAN,
+                            "package source file `${file.relpath}` does not start with `src/`"
+                        )
+                    )
+                )
+
+                break
+            Some(rel):
+                match "${dep.virtual_prefix}${rel}".to_path():
+                    Err(err):
+                        problem = Some(
+                            failure(
+                                [],
+                                internal_error(
+                                    COMPILER_SPAN,
+                                    "dependency module path is not a path: ${err}"
+                                )
+                            )
+                        )
+
+                        break
+                    Ok(mod_path):
+                        match module_id(queued.length()):
+                            None:
+                                problem = Some(
+                                    failure(
+                                        [],
+                                        internal_error(
+                                            COMPILER_SPAN,
+                                            "module inventory is too large"
+                                        )
+                                    )
+                                )
+
+                                break
+                            Some(id):
+                                role = layout.module_role(mod_path)
+                                queued = queued.append(designated(id, mod_path, role))
+
+    match problem:
+        Some(err): Err(err)
+        None: Ok(queued)
+
+
+---
+Loads every `.brp` source file in `archive` under `DependencyModule` /
+`InternalDependencyModule` roles beside a minimal synthetic `UserModule` root
+for `blorp dep check` and `blorp dep pack`. Rejects packages that shadow a
+standard library module and bans bare self-imports so packages stay alias-safe.
+---
+func load_dependency_package_for_check(
+    pkg_name: String,
+    archive: PackageArchive,
+    library: LibrarySource
+) -> Result[LoadedProgram, LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    base_layout ?= library_layout(library, directory).map_err(layout_failure)
+
+    _: Void ?= if base_layout.library_has_name(pkg_name):
+        Err(
+            failure(
+                [],
+                diagnostic(
+                    COMPILER_SPAN,
+                    "package name `${pkg_name}` shadows a standard library module",
+                    "choose a package name that does not collide with a standard library module"
+                )
+            )
+        )
+    else:
+        Ok(void)
+
+    checked_dep: DependencyRoot = {
+        name = pkg_name,
+        entry_name = pkg_name,
+        cache_hash = archive.sha256_hex,
+        virtual_prefix = "<dep:${pkg_name}>/src/",
+        files = source_files_only(archive.files),
+        restrict_to = EMPTY_MANIFEST_PERMISSIONS,
+        span = COMPILER_SPAN
+    }
+
+    layout: LibraryLayout = match base_layout:
+        LibraryLayout.Underlying(lib, _):
+            LibraryLayout.Underlying(lib, CheckPackageDependenciesLayout(checked_dep))
+
+    foundation = layout_contents(layout)
+
+    root_written ?= CHECK_SYNTHETIC_ROOT
+        .to_path()
+        .map_err(pure func(err: PathError) -> LoadFailure:
+            failure([], internal_error(COMPILER_SPAN, "synthetic check root is not a path: ${err}"))
+        )
+
+    root_file = directory.resolved_path(root_written)
+
+    overrides = SourceOverrides.Underlying(empty().set(root_file.to_string(), CHECK_SYNTHETIC_MAIN))
+
+    designated_inputs = [
+        root_module(ROOT_MODULE_ID, root_file, CHECK_SYNTHETIC_ROOT),
+        designated(FOUNDATION_TYPES_MODULE_ID, foundation.types_path, FoundationTypesModule),
+        designated(FOUNDATION_PRELUDE_MODULE_ID, foundation.prelude_path, FoundationPreludeModule),
+        designated(FOUNDATION_METHODS_MODULE_ID, foundation.methods_path, FoundationMethodsModule)
+    ]
+
+    all_requests ?= queue_dependency_check_modules(layout, checked_dep, designated_inputs)
+
+    loaded ?= load_queue({
+        layout = layout,
+        overrides = overrides,
+        completion_hole = None,
+        manifest = None,
+        requests = all_requests,
+        assembly = EMPTY_ASSEMBLY,
+        modules = []
+    })
+
+    seal_loaded_program(loaded, foundation, None, None)
+
+
+func load_manifest_program_at_with_cache(
+    manifest_file_path: String,
+    program_name: String,
+    library: LibrarySource,
+    cache_root: Option[Path]
+) -> Result[LoadedProgram, LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    written_manifest ?= usable_root(manifest_file_path)
+    manifest_path = directory.resolved_path(written_manifest)
+
+    resolved: ResolvedManifestProgram ?= match resolve_manifest_program_with_cache(
+        manifest_path,
+        manifest_file_path,
+        program_name,
+        cache_root
+    ):
+        Ok(target): Ok(target)
+        Err((file_opt, err)): Err(manifest_failure([], file_opt, err))
+
+    resolved.entry_display.load_input(
+        resolved.entry_path,
+        library,
+        ApplicationInput,
+        directory,
+        NO_SOURCE_OVERRIDES,
+        None,
+        Some(resolved.context)
+    )
+
+
+func load_manifest_program_at(
+    manifest_file_path: String,
+    program_name: String,
+    library: LibrarySource
+) -> Result[LoadedProgram, LoadFailure]:
+    load_manifest_program_at_with_cache(manifest_file_path, program_name, library, None)
+
+
+func load_manifest_program(
+    program_name: String,
+    library: LibrarySource
+) -> Result[LoadedProgram, LoadFailure]:
+    load_manifest_program_at(MANIFEST_FILENAME, program_name, library)
+
+
+func resolve_manifest_test_at_with_cache(
+    manifest_file_path: String,
+    test_name: String,
+    cache_root: Option[Path]
+) -> Result[ResolvedManifestTest, LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    written_manifest ?= usable_root(manifest_file_path)
+    manifest_path = directory.resolved_path(written_manifest)
+    display_base_dir = path_ops.parent(written_manifest)
+
+    match resolve_manifest_test_with_cache(
+        manifest_path,
+        display_base_dir,
+        manifest_file_path,
+        test_name,
+        cache_root
+    ):
+        Ok(target): Ok(target)
+        Err((file_opt, err)): Err(manifest_failure([], file_opt, err))
+
+
+func resolve_manifest_test_at(
+    manifest_file_path: String,
+    test_name: String
+) -> Result[ResolvedManifestTest, LoadFailure]:
+    resolve_manifest_test_at_with_cache(manifest_file_path, test_name, None)
+
+
+func resolve_all_manifest_tests_at_with_cache(
+    manifest_file_path: String,
+    cache_root: Option[Path]
+) -> Result[List[ResolvedManifestTest], LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    written_manifest ?= usable_root(manifest_file_path)
+    manifest_path = directory.resolved_path(written_manifest)
+    display_base_dir = path_ops.parent(written_manifest)
+
+    match resolve_all_manifest_tests_with_cache(
+        manifest_path,
+        display_base_dir,
+        manifest_file_path,
+        cache_root
+    ):
+        Ok(targets): Ok(targets)
+        Err((file_opt, err)): Err(manifest_failure([], file_opt, err))
+
+
+func resolve_all_manifest_tests_at(
+    manifest_file_path: String
+) -> Result[List[ResolvedManifestTest], LoadFailure]:
+    resolve_all_manifest_tests_at_with_cache(manifest_file_path, None)
+
+
+func load_manifest_test_directory(
+    root_path: String,
+    grouped_paths: List[String],
+    context: ManifestLoadContext,
+    library: LibrarySource
+) -> Result[LoadedProgram, LoadFailure]:
+    root ?= usable_root(root_path)
+    directory ?= get_current_directory().working_directory_result()
+
+    root_path.load_input(
+        root,
+        library,
+        TestSuiteInput(grouped_paths),
+        directory,
+        NO_SOURCE_OVERRIDES,
+        None,
+        Some(context)
+    )
+
+
+-- The test program of `first` and `later` under `[tests.TARGET]` of ./blorp.toml,
+-- as `blorp test --target` builds one directory's.
+func load_target_suite(
+    target: String,
+    first: String,
+    later: List[String],
+    library: LibrarySource
+) -> Result[LoadedProgram, LoadFailure]:
+    resolved ?= resolve_manifest_test_at(MANIFEST_FILENAME, target)
+    first.load_manifest_test_directory(later, resolved.context, library)
+
+
+-- A path the caller wrote is checked before normalization can erase an invalid
+-- component.
+private pure func written_path(written: String) -> Result[Path, SourceLoadFailure]:
+    match written.to_path():
+        Ok(path): Ok(path)
+        Err(ContainsNul): Err(SourcePathContainsNul(written))
+        Err(Empty): Err(SourcePathEmpty)
+
+
+-- The root a caller wrote, checked before the working directory is asked for.
+private pure func usable_root(root_path: String) -> Result[Path, LoadFailure]:
+    root_path
+        .to_path()
+        .map_err(pure func(error: PathError) -> LoadFailure:
+            unusable_path("`${root_path}`", error)
+        )
+
+
+-- The failure for a path the caller wrote that is not a Path.
+private pure func unusable_path(what: String, error: PathError) -> LoadFailure:
+    failure(
+        [],
+        path_error(
+            COMPILER_SPAN,
+            "${what} is not a usable path: ${error}",
+            "write a nonempty path without NUL bytes"
+        )
+    )
+
+
+private record WrittenRoot {
+    written: String,
+    path: Path
+}
+
+
+private pure func test_suite_root(written: String) -> Result[WrittenRoot, LoadFailure]:
+    written
+        .to_path()
+        .map(pure func(path: Path) -> WrittenRoot:
+            { written = written, path = path }
+        )
+        .map_err(pure func(error: PathError) -> LoadFailure:
+            unusable_path("test suite input `${written}`", error)
+        )
+
+
+-- Rows are admitted in order, so the first bad row is the one reported.
+private pure func admit_sources(
+    working_directory: Path,
+    sources: List[SourceFile],
+    admitted: Dict[String, String],
+    position: Int
+) -> Result[Dict[String, String], SourceLoadFailure]:
+    match sources.get(position):
+        None:
+            Ok(admitted)
+        Some(source):
+            match written_path(source.path):
+                Ok(written):
+                    key = working_directory
+                        .resolved_path(written)
+                        .to_string()
+
+                    if admitted.contains(key):
+                        Err(DuplicateSourcePath(key))
+                    else:
+                        working_directory.admit_sources(
+                            sources,
+                            admitted.set(key, source.contents),
+                            position + 1
+                        )
+                Err(error):
+                    Err(error)
+
+
+-- The one constructor of a non-empty SourceOverrides.
+private pure func source_overrides(
+    working_directory: Path,
+    sources: List[SourceFile]
+) -> Result[SourceOverrides, SourceLoadFailure]:
+    admitted ?= working_directory.admit_sources(sources, empty(), 0)
+    Ok(SourceOverrides.Underlying(admitted))
+
+
+-- Loads `root_path` with `sources` in place of the disk's text. With a
+-- `completion_hole`, the load is an editor's completion probe: the root's text
+-- is lexed with that hole.
+func load_program_with_sources(
+    root_path: String,
+    library: LibrarySource,
+    sources: List[SourceFile],
+    completion_hole: Option[CompletionHole]
+) -> Result[LoadedProgram, SourceLoadFailure]:
+    root ?= written_path(root_path)
+
+    directory: Path ?= match get_current_directory().working_directory_result():
+        Ok(present): Ok(present)
+        Err(error): Err(LoadingFailed(error))
+
+    overrides ?= directory.source_overrides(sources)
+
+    match root_path.load_input(
+        root,
+        library,
+        ApplicationInput,
+        directory,
+        overrides,
+        completion_hole,
+        None
+    ):
+        Ok(loaded): Ok(loaded)
+        Err(error): Err(LoadingFailed(error))
+
+
+-- Loads `root_path` in `--test-suite` mode with in-memory source overrides.
+func load_test_program_with_sources(
+    root_path: String,
+    grouped_paths: List[String],
+    library: LibrarySource,
+    sources: List[SourceFile]
+) -> Result[LoadedProgram, SourceLoadFailure]:
+    root ?= written_path(root_path)
+
+    directory: Path ?= match get_current_directory().working_directory_result():
+        Ok(present): Ok(present)
+        Err(error): Err(LoadingFailed(error))
+
+    overrides ?= directory.source_overrides(sources)
+
+    match root_path.load_input(
+        root,
+        library,
+        TestSuiteInput(grouped_paths),
+        directory,
+        overrides,
+        None,
+        None
+    ):
+        Ok(loaded): Ok(loaded)
+        Err(error): Err(LoadingFailed(error))
+
+
+-- The later test suite roots, queued after the foundation inputs in
+-- command-line order. They are user modules wherever they live, like the first;
+-- a path already queued, a foundation input included, would be one module twice.
+private pure func queue_roots(
+    working_directory: Path,
+    roots: List[WrittenRoot],
+    queued: List[RequestedModule],
+    later: List[RequestedModule]
+) -> Result[List[RequestedModule], LoadFailure]:
+    match roots.get(later.length()):
+        None:
+            Ok(later)
+        Some(root):
+            path = working_directory.resolved_path(root.path)
+            requests = queued.concat(later)
+
+            match (requests.known_module(path), module_id(requests.length())):
+                (Some(_), _):
+                    Err(
+                        failure(
+                            [],
+                            diagnostic(
+                                COMPILER_SPAN,
+                                "test file ${root.path} is already part of this compilation",
+                                "list each test file once; foundation inputs come from the standard library"
+                            )
+                        )
+                    )
+                (None, Some(id)):
+                    working_directory.queue_roots(
+                        roots,
+                        queued,
+                        later.append(root_module(id, path, root.written))
+                    )
+                (None, None):
+                    Err(failure([], internal_error(COMPILER_SPAN, "module inventory is too large")))
+
+
+private pure func layout_failure(error: LayoutError) -> LoadFailure:
+    match error:
+        InvalidLibraryRoot(path_err): unusable_path(LIBRARY_ROOT_NAME, path_err)
+
+
+private pure func library_home(requests: List[RequestedModule], path: Path) -> Option[ModuleId]:
+    match requests.known_module(path):
+        Some(home):
+            if home.role == LibraryModule:
+                Some(home.id)
+            else:
+                None
+        None:
+            None
+
+
+private pure func seal_loaded_program(
+    loaded: LoadState,
+    foundation: LibraryContents,
+    manifest_file: Option[SourceFile],
+    manifest_context: Option[ManifestLoadContext]
+) -> Result[LoadedProgram, LoadFailure]:
+    sources: SourceInputs = { modules = loaded.modules, manifest = manifest_file }
+
+    with_policy: ParsedAssembly = match manifest_context:
+        None: loaded.assembly
+        Some(ctx): loaded.assembly.designate_manifest_policy(ctx.policy)
+
+    assembly: ParsedAssembly ?= with_policy
+        .designate_homes(
+            loaded.requests.library_home(foundation.first_path),
+            loaded.requests.library_home(foundation.channel_path),
+            loaded.requests.library_home(foundation.terminal_path),
+            loaded.requests.library_home(foundation.keys_path),
+            loaded.requests.library_home(foundation.tcp_path),
+            loaded.requests.library_home(foundation.http_server_path),
+            loaded.requests.library_home(foundation.workers_path),
+            loaded.requests.library_home(foundation.service_path),
+            loaded.requests.library_home(foundation.time_path),
+            loaded.requests.library_home(foundation.testing_path)
+        )
+        .map_err(pure func(error): manifest_failure(loaded.modules, manifest_file, error))
+
+    match assembly.seal_program():
+        Ok(program):
+            Ok({ sources = sources, program = program })
+        Err(MalformedBundle(error)):
+            Err(manifest_failure(loaded.modules, manifest_file, error))
+        -- Import cycles are banned; sealing reports the first at the import that closes it.
+        Err(ImportCycle(cycle, closing)):
+            match sources.display_paths(cycle, []):
+                Err(error):
+                    Err(manifest_failure(loaded.modules, manifest_file, error))
+                Ok(paths):
+                    Err(
+                        manifest_failure(
+                            loaded.modules,
+                            manifest_file,
+                            diagnostic(
+                                closing,
+                                "import cycle: ${paths.join(" -> ")}",
+                                IMPORT_CYCLE_HELP
+                            )
+                        )
+                    )
+
+
+private func load_input(
+    root_path: String,
+    root: Path,
+    library: LibrarySource,
+    mode: LoadMode,
+    working_directory: Path,
+    overrides: SourceOverrides,
+    completion_hole: Option[CompletionHole],
+    manifest_context: Option[ManifestLoadContext]
+) -> Result[LoadedProgram, LoadFailure]:
+    manifest_file: Option[SourceFile] = manifest_context.map(
+        pure func(ctx: ManifestLoadContext): ctx.manifest_file
+    )
+
+    base_layout ?= library_layout(library, working_directory).map_err(layout_failure)
+
+    layout: LibraryLayout ?= match manifest_context:
+        None:
+            Ok(base_layout)
+        Some(ctx):
+            base_layout
+                .attach_dependencies(ctx.dependencies, ctx.all_declared_dependencies)
+                .map_err(pure func(err): manifest_failure([], manifest_file, err))
+
+    foundation = layout_contents(layout)
+    root_file = working_directory.resolved_path(root)
+
+    -- Foundation inputs cannot be application roots.
+    _: Void ?= match layout.module_role(root_file):
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule:
+            Err(
+                manifest_failure(
+                    [{ path = root_path, contents = "", role = UserModule }],
+                    manifest_file,
+                    diagnostic(
+                        { source = ROOT_MODULE_ID.module_source(), start = 0, end = 0 },
+                        "foundation modules cannot be application roots",
+                        "choose an application module; foundation inputs come from the standard library"
+                    )
+                )
+            )
+        LibraryModule | InternalLibraryModule | DependencyModule | InternalDependencyModule | UserModule | TestModule:
+            Ok(void)
+
+    designated_inputs = [
+        root_module(ROOT_MODULE_ID, root_file, root_path),
+        designated(FOUNDATION_TYPES_MODULE_ID, foundation.types_path, FoundationTypesModule),
+        designated(FOUNDATION_PRELUDE_MODULE_ID, foundation.prelude_path, FoundationPreludeModule),
+        designated(FOUNDATION_METHODS_MODULE_ID, foundation.methods_path, FoundationMethodsModule)
+    ]
+
+    later: List[RequestedModule] ?= match mode:
+        ApplicationInput:
+            Ok([])
+        TestSuiteInput(paths):
+            match paths.translated_list(test_suite_root):
+                Ok(roots): working_directory.queue_roots(roots, designated_inputs, [])
+                Err(error): Err(error)
+
+    initial ?= load_queue({
+        layout = layout,
+        overrides = overrides,
+        completion_hole = completion_hole,
+        manifest = manifest_file,
+        requests = designated_inputs.concat(later),
+        assembly = EMPTY_ASSEMBLY,
+        modules = []
+    })
+
+    holds_tests = initial.requests.any_match(pure func(request): request.role == TestModule)
+
+    with_testing: LoadState ?= if holds_tests:
+        initial.load_testing()
+    else:
+        Ok(initial)
+
+    loaded: LoadState ?= match mode:
+        ApplicationInput: Ok(with_testing)
+        TestSuiteInput(_): with_testing.load_test_entry(later)
+
+    seal_loaded_program(loaded, foundation, manifest_file, manifest_context)

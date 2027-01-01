@@ -1,0 +1,355 @@
+-- End-to-end verification of public `network/tls`:
+--   1. STARTTLS / `session_guard`: live round-trip, empty send, KeyUpdate, stale
+--      `send_timeout` rejection before sealing, empty send after poison, stale
+--      `close_session` no-op, and double `shake_hands` rejection.
+--   2. Guard swapping (`send_timeout`, `receive_timeout`, `close_session` with a
+--      mismatched guard fails without poisoning the live guard) and stale
+--      `receive_timeout` rejection + poisoning.
+--   3. `ServerBroke` on a live session sends alert 20 once; subsequent `close_session`
+--      is a no-op.
+--   4. `ServerBroke` on a stale `TlsSession` sends NO alert (zero nonce reuse).
+--   5. Clean `close_session` sends alert 0 once; second `close_session` is a no-op.
+--   6. Direct `with tls_connection(...) as tls:` round-trip, KeyUpdate, and clean close.
+--   7. `tls_connection` CannotConnect(Refused) and post-error Closed (no silent restart).
+import:
+    bytes: Bytes, from_list, to_text, String methods
+    certificates: SystemTrust, system_trust
+    console/output: print
+    list: repeat
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp: ConnectError, connection
+    network/tls:
+        TlsConnection,
+        TlsError,
+        TlsGuard,
+        TlsReceived,
+        TlsSession,
+        close_session,
+        receive,
+        receive_timeout,
+        send,
+        send_timeout,
+        session_guard,
+        shake_hands,
+        tls_connection
+    time: Duration, nanoseconds, seconds
+
+
+private TIMEOUT: Duration = seconds(5)
+private EMPTY: Bytes = from_list([])
+
+
+private pure func show_err(error: TlsError) -> String:
+    match error:
+        TlsError.CannotConnect(ConnectError.Refused): "cannot_connect(refused)"
+        TlsError.CannotConnect(_): "cannot_connect(other)"
+        TlsError.HandshakeFailed: "handshake_failed"
+        TlsError.CertificateRefused(_): "cert_refused"
+        TlsError.ServerBroke: "server_broke"
+        TlsError.Closed: "closed"
+        TlsError.TimedOut: "timed_out"
+        TlsError.Cancelled: "cancelled"
+        TlsError.OutOfResources: "out_of_resources"
+        TlsError.OtherOs(code): "other_os(${code})"
+
+
+private pure func show_conn_err(error: ConnectError) -> String:
+    match error:
+        ConnectError.Refused: "refused"
+        _: "other_connect"
+
+
+private pure func recv_text(received: TlsReceived) -> String:
+    match received:
+        TlsReceived.Chunk(data):
+            data
+                .to_text()
+                .get_or("utf8")
+                .trim()
+        TlsReceived.EndOfInput:
+            "eof"
+
+
+private func case_stale_send_and_key_update(
+    port: Int,
+    trust: SystemTrust
+) -> Result[String, String]:
+    with connection(LOOPBACK_IPV4, port, TIMEOUT) as conn else show_conn_err:
+        with session_guard() as guard:
+            s0 ?= shake_hands(guard, conn, trust, "localhost", None, TIMEOUT).map_err(show_err)
+            -- Empty send on a live session succeeds without sealing.
+            s0_live ?= send_timeout(guard, s0, conn, EMPTY, TIMEOUT).map_err(show_err)
+
+            s1 ?= send_timeout(guard, s0_live, conn, "PING one\n".to_bytes(), TIMEOUT).map_err(
+                show_err
+            )
+
+            got1 ?= receive_timeout(guard, s1, conn, TIMEOUT).map_err(show_err)
+            (s2, r1) = got1
+            s3 ?= send_timeout(guard, s2, conn, "ROTATE\n".to_bytes(), TIMEOUT).map_err(show_err)
+            got2 ?= receive_timeout(guard, s3, conn, TIMEOUT).map_err(show_err)
+            (s4, r2) = got2
+
+            -- Stale `s0` (seq 0 while guard is at seq 2) fails closed BEFORE sealing.
+            stale_send = match send_timeout(guard, s0, conn, "STALE\n".to_bytes(), TIMEOUT):
+                Err(TlsError.Closed): "closed"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            -- Empty send on poisoned guard also fails closed.
+            empty_dead = match send_timeout(guard, s4, conn, EMPTY, TIMEOUT):
+                Err(TlsError.Closed): "closed"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            -- Poisoned `close_session` sends no close_notify.
+            close_session(guard, s4, conn, TIMEOUT)
+
+            -- Double `shake_hands` on the same guard fails closed.
+            double_shake = match shake_hands(guard, conn, trust, "localhost", None, TIMEOUT):
+                Err(TlsError.Closed): "closed"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            Ok(
+                "case1: ${recv_text(r1)}/${recv_text(r2)} stale=${stale_send} empty_dead=${empty_dead} double=${double_shake}"
+            )
+
+
+private func case_guard_swap_and_stale_recv(
+    port: Int,
+    trust: SystemTrust
+) -> Result[String, String]:
+    with connection(LOOPBACK_IPV4, port, TIMEOUT) as conn else show_conn_err:
+        with session_guard() as guard_a:
+            with session_guard() as guard_b:
+                sa0 ?= shake_hands(guard_a, conn, trust, "localhost", None, TIMEOUT).map_err(
+                    show_err
+                )
+
+                -- Swapping onto guard_b is rejected without poisoning guard_a.
+                swap_send = match send_timeout(guard_b, sa0, conn, "SWAP\n".to_bytes(), TIMEOUT):
+                    Err(TlsError.Closed): "closed"
+                    Ok(_): "unexpected_ok"
+                    Err(other): show_err(other)
+
+                swap_recv = match receive_timeout(guard_b, sa0, conn, TIMEOUT):
+                    Err(TlsError.Closed): "closed"
+                    Ok(_): "unexpected_ok"
+                    Err(other): show_err(other)
+
+                close_session(guard_b, sa0, conn, TIMEOUT)
+
+                -- guard_a is still healthy.
+                sa1 ?= send_timeout(guard_a, sa0, conn, "PING two\n".to_bytes(), TIMEOUT).map_err(
+                    show_err
+                )
+
+                got1 ?= receive_timeout(guard_a, sa1, conn, TIMEOUT).map_err(show_err)
+                (sa2, r1) = got1
+
+                -- Stale `sa0` (recv_step 0 while guard_a expects 1) fails and poisons guard_a.
+                stale_recv = match receive_timeout(guard_a, sa0, conn, TIMEOUT):
+                    Err(TlsError.Closed): "closed"
+                    Ok(_): "unexpected_ok"
+                    Err(other): show_err(other)
+
+                after_dead = match send_timeout(guard_a, sa2, conn, "DEAD\n".to_bytes(), TIMEOUT):
+                    Err(TlsError.Closed): "closed"
+                    Ok(_): "unexpected_ok"
+                    Err(other): show_err(other)
+
+                Ok(
+                    "case2: swap=${swap_send}/${swap_recv} live=${recv_text(r1)} stale_recv=${stale_recv} dead=${after_dead}"
+                )
+
+
+private func case_server_broke_live(port: Int, trust: SystemTrust) -> Result[String, String]:
+    with connection(LOOPBACK_IPV4, port, TIMEOUT) as conn else show_conn_err:
+        with session_guard() as guard:
+            s0 ?= shake_hands(guard, conn, trust, "localhost", None, TIMEOUT).map_err(show_err)
+            s1 ?= send_timeout(guard, s0, conn, "BREAK\n".to_bytes(), TIMEOUT).map_err(show_err)
+
+            broke = match receive_timeout(guard, s1, conn, TIMEOUT):
+                Err(TlsError.ServerBroke): "server_broke"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            -- Guard was poisoned by claim_final_send; close_session must not send another alert.
+            close_session(guard, s1, conn, TIMEOUT)
+            Ok("case3: ${broke}")
+
+
+private func case_server_broke_stale(port: Int, trust: SystemTrust) -> Result[String, String]:
+    with connection(LOOPBACK_IPV4, port, TIMEOUT) as conn else show_conn_err:
+        with session_guard() as guard:
+            s0 ?= shake_hands(guard, conn, trust, "localhost", None, TIMEOUT).map_err(show_err)
+
+            unused_s1 ?= send_timeout(guard, s0, conn, "BREAK\n".to_bytes(), TIMEOUT).map_err(
+                show_err
+            )
+
+            -- Pass STALE `s0` (seq 0 while next_send_seq == 1) to receive_timeout:
+            -- server breaks TLS, claim_final_send(0) returns False, NO alert is sealed.
+            broke = match receive_timeout(guard, s0, conn, TIMEOUT):
+                Err(TlsError.ServerBroke): "server_broke"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            Ok("case4: ${broke}")
+
+
+private func case_clean_close(port: Int, trust: SystemTrust) -> Result[String, String]:
+    with connection(LOOPBACK_IPV4, port, TIMEOUT) as conn else show_conn_err:
+        with session_guard() as guard:
+            s0 ?= shake_hands(guard, conn, trust, "localhost", None, TIMEOUT).map_err(show_err)
+            -- Multi-slice (>64 KiB) + 5-record payload (4 records + 1 record) to verify
+            -- `record_count` stays in exact lockstep with `sealed_records` across slices.
+            bulk_payload = from_list(repeat(65, 65_537))
+
+            s1 ?= send_timeout(guard, s0, conn, "BULK 65537\n".to_bytes(), TIMEOUT).map_err(
+                show_err
+            )
+
+            s2 ?= send_timeout(guard, s1, conn, bulk_payload, TIMEOUT).map_err(show_err)
+            got1 ?= receive_timeout(guard, s2, conn, TIMEOUT).map_err(show_err)
+            (s3, r1) = got1
+
+            s4 ?= send_timeout(guard, s3, conn, "PING clean\n".to_bytes(), TIMEOUT).map_err(
+                show_err
+            )
+
+            got2 ?= receive_timeout(guard, s4, conn, TIMEOUT).map_err(show_err)
+            (s5, r2) = got2
+            -- Server-initiated close_notify -> TlsReceived.EndOfInput, followed by our close_session.
+            s6 ?= send_timeout(guard, s5, conn, "EOF\n".to_bytes(), TIMEOUT).map_err(show_err)
+            got3 ?= receive_timeout(guard, s6, conn, TIMEOUT).map_err(show_err)
+            (s7, r3) = got3
+            close_session(guard, s7, conn, TIMEOUT)
+            -- Second close_session must be a no-op (no duplicate nonce).
+            close_session(guard, s7, conn, TIMEOUT)
+            Ok("case5: ${recv_text(r1)}/${recv_text(r2)}/${recv_text(r3)}")
+
+
+private func case_timeout_poison(port: Int, trust: SystemTrust) -> Result[String, String]:
+    with connection(LOOPBACK_IPV4, port, TIMEOUT) as conn else show_conn_err:
+        with session_guard() as guard:
+            s0 ?= shake_hands(guard, conn, trust, "localhost", None, TIMEOUT).map_err(show_err)
+
+            -- Zero deadline times out before sealing and poisons the guard.
+            timed_out = match send_timeout(guard, s0, conn, "TIMEOUT\n".to_bytes(), nanoseconds(0)):
+                Err(TlsError.TimedOut): "timed_out"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            -- Follow-up send with a normal timeout must fail closed (guard poisoned).
+            after_timeout = match send_timeout(guard, s0, conn, "AFTER\n".to_bytes(), TIMEOUT):
+                Err(TlsError.Closed): "closed"
+                Ok(_): "unexpected_ok"
+                Err(other): show_err(other)
+
+            Ok("case6: ${timed_out}/${after_timeout}")
+
+
+private func run_direct_round_trip(port: Int, trust: SystemTrust) -> Result[String, String]:
+    with (
+        tls_connection(LOOPBACK_IPV4, port, trust, "localhost", None, TIMEOUT) as tls else show_err
+    ):
+        _ ?= tls
+            .send("PING direct\n".to_bytes(), TIMEOUT)
+            .map_err(show_err)
+
+        r1 ?= tls
+            .receive(TIMEOUT)
+            .map_err(show_err)
+
+        _ ?= tls
+            .send("ROTATE\n".to_bytes(), TIMEOUT)
+            .map_err(show_err)
+
+        r2 ?= tls
+            .receive(TIMEOUT)
+            .map_err(show_err)
+
+        Ok("${recv_text(r1)}/${recv_text(r2)}")
+
+
+private func run_direct_error(port: Int, trust: SystemTrust) -> Result[String, String]:
+    with (
+        tls_connection(LOOPBACK_IPV4, port, trust, "localhost", None, TIMEOUT) as tls else show_err
+    ):
+        _ ?= tls
+            .send("BREAK\n".to_bytes(), TIMEOUT)
+            .map_err(show_err)
+
+        broke = match tls.receive(TIMEOUT):
+            Err(TlsError.ServerBroke): "server_broke"
+            Ok(_): "unexpected_ok"
+            Err(other): show_err(other)
+
+        -- Subsequent send on failed TlsConnection must stay Closed (never ReplyAndRestart).
+        after_err = match tls.send("AFTER\n".to_bytes(), TIMEOUT):
+            Err(TlsError.Closed): "closed"
+            Ok(_): "unexpected_ok"
+            Err(other): show_err(other)
+
+        Ok("${broke}/${after_err}")
+
+
+private func case_direct_tls_connection(
+    port: Int,
+    closed_port: Int,
+    trust: SystemTrust
+) -> Result[String, String]:
+    refused = match tls_connection(
+        LOOPBACK_IPV4,
+        closed_port,
+        trust,
+        "localhost",
+        None,
+        TIMEOUT,
+        show_err,
+        func(tls: TlsConnection) -> Result[String, String]:
+            Ok("unexpected")
+    ):
+        Err(msg): msg
+        Ok(msg): msg
+
+    direct_ok ?= run_direct_round_trip(port, trust)
+    direct_err ?= run_direct_error(port, trust)
+    Ok("case7: refused=${refused} direct=${direct_ok} err=${direct_err}")
+
+
+func main(args: List[String]) -> Int:
+    allow Certificates, Clock, Console, Network, Random:
+        match args:
+            [_, _, port_text, closed_text]:
+                match (port_text.parse_int(), closed_text.parse_int(), system_trust()):
+                    (Some(port), Some(closed_port), Some(trust)):
+                        results = [
+                            case_stale_send_and_key_update(port, trust),
+                            case_guard_swap_and_stale_recv(port, trust),
+                            case_server_broke_live(port, trust),
+                            case_server_broke_stale(port, trust),
+                            case_clean_close(port, trust),
+                            case_timeout_poison(port, trust),
+                            case_direct_tls_connection(port, closed_port, trust)
+                        ]
+
+                        var code = 0
+
+                        for item in results:
+                            match item:
+                                Ok(line):
+                                    print(line)
+                                Err(msg):
+                                    print("FAIL: ${msg}")
+                                    code = 1
+
+                        code
+                    _:
+                        print("FAIL: bad port args or missing trust")
+                        1
+            _:
+                print("FAIL: expected MODE TLS_PORT CLOSED_PORT")
+                1

@@ -1,0 +1,372 @@
+---
+Cookies (RFC 6265) for an HTTP server: `get_cookie` reads one from a request's head,
+`to_set_cookie` makes the `set-cookie` field that sets one, and `to_signed_value` and
+`to_verified_value` let a cookie carry a value the client cannot change unnoticed, under
+a `SigningKey` that `to_signing_key` makes once, when the server starts.
+
+A `set-cookie` field reads `name=value`, then `Path`, `Max-Age` (only with a max age),
+`Secure`, `HttpOnly` and `SameSite`, in that order, each after `; `.
+
+A signed value is not encrypted: whoever holds it can read it. It carries no expiry, so
+a session that must end on the server keeps its expiry there.
+
+Not here: the `Domain` and `Expires` attributes, encrypted values, CSRF tokens and a
+client's cookie jar.
+
+Import it as `network/cookie: get_cookie, to_set_cookie, DEFAULT_COOKIE_OPTIONS`.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    _token: is_token
+    base64: to_base64_url, from_base64_url
+    bytes: Bytes, String methods
+    list: List methods
+    network/http: RequestHead, Field, get_field_values, to_field
+    option: Option methods
+    sha256: hmac_sha256, to_bytes, verify_hmac_sha256
+    string: String methods
+    time: Duration, to_nanoseconds
+
+
+---
+The `SameSite` attribute (RFC 6265bis): which requests from other sites carry the
+cookie.
+---
+fixed union SameSite:
+    Strict
+    Lax
+    -- Sent on every cross-site request, and written `SameSite=None`. Browsers drop
+    -- such a cookie without `secure`, so `to_set_cookie` refuses that pair.
+    CrossSite
+
+
+---
+The attributes of a cookie. Start from `DEFAULT_COOKIE_OPTIONS` and update what differs:
+`{ DEFAULT_COOKIE_OPTIONS | same_site = CrossSite }`.
+---
+record CookieOptions {
+    -- Hidden from scripts in the page.
+    http_only: Bool,
+    -- Sent only over HTTPS.
+    secure: Bool,
+    same_site: SameSite,
+    -- The cookie is sent for this path and those under it. It starts with `/`.
+    path: String,
+    -- None: gone when the browser closes. `seconds(0)`: removed now. A fraction of a
+    -- second is dropped, but a positive age under one second is written as one.
+    max_age: Option[Duration]
+}
+
+
+---
+HttpOnly, Secure, SameSite=Lax, path "/" and no max age.
+---
+DEFAULT_COOKIE_OPTIONS: CookieOptions = {
+    http_only = True,
+    secure = True,
+    same_site = Lax,
+    path = "/",
+    max_age = None
+}
+
+
+private SPACE: UInt8 = 32
+private FIRST_VISIBLE: UInt8 = 33
+private LAST_VISIBLE: UInt8 = 126
+
+
+-- RFC 6265, section 4.1.1: the visible ASCII that is not a `cookie-octet`.
+private NOT_IN_VALUE: List[UInt8] = "\",;\\"
+    .to_bytes()
+    .to_list()
+
+
+-- RFC 6265, section 4.1.1: a `path-value` is any ASCII but controls and `;`.
+private NOT_IN_PATH: List[UInt8] = ";"
+    .to_bytes()
+    .to_list()
+
+
+-- draft-ietf-httpbis-rfc6265bis, "The Set-Cookie Header Field": a browser ignores a
+-- cookie whose name and value are longer than this together.
+private MAXIMUM_PAIR_BYTES: Int = 4096
+-- The same section: a browser ignores an attribute whose value is longer than this.
+private MAXIMUM_PATH_BYTES: Int = 1024
+-- draft-ietf-httpbis-rfc6265bis, "Cookie Name Prefixes": a browser ignores a cookie named
+-- with either unless it is secure, and with the second unless its path is `/` as well.
+-- In lowercase, since browsers match them in any case.
+private SECURE_PREFIX: String = "__secure-"
+private HOST_PREFIX: String = "__host-"
+-- draft-ietf-httpbis-layered-cookies, 'The "__Http-" Prefix' and 'The "__Host-Http-"
+-- prefix': the first must be secure and HttpOnly, and the second keep `__Host-`'s rule too.
+private HTTP_PREFIX: String = "__http-"
+private HOST_HTTP_PREFIX: String = "__host-http-"
+private NANOSECONDS_PER_SECOND: Int = 1_000_000_000
+-- The length of an HMAC-SHA-256 tag, below which RFC 2104 (section 3) discourages a key.
+private MINIMUM_KEY_BYTES: Int = 32
+-- What every signed text starts with, so that a tag cannot pass for another use of the
+-- key: a JSON Web Token is signed as two base64url texts and one dot, never as three.
+private SIGNED_LABEL: String = "cookie"
+
+
+-- Whether every byte of `text` is from `lowest` to `~` and none of `excluded`.
+private pure func holds_only(text: String, lowest: UInt8, excluded: List[UInt8]) -> Bool:
+    text
+        .to_bytes()
+        .to_list()
+        .all_match(pure func(byte: UInt8) -> Bool:
+            (byte >= lowest)
+                .and(byte <= LAST_VISIBLE)
+                .and(
+                    excluded
+                        .contains(byte)
+                        .not()
+                )
+        )
+
+
+-- A value without the one pair of double quotes it may be sent in.
+private pure func unquoted(value: String) -> String:
+    if (
+        (value.byte_length() >= 2)
+            .and(value.starts_with("\""))
+            .and(value.ends_with("\""))
+    ):
+        value.slice(1, value.length() - 1)
+    else:
+        value
+
+
+---
+The value of the request's cookie `name`, or None when it sent none. Names are
+case-sensitive. When a name is sent twice, the first is given; one pair of double
+quotes around the value is removed. A byte outside ASCII reads as the character of that
+number, because `network/http` keeps such bytes as ISO-8859-1.
+
+The value is what the client sent, which need not be what `to_set_cookie` wrote: use
+`to_verified_value` for one that the client must not change.
+---
+pure func get_cookie(head: RequestHead, name: String) -> Option[String]:
+    pairs = head
+        .get_field_values("cookie")
+        .join(";")
+        .split(";")
+
+    var found: Option[String] = None
+
+    for pair in pairs:
+        trimmed = pair.trim()
+
+        match trimmed.split_once("="):
+            Some((sent_name, value)):
+                if sent_name == name:
+                    found = Some(unquoted(value))
+                    break
+            None:
+                continue
+
+    found
+
+
+---
+Why `to_set_cookie` refused a cookie. `to_string` says what to change.
+---
+fixed union CookieError:
+    InvalidName
+    InvalidValue
+    -- A browser would put a path of its own in place of one that does not start with `/`
+    -- or is too long, and trim a space at the end; a later removal could miss either.
+    InvalidPath
+    TooLong
+    InsecureCrossSite
+    BrokenPrefix
+
+
+implements Stringable for CookieError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidName:
+                "invalid cookie name: a name is one or more letters, digits or !#$%&'*+-.^_`|~, such as session_id"
+            InvalidValue:
+                "invalid cookie value: a value is visible ASCII with no space, double quotation mark, comma, semicolon or backslash; encode other text, for example with base64.to_base64_url"
+            InvalidPath:
+                "invalid cookie path: a path starts with / and is at most ${MAXIMUM_PATH_BYTES} bytes of ASCII with no semicolon or control character, and does not end with a space; percent-encode other text"
+            TooLong:
+                "the cookie is too long, and browsers ignore it: keep the name and value within ${MAXIMUM_PAIR_BYTES} bytes together, for example by sending an id for data kept on the server"
+            InsecureCrossSite:
+                "a CrossSite cookie must be secure, or browsers ignore it: set secure = True"
+            BrokenPrefix:
+                "browsers ignore this cookie, whose name starts with a prefix: __Secure- needs secure = True; __Host- needs secure = True and path = \"/\"; __Http- needs secure = True and http_only = True; __Host-Http- needs all three"
+
+
+-- Whether a cookie has what the prefix of its name, if any, promises a browser.
+private pure func keeps_prefix(name: String, options: CookieOptions) -> Bool:
+    lowered = name.to_ascii_lowercase()
+
+    -- `__Host-Http-` comes first, since such a name starts with `__Host-` too.
+    if lowered.starts_with(HOST_HTTP_PREFIX):
+        options.secure
+            .and(options.http_only)
+            .and(options.path == "/")
+    else if lowered.starts_with(HOST_PREFIX):
+        options.secure.and(options.path == "/")
+    else if lowered.starts_with(HTTP_PREFIX):
+        options.secure.and(options.http_only)
+    else if lowered.starts_with(SECURE_PREFIX):
+        options.secure
+    else:
+        True
+
+
+---
+The `set-cookie` field that sets `name` to `value`, to add to a response's fields, or why
+it is refused: a malformed name, value or path, or a cookie that browsers would silently
+ignore. When several reasons apply, the error is the first in `CookieError`'s order.
+
+Encode other text in a value first, for example with `base64.to_base64_url`; in a path,
+percent-encode it.
+
+To remove a cookie, set it with an empty value, the path it was set with and a max age
+of `seconds(0)`.
+---
+pure func to_set_cookie(
+    name: String,
+    value: String,
+    options: CookieOptions
+) -> Result[Field, CookieError]:
+    -- A `cookie-name` is a token.
+    if is_token(name).not():
+        Err(InvalidName)
+    else if holds_only(value, FIRST_VISIBLE, NOT_IN_VALUE).not():
+        Err(InvalidValue)
+    else if (
+        options.path
+            .starts_with("/")
+            .not()
+            .or(options.path.ends_with(" "))
+            .or(options.path.byte_length() > MAXIMUM_PATH_BYTES)
+            .or(holds_only(options.path, SPACE, NOT_IN_PATH).not())
+    ):
+        Err(InvalidPath)
+    else if name.byte_length() + value.byte_length() > MAXIMUM_PAIR_BYTES:
+        Err(TooLong)
+    else if (options.same_site == CrossSite).and(options.secure.not()):
+        Err(InsecureCrossSite)
+    else if keeps_prefix(name, options).not():
+        Err(BrokenPrefix)
+    else:
+        max_age = match options.max_age:
+            None:
+                ""
+            Some(age):
+                nanoseconds = age.to_nanoseconds()
+
+                -- A positive age is never written as 0, which would remove the cookie.
+                whole_seconds = if (nanoseconds > 0).and(nanoseconds < NANOSECONDS_PER_SECOND):
+                    1
+                else:
+                    nanoseconds / NANOSECONDS_PER_SECOND
+
+                "; Max-Age=${whole_seconds}"
+
+        secure = if options.secure:
+            "; Secure"
+        else:
+            ""
+
+        http_only = if options.http_only:
+            "; HttpOnly"
+        else:
+            ""
+
+        same_site = match options.same_site:
+            Strict: "Strict"
+            Lax: "Lax"
+            CrossSite: "None"
+
+        -- `to_field` cannot give `None` here: the text starts with a token, ends with a
+        -- word and is ASCII with no control character, under a name the writer does not own.
+        to_field(
+            "set-cookie",
+            "${name}=${value}; Path=${options.path}${max_age}${secure}${http_only}; SameSite=${same_site}"
+        ).to_result(InvalidValue)
+
+
+---
+A key that signs cookie values: at least 32 bytes, kept secret.
+---
+union SigningKey:
+    private Underlying(Bytes)
+
+
+---
+The signing key `secret` is. None when it is shorter than 32 bytes.
+
+Make one with `random_bytes(32)` and keep it in the server's configuration; a new key
+signs everyone out. A password is not a key.
+---
+pure func to_signing_key(secret: Bytes) -> Option[SigningKey]:
+    if secret.length() >= MINIMUM_KEY_BYTES:
+        Some(Underlying(secret))
+    else:
+        None
+
+
+-- What a tag is computed over: the label, `base64url(name)` and `content`, which is
+-- `base64url(value)`, with a dot between each. A dot is not a base64url digit, so the
+-- second dot ends the name, and base64url gives each text its own digits: no two pairs of
+-- name and value, whatever they hold, are signed as the same bytes.
+private pure func signed_bytes(name: String, content: String) -> Bytes:
+    encoded_name = name
+        .to_bytes()
+        .to_base64_url()
+
+    "${SIGNED_LABEL}.${encoded_name}.${content}".to_bytes()
+
+
+---
+`value` with a tag that binds it to the cookie `name` under `key`, in a form a cookie
+may hold: `base64url(value)`, a dot, and `base64url` of the HMAC-SHA-256 of `cookie`,
+`base64url(name)` and `base64url(value)`, with a dot between each. Any value and any name
+can be signed.
+---
+pure func to_signed_value(value: String, name: String, key: SigningKey) -> String:
+    match key:
+        Underlying(secret):
+            content = value
+                .to_bytes()
+                .to_base64_url()
+
+            tag = secret
+                .hmac_sha256(signed_bytes(name, content))
+                .to_bytes()
+
+            "${content}.${tag.to_base64_url()}"
+
+
+---
+The value that `text` carries, when `to_signed_value` made `text` for `name` under
+`key`. None for any other text.
+---
+pure func to_verified_value(text: String, name: String, key: SigningKey) -> Option[String]:
+    match text.split_once("."):
+        None:
+            None
+        Some((content, tag_text)):
+            -- A second dot stays in `tag_text`, which base64url then refuses.
+            match (key, from_base64_url(content), from_base64_url(tag_text)):
+                (Underlying(secret), Ok(value), Ok(tag)):
+                    if secret.verify_hmac_sha256(signed_bytes(name, content), tag):
+                        value.to_text()
+                    else:
+                        None
+                _:
+                    None

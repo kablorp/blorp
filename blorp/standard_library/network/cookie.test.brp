@@ -1,0 +1,684 @@
+---
+Cookies: reading the `cookie` fields of a request, writing `set-cookie` with each option,
+every refusal with its text, the size limits and the name prefixes, and signed values with their tampering,
+truncation, key and name cases, and the pairs of name and value that must not be traded.
+
+Expected signed values come from Python's `hmac`, `hashlib` and `base64`, never from this
+module. Expected header text comes from RFC 6265; `SameSite`, the limits and the prefixes from
+RFC 6265bis, but `__Http-` and `__Host-Http-` from draft-ietf-httpbis-layered-cookies.
+---
+import:
+    bytes: Bytes, String methods
+    list: repeat
+    network/cookie:
+        CookieError(
+            InvalidName,
+            InvalidValue,
+            InvalidPath,
+            TooLong,
+            InsecureCrossSite,
+            BrokenPrefix
+        ),
+        CookieOptions,
+        DEFAULT_COOKIE_OPTIONS,
+        SameSite(Strict, Lax, CrossSite),
+        get_cookie,
+        to_set_cookie,
+        to_signed_value,
+        to_signing_key,
+        to_verified_value
+    network/http: DEFAULT_LIMITS, ReadOutcome(Complete, Incomplete, Rejected), read_request_head
+    time: milliseconds, nanoseconds, seconds
+
+
+-- 32 bytes, the shortest secret that is a key.
+private SECRET: Bytes = "0123456789abcdef0123456789abcdef".to_bytes()
+private OTHER_SECRET: Bytes = "0123456789abcdef0123456789abcdeF".to_bytes()
+
+-- "user-42" signed as `session` under SECRET, split at the dot.
+private PAYLOAD: String = "dXNlci00Mg"
+private TAG: String = "gfqJXxai2ygUUk6U6W82XGrP2MAJiowgBulbpp33gJ0"
+
+
+-- What `get_cookie` gives for `name` in a request with these field lines, each ending in
+-- CRLF; None when the request head itself is refused, which no expected answer equals.
+private pure func asked(lines: String, name: String) -> Option[Option[String]]:
+    received = "GET / HTTP/1.1\r\nHost: h\r\n${lines}\r\n".to_bytes()
+
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _): Some(head.get_cookie(name))
+        Incomplete: None
+        Rejected(_): None
+
+
+-- The `set-cookie` text, or why it was refused. A field of another name shows as that
+-- name, so a wrong field name fails every comparison.
+private pure func written(
+    name: String,
+    value: String,
+    options: CookieOptions
+) -> Result[String, CookieError]:
+    field ?= to_set_cookie(name, value, options)
+
+    if field.name == "set-cookie":
+        Ok(field.value)
+    else:
+        Ok("field named ${field.name}")
+
+
+pure test "one cookie is read":
+    assert asked("Cookie: sid=abc\r\n", "sid") == Some(Some("abc"))
+
+
+pure test "several cookies in one field are each read":
+    lines = "Cookie: first=1; second=2; third=3\r\n"
+
+    assert asked(lines, "first") == Some(Some("1"))
+    assert asked(lines, "second") == Some(Some("2"))
+    assert asked(lines, "third") == Some(Some("3"))
+
+
+pure test "a second cookie field is read":
+    lines = "Cookie: theme=dark\r\ncookie: lang=en; sid=abc\r\n"
+
+    assert asked(lines, "sid") == Some(Some("abc"))
+
+
+pure test "the first of two cookies with one name wins":
+    assert asked("Cookie: id=1; id=2\r\n", "id") == Some(Some("1"))
+    assert asked("Cookie: id=1\r\nCookie: id=2\r\n", "id") == Some(Some("1"))
+
+
+pure test "one pair of double quotes is stripped from a value":
+    assert asked("Cookie: q=\"hello\"\r\n", "q") == Some(Some("hello"))
+    assert asked("Cookie: q=\"\"\r\n", "q") == Some(Some(""))
+    assert asked("Cookie: q=\"\"x\"\"\r\n", "q") == Some(Some("\"x\""))
+    assert asked("Cookie: q=\"\r\n", "q") == Some(Some("\""))
+    assert asked("Cookie: q=\"open\r\n", "q") == Some(Some("\"open"))
+
+
+pure test "a name is matched whole and by case":
+    lines = "Cookie: id2=two; ID=upper; xid=x; id=one\r\n"
+
+    assert asked(lines, "id") == Some(Some("one"))
+    assert asked(lines, "i") == Some(None)
+
+
+pure test "an absent name gives None":
+    assert asked("Cookie: sid=abc\r\n", "other") == Some(None)
+    assert asked("", "sid") == Some(None)
+
+
+pure test "a pair with no equals sign is passed over":
+    assert asked("Cookie: flag; sid=abc\r\n", "sid") == Some(Some("abc"))
+    assert asked("Cookie: flag; sid=abc\r\n", "flag") == Some(None)
+
+
+pure test "an empty value and a value holding an equals sign are read":
+    assert asked("Cookie: empty=; sid=abc\r\n", "empty") == Some(Some(""))
+    assert asked("Cookie: token=YWI=\r\n", "token") == Some(Some("YWI="))
+
+
+pure test "space around a pair is not part of its name or value":
+    lines = "Cookie: a=1 ;b=2;  c=3\r\n"
+
+    assert asked(lines, "a") == Some(Some("1"))
+    assert asked(lines, "b") == Some(Some("2"))
+    assert asked(lines, "c") == Some(Some("3"))
+
+
+pure test "a space before the equals sign is part of the name":
+    assert asked("Cookie: id =x\r\n", "id") == Some(None)
+    assert asked("Cookie: id =x\r\n", "id ") == Some(Some("x"))
+
+
+-- A semicolon is not a `cookie-octet`, so it ends the pair even between quotes, and the
+-- quote left open is part of the value.
+pure test "a semicolon inside quotes ends the pair":
+    assert asked("Cookie: q=\"a;b\"; sid=abc\r\n", "q") == Some(Some("\"a"))
+    assert asked("Cookie: q=\"a;b\"; sid=abc\r\n", "sid") == Some(Some("abc"))
+
+
+pure test "the default options make the safe cookie":
+    assert (
+        written("sid", "abc", DEFAULT_COOKIE_OPTIONS)
+        == Ok("sid=abc; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a cookie without HttpOnly or Secure says neither":
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | http_only = False })
+        == Ok("sid=abc; Path=/; Secure; SameSite=Lax")
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | secure = False })
+        == Ok("sid=abc; Path=/; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "each SameSite choice is written as RFC 6265bis names it":
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | same_site = Strict })
+        == Ok("sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict")
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | same_site = Lax })
+        == Ok("sid=abc; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | same_site = CrossSite })
+        == Ok("sid=abc; Path=/; Secure; HttpOnly; SameSite=None")
+    )
+
+
+pure test "a cross-site cookie that is not secure is refused":
+    options = { DEFAULT_COOKIE_OPTIONS | same_site = CrossSite, secure = False }
+
+    assert written("sid", "abc", options) == Err(InsecureCrossSite)
+
+
+pure test "a path that does not start with a slash is refused":
+    assert written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = "" }) == Err(InvalidPath)
+    assert written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = "app" }) == Err(InvalidPath)
+
+
+pure test "a path is written as given":
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = "/a b,c" })
+        == Ok("sid=abc; Path=/a b,c; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a max age is written in whole seconds":
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | max_age = Some(seconds(3600)) })
+        == Ok("sid=abc; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax")
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | max_age = Some(milliseconds(2999)) })
+        == Ok("sid=abc; Path=/; Max-Age=2; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a positive max age under a second is written as one second":
+    one_second: Result[String, CookieError] = Ok(
+        "sid=abc; Path=/; Max-Age=1; Secure; HttpOnly; SameSite=Lax"
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | max_age = Some(nanoseconds(1)) })
+        == one_second
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | max_age = Some(milliseconds(999)) })
+        == one_second
+    )
+
+
+pure test "a very large max age is written as the longest Duration":
+    assert (
+        written(
+            "sid",
+            "abc",
+            { DEFAULT_COOKIE_OPTIONS | max_age = Some(seconds(9_000_000_000_000)) }
+        )
+        == Ok("sid=abc; Path=/; Max-Age=9223372036; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a zero or negative max age removes the cookie":
+    removed: Result[String, CookieError] = Ok(
+        "sid=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
+    )
+
+    assert written("sid", "", { DEFAULT_COOKIE_OPTIONS | max_age = Some(seconds(0)) }) == removed
+    assert written("sid", "", { DEFAULT_COOKIE_OPTIONS | max_age = Some(seconds(-60)) }) == removed
+
+
+-- A browser would trim the space and store the cookie under the path `/a`.
+pure test "a path that ends with a space is refused":
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/a " }) == Err(InvalidPath)
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/ " }) == Err(InvalidPath)
+
+
+pure test "every cookie-octet may be in a value and every token character in a name":
+    octets = "!#$%&'()*+-./0123456789:<=>?@ABCXYZ[]^_`abcxyz\{|}~"
+    token = "!#$%&'*+-.^_`|~09AZaz"
+
+    assert (
+        written(token, octets, DEFAULT_COOKIE_OPTIONS)
+        == Ok("${token}=${octets}; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a name that is not a token is refused":
+    assert written("", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("two words", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a=b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a;b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a\{b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a}b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a\"b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a(b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a)b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a,b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a/b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a:b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a<b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a>b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a?b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a@b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a[b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a\\b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a]b", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("a\r\nb", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+    assert written("naïve", "v", DEFAULT_COOKIE_OPTIONS) == Err(InvalidName)
+
+
+pure test "a value with a byte that is not a cookie-octet is refused":
+    assert written("n", "a;b", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "a,b", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "a b", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "a\\b", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "\"quoted\"", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "a\r\nb", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "a\0b", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "a\u{7F}b", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+    assert written("n", "é", DEFAULT_COOKIE_OPTIONS) == Err(InvalidValue)
+
+
+pure test "a path with a semicolon, a control or a non-ASCII byte is refused":
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/a;b" }) == Err(InvalidPath)
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/a\r\nb" }) == Err(InvalidPath)
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/a\tb" }) == Err(InvalidPath)
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/a\u{7F}" }) == Err(InvalidPath)
+    assert written("n", "v", { DEFAULT_COOKIE_OPTIONS | path = "/é" }) == Err(InvalidPath)
+
+
+-- `count` letters.
+private pure func letters(count: Int) -> String:
+    repeat("v", count).join("")
+
+
+pure test "a name and value over 4096 bytes together are refused":
+    within = letters(4093)
+
+    assert (
+        written("sid", within, DEFAULT_COOKIE_OPTIONS)
+        == Ok("sid=${within}; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+    assert written("sid", "${within}v", DEFAULT_COOKIE_OPTIONS) == Err(TooLong)
+    assert written(letters(4097), "", DEFAULT_COOKIE_OPTIONS) == Err(TooLong)
+
+
+pure test "a path over 1024 bytes is refused":
+    within = "/${letters(1023)}"
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = within })
+        == Ok("sid=abc; Path=${within}; Secure; HttpOnly; SameSite=Lax")
+    )
+
+    assert (
+        written("sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = "${within}v" })
+        == Err(InvalidPath)
+    )
+
+
+pure test "a __Secure- name without secure is refused, in any case":
+    insecure = { DEFAULT_COOKIE_OPTIONS | secure = False }
+
+    assert written("__Secure-sid", "abc", insecure) == Err(BrokenPrefix)
+    assert written("__sEcUrE-sid", "abc", insecure) == Err(BrokenPrefix)
+
+    assert (
+        written("__Secure-sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = "/app" })
+        == Ok("__Secure-sid=abc; Path=/app; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a __Host- name without secure or with another path is refused, in any case":
+    insecure = { DEFAULT_COOKIE_OPTIONS | secure = False }
+    elsewhere = { DEFAULT_COOKIE_OPTIONS | path = "/app" }
+
+    assert written("__Host-session", "abc", insecure) == Err(BrokenPrefix)
+    assert written("__hOST-session", "abc", insecure) == Err(BrokenPrefix)
+    assert written("__Host-session", "abc", elsewhere) == Err(BrokenPrefix)
+    assert written("__hOST-session", "abc", elsewhere) == Err(BrokenPrefix)
+
+    assert (
+        written("__Host-session", "abc", DEFAULT_COOKIE_OPTIONS)
+        == Ok("__Host-session=abc; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "a __Http- name without secure or HttpOnly is refused, in any case":
+    insecure = { DEFAULT_COOKIE_OPTIONS | secure = False }
+    scripted = { DEFAULT_COOKIE_OPTIONS | http_only = False }
+
+    assert written("__Http-sid", "abc", insecure) == Err(BrokenPrefix)
+    assert written("__hTTP-sid", "abc", insecure) == Err(BrokenPrefix)
+    assert written("__Http-sid", "abc", scripted) == Err(BrokenPrefix)
+    assert written("__hTTP-sid", "abc", scripted) == Err(BrokenPrefix)
+
+    assert (
+        written("__Http-sid", "abc", { DEFAULT_COOKIE_OPTIONS | path = "/app" })
+        == Ok("__Http-sid=abc; Path=/app; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+-- The name starts with `__Host-` too, which does not need HttpOnly.
+pure test "a __Host-Http- name without secure, HttpOnly or the path / is refused, in any case":
+    insecure = { DEFAULT_COOKIE_OPTIONS | secure = False }
+    scripted = { DEFAULT_COOKIE_OPTIONS | http_only = False }
+    elsewhere = { DEFAULT_COOKIE_OPTIONS | path = "/app" }
+
+    for name in ["__Host-Http-sid", "__hOST-hTTP-sid"]:
+        assert written(name, "abc", insecure) == Err(BrokenPrefix)
+        assert written(name, "abc", scripted) == Err(BrokenPrefix)
+        assert written(name, "abc", elsewhere) == Err(BrokenPrefix)
+
+    assert (
+        written("__Host-Http-sid", "abc", DEFAULT_COOKIE_OPTIONS)
+        == Ok("__Host-Http-sid=abc; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+    assert (
+        written("__Host-sid", "abc", scripted)
+        == Ok("__Host-sid=abc; Path=/; Secure; SameSite=Lax")
+    )
+
+
+pure test "a name that only holds or nearly holds a prefix is not held to it":
+    options = { DEFAULT_COOKIE_OPTIONS | secure = False, path = "/app" }
+
+    assert (
+        written("a__Host-b", "v", options)
+        == Ok("a__Host-b=v; Path=/app; HttpOnly; SameSite=Lax")
+    )
+
+    assert written("__Host", "v", options) == Ok("__Host=v; Path=/app; HttpOnly; SameSite=Lax")
+
+    assert (
+        written("__Secure_a", "v", options)
+        == Ok("__Secure_a=v; Path=/app; HttpOnly; SameSite=Lax")
+    )
+
+
+-- Each cookie here mends the fault that the one before it was refused for.
+pure test "the first fault is reported: name, value, path, length, cross-site, prefix":
+    long = letters(4096)
+    options = { DEFAULT_COOKIE_OPTIONS | path = "app", same_site = CrossSite, secure = False }
+    rooted = { options | path = "/app" }
+    same_site = { rooted | same_site = Lax }
+
+    assert written("__Host- ", "${long} ", options) == Err(InvalidName)
+    assert written("__Host-a", "${long} ", options) == Err(InvalidValue)
+    assert written("__Host-a", long, options) == Err(InvalidPath)
+    assert written("__Host-a", long, rooted) == Err(TooLong)
+    assert written("__Host-a", "v", rooted) == Err(InsecureCrossSite)
+    assert written("__Host-a", "v", same_site) == Err(BrokenPrefix)
+
+    assert (
+        written("__Host-a", "v", { same_site | secure = True, path = "/" })
+        == Ok("__Host-a=v; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+pure test "each refusal says what was wrong and what to change":
+    assert (
+        "${CookieError.InvalidName}"
+        == "invalid cookie name: a name is one or more letters, digits or !#$%&'*+-.^_`|~, such as session_id"
+    )
+
+    assert (
+        "${CookieError.InvalidValue}"
+        == "invalid cookie value: a value is visible ASCII with no space, double quotation mark, comma, semicolon or backslash; encode other text, for example with base64.to_base64_url"
+    )
+
+    assert (
+        "${CookieError.InvalidPath}"
+        == "invalid cookie path: a path starts with / and is at most 1024 bytes of ASCII with no semicolon or control character, and does not end with a space; percent-encode other text"
+    )
+
+    assert (
+        "${CookieError.TooLong}"
+        == "the cookie is too long, and browsers ignore it: keep the name and value within 4096 bytes together, for example by sending an id for data kept on the server"
+    )
+
+    assert (
+        "${CookieError.InsecureCrossSite}"
+        == "a CrossSite cookie must be secure, or browsers ignore it: set secure = True"
+    )
+
+    assert (
+        "${CookieError.BrokenPrefix}"
+        == "browsers ignore this cookie, whose name starts with a prefix: __Secure- needs secure = True; __Host- needs secure = True and path = \"/\"; __Http- needs secure = True and http_only = True; __Host-Http- needs all three"
+    )
+
+
+-- `value` signed for `name` under `secret`; None when `secret` is no key, which no
+-- expected answer equals.
+private pure func signed(value: String, name: String, secret: Bytes) -> Option[String]:
+    match secret.to_signing_key():
+        Some(key): Some(value.to_signed_value(name, key))
+        None: None
+
+
+-- What `text` verifies as for `name` under `secret`; None when `secret` is no key, which
+-- no expected answer equals.
+private pure func verified(text: String, name: String, secret: Bytes) -> Option[Option[String]]:
+    match secret.to_signing_key():
+        Some(key): Some(text.to_verified_value(name, key))
+        None: None
+
+
+-- What signing `value` for `name` and verifying it for the same name gives.
+private pure func round_trip(value: String, name: String) -> Option[Option[String]]:
+    match signed(value, name, SECRET):
+        Some(text): verified(text, name, SECRET)
+        None: None
+
+
+pure test "a secret under 32 bytes is no key, and 32 bytes or more is one":
+    assert ""
+        .to_bytes()
+        .to_signing_key()
+        .is_none()
+
+    assert "0123456789abcdef0123456789abcde"
+        .to_bytes()
+        .to_signing_key()
+        .is_none()
+
+    assert SECRET
+        .to_signing_key()
+        .is_some()
+
+    assert (SECRET + SECRET + SECRET)
+        .to_signing_key()
+        .is_some()
+
+
+pure test "a signed value is the value and its tag in base64url":
+    assert signed("user-42", "session", SECRET) == Some("${PAYLOAD}.${TAG}")
+    assert signed("", "session", SECRET) == Some(".ljenqLbRXNne1ngygPKMulPsroFzJP1T0gQ4V_aXuno")
+
+    assert (
+        signed("a.b", "session", SECRET)
+        == Some("YS5i.fYN7z6sb_5URecIqMygs2Wm1VME1jptE5pj_iDUqNbE")
+    )
+
+    assert (
+        signed("Zoë ☕", "session", SECRET)
+        == Some("Wm_DqyDimJU.-SKVUb2olGsr_exvw33iumADT7ZKwnKsmwHTF5B5ie8")
+    )
+
+    assert (
+        signed("user-42", "", SECRET)
+        == Some("${PAYLOAD}.DQ3NRosTUYwAcJqOWkfXtinnPqQgHORPcQboFs6g-n4")
+    )
+
+
+pure test "a signed value reads back":
+    assert verified("${PAYLOAD}.${TAG}", "session", SECRET) == Some(Some("user-42"))
+    assert round_trip("user-42", "session") == Some(Some("user-42"))
+
+
+pure test "any value and any name are signed and read back":
+    hostile = "a\0b\r\nSet-Cookie: c=d; Path=/"
+
+    assert round_trip("", "session") == Some(Some(""))
+    assert round_trip("a.b", "session") == Some(Some("a.b"))
+    assert round_trip("Zoë ☕", "session") == Some(Some("Zoë ☕"))
+    assert round_trip(hostile, "session") == Some(Some(hostile))
+    assert round_trip("user-42", "") == Some(Some("user-42"))
+    assert round_trip("", "") == Some(Some(""))
+    assert round_trip("user-42", "two words; é.\0") == Some(Some("user-42"))
+
+
+pure test "a signed value can be set as a cookie":
+    assert (
+        written("session", "${PAYLOAD}.${TAG}", DEFAULT_COOKIE_OPTIONS)
+        == Ok("session=${PAYLOAD}.${TAG}; Path=/; Secure; HttpOnly; SameSite=Lax")
+    )
+
+
+-- `text` with the base64url digit at `position` changed to another. `A` and `E` both end
+-- in zero bits, so a changed last digit is still base64url and only the tag refuses it.
+private pure func changed_at(text: String, position: Int) -> String:
+    digit = if text.slice(position, position + 1) == "A":
+        "E"
+    else:
+        "A"
+
+    "${text.slice(0, position)}${digit}${text.slice(position + 1, text.length())}"
+
+
+pure test "a value with any one character changed does not verify":
+    var accepted: List[Int] = []
+
+    for position in 0..PAYLOAD.length():
+        if verified("${changed_at(PAYLOAD, position)}.${TAG}", "session", SECRET) != Some(None):
+            accepted = accepted.append(position)
+
+    assert accepted == []
+
+
+pure test "a tag with any one character changed does not verify":
+    var accepted: List[Int] = []
+
+    for position in 0..TAG.length():
+        if verified("${PAYLOAD}.${changed_at(TAG, position)}", "session", SECRET) != Some(None):
+            accepted = accepted.append(position)
+
+    assert accepted == []
+
+
+pure test "a truncated text does not verify":
+    one_short = TAG.slice(0, TAG.length() - 1)
+    four_short = TAG.slice(0, TAG.length() - 4)
+
+    assert verified("${PAYLOAD}.${one_short}", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${four_short}", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.", "session", SECRET) == Some(None)
+    assert verified(PAYLOAD, "session", SECRET) == Some(None)
+    assert verified(".", "session", SECRET) == Some(None)
+    assert verified("", "session", SECRET) == Some(None)
+
+
+pure test "text that is not two base64url halves does not verify":
+    assert verified("${PAYLOAD}.${TAG}.", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${TAG}.${TAG}", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${TAG}AAAA", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}..${TAG}", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}==.${TAG}", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${TAG}=", "session", SECRET) == Some(None)
+    assert verified("not base64.${TAG}", "session", SECRET) == Some(None)
+
+
+pure test "a rightly tagged value that is not UTF-8 does not verify":
+    -- The bytes FF FE, signed as `session` under SECRET.
+    assert (
+        verified("__4.AbUcyKAWXg2n88xiYlb4zLNYr63E_oBf5q43vIj92s4", "session", SECRET)
+        == Some(None)
+    )
+
+
+pure test "another key does not verify":
+    assert verified("${PAYLOAD}.${TAG}", "session", OTHER_SECRET) == Some(None)
+
+
+pure test "a value signed for one cookie does not verify under another name":
+    assert verified("${PAYLOAD}.${TAG}", "theme", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${TAG}", "Session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${TAG}", "", SECRET) == Some(None)
+
+
+pure test "a value signed in an earlier form does not verify":
+    -- The name, a zero byte and the value; then the two in base64url with no label.
+    zero_byte_tag = "nKcQ1ehc44wr9o_mRNeeloDrepKYRNgtY6ItCr2cV9A"
+    unlabelled_tag = "_7N9Axn2VzsYowzWuk_fmAkkkchnb-MdMO4Nw2ZOgYo"
+
+    assert verified("${PAYLOAD}.${zero_byte_tag}", "session", SECRET) == Some(None)
+    assert verified("${PAYLOAD}.${unlabelled_tag}", "session", SECRET) == Some(None)
+
+
+-- A JSON Web Token signed with HS256 is its header and payload in base64url, joined by a
+-- dot, and their HMAC-SHA-256. This is one that Python signed under SECRET.
+pure test "a signed value is not a JSON Web Token under the same key":
+    header = "\{\"alg\":\"HS256\"}"
+    token_end = "eyJzdWIiOiJhZG1pbiJ9.0bxzb1SDWhnB92NzINxpHEYH5S-sdhp-eIIKOtGDgyg"
+
+    assert (
+        signed("\{\"sub\":\"admin\"}", header, SECRET)
+        == Some("eyJzdWIiOiJhZG1pbiJ9.F8rMr2vYGZCcjwcjePii2jKDoi-bXCi9a-epxNMws54")
+    )
+
+    assert verified(token_end, header, SECRET) == Some(None)
+
+
+-- Whether the tag signed for the pair `signer` verifies for the pair `reader`, each a name
+-- and a value: the reader's value, signed for its name, takes the signer's tag.
+private pure func trades(signer: (String, String), reader: (String, String)) -> Bool:
+    (signer_name, signer_value) = signer
+    (reader_name, reader_value) = reader
+
+    match (signed(signer_value, signer_name, SECRET), signed(reader_value, reader_name, SECRET)):
+        (Some(signer_text), Some(reader_text)):
+            match (signer_text.split_once("."), reader_text.split_once(".")):
+                (Some((_, signer_tag)), Some((reader_content, _))):
+                    verified("${reader_content}.${signer_tag}", reader_name, SECRET) != Some(None)
+                _:
+                    True
+        _:
+            True
+
+
+-- Each entry is two pairs of name and value that would be signed as the same bytes if the
+-- two were joined with nothing between, with a dot or a zero byte between, or with nothing
+-- between their base64url forms. In the last two, one name is base64url of the other's.
+pure test "bytes cannot move between the name and the value":
+    traded = [
+        (("ab", "c"), ("a", "bc")),
+        (("ab", ""), ("", "ab")),
+        (("a.", "b"), ("a", ".b")),
+        (("a.b", "c"), ("a", "b.c")),
+        (("a\0b", "c"), ("a", "b\0c")),
+        (("abc", "def"), ("abcdef", "")),
+        (("YQ", "b"), ("a", "b")),
+        (("YQ.Yg", ""), ("a", "b"))
+    ].filter(pure func(pairs: ((String, String), (String, String))) -> Bool:
+        (one, other) = pairs
+
+        trades(one, other).or(trades(other, one))
+    )
+
+    assert traded == []

@@ -1,0 +1,1006 @@
+---
+Zero-permission in-memory testing for `network/http_server` and `routing`.
+
+Build validated requests with `test_request(method, target)` and run them
+through `network/http_server`'s real HTTP/1.1 connection exchange loop via
+`serve_request`, `serve_session`, or `serve_raw` without opening sockets or
+requiring `Network` or `Clock` permissions.
+
+Because `answer` runs synchronously on the calling fiber as a `scoped`
+callable, handlers may capture `postgres/pool.fake_postgres_pool`, declared
+`service`s, `WorkerGroup`, and active `mock` blocks. Note that `scoped` also
+admits `DeclaredResource` and `ChannelEnd` captures that production
+`serve_http` rejects (`ServiceTask` only permits `ServiceHandle`,
+`WorkerGroup`, and plain values).
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        Void,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    bytes: Bytes, from_list, String methods
+    int64: Int methods
+    json as json_codec: Json, ParseError
+    list: List methods
+    network/_http_exchange: ExchangeConfig, exchange_over
+    network/http as http:
+        BodyPart(Content),
+        Field,
+        Framing(Chunked, Length, NoBody),
+        Limits,
+        Method,
+        ReadOutcome(Complete),
+        Rejection,
+        RequestHead,
+        Response,
+        ResponseFraming(Framed, UntilClose),
+        Status,
+        Version(Http10, Http11)
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, ServerSettings
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp: ConnectionError, Received
+    order: max
+    string: String methods
+    time: Duration, Instant, from_unix_seconds, milliseconds
+    url: Url, to_query, to_url
+
+
+private EMPTY_BYTES: Bytes = from_list([])
+private DEFAULT_CLOCK: Option[Instant] = Some(from_unix_seconds(0))
+private HEX_DIGITS: String = "0123456789abcdef"
+
+
+private MANAGED_HEADERS: List[String] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade"
+]
+
+
+private record RequestDraft {
+    method: Method,
+    target: String,
+    host: Option[String],
+    header_host_set: Bool,
+    query_pairs: List[(String, String)],
+    headers: List[(String, String)],
+    body: Bytes,
+    json_content_type: Bool,
+    peer: IpAddress,
+    version: Version,
+    persistent: Option[Bool],
+    secured: Option[Bool],
+    chunked: Bool,
+    expect_continue: Bool,
+    error: Option[RequestError]
+}
+
+
+---
+A deferred-validation builder for HTTP `Request` values. Start with
+`test_request(method, target)`, refine with `with_*`, and finalize with
+`build()`.
+---
+union RequestBuilder:
+    private Underlying(RequestDraft)
+
+
+---
+Why `RequestBuilder.build()` refused to construct a `Request`. Its `to_string`
+explains what to write instead.
+---
+union RequestError:
+    InvalidTarget(String)
+    AsteriskWithoutOptions
+    InvalidHost(String)
+    RepeatedHost
+    InvalidHeaderName(String)
+    InvalidHeaderValue(String, String)
+    ManagedHeader(String)
+    UnsupportedExpectation(String)
+    ChunkedOnHttp10
+
+
+implements Stringable for RequestError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidTarget(target):
+                "invalid request target '${target}': write an origin-form path starting with '/' such as '/orders?limit=10', '*' for OPTIONS, or an http/https URL without user info or fragment"
+            AsteriskWithoutOptions:
+                "request target '*' is only valid with OPTIONS: use OPTIONS, or pass a path starting with '/' such as '/'"
+            InvalidHost(host):
+                "invalid Host '${host}': write 'host' or 'host:port' with no scheme, path, query, fragment, or user info"
+            RepeatedHost:
+                "more than one Host header was added: set the host once with .with_host(...) or .with_header(\"Host\", ...)"
+            InvalidHeaderName(name):
+                "invalid header name '${name}': a header name must be one or more ASCII token characters"
+            InvalidHeaderValue(name, _):
+                "invalid value for header '${name}': values must be visible ASCII with optional inner spaces or tabs and no control characters or leading/trailing whitespace; use serve_raw for raw wire bytes"
+            ManagedHeader(name):
+                match name:
+                    "content-length":
+                        "header 'content-length' is managed by the builder: set body content with .with_body(...), .with_text(...), or .with_json(...), or use serve_raw to test malformed framing"
+                    "transfer-encoding":
+                        "header 'transfer-encoding' is managed by the builder: use .with_chunked(), or use serve_raw to test malformed framing"
+                    "connection":
+                        "header 'connection' is managed by the builder: use .with_persistent(True/False), or use serve_raw to test raw connection headers"
+                    _:
+                        "header '${name}' is managed by the builder; use serve_raw to send raw wire bytes"
+            UnsupportedExpectation(text):
+                "unsupported Expect value '${text}': only '100-continue' is supported; use serve_raw to test 417 Expectation Failed"
+            ChunkedOnHttp10:
+                "Transfer-Encoding: chunked is not allowed in HTTP/1.0 (RFC 9112): use Http11 or omit .with_chunked()"
+
+
+private pure func draft_of(builder: RequestBuilder) -> RequestDraft:
+    match builder:
+        RequestBuilder.Underlying(draft): draft
+
+
+private pure func fail_draft(draft: RequestDraft, error: RequestError) -> RequestBuilder:
+    match draft.error:
+        Some(_): RequestBuilder.Underlying(draft)
+        None: RequestBuilder.Underlying({ draft | error = Some(error) })
+
+
+---
+Starts a `RequestBuilder` for `method` and `target`.
+
+`target` may be an origin-form path (`"/orders?limit=10"`), `"*"` (with
+`OPTIONS`), or an absolute `http://`/`https://` URL without user info or
+fragment. Defaults: `host = "localhost"`, `peer = LOOPBACK_IPV4`,
+`version = Http11`, persistent for `Http11` and non-persistent for `Http10`.
+---
+pure func test_request(method: Method, target: String) -> RequestBuilder:
+    RequestBuilder.Underlying({
+        method = method,
+        target = target,
+        host = None,
+        header_host_set = False,
+        query_pairs = [],
+        headers = [],
+        body = EMPTY_BYTES,
+        json_content_type = False,
+        peer = LOOPBACK_IPV4,
+        version = Http11,
+        persistent = None,
+        secured = None,
+        chunked = False,
+        expect_continue = False,
+        error = None
+    })
+
+
+---
+Sets the `Host` header (overriding any default or prior host).
+---
+pure func with_host(builder: RequestBuilder, host: String) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | host = Some(host) })
+
+
+---
+Appends `application/x-www-form-urlencoded` query parameters to the target.
+An empty list is a no-op.
+---
+pure func with_query(builder: RequestBuilder, pairs: List[(String, String)]) -> RequestBuilder:
+    draft = draft_of(builder)
+    RequestBuilder.Underlying({ draft | query_pairs = draft.query_pairs.concat(pairs) })
+
+
+---
+Adds one HTTP request header (stored lowercased). `"Host"` sets the host
+(repeating it via `with_header` reports `RepeatedHost`), `"Expect: 100-continue"`
+enables `100-continue`, and valid client `"Date"` headers are accepted.
+---
+pure func with_header(builder: RequestBuilder, name: String, value: String) -> RequestBuilder:
+    draft = draft_of(builder)
+    lowered = name.to_ascii_lowercase()
+
+    valid_name = http.to_field(name, "")
+        .is_some()
+        .or(lowered == "date")
+        .or(MANAGED_HEADERS.contains(lowered))
+
+    if valid_name.not():
+        fail_draft(draft, InvalidHeaderName(name))
+    else if http.to_field("x", value).is_none():
+        fail_draft(draft, InvalidHeaderValue(name, value))
+    else if lowered == "host":
+        if draft.header_host_set:
+            fail_draft(draft, RepeatedHost)
+        else:
+            RequestBuilder.Underlying({ draft | host = Some(value), header_host_set = True })
+    else if lowered == "expect":
+        if value.to_ascii_lowercase() == "100-continue":
+            RequestBuilder.Underlying({ draft | expect_continue = True })
+        else:
+            fail_draft(draft, UnsupportedExpectation(value))
+    else if MANAGED_HEADERS.contains(lowered):
+        fail_draft(draft, ManagedHeader(lowered))
+    else:
+        RequestBuilder.Underlying({ draft | headers = draft.headers.append((lowered, value)) })
+
+
+---
+Adds each `(name, value)` header in order.
+---
+pure func with_headers(builder: RequestBuilder, pairs: List[(String, String)]) -> RequestBuilder:
+    var current = builder
+
+    for (name, value) in pairs:
+        current = current.with_header(name, value)
+
+    current
+
+
+---
+Sets the raw request body and clears any deferred JSON `content-type` default.
+---
+pure func with_body(builder: RequestBuilder, body: Bytes) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | body = body, json_content_type = False })
+
+
+---
+Sets the UTF-8 request body without adding a `content-type` header, clearing
+any deferred JSON `content-type` default.
+---
+pure func with_text(builder: RequestBuilder, text: String) -> RequestBuilder:
+    RequestBuilder.Underlying(
+        { draft_of(builder) | body = text.to_bytes(), json_content_type = False }
+    )
+
+
+---
+Renders `value` as compact JSON for the request body and adds
+`content-type: application/json` during `build()` unless another `content-type`
+header is set.
+---
+pure func with_json(builder: RequestBuilder, value: Json) -> RequestBuilder:
+    RequestBuilder.Underlying(
+        { draft_of(builder) |
+            body = json_codec.render(value).to_bytes(),
+            json_content_type = True
+        }
+    )
+
+
+---
+Sets the client peer `IpAddress` reported on `Request.peer`.
+---
+pure func with_peer(builder: RequestBuilder, peer: IpAddress) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | peer = peer })
+
+
+---
+Sets the HTTP protocol version (`Http11` or `Http10`).
+---
+pure func with_version(builder: RequestBuilder, version: Version) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | version = version })
+
+
+---
+Overrides HTTP connection persistence (defaults to `True` for `Http11` and
+`False` for `Http10`).
+---
+pure func with_persistent(builder: RequestBuilder, persistent: Bool) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | persistent = Some(persistent) })
+
+
+---
+Overrides whether the parsed `RequestHead.target` uses `https` instead of `http`.
+---
+pure func with_secured(builder: RequestBuilder, secured: Bool) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | secured = Some(secured) })
+
+
+---
+Frames the request body with `Transfer-Encoding: chunked` (HTTP/1.1 only).
+---
+pure func with_chunked(builder: RequestBuilder) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | chunked = True })
+
+
+---
+Adds `Expect: 100-continue`. Per RFC 9110, `RequestHead.expects_continue` is
+`True` only on HTTP/1.1 requests with content (non-empty body or chunked).
+---
+pure func with_expect_continue(builder: RequestBuilder) -> RequestBuilder:
+    RequestBuilder.Underlying({ draft_of(builder) | expect_continue = True })
+
+
+private pure func url_host_text(parsed: Url) -> String:
+    match parsed.authority:
+        Some(authority):
+            match authority.port:
+                Some(port):
+                    if Some(port) == http.default_port(parsed.scheme):
+                        authority.host
+                    else:
+                        "${authority.host}:${port}"
+                None:
+                    authority.host
+        None:
+            "localhost"
+
+
+private pure func append_query_to_origin(origin: String, pairs: List[(String, String)]) -> String:
+    if pairs.is_empty():
+        origin
+    else:
+        encoded = to_query(pairs)
+
+        if origin.ends_with("?"):
+            origin + encoded
+        else if origin.contains("?"):
+            origin + "&" + encoded
+        else:
+            origin + "?" + encoded
+
+
+private pure func is_valid_host_text(host: String) -> Bool:
+    match "http://${host}/".to_url():
+        Ok(parsed):
+            http.has_http_host(parsed)
+                .and(parsed.path == "/")
+                .and(parsed.query == None)
+                .and(parsed.fragment == None)
+        Err(_):
+            False
+
+
+private pure func resolve_target(
+    draft: RequestDraft
+) -> Result[(String, String, Bool), RequestError]:
+    if draft.target == "*":
+        if draft.method != http.OPTIONS:
+            Err(AsteriskWithoutOptions)
+        else if (
+            draft.query_pairs
+                .is_empty()
+                .not()
+        ):
+            Err(InvalidTarget(draft.target))
+        else:
+            Ok(("*", "localhost", False))
+    else if draft.target.starts_with("/"):
+        wire_target = append_query_to_origin(draft.target, draft.query_pairs)
+
+        match "http://localhost${wire_target}".to_url():
+            Ok(parsed):
+                if parsed.fragment == None:
+                    Ok((wire_target, "localhost", False))
+                else:
+                    Err(InvalidTarget(draft.target))
+            Err(_):
+                Err(InvalidTarget(draft.target))
+    else:
+        match draft.target.to_url():
+            Ok(parsed):
+                if (http.has_http_host(parsed).and(parsed.fragment == None)).not():
+                    Err(InvalidTarget(draft.target))
+                else:
+                    default_host = url_host_text(parsed)
+                    default_secured = parsed.scheme == "https"
+
+                    if (
+                        (parsed.path == "")
+                            .and(draft.method == http.OPTIONS)
+                            .and(parsed.query == None)
+                            .and(draft.query_pairs.is_empty())
+                    ):
+                        Ok(("*", default_host, default_secured))
+                    else:
+                        base_path = if parsed.path == "":
+                            "/"
+                        else:
+                            parsed.path
+
+                        with_existing = match parsed.query:
+                            Some(q): "${base_path}?${q}"
+                            None: base_path
+
+                        Ok(
+                            (
+                                append_query_to_origin(with_existing, draft.query_pairs),
+                                default_host,
+                                default_secured
+                            )
+                        )
+            Err(_):
+                Err(InvalidTarget(draft.target))
+
+
+private pure func generous_limits(size: Int, fields: Int, body_size: Int) -> Limits:
+    { http.DEFAULT_LIMITS |
+        method_bytes = size.max(http.DEFAULT_LIMITS.method_bytes),
+        target_bytes = size.max(http.DEFAULT_LIMITS.target_bytes),
+        header_section_bytes = size.max(http.DEFAULT_LIMITS.header_section_bytes),
+        header_fields = fields.max(http.DEFAULT_LIMITS.header_fields),
+        body_bytes = body_size.max(http.DEFAULT_LIMITS.body_bytes)
+    }
+
+
+---
+Validates the builder and produces a `Request` whose `RequestHead` is parsed
+through `network/http.read_request_head` for exact RFC 9112 parity.
+---
+pure func build(builder: RequestBuilder) -> Result[Request, RequestError]:
+    draft = draft_of(builder)
+
+    draft_check: Result[Void, RequestError] = match draft.error:
+        Some(error):
+            Err(error)
+        None:
+            if draft.chunked.and(draft.version == Http10):
+                Err(ChunkedOnHttp10)
+            else:
+                Ok(void)
+
+    _ ?= draft_check
+
+    resolved ?= resolve_target(draft)
+    (wire_target, default_host, default_secured) = resolved
+    resolved_host = draft.host.get_or(default_host)
+
+    if is_valid_host_text(resolved_host).not():
+        Err(InvalidHost(resolved_host))
+    else:
+        resolved_secured = draft.secured.get_or(default_secured)
+        var head_text = "${draft.method} ${wire_target} ${draft.version}\r\nhost: ${resolved_host}\r\n"
+        var has_content_type = False
+
+        for (name, value) in draft.headers:
+            if name == "content-type":
+                has_content_type = True
+
+            head_text = head_text + "${name}: ${value}\r\n"
+
+        if draft.json_content_type.and(has_content_type.not()):
+            head_text = head_text + "content-type: application/json\r\n"
+
+        if draft.chunked:
+            head_text = head_text + "transfer-encoding: chunked\r\n"
+        else if draft.body.length() > 0:
+            head_text = (head_text + "content-length: ").append_int(draft.body.length()) + "\r\n"
+
+        want_persistent = draft.persistent.get_or(draft.version == Http11)
+
+        if (draft.version == Http11).and(want_persistent.not()):
+            head_text = head_text + "connection: close\r\n"
+        else if (draft.version == Http10).and(want_persistent):
+            head_text = head_text + "connection: keep-alive\r\n"
+
+        if draft.expect_continue:
+            head_text = head_text + "expect: 100-continue\r\n"
+
+        head_bytes = (head_text + "\r\n").to_bytes()
+
+        limits = generous_limits(
+            head_bytes.length(),
+            draft.headers.length() + 8,
+            draft.body.length()
+        )
+
+        match http.read_request_head(head_bytes, 0, 0, resolved_secured, limits):
+            Complete(head, _): Ok({ head = head, body = draft.body, peer = draft.peer })
+            _: Err(InvalidTarget(draft.target))
+
+
+---
+A response recorded by `serve_request` or `serve_session` after passing through
+`network/http_server`'s real HTTP/1.1 connection exchange loop.
+---
+record RecordedResponse {
+    status: Status,
+    -- Wire fields emitted by `write_response` / `write_rejection`; use
+    -- `get_header` / `get_header_values` for case-insensitive lookup.
+    fields: List[Field],
+    -- Wire content (empty for HEAD, 204, 205, 304, and rejections).
+    body: Bytes,
+    -- True iff `HTTP/1.1 100 Continue` was written before reading the body.
+    sent_continue: Bool,
+    -- True iff the connection stayed open after this response.
+    kept_open: Bool,
+    -- Present when the server refused the request before calling `answer`.
+    rejection: Option[Rejection],
+    -- Complete wire bytes written for this turn (including `100 Continue` if sent).
+    raw: Bytes
+}
+
+
+---
+Why `body_json` failed to decode a `RecordedResponse` body as JSON.
+---
+fixed union BodyJsonError:
+    NotUtf8
+    InvalidJson(ParseError)
+
+
+implements Stringable for BodyJsonError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotUtf8: "response body is not valid UTF-8"
+            InvalidJson(error): "response body is not valid JSON: ${error}"
+
+
+---
+The first value of header `name` in `response.fields` (ASCII case-insensitive),
+or `None` when absent.
+---
+pure func get_header(response: RecordedResponse, name: String) -> Option[String]:
+    http.find_field(response.fields, name)
+
+
+---
+Every value of header `name` in `response.fields` in order (ASCII
+case-insensitive), or `[]` when absent.
+---
+pure func get_header_values(response: RecordedResponse, name: String) -> List[String]:
+    http.find_field_values(response.fields, name)
+
+
+---
+Decodes `response.body` as UTF-8 text, or `None` when it is not valid UTF-8.
+---
+pure func body_text(response: RecordedResponse) -> Option[String]:
+    response.body.to_text()
+
+
+---
+Decodes `response.body` as UTF-8 and parses it as RFC 8259 JSON.
+---
+pure func body_json(response: RecordedResponse) -> Result[Json, BodyJsonError]:
+    match response.body.to_text():
+        None:
+            Err(NotUtf8)
+        Some(text):
+            match json_codec.parse(text):
+                Ok(parsed): Ok(parsed)
+                Err(error): Err(InvalidJson(error))
+
+
+private pure func hex_int(value: Int) -> String:
+    if value == 0:
+        "0"
+    else:
+        var remaining = value
+        var digits = ""
+
+        while remaining > 0:
+            digit = remaining % 16
+            digits = HEX_DIGITS.slice(digit, digit + 1) + digits
+            remaining = remaining / 16
+
+        digits
+
+
+private pure func field_wire_bytes(field: Field) -> Bytes:
+    if field.value.is_ascii():
+        "${field.name}: ${field.value}\r\n".to_bytes()
+    else:
+        raw_value = field.value
+            .codepoints()
+            .map(pure func(code: Int) -> UInt8:
+                code
+                    .to_uint8()
+                    .get_or(0)
+            )
+            .from_list()
+
+        "${field.name}: ".to_bytes() + raw_value + "\r\n".to_bytes()
+
+
+private pure func serialize_request(request: Request) -> (Bytes, Bytes):
+    head = request.head
+
+    wire_target = if http.find_field(head.fields, "host").is_none():
+        "${head.target}"
+    else if http.is_server_wide(head):
+        "*"
+    else:
+        base = if head.target.path == "":
+            "/"
+        else:
+            head.target.path
+
+        match head.target.query:
+            Some(q): "${base}?${q}"
+            None: base
+
+    var head_bytes = "${head.method} ${wire_target} ${head.version}\r\n".to_bytes()
+
+    -- Strip framing fields from `head.fields` and re-emit from `head.framing` +
+    -- live `request.body.length()` so record-updated `{ req | body = ... }` never desyncs.
+    for field in head.fields:
+        if (field.name != "content-length").and(field.name != "transfer-encoding"):
+            head_bytes = head_bytes + field_wire_bytes(field)
+
+    match head.framing:
+        Chunked:
+            body_wire = if request.body.is_empty():
+                "0\r\n\r\n".to_bytes()
+            else:
+                (
+                    (hex_int(request.body.length()) + "\r\n").to_bytes()
+                    + request.body
+                    + "\r\n0\r\n\r\n".to_bytes()
+                )
+
+            (head_bytes + "transfer-encoding: chunked\r\n\r\n".to_bytes(), body_wire)
+        _:
+            emit_length = match head.framing:
+                Length(_):
+                    True
+                _:
+                    request.body
+                        .is_empty()
+                        .not()
+
+            if emit_length:
+                tail = "content-length: ".append_int(request.body.length()) + "\r\n\r\n"
+                (head_bytes + tail.to_bytes(), request.body)
+            else:
+                (head_bytes + "\r\n".to_bytes(), EMPTY_BYTES)
+
+
+private pure func empty_recorded(
+    sent_continue: Bool,
+    kept_open: Bool,
+    rejection: Option[Rejection],
+    raw: Bytes
+) -> RecordedResponse:
+    {
+        status = http.INTERNAL_SERVER_ERROR,
+        fields = [],
+        body = EMPTY_BYTES,
+        sent_continue = sent_continue,
+        kept_open = kept_open,
+        rejection = rejection,
+        raw = raw
+    }
+
+
+private pure func decode_recorded(
+    method: Method,
+    raw: Bytes,
+    sent_continue: Bool,
+    kept_open: Bool,
+    rejection: Option[Rejection]
+) -> RecordedResponse:
+    final_start = if (
+        sent_continue
+            .and(raw.length() >= http.CONTINUE_RESPONSE.length())
+            .and(raw.slice(0, http.CONTINUE_RESPONSE.length()) == http.CONTINUE_RESPONSE)
+    ):
+        http.CONTINUE_RESPONSE.length()
+    else:
+        0
+
+    limits = generous_limits(raw.length(), raw.length(), raw.length())
+
+    match http.read_response_head(raw, final_start, final_start, method, limits):
+        Complete(head, used):
+            body_start = final_start + used
+
+            body = match head.framing:
+                UntilClose:
+                    raw.slice(body_start, raw.length())
+                Framed(NoBody):
+                    EMPTY_BYTES
+                Framed(framing):
+                    match http.read_body_part(raw, body_start, body_start, framing, 0, limits):
+                        Complete(Content(data), _): data
+                        _: EMPTY_BYTES
+
+            {
+                status = head.status,
+                fields = head.fields,
+                body = body,
+                sent_continue = sent_continue,
+                kept_open = kept_open,
+                rejection = rejection,
+                raw = raw
+            }
+        _:
+            empty_recorded(sent_continue, kept_open, rejection, raw)
+
+
+private record SessionState {
+    requests: List[Request],
+    turn: Int,
+    pending_body: Option[Bytes],
+    current_raw: Bytes,
+    current_continue: Bool,
+    completed: List[RecordedResponse]
+}
+
+
+private pure func finish_turn(
+    state: SessionState,
+    kept: Bool,
+    rejection: Option[Rejection]
+) -> SessionState:
+    method = match state.requests.get(state.turn):
+        Some(req): req.head.method
+        None: http.OPTIONS
+
+    recorded = decode_recorded(method, state.current_raw, state.current_continue, kept, rejection)
+
+    { state |
+        turn = state.turn + 1,
+        pending_body = None,
+        current_raw = EMPTY_BYTES,
+        current_continue = False,
+        completed = state.completed.append(recorded)
+    }
+
+
+private pure func next_session_chunk(
+    state: SessionState
+) -> Result[(SessionState, Received), ConnectionError]:
+    match state.pending_body:
+        Some(body_wire):
+            Ok(({ state | pending_body = None }, Received.Chunk(body_wire)))
+        None:
+            match state.requests.get(state.turn):
+                None:
+                    Ok((state, Received.EndOfInput))
+                Some(next_request):
+                    (head_wire, body_wire) = serialize_request(next_request)
+
+                    next_pending: Option[Bytes] = if body_wire.is_empty():
+                        None
+                    else:
+                        Some(body_wire)
+
+                    Ok(({ state | pending_body = next_pending }, Received.Chunk(head_wire)))
+
+
+-- Clamp `request_timeout` to at least 1 ms because in-memory runners hold
+-- `elapsed_of` at 0 and split head/body across chunks, so 0 would trip
+-- `DeadlinePassed` instead of running the request.
+private pure func config_of(settings: ServerSettings) -> ExchangeConfig:
+    {
+        limits = settings.limits,
+        idle_timeout = settings.idle_timeout,
+        request_timeout = settings.request_timeout.max(milliseconds(1)),
+        send_timeout = settings.send_timeout,
+        on_rejection = settings.on_rejection
+    }
+
+
+---
+Runs one `Request` through `network/http_server`'s connection loop using
+`DEFAULT_SERVER_SETTINGS` and a deterministic wall clock (`1970-01-01T00:00:00Z`),
+requiring zero OS permissions.
+---
+func serve_request(request: Request, answer: scoped (Request) -> Response) -> RecordedResponse:
+    serve_request_with(request, DEFAULT_SERVER_SETTINGS, answer)
+
+
+---
+Runs one `Request` through `network/http_server`'s connection loop with custom
+`ServerSettings` and zero OS permissions.
+---
+func serve_request_with(
+    request: Request,
+    settings: ServerSettings,
+    answer: scoped (Request) -> Response
+) -> RecordedResponse:
+    match serve_session_with([request], settings, answer).get(0):
+        Some(recorded): recorded
+        None: empty_recorded(False, False, None, EMPTY_BYTES)
+
+
+---
+Runs a sequence of `Request`s over one in-memory connection using
+`DEFAULT_SERVER_SETTINGS`, stopping as soon as the server closes the connection.
+---
+func serve_session(
+    requests: List[Request],
+    answer: scoped (Request) -> Response
+) -> List[RecordedResponse]:
+    serve_session_with(requests, DEFAULT_SERVER_SETTINGS, answer)
+
+
+---
+Runs a sequence of `Request`s over one in-memory connection with custom
+`ServerSettings` and zero OS permissions.
+
+Returns `[]` for an empty list. For non-empty lists, uses `requests[0].peer` as
+the connection peer and stops executing subsequent requests once the server
+closes the connection (for example on `Connection: close` or a rejection).
+---
+func serve_session_with(
+    requests: List[Request],
+    settings: ServerSettings,
+    answer: scoped (Request) -> Response
+) -> List[RecordedResponse]:
+    match requests.get(0):
+        None:
+            []
+        Some(first_request):
+            initial: SessionState = {
+                requests = requests,
+                turn = 0,
+                pending_body = None,
+                current_raw = EMPTY_BYTES,
+                current_continue = False,
+                completed = []
+            }
+
+            final = exchange_over(
+                initial,
+                config_of(settings),
+                first_request.peer,
+                func(head: RequestHead, body: Bytes, peer: IpAddress) -> Response:
+                    answer({ head = head, body = body, peer = peer })
+                ,
+                pure func(
+                    state: SessionState,
+                    _: Duration
+                ) -> Result[(SessionState, Received), ConnectionError]:
+                    next_session_chunk(state)
+                ,
+                pure func(
+                    state: SessionState,
+                    bytes: Bytes,
+                    _: Duration
+                ) -> (SessionState, Result[Void, ConnectionError]):
+                    ({ state | current_raw = state.current_raw + bytes }, Ok(void))
+                ,
+                pure func(_: SessionState) -> Duration:
+                    milliseconds(0)
+                ,
+                pure func(_: SessionState) -> Option[Instant]:
+                    DEFAULT_CLOCK
+                ,
+                pure func(_: SessionState) -> Bool:
+                    False
+                ,
+                pure func(state: SessionState) -> Bool:
+                    match state.requests.get(state.turn):
+                        Some(req): req.head.target.scheme == "https"
+                        None: False
+                ,
+                pure func(state: SessionState) -> SessionState:
+                    { state | current_continue = True }
+                ,
+                pure func(state: SessionState, rejection: Rejection, _: IpAddress) -> SessionState:
+                    finish_turn(state, False, Some(rejection))
+                ,
+                pure func(state: SessionState, kept: Bool) -> SessionState:
+                    finish_turn(state, kept, None)
+                ,
+                pure func(state: SessionState, _: Duration) -> SessionState:
+                    state
+            )
+
+            final.completed
+
+
+---
+Options for `serve_raw_with`: client `peer`, deterministic wall `clock` (used
+for `Date` headers, or `None` to omit `Date`), and whether `closing` is `True`
+(simulating graceful shutdown with `connection: close`).
+---
+record RawOptions {
+    peer: IpAddress,
+    clock: Option[Instant],
+    closing: Bool
+}
+
+
+---
+Default options for `serve_raw`: `LOOPBACK_IPV4`, wall clock at
+`1970-01-01T00:00:00Z`, and `closing = False`.
+---
+DEFAULT_RAW_OPTIONS: RawOptions = { peer = LOOPBACK_IPV4, clock = DEFAULT_CLOCK, closing = False }
+
+
+---
+The wire bytes written and rejections observed during `serve_raw` /
+`serve_raw_with`.
+---
+record RawExchange {
+    written: Bytes,
+    rejections: List[(Rejection, IpAddress)]
+}
+
+
+---
+Decodes `exchange.written` as UTF-8 text, or `None` if it is not valid UTF-8.
+---
+pure func written_text(exchange: RawExchange) -> Option[String]:
+    exchange.written.to_text()
+
+
+private record RawState {
+    input: Option[Bytes],
+    written: Bytes,
+    rejections: List[(Rejection, IpAddress)]
+}
+
+
+---
+Feeds raw wire bytes into `network/http_server`'s connection loop using
+`DEFAULT_RAW_OPTIONS` and zero OS permissions, for testing malformed HTTP,
+pipelining, and custom `on_rejection` behavior.
+---
+func serve_raw(
+    wire_input: Bytes,
+    settings: ServerSettings,
+    answer: scoped (Request) -> Response
+) -> RawExchange:
+    serve_raw_with(wire_input, settings, DEFAULT_RAW_OPTIONS, answer)
+
+
+---
+Feeds raw wire bytes into `network/http_server`'s connection loop with custom
+`RawOptions` and zero OS permissions.
+---
+func serve_raw_with(
+    wire_input: Bytes,
+    settings: ServerSettings,
+    options: RawOptions,
+    answer: scoped (Request) -> Response
+) -> RawExchange:
+    initial_input: Option[Bytes] = if wire_input.is_empty():
+        None
+    else:
+        Some(wire_input)
+
+    initial: RawState = { input = initial_input, written = EMPTY_BYTES, rejections = [] }
+
+    final = exchange_over(
+        initial,
+        config_of(settings),
+        options.peer,
+        func(head: RequestHead, body: Bytes, peer: IpAddress) -> Response:
+            answer({ head = head, body = body, peer = peer })
+        ,
+        pure func(state: RawState, _: Duration) -> Result[(RawState, Received), ConnectionError]:
+            match state.input:
+                Some(bytes): Ok(({ state | input = None }, Received.Chunk(bytes)))
+                None: Ok((state, Received.EndOfInput))
+        ,
+        pure func(
+            state: RawState,
+            bytes: Bytes,
+            _: Duration
+        ) -> (RawState, Result[Void, ConnectionError]):
+            ({ state | written = state.written + bytes }, Ok(void))
+        ,
+        pure func(_: RawState) -> Duration:
+            milliseconds(0)
+        ,
+        pure func(_: RawState) -> Option[Instant]:
+            options.clock
+        ,
+        pure func(_: RawState) -> Bool:
+            options.closing
+        ,
+        pure func(_: RawState) -> Bool:
+            False
+        ,
+        pure func(state: RawState) -> RawState:
+            state
+        ,
+        pure func(state: RawState, rejection: Rejection, peer: IpAddress) -> RawState:
+            { state | rejections = state.rejections.append((rejection, peer)) }
+        ,
+        pure func(state: RawState, _: Bool) -> RawState:
+            state
+        ,
+        pure func(state: RawState, _: Duration) -> RawState:
+            state
+    )
+
+    { written = final.written, rejections = final.rejections }

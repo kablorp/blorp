@@ -1,0 +1,539 @@
+---
+Semantic tokens: the legend `initialize` announces, each token of a document
+classified, and the protocol's relative encoding of them. The lexer says
+which tokens are keywords, comments, strings, numbers and operators; the
+analysis says what each identifier is, from what the name resolved to and the
+tables that declare it. Pure; the server holds the documents and analyses.
+---
+import:
+    bool: not
+    json: Json(Text, Array, Object)
+    ../common/analysis/check/check:
+        Analysis,
+        binding_definition,
+        declaration_span,
+        declarations,
+        declaration_inventory,
+        function_role,
+        name_uses
+    ../common/analysis/check/model:
+        BindingOrigin(
+            ParameterBinding,
+            CallableParameterBinding,
+            BodyLocal,
+            MatchCapture,
+            BlockChannelEnd
+        )
+    ../common/analysis/check/name_uses:
+        Referent(
+            FunctionReferent,
+            TraitMethodReferent,
+            ConstantReferent,
+            TypeReferent,
+            TraitReferent,
+            FieldReferent,
+            VariantReferent,
+            TypeParameterReferent,
+            BindingReferent,
+            ChannelSenderReferent,
+            ModuleReferent,
+            PermissionReferent,
+            TemplateReferent
+        )
+    ../common/analysis/ids:
+        FunctionRole(
+            FreeFunctionBody,
+            ImplementationBody,
+            TraitDefaultBody,
+            ServiceCountBody,
+            ServiceWorkerBody
+        )
+    ../common/syntax/lex: lex
+    ../common/syntax/names: PROGRAM_NAMES
+    ../common/syntax/positions: LineIndex, Position, PositionEncoding, line_index, line_pieces
+    ../common/syntax/source:
+        ModuleId,
+        ModuleSource,
+        SourceInputs,
+        is_standard_library,
+        module_number,
+        module_source,
+        source_module
+    ../common/syntax/syntax:
+        Comment,
+        LexedProgram,
+        Span,
+        Symbol(
+            AtSign,
+            Equals,
+            EqualsEquals,
+            NotEquals,
+            Less,
+            Greater,
+            LessEquals,
+            GreaterEquals,
+            QuestionEquals,
+            Wildcard,
+            LeftParen,
+            RightParen,
+            LeftBracket,
+            RightBracket,
+            LeftBrace,
+            RightBrace,
+            Bar,
+            Dot,
+            Slash,
+            Star,
+            Plus,
+            Minus,
+            Percent,
+            Caret,
+            Comma,
+            Arrow,
+            FatArrow,
+            Colon,
+            DotDot,
+            Ellipsis,
+            Newline,
+            Indent,
+            Dedent
+        ),
+        StringForm(QuotedTemplateForm, PipeTemplateForm),
+        TokenKind
+    ./syntax_tokens: contextual_keywords
+
+
+-- The protocol's standard token types that the server uses.
+fixed union TokenType:
+    SemanticNamespace
+    SemanticType
+    SemanticInterface
+    SemanticEnumMember
+    SemanticTypeParameter
+    SemanticParameter
+    SemanticVariable
+    SemanticProperty
+    SemanticFunction
+    SemanticMethod
+    SemanticKeyword
+    SemanticComment
+    SemanticString
+    SemanticNumber
+    SemanticOperator
+    SemanticMacro
+
+
+-- The legend's token types. A token sends its type as its position here, so
+-- this list alone sets the order.
+private TOKEN_TYPES: List[TokenType] = [
+    SemanticNamespace,
+    SemanticType,
+    SemanticInterface,
+    SemanticEnumMember,
+    SemanticTypeParameter,
+    SemanticParameter,
+    SemanticVariable,
+    SemanticProperty,
+    SemanticFunction,
+    SemanticMethod,
+    SemanticKeyword,
+    SemanticComment,
+    SemanticString,
+    SemanticNumber,
+    SemanticOperator,
+    SemanticMacro
+]
+
+
+private pure func type_name(token_type: TokenType) -> String:
+    match token_type:
+        SemanticNamespace: "namespace"
+        SemanticType: "type"
+        SemanticInterface: "interface"
+        SemanticEnumMember: "enumMember"
+        SemanticTypeParameter: "typeParameter"
+        SemanticParameter: "parameter"
+        SemanticVariable: "variable"
+        SemanticProperty: "property"
+        SemanticFunction: "function"
+        SemanticMethod: "method"
+        SemanticKeyword: "keyword"
+        SemanticComment: "comment"
+        SemanticString: "string"
+        SemanticNumber: "number"
+        SemanticOperator: "operator"
+        SemanticMacro: "macro"
+
+
+-- The protocol's standard modifiers that the server uses.
+fixed record TokenModifiers {
+    -- The name declares what it names.
+    declaration: Bool,
+    -- An immutable binding or a constant.
+    readonly: Bool,
+    -- The standard library declares it, or the language builds it in.
+    default_library: Bool,
+    -- A `---` documentation block.
+    documentation: Bool
+}
+
+
+-- What a token is.
+fixed record TokenClass {
+    token_type: TokenType,
+    modifiers: TokenModifiers
+}
+
+
+-- One classified token, before encoding: where it is and what it is.
+private fixed record Classified {
+    span: Span,
+    class: TokenClass
+}
+
+
+-- Each modifier's protocol name and whether `modifiers` has it, in legend
+-- order: the legend lists the names, and a token sets bit i when it has the
+-- i-th modifier.
+private pure func modifier_entries(modifiers: TokenModifiers) -> List[(String, Bool)]:
+    [
+        ("declaration", modifiers.declaration),
+        ("readonly", modifiers.readonly),
+        ("defaultLibrary", modifiers.default_library),
+        ("documentation", modifiers.documentation)
+    ]
+
+
+private pure func modifier_bits(modifiers: TokenModifiers) -> Int:
+    var bits = 0
+    var bit = 1
+
+    for (_, present) in modifiers.modifier_entries():
+        if present:
+            bits = bits + bit
+
+        bit = bit * 2
+
+    bits
+
+
+private NO_MODIFIERS: TokenModifiers = {
+    declaration = False,
+    readonly = False,
+    default_library = False,
+    documentation = False
+}
+
+
+-- What `initialize` announces: the token types and modifiers, in legend order.
+TOKEN_LEGEND: Json = Object(
+    {
+        "tokenTypes" => Array(
+            TOKEN_TYPES.map(pure func(token_type: TokenType) -> Json:
+                Text(token_type.type_name())
+            )
+        ),
+        "tokenModifiers" => Array(
+            NO_MODIFIERS
+                .modifier_entries()
+                .map(pure func(entry: (String, Bool)) -> Json:
+                    Text(entry[0])
+                )
+        )
+    }
+)
+
+
+-- Whether a library file declares `referent`, read from the role the loader
+-- gave the declaring module. A built-in type such as `Int` is declared in the
+-- library's `_base.brp`.
+private pure func library_declared(
+    analysis: Analysis,
+    sources: SourceInputs,
+    referent: Referent
+) -> Bool:
+    match referent:
+        PermissionReferent(_):
+            True
+        _:
+            row: Option[ModuleSource] = match analysis.declaration_span(referent):
+                Some(span):
+                    match span.source.source_module():
+                        Some(module): sources.modules.get(module.module_number())
+                        None: None
+                None:
+                    None
+
+            match row:
+                Some(declaring): declaring.role.is_standard_library()
+                None: False
+
+
+-- What an identifier that names `referent` is, declaring it when
+-- `declaration` is set. A binding is a parameter or a variable by its origin.
+-- None for a binding no source declares, which no identifier can name, and
+-- for an id the analysis does not hold.
+private pure func classified_name(
+    analysis: Analysis,
+    sources: SourceInputs,
+    referent: Referent,
+    declaration: Bool
+) -> Option[TokenClass]:
+    -- Each case's type, and whether it is read-only.
+    named: Option[(TokenType, Bool)] = match referent:
+        -- An implementation's method is declared as a function and called as
+        -- its trait's method; both are coloured as methods. No name records a
+        -- trait default's body: its declaration and its calls name its trait
+        -- method.
+        FunctionReferent(id):
+            match analysis.function_role(id):
+                Some(FreeFunctionBody): Some((SemanticFunction, False))
+                Some(ImplementationBody(_) | TraitDefaultBody(_)): Some((SemanticMethod, False))
+                Some(ServiceCountBody(_) | ServiceWorkerBody(_)) | None: None
+        TraitMethodReferent(_):
+            Some((SemanticMethod, False))
+        ConstantReferent(_):
+            Some((SemanticVariable, True))
+        TypeReferent(_):
+            Some((SemanticType, False))
+        TraitReferent(_):
+            Some((SemanticInterface, False))
+        FieldReferent(_) | ChannelSenderReferent(_):
+            Some((SemanticProperty, False))
+        VariantReferent(_):
+            Some((SemanticEnumMember, False))
+        TypeParameterReferent(_):
+            Some((SemanticTypeParameter, False))
+        ModuleReferent(_):
+            Some((SemanticNamespace, False))
+        PermissionReferent(_):
+            Some((SemanticEnumMember, False))
+        -- A literal rewrites its text and holes at compile time, as a macro
+        -- does, and themes colour the protocol's `macro` type apart from
+        -- functions.
+        TemplateReferent(_):
+            Some((SemanticMacro, False))
+        BindingReferent(id):
+            match analysis.binding_definition(id):
+                Some(binding):
+                    token_type: TokenType = match binding.origin:
+                        ParameterBinding(_) | CallableParameterBinding(_): SemanticParameter
+                        BodyLocal | MatchCapture | BlockChannelEnd: SemanticVariable
+
+                    Some((token_type, not(binding.mutable)))
+                None:
+                    None
+
+    match named:
+        Some((token_type, readonly)):
+            Some({
+                token_type = token_type,
+                modifiers = {
+                    declaration = declaration,
+                    readonly = readonly,
+                    default_library = analysis.library_declared(sources, referent),
+                    documentation = False
+                }
+            })
+        None:
+            None
+
+
+-- What each identifier of `module` that the analysis resolved is, by the byte
+-- offset it starts at: every name used there, and every declaration there,
+-- which wins over a use at the same offset. Derived from the analysis's name
+-- uses and declaration tables, once per request.
+pure func analysed_identifiers(
+    analysis: Analysis,
+    sources: SourceInputs,
+    module: ModuleId
+) -> Dict[Int, TokenClass]:
+    source = module_source(module)
+    var identifiers: Dict[Int, TokenClass] = {}
+
+    for use in analysis.name_uses():
+        if use.span.source == source:
+            match analysis.classified_name(sources, use.referent, False):
+                Some(name): identifiers = identifiers.set(use.span.start, name)
+                None: void
+
+    for referent in analysis.declarations():
+        match analysis.declaration_span(referent):
+            Some(span):
+                if span.source == source:
+                    match analysis.classified_name(sources, referent, True):
+                        Some(name): identifiers = identifiers.set(span.start, name)
+                        None: void
+            None:
+                void
+
+    for span in (
+        analysis
+            .declaration_inventory()
+            .contextual_keywords(module)
+    ):
+        identifiers = identifiers.set(span.start, {
+            token_type = SemanticKeyword,
+            modifiers = NO_MODIFIERS
+        })
+
+    identifiers
+
+
+-- The type the lexer alone gives a token. Punctuation and layout get none,
+-- and neither does an identifier: what a name is, only the analysis knows.
+-- The `${` and `}` around an interpolated value are punctuation.
+private pure func lexical_type(kind: TokenKind) -> Option[TokenType]:
+    match kind:
+        TokenKind.IdentifierToken(_, _) | TokenKind.InterpolationOpen | TokenKind.InterpolationClose | TokenKind.CompletionHoleToken:
+            None
+        TokenKind.KeywordToken(_):
+            Some(SemanticKeyword)
+        TokenKind.SymbolToken(symbol):
+            match symbol:
+                Equals | EqualsEquals | NotEquals | Less | Greater | LessEquals | GreaterEquals | QuestionEquals | Bar | Slash | Star | Plus | Minus | Percent | Caret | Arrow | FatArrow | DotDot | Ellipsis:
+                    Some(SemanticOperator)
+                AtSign | Wildcard | LeftParen | RightParen | LeftBracket | RightBracket | LeftBrace | RightBrace | Dot | Comma | Colon | Newline | Indent | Dedent:
+                    None
+        TokenKind.IntegerLiteral(_) | TokenKind.FloatLiteral(_):
+            Some(SemanticNumber)
+        TokenKind.QuotedString(_) | TokenKind.PipeString(_, _) | TokenKind.StringStart(_) | TokenKind.StringSegment(_) | TokenKind.StringEnd | TokenKind.CharLiteral:
+            Some(SemanticString)
+
+
+-- A comment, marked as documentation when it is a `---` block.
+private pure func comment_token(comment: Comment) -> Classified:
+    {
+        span = comment.span,
+        class = {
+            token_type = SemanticComment,
+            modifiers = { NO_MODIFIERS | documentation = comment.documentation }
+        }
+    }
+
+
+-- Every token of a lexed text in source order, comments among them. An
+-- identifier takes its class from `identifiers`, and has none when the
+-- analysis resolved no name there.
+private pure func classified_tokens(
+    lexed: LexedProgram,
+    identifiers: Dict[Int, TokenClass]
+) -> List[Classified]:
+    var tokens: List[Classified] = []
+    var next_comment = 0
+
+    for token in lexed.tokens:
+        while True:
+            match lexed.comments.get(next_comment):
+                Some(comment):
+                    if comment.span.start < token.span.start:
+                        tokens = tokens.append(comment.comment_token())
+                        next_comment = next_comment + 1
+                    else:
+                        break
+                None:
+                    break
+
+        -- The name the analysis classifies: an identifier, or the template's
+        -- name that a literal's opening holds.
+        named: Option[Span] = match token.kind:
+            TokenKind.IdentifierToken(_, _):
+                Some(token.span)
+            TokenKind.StringStart(QuotedTemplateForm(name) | PipeTemplateForm(name)):
+                Some(name.span)
+            _:
+                None
+
+        match named:
+            Some(span):
+                match identifiers.get(span.start):
+                    Some(name): tokens = tokens.append({ span = span, class = name })
+                    None: void
+            None:
+                void
+
+        -- What the lexer alone tells: a one-line literal's quote after its
+        -- template's name is a string, and a multi-line literal's opening is
+        -- only its name.
+        lexical: Option[(Span, TokenType)] = match token.kind:
+            TokenKind.StringStart(QuotedTemplateForm(name)):
+                Some(({ token.span | start = name.span.end }, SemanticString))
+            TokenKind.StringStart(PipeTemplateForm(_)):
+                None
+            _:
+                token.kind
+                    .lexical_type()
+                    .map(pure func(token_type: TokenType) -> (Span, TokenType):
+                        (token.span, token_type)
+                    )
+
+        match lexical:
+            Some((span, token_type)):
+                tokens = tokens.append({
+                    span = span,
+                    class = { token_type = token_type, modifiers = NO_MODIFIERS }
+                })
+            None:
+                void
+
+    for comment in lexed.comments.drop(next_comment):
+        tokens = tokens.append(comment.comment_token())
+
+    tokens
+
+
+-- The protocol's relative encoding: for each token, its line delta, start
+-- delta, length, type index and modifier bits, five integers counted in the
+-- agreed encoding. A token that crosses lines is sent once per line.
+private pure func encoded(
+    index: LineIndex,
+    encoding: PositionEncoding,
+    tokens: List[Classified]
+) -> List[Int]:
+    var data: List[Int] = []
+    var previous: Position = { line = 0, character = 0 }
+
+    for token in tokens:
+        -- TOKEN_TYPES lists every type. Were one missing, its tokens would go
+        -- uncoloured rather than show as another type, and the tests, which
+        -- decode tokens through the legend's names, would fail.
+        match TOKEN_TYPES.index_of(token.class.token_type):
+            Some(type_index):
+                bits = token.class.modifiers.modifier_bits()
+
+                for piece in index.line_pieces(token.span.start, token.span.end, encoding):
+                    line_delta = piece.start.line - previous.line
+
+                    start_delta = if line_delta == 0:
+                        piece.start.character - previous.character
+                    else:
+                        piece.start.character
+
+                    data = data
+                        .append(line_delta)
+                        .append(start_delta)
+                        .append(piece.length)
+                        .append(type_index)
+                        .append(bits)
+
+                    previous = piece.start
+            None:
+                void
+
+    data
+
+
+-- The encoded tokens of an open document's text. A text that does not lex
+-- gives the tokens before its first error. The document is `module` of the
+-- analysis that `identifiers` came from.
+pure func semantic_tokens(
+    text: String,
+    module: ModuleId,
+    identifiers: Dict[Int, TokenClass],
+    encoding: PositionEncoding
+) -> List[Int]:
+    lexed: LexedProgram = match lex(module_source(module), text, PROGRAM_NAMES.names):
+        Ok(program): program
+        Err(failure): failure.prefix
+
+    line_index(text).encoded(encoding, lexed.classified_tokens(identifiers))

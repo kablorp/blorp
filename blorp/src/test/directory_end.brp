@@ -1,0 +1,297 @@
+---
+What `blorp test` makes of the end of a directory's test program: its counts, the test
+that ended it, and blorp's own status, from how it exited and the report it left.
+---
+import:
+    path: Path
+    terminal/run: INTERRUPT_SIGNAL, RunExit(Exited, Signaled, Cancelled)
+    ../common/cli/usage: EXIT_INTERNAL, EXIT_PATH, EXIT_REJECTED, error_message
+    ../common/launch/launch:
+        KILL_SIGNAL,
+        REPORT_HELP,
+        RunOutcome(ExitWith, StopWith, Interrupted),
+        TEMPORARY_PARENT,
+        signal_outcome
+
+
+-- How a test program exits: the statuses of standard_library/_test_runner.brp, and
+-- the memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS, whatever the tests did.
+private PASSED_STATUS: Int = 0
+
+private FAILED_STATUS: Int = 1
+
+private UNREPORTED_STATUS: Int = 98
+
+private LEAKED_STATUS: Int = 99
+
+
+-- SIGALRM, which ends a test program at its time limit.
+private LIMIT_SIGNAL: Int = 14
+
+private SEGMENTATION_SIGNAL: Int = 11
+
+
+union TestEnding:
+    Pass
+    Skip
+    Fail
+
+
+-- A test that ran to its end, and the time from its start line to its end line.
+record EndedTest {
+    test: String,
+    ending: TestEnding,
+    microseconds: Int
+}
+
+
+-- What the report of a test program says: how many tests it was to run, each one
+-- that ended, in the order they ran, and the one that had started and not ended.
+record TestReport {
+    planned: Int,
+    ended: List[EndedTest],
+    running: Option[String]
+}
+
+
+private pure func line_ending(line: String) -> Option[TestEnding]:
+    match line:
+        "pass": Some(Pass)
+        "skip": Some(Skip)
+        "fail": Some(Fail)
+        _: None
+
+
+-- The microseconds at which the program wrote a line of its report, and the line. None
+-- for a line with no time, which the program did not finish writing.
+private pure func stamped_line(stamped: String) -> Option[(Int, String)]:
+    parts ?= stamped.split_once(" ")
+    at ?= parts[0].parse_int()
+
+    Some((at, parts[1]))
+
+
+-- Reads the lines that `_test_runner.brp` writes, each after the microseconds at
+-- which the program wrote it (codegen/runtime/test_report.brp). `selected` is how
+-- many tests blorp asked for. A program that ends before it says how many it
+-- planned still planned those, so they count as not run.
+pure func read_report(text: String, selected: Int) -> TestReport:
+    var report: TestReport = { planned = selected, ended = [], running = None }
+    -- Read only when a test is running, which sets it.
+    var started_at = 0
+
+    for stamped in text.split("\n"):
+        match stamped.stamped_line():
+            None:
+                void
+            Some((at, line)):
+                match (line.line_ending(), report.running, line.split_once(" ")):
+                    (Some(ending), Some(test), _):
+                        report = { report |
+                            ended = report.ended.append({
+                                test = test,
+                                ending = ending,
+                                microseconds = at - started_at
+                            }),
+                            running = None
+                        }
+                    (None, _, Some(("start", test))):
+                        report = { report | running = Some(test) }
+                        started_at = at
+                    (None, _, Some(("tests", count))):
+                        report = { report |
+                            planned = count
+                                .parse_int()
+                                .get_or(0)
+                                .max(selected)
+                        }
+                    _:
+                        void
+
+    report
+
+
+-- How many of the report's tests ended as `ending`.
+pure func ended_as(report: TestReport, ending: TestEnding) -> Int:
+    report.ended
+        .filter(pure func(test: EndedTest) -> Bool:
+            test.ending == ending
+        )
+        .length()
+
+
+-- How many tests of a directory, or of the whole run, ended in each way, and how many
+-- directories have no program to run.
+fixed record TestCounts {
+    passed: Int,
+    skipped: Int,
+    failed: Int,
+    not_run: Int,
+    uncompiled: Int
+}
+
+
+NO_COUNTS: TestCounts = { passed = 0, skipped = 0, failed = 0, not_run = 0, uncompiled = 0 }
+
+
+-- The counts of a directory whose program could not be made. They name a broken file,
+-- and not the sound ones beside it.
+UNCOMPILED: TestCounts = { NO_COUNTS | uncompiled = 1 }
+
+
+pure func plus(left: TestCounts, right: TestCounts) -> TestCounts:
+    {
+        passed = left.passed + right.passed,
+        skipped = left.skipped + right.skipped,
+        failed = left.failed + right.failed,
+        not_run = left.not_run + right.not_run,
+        uncompiled = left.uncompiled + right.uncompiled
+    }
+
+
+pure func summary(counts: TestCounts) -> String:
+    directories = if counts.uncompiled == 1:
+        "directory"
+    else:
+        "directories"
+
+    [
+        (counts.skipped, "skipped"),
+        (counts.failed, "failed"),
+        (counts.not_run, "not run"),
+        (counts.uncompiled, "${directories} did not compile")
+    ]
+        .filter(pure func(part: (Int, String)): part[0] > 0)
+        .fold(
+            "${counts.passed} passed",
+            pure func(text: String, part: (Int, String)): "${text}, ${part[0]} ${part[1]}"
+        )
+
+
+-- What blorp adds to what a program showed.
+union Remark:
+    NoRemark
+    -- The test that ended the program, which could not show it, as a failed test.
+    CutShort(String)
+    -- For the error stream.
+    Fault(String)
+
+
+-- What came of the tests of one directory.
+record DirectoryEnd {
+    outcome: RunOutcome,
+    counts: TestCounts,
+    remark: Remark
+}
+
+
+private pure func signal_reason(signal: Int, limit_seconds: Int) -> String:
+    if (signal == LIMIT_SIGNAL).and(limit_seconds > 0):
+        "stopped after ${limit_seconds} s (--timeout sets the limit)"
+    else if signal == SEGMENTATION_SIGNAL:
+        "crashed: signal ${signal} (often a stack overflow)"
+    else:
+        "crashed: signal ${signal}"
+
+
+-- What blorp does once the test program of `directory` has ended, from how it ended
+-- and what its report says.
+pure func directory_end(
+    exit: RunExit,
+    report: TestReport,
+    directory: Path,
+    limit_seconds: Int
+) -> DirectoryEnd:
+    ended = report.ended.length()
+    failed = report.ended_as(Fail)
+
+    reported: DirectoryEnd = {
+        outcome = ExitWith(0),
+        counts = { NO_COUNTS |
+            passed = report.ended_as(Pass),
+            skipped = report.ended_as(Skip),
+            failed = failed,
+            not_run = report.planned - ended
+        },
+        remark = NoRemark
+    }
+
+    cut_short = pure func(test: String, reason: String) -> DirectoryEnd:
+        { reported |
+            outcome = ExitWith(EXIT_REJECTED),
+            counts = { reported.counts |
+                failed = failed + 1,
+                not_run = report.planned - ended - 1
+            },
+            remark = CutShort("[FAIL] ${test}\n  ${reason}")
+        }
+
+    unexplained = pure func(how: String) -> DirectoryEnd:
+        { reported |
+            outcome = ExitWith(EXIT_INTERNAL),
+            remark = Fault(
+                error_message(
+                    "the test program of ${directory} ${how}, which its report does not explain",
+                    REPORT_HELP
+                )
+            )
+        }
+
+    match exit:
+        Exited(status):
+            all_ran = report.planned == ended
+
+            if status == UNREPORTED_STATUS:
+                { reported |
+                    outcome = StopWith(EXIT_PATH),
+                    remark = Fault(
+                        error_message(
+                            "the tests in ${directory} could not write their report in ${TEMPORARY_PARENT}",
+                            "make ${TEMPORARY_PARENT} writable, and free some space if it is full"
+                        )
+                    )
+                }
+            else:
+                match report.running:
+                    Some(test):
+                        cut_short(test, "ended the program with status ${status}")
+                    None:
+                        if (
+                            (status == PASSED_STATUS)
+                                .and(all_ran)
+                                .and(failed == 0)
+                        ):
+                            reported
+                        else if (
+                            (status == FAILED_STATUS)
+                                .and(all_ran)
+                                .and(failed > 0)
+                        ):
+                            { reported | outcome = ExitWith(EXIT_REJECTED) }
+                        else if status == LEAKED_STATUS:
+                            { reported |
+                                outcome = ExitWith(EXIT_REJECTED),
+                                remark = Fault(
+                                    error_message(
+                                        "the tests in ${directory} leaked memory",
+                                        "Blorp code should not be able to leak; report this with the suite"
+                                    )
+                                )
+                            }
+                        else:
+                            unexplained("ended with status ${status}")
+        -- `blorp test` starts no task, so Cancelled, which kills, is unreachable here.
+        Signaled(_) | Cancelled:
+            signal = match exit:
+                Signaled(number): number
+                _: KILL_SIGNAL
+
+            outcome: RunOutcome = if signal == INTERRUPT_SIGNAL:
+                Interrupted
+            else:
+                signal.signal_outcome(EXIT_REJECTED)
+
+            match (outcome, report.running):
+                (ExitWith(_), Some(test)): cut_short(test, signal.signal_reason(limit_seconds))
+                (ExitWith(_), None): unexplained("was ended by signal ${signal}")
+                _: { reported | outcome = outcome }

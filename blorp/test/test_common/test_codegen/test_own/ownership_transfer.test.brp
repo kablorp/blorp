@@ -1,0 +1,2003 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/list_update_inputs: owned_source, UPDATE_OPERATIONS
+    ../../../support/module_input: TestOperations, combined
+
+
+-- String and Int operations beside the List ones `UPDATE_OPERATIONS` supplies;
+-- List and String updates share one consuming selector, so both exercise one
+-- transfer.
+private STRING_DECLARATIONS: String =
+    |pure func append_int(text: String, value: Int) -> String:
+    |    builtin("string.append_int")
+    |pure func text_length(text: String) -> Int:
+    |    builtin("string.byte_length")
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |
+
+
+private STRING_OPERATIONS: TestOperations = {
+    declarations = STRING_DECLARATIONS,
+    selection = ["append_int", "text_length", "add"]
+}
+
+
+-- Every operation of a block and the blocks nested in it, outer first.
+private pure func flatten(operations: List[own.OwnershipOperation]) -> List[own.OwnershipOperation]:
+    var all: List[own.OwnershipOperation] = []
+
+    for operation in operations:
+        all = all.append(operation)
+
+        match operation:
+            own.ExecuteLoop(loop):
+                all = all.concat(flatten_loop_block(loop.body))
+            own.ExecuteJoin(join):
+                for arm in join.arms:
+                    all = all.concat(flatten(arm.operations))
+
+                    match arm.exit:
+                        own.TransferLoop(_, tail): all = all.concat(flatten_loop_tail(tail))
+                        own.Yield(_): void
+            _:
+                void
+
+    all
+
+
+private pure func flatten_loop_block(block: own.OwnedLoopBlock) -> List[own.OwnershipOperation]:
+    flatten(block.operations).concat(flatten_loop_tail(block.tail))
+
+
+private pure func flatten_loop_tail(tail: own.OwnedLoopTail) -> List[own.OwnershipOperation]:
+    var all: List[own.OwnershipOperation] = []
+
+    match tail:
+        own.ExitLoop(_):
+            void
+        own.MatchLoop(matched):
+            for arm in matched.arms:
+                all = all.concat(flatten_loop_block(arm.body))
+
+    all
+
+
+-- Owner numbers are function-wide, so facts are read from the one function
+-- that contains loops: `collect` in every source below.
+private pure func collect_operations(program: own.OwnershipProgram) -> List[own.OwnershipOperation]:
+    var found: List[own.OwnershipOperation] = []
+
+    for function in program.functions:
+        all = flatten(function.operations)
+
+        if (
+            loops(all)
+                .is_empty()
+                .not()
+        ):
+            found = all
+
+    found
+
+
+private pure func loops(operations: List[own.OwnershipOperation]) -> List[own.OwnedLoop]:
+    var found: List[own.OwnedLoop] = []
+
+    for operation in operations:
+        match operation:
+            own.ExecuteLoop(loop): found = found.append(loop)
+            _: void
+
+    found
+
+
+-- The owners a loop's headers take: managed initials that name an existing
+-- owner rather than one of the loop's entry acquisitions.
+private pure func taken(loop: own.OwnedLoop) -> List[Int]:
+    var owners: List[Int] = []
+
+    for header in loop.headers:
+        match header.initial:
+            own.UnmanagedReturn(_):
+                void
+            own.OwnedReturn(_, owner):
+                if loop.entry_acquisitions.all_match(
+                    pure func(acquisition): own.owner_number(acquisition.owner).not_equals(
+                        own.owner_number(owner)
+                    )
+                ):
+                    owners = owners.append(own.owner_number(owner))
+
+    owners
+
+
+private pure func header_owners(loop: own.OwnedLoop) -> List[Int]:
+    var owners: List[Int] = []
+
+    for header in loop.headers:
+        match header.parameter:
+            own.ManagedJoinParameter(_, owner): owners = owners.append(own.owner_number(owner))
+            own.UnmanagedJoinParameter(_): void
+
+    owners
+
+
+-- Every managed initial is an entry acquisition of that same initial value.
+private pure func acquires_each_initial(loop: own.OwnedLoop) -> Bool:
+    loop.headers.all_match(pure func(header):
+        match header.initial:
+            own.UnmanagedReturn(_):
+                True
+            own.OwnedReturn(value, owner):
+                loop.entry_acquisitions.any_match(pure func(acquisition):
+                    own.owner_number(acquisition.owner)
+                        .equals(own.owner_number(owner))
+                        .and(
+                            lower.value_number(acquisition.borrow.value).equals(
+                                lower.value_number(value)
+                            )
+                        )
+                )
+    )
+
+
+-- Owners consumed by a runtime update anywhere in these operations.
+private pure func consumed_owners(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var owners: List[Int] = []
+
+    for operation in operations:
+        match operation:
+            own.DefineValue(definition):
+                match definition.operation:
+                    own.CallDefinition(_, [own.ConsumedArgument(_, owner), ..._]):
+                        owners = owners.append(own.owner_number(owner))
+                    _:
+                        void
+            _:
+                void
+
+    owners
+
+
+-- Owners of the List and String literals defined in these operations, in order.
+private pure func literal_owners(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var owners: List[Int] = []
+
+    for operation in operations:
+        match operation:
+            own.DefineValue(definition):
+                match (definition.operation, definition.result):
+                    (own.ConstructListDefinition(_), own.OwnedResult(owner)):
+                        owners = owners.append(own.owner_number(owner))
+                    (own.StringDefinition(_), own.OwnedResult(owner)):
+                        owners = owners.append(own.owner_number(owner))
+                    _:
+                        void
+            _:
+                void
+
+    owners
+
+
+-- Owners acquired for record field projections, in order.
+private pure func projection_owners(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var projected: List[Int] = []
+    var owners: List[Int] = []
+
+    for operation in operations:
+        match operation:
+            own.DefineValue(definition):
+                match definition.operation:
+                    own.ReadRecordFieldDefinition(_, _):
+                        projected = projected.append(lower.value_number(definition.id))
+                    _:
+                        void
+            own.AcquireOwner(owner, borrow, _):
+                if projected.contains(lower.value_number(borrow.value)):
+                    owners = owners.append(own.owner_number(owner))
+            _:
+                void
+
+    owners
+
+
+private pure func same_ints(left: List[Int], right: List[Int]) -> Bool:
+    var same: Bool = left
+        .length()
+        .equals(right.length())
+
+    var index = 0
+
+    for value in left:
+        match right.get(index):
+            Some(other): same = same.and(value.equals(other))
+            None: same = False
+
+        index = index + 1
+
+    same
+
+
+-- Whether a block drops an owner after a loop header or a join in it took
+-- that owner: the obligation would be retired twice, once there and once here.
+private pure func retires_taken(operations: List[own.OwnershipOperation]) -> Bool:
+    var taken_here: List[Int] = []
+    var retired: Bool = False
+
+    for operation in operations:
+        match operation:
+            own.ExecuteLoop(loop):
+                taken_here = taken_here.concat(taken(loop))
+                retired = retired.or(loop_block_retires(loop.body))
+            own.ExecuteJoin(join):
+                taken_here = taken_here.concat(entering(join))
+
+                for arm in join.arms:
+                    retired = retired.or(retires_taken(arm.operations))
+
+                    match arm.exit:
+                        own.TransferLoop(_, tail):
+                            retired = retired.or(
+                                loop_block_retires({ operations = [], tail = tail })
+                            )
+                        own.Yield(_):
+                            void
+            own.DropOwner(owner, _):
+                retired = retired.or(taken_here.contains(own.owner_number(owner)))
+            _:
+                void
+
+    retired
+
+
+private pure func loop_block_retires(block: own.OwnedLoopBlock) -> Bool:
+    var retired = retires_taken(block.operations)
+
+    match block.tail:
+        own.ExitLoop(_):
+            void
+        own.MatchLoop(matched):
+            for arm in matched.arms:
+                retired = retired.or(loop_block_retires(arm.body))
+
+    retired
+
+
+-- No block retires a taken owner after its loop or join, and the independent
+-- verifier accepts every transfer.
+private pure func transfers_soundly(program: own.OwnershipProgram) -> Bool:
+    var retired: Bool = False
+
+    for function in program.functions:
+        retired = retired.or(retires_taken(function.operations))
+
+    retired
+        .not()
+        .and(verify(program).is_ok())
+
+
+private pure func transfer_facts(body: String) -> Option[own.OwnershipProgram]:
+    match owned_source(body, UPDATE_OPERATIONS.combined(STRING_OPERATIONS)):
+        Ok(program): Some(program)
+        Err(_): None
+
+
+-- A literal moves into the outer header and the outer header into the inner
+-- one, whose update then consumes the inner header's own obligation.
+private pure func nested_transfers(body: String) -> Bool:
+    match transfer_facts(body):
+        None:
+            False
+        Some(program):
+            operations = collect_operations(program)
+
+            match loops(operations):
+                [outer, inner]:
+                    same_ints(taken(outer), literal_owners(operations).take(1))
+                        .and(same_ints(taken(inner), header_owners(outer)))
+                        .and(
+                            header_owners(inner).all_match(
+                                pure func(owner): consumed_owners(flatten_loop_block(inner.body)).contains(
+                                    owner
+                                )
+                            )
+                        )
+                        .and(transfers_soundly(program))
+                _:
+                    False
+
+
+private pure func only_loop_acquires(body: String) -> Bool:
+    match transfer_facts(body):
+        None:
+            False
+        Some(program):
+            match loops(collect_operations(program)):
+                [loop]:
+                    taken(loop)
+                        .is_empty()
+                        .and(acquires_each_initial(loop))
+                        .and(verify(program).is_ok())
+                _:
+                    False
+
+
+-- Each header takes the owner acquired for its own projection.
+private pure func projections_transfer(body: String) -> Bool:
+    match transfer_facts(body):
+        None:
+            False
+        Some(program):
+            operations = collect_operations(program)
+
+            match loops(operations):
+                [loop]:
+                    projected = projection_owners(operations)
+
+                    projected
+                        .is_empty()
+                        .not()
+                        .and(same_ints(taken(loop), projected))
+                        .and(transfers_soundly(program))
+                _:
+                    False
+
+
+-- `local` belongs to the outer loop body; the inner loop sits in a `continue`
+-- arm, so it can take that owner only through the arm's loop row.
+pure test func loop_in_abrupt_arm_takes_body_owner_through_loop_row() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var total: List[Int] = []
+        |    while less_than(length(total), 12):
+        |        var local: List[Int] = [1]
+        |        if less_than(length(local), 5):
+        |            var again: Bool = True
+        |            while again:
+        |                local = append(local, 2)
+        |                again = False
+        |            total = concat(total, local)
+        |            continue
+        |        total = append(total, 0)
+        |    total
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = collect_operations(program)
+
+    match (loops(operations), literal_owners(operations)):
+        ([_, inner], [_, local]):
+            assert taken(inner) == [local]
+            assert transfers_soundly(program)
+        (found_loops, found_literals):
+            assert False, "expected two loops and two literals, not ${found_loops.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- An abrupt arm before the loop still retires the owner the loop takes later:
+-- the arm's snapshot precedes the transfer.
+pure test func earlier_break_retires_an_owner_taken_later() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var total: List[Int] = []
+        |    while less_than(length(total), 12):
+        |        var local: List[Int] = [1]
+        |        if less_than(length(total), 0):
+        |            break
+        |        var again: Bool = True
+        |        while again:
+        |            local = append(local, 2)
+        |            again = False
+        |        total = concat(total, local)
+        |    total
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = collect_operations(program)
+    var break_drops: List[Int] = []
+
+    for operation in operations:
+        match operation:
+            own.ExecuteJoin(join):
+                for arm in join.arms:
+                    match arm.exit:
+                        own.TransferLoop(_, own.ExitLoop(own.Break(_))):
+                            for dropped in arm.operations:
+                                match dropped:
+                                    own.DropOwner(owner, _):
+                                        break_drops = break_drops.append(own.owner_number(owner))
+                                    _:
+                                        void
+                        _:
+                            void
+            _:
+                void
+
+    match (loops(operations), literal_owners(operations)):
+        ([_, inner], [_, local]):
+            assert taken(inner) == [local]
+            assert break_drops.contains(local)
+            assert transfers_soundly(program)
+        (found_loops, found_literals):
+            assert False, "expected two loops and two literals, not ${found_loops.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- `grow` is handed the loop's `values` and returns it only when the loop goes
+-- on, so the `break` edge is left with the old List.
+private LOOP_AROUND_A_CALL: String =
+    |union Step:
+    |    Grown(List[Int])
+    |    Full(Int)
+    |pure func grow(values: List[Int]) -> Step:
+    |    var grown = values
+    |    grown = append(grown, 1)
+    |    if less_than(length(grown), 9):
+    |        Grown(grown)
+    |    else:
+    |        Full(length(grown))
+    |func main() -> Int:
+    |    collect()
+    |pure func collect() -> Int:
+    |    var values: List[Int] = []
+    |    var finished = 0
+    |    while True:
+    |        match grow(values):
+    |            Grown(next): values = next
+    |            Full(size):
+    |                finished = size
+    |                break
+    |
+
+
+-- Whether the call takes the loop's own `values`, rather than a second owner
+-- that makes `grow` copy the List, when `collect` ends with `result`.
+private pure func call_takes_the_header(result: String) -> Option[Bool]:
+    match transfer_facts(LOOP_AROUND_A_CALL + result):
+        None:
+            None
+        Some(program):
+            match loops(collect_operations(program)):
+                [loop]:
+                    match header_owners(loop):
+                        [values]:
+                            if transfers_soundly(program):
+                                Some(
+                                    consumed_owners(flatten_loop_block(loop.body)).contains(values)
+                                )
+                            else:
+                                None
+                        _:
+                            None
+                _:
+                    None
+
+
+-- Joins: the owners a join takes, and how each of its arms discharges them.
+
+private pure func entering(join: own.OwnedJoin) -> List[Int]:
+    join.entering.map(pure func(owner): own.owner_number(owner))
+
+
+-- Every join in a function and the blocks nested in it, outer first.
+private pure func joins(operations: List[own.OwnershipOperation]) -> List[own.OwnedJoin]:
+    var found: List[own.OwnedJoin] = []
+
+    for operation in flatten(operations):
+        match operation:
+            own.ExecuteJoin(join): found = found.append(join)
+            _: void
+
+    found
+
+
+-- The operations of the one function that contains joins.
+private pure func join_operations(program: own.OwnershipProgram) -> List[own.OwnershipOperation]:
+    var found: List[own.OwnershipOperation] = []
+
+    for function in program.functions:
+        if (
+            joins(function.operations)
+                .is_empty()
+                .not()
+        ):
+            found = function.operations
+
+    found
+
+
+private pure func yields(arm: own.OwnedJoinArm) -> Bool:
+    match arm.exit:
+        own.Yield(_): True
+        own.TransferLoop(_, _): False
+
+
+private pure func yielding_arms(join: own.OwnedJoin) -> List[own.OwnedJoinArm]:
+    join.arms.filter(yields)
+
+
+private pure func abrupt_arms(join: own.OwnedJoin) -> List[own.OwnedJoinArm]:
+    join.arms.filter(pure func(arm): yields(arm).not())
+
+
+-- How often these operations, not their nested blocks, drop `owner`.
+private pure func drops_in(operations: List[own.OwnershipOperation], owner: Int) -> Int:
+    var count = 0
+
+    for operation in operations:
+        match operation:
+            own.DropOwner(dropped, _):
+                if own.owner_number(dropped).equals(owner):
+                    count = count + 1
+            _:
+                void
+
+    count
+
+
+-- The arm drops `owner` before anything else: it never reads it.
+private pure func drops_on_entry(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    match arm.operations.get(0):
+        Some(own.DropOwner(dropped, _)):
+            own.owner_number(dropped)
+                .equals(owner)
+                .and(drops_in(arm.operations, owner).equals(1))
+        _:
+            False
+
+
+-- The arm reads `owner` before dropping it once.
+private pure func drops_after_reading(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    drops_in(arm.operations, owner)
+        .equals(1)
+        .and(drops_on_entry(arm, owner).not())
+
+
+-- An update in the arm consumes `owner`, which the arm then never drops.
+private pure func consumes_in(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    consumed_owners(arm.operations)
+        .contains(owner)
+        .and(drops_in(arm.operations, owner).equals(0))
+
+
+-- A join among the arm's own operations takes `owner` from it.
+private pure func forwards_in(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    var forwarded: Bool = False
+
+    for operation in arm.operations:
+        match operation:
+            own.ExecuteJoin(join): forwarded = forwarded.or(entering(join).contains(owner))
+            _: void
+
+    forwarded.and(drops_in(arm.operations, owner).equals(0))
+
+
+-- How many of these operations, not their nested blocks, acquire from `owner`.
+private pure func acquisitions_from(operations: List[own.OwnershipOperation], owner: Int) -> Int:
+    var count = 0
+
+    for operation in operations:
+        match operation:
+            own.AcquireOwner(_, borrowed, _):
+                match borrowed.source:
+                    own.OwnerBorrow(lender):
+                        if own.owner_number(lender).equals(owner):
+                            count = count + 1
+                    _:
+                        void
+            _:
+                void
+
+    count
+
+
+-- The owners a yielding arm's outputs move, result first; -1 for an
+-- unmanaged output and an empty list for an abrupt arm.
+private pure func yielded_owners(arm: own.OwnedJoinArm) -> List[Int]:
+    match arm.exit:
+        own.Yield(outputs):
+            [outputs.transfer]
+                .concat(outputs.carried)
+                .map(pure func(transfer) -> Int:
+                    match transfer:
+                        own.OwnedReturn(_, owner): own.owner_number(owner)
+                        own.UnmanagedReturn(_): -1
+                )
+        own.TransferLoop(_, _):
+            []
+
+
+-- The arm leaves `owner`'s value unchanged and moves the obligation itself
+-- into its yield: it neither acquires from `owner` nor drops it.
+private pure func moves_through_yield(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    yielded_owners(arm)
+        .contains(owner)
+        .and(drops_in(arm.operations, owner).equals(0))
+        .and(acquisitions_from(arm.operations, owner).equals(0))
+
+
+-- The accumulator's header owner enters the `if`; the update consumes it in
+-- one arm, and the other, which leaves the List unchanged, moves it into its
+-- yield.
+pure test func statement_if_takes_the_dying_accumulator() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        if less_than(length(values), 6):
+        |            values = append(values, 1)
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [join]):
+            match (header_owners(loop), yielding_arms(join)):
+                ([header], [update, kept]):
+                    assert entering(join) == [header]
+                    assert consumes_in(update, header)
+                    assert moves_through_yield(kept, header)
+                    assert transfers_soundly(program)
+                (headers, arms):
+                    assert False, "expected one header owner and two yielding arms, not ${headers.length()} and ${arms.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and one join, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- One owner, three arms: unread in the first, read in the second and
+-- consumed in the third, each discharging it exactly once.
+pure test func value_match_arms_each_discharge_the_entering_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |union Choice:
+        |    Skip
+        |    Read
+        |    Grow
+        |pure func pick(choice: Choice) -> Int:
+        |    values: List[Int] = [1]
+        |    match choice:
+        |        Skip: 0
+        |        Read: length(values)
+        |        Grow: length(append(values, 2))
+        |func main() -> Int:
+        |    unused = pick(Grow)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [values]):
+            match join.arms:
+                [skip, read, grow]:
+                    assert entering(join) == [values]
+                    assert drops_on_entry(skip, values)
+                    assert drops_after_reading(read, values)
+                    assert consumes_in(grow, values)
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected three arms, not ${join.arms.length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and one literal, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- `?=` nests its continuation in the Ok arm, so each prefix owner still
+-- needed enters every join on the way, and each Err arm drops it on entry.
+pure test func propagation_chain_forwards_live_prefix_owners() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func checked(values: List[Int]) -> Result[Int, Int]:
+        |    Ok(length(values))
+        |pure func chain() -> Result[Int, Int]:
+        |    first: List[Int] = [1]
+        |    second: List[Int] = [2]
+        |    third: List[Int] = [3]
+        |    a ?= checked(first)
+        |    b ?= checked(second)
+        |    Ok(length(third))
+        |func main() -> Int:
+        |    unused = chain()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([outer, inner], [first, second, third]):
+            match (outer.arms, inner.arms):
+                ([outer_ok, outer_err], [inner_ok, inner_err]):
+                    assert entering(outer)
+                        .contains(first)
+                        .not()
+
+                    assert entering(outer).contains(second)
+                    assert entering(outer).contains(third)
+
+                    assert entering(inner)
+                        .contains(second)
+                        .not()
+
+                    assert entering(inner).contains(third)
+                    assert forwards_in(outer_ok, third)
+                    assert drops_in(outer_err.operations, second) == 1
+                    assert drops_in(outer_err.operations, third) == 1
+                    assert drops_after_reading(inner_ok, third)
+                    assert drops_in(inner_err.operations, third) == 1
+                    assert transfers_soundly(program)
+                (outer_arms, inner_arms):
+                    assert False, "expected two arms in each join, not ${outer_arms.length()} and ${inner_arms.length()}"
+        (found_joins, found_literals):
+            assert False, "expected two joins and three literals, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- An `else if` is a join in the outer `else` arm, which forwards the owner.
+pure test func else_if_chain_forwards_the_entering_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func grade(count: Int) -> Int:
+        |    values: List[Int] = [1]
+        |    if less_than(count, 1):
+        |        0
+        |    else if less_than(count, 2):
+        |        length(values)
+        |    else:
+        |        1
+        |func main() -> Int:
+        |    unused = grade(1)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([outer, inner], [values]):
+            match (outer.arms, inner.arms):
+                ([first, rest], [second, last]):
+                    assert entering(outer) == [values]
+                    assert entering(inner) == [values]
+                    assert drops_on_entry(first, values)
+                    assert forwards_in(rest, values)
+                    assert drops_after_reading(second, values)
+                    assert drops_on_entry(last, values)
+                    assert transfers_soundly(program)
+                (outer_arms, inner_arms):
+                    assert False, "expected two arms in each join, not ${outer_arms.length()} and ${inner_arms.length()}"
+        (found_joins, found_literals):
+            assert False, "expected two joins and one literal, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- An owner read after the join stays with its block.
+pure test func owner_read_after_the_join_does_not_enter() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func kept(flag: Bool) -> Bool:
+        |    values: List[Int] = [1]
+        |    count = if flag:
+        |        length(values)
+        |    else:
+        |        0
+        |    less_than(count, length(values))
+        |func main() -> Int:
+        |    unused = kept(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    found_joins = joins(join_operations(program))
+
+    match found_joins:
+        [join]:
+            assert entering(join).is_empty()
+            assert transfers_soundly(program)
+        _:
+            assert False, "expected one join, not ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- A snapshot keeps the old List live past the join, so the update borrows
+-- and copies rather than changing what the snapshot sees.
+pure test func snapshot_keeps_its_owner_out_of_the_join() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func snapshot(flag: Bool) -> Bool:
+        |    var values: List[Int] = [1]
+        |    old = values
+        |    if flag:
+        |        values = append(values, 2)
+        |    less_than(length(old), length(values))
+        |func main() -> Int:
+        |    unused = snapshot(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+    found_joins = joins(operations)
+
+    match found_joins:
+        [join]:
+            assert entering(join).is_empty()
+            assert consumed_owners(flatten(operations)).is_empty()
+            assert transfers_soundly(program)
+        _:
+            assert False, "expected one join, not ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- The abrupt arm's `break` moves `owner` into one of the loop's outputs.
+private pure func breaks_with(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    match arm.exit:
+        own.TransferLoop(_, own.ExitLoop(own.Break(outputs))):
+            [outputs.value]
+                .concat(outputs.carried)
+                .any_match(pure func(transfer):
+                    match transfer:
+                        own.OwnedReturn(_, moved): own.owner_number(moved).equals(owner)
+                        own.UnmanagedReturn(_): False
+                )
+        _:
+            False
+
+
+-- The accumulator enters the outer `if` and is forwarded into the inner one,
+-- whose `break` arm moves it out at the edge instead of retiring it.
+pure test func nested_join_with_a_break_arm_takes_the_forwarded_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        if less_than(length(values), 6):
+        |            if less_than(length(values), 3):
+        |                values = append(values, 1)
+        |            else:
+        |                break
+        |        else:
+        |            values = append(values, 2)
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [outer, inner]):
+            match (header_owners(loop), outer.arms, yielding_arms(inner), abrupt_arms(inner)):
+                ([header], [forwarding, growing], [update], [exit]):
+                    assert entering(outer).contains(header)
+                    assert entering(inner).contains(header)
+                    assert forwards_in(forwarding, header)
+                    assert consumes_in(growing, header)
+                    assert consumes_in(update, header)
+                    assert drops_in(exit.operations, header) == 0
+                    assert breaks_with(exit, header)
+                    assert transfers_soundly(program)
+                (headers, outer_arms, updating, exiting):
+                    assert False, "expected one header owner, two outer arms, one updating and one abrupt inner arm, not ${headers.length()}, ${outer_arms.length()}, ${updating.length()} and ${exiting.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and two joins, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- The arm consumes the accumulator before a nested `break`, which must not
+-- retire it a second time.
+pure test func break_after_an_in_arm_consumption_retires_nothing_again() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        if less_than(length(values), 6):
+        |            values = append(values, 1)
+        |            if less_than(length(values), 3):
+        |                break
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [outer, inner]):
+            match (header_owners(loop), yielding_arms(outer), abrupt_arms(inner)):
+                ([header], [update, _], [exit]):
+                    assert entering(outer).contains(header)
+                    assert consumed_owners(update.operations).contains(header)
+                    assert drops_in(exit.operations, header) == 0
+                    assert transfers_soundly(program)
+                (headers, yielding, exiting):
+                    assert False, "expected one header owner, two yielding outer arms and one abrupt inner arm, not ${headers.length()}, ${yielding.length()} and ${exiting.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and two joins, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- Matching the accumulator on itself: the Some arm drops the old Option on
+-- entry, after its edge acquired the payload, so the update can consume it.
+pure test func option_accumulator_matched_on_itself_consumes_its_payload() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> Option[List[Int]]:
+        |    var acc: Option[List[Int]] = Some([])
+        |    var count: List[Int] = []
+        |    while less_than(length(count), 3):
+        |        count = append(count, 0)
+        |        match acc:
+        |            Some(list):
+        |                acc = Some(append(list, 1))
+        |            None:
+        |                acc = None
+        |    acc
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [join]):
+            match (header_owners(loop), join.arms):
+                ([acc, _], [some, none]):
+                    match some.inputs:
+                        [own.ManagedJoinParameter(_, payload)]:
+                            assert entering(join).contains(acc)
+                            assert drops_on_entry(some, acc)
+                            assert consumes_in(some, own.owner_number(payload))
+                            assert drops_on_entry(none, acc)
+                            assert transfers_soundly(program)
+                        _:
+                            assert False, "expected one managed input to the Some arm, not ${debug.to_string(some.inputs)}"
+                (headers, arms):
+                    assert False, "expected two header owners and two arms, not ${headers.length()} and ${arms.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and one join, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+pure test func string_accumulator_consumes_in_each_arm() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> String:
+        |    var text: String = "a"
+        |    while less_than(text_length(text), 12):
+        |        if less_than(text_length(text), 6):
+        |            text = append_int(text, 7)
+        |        else:
+        |            text = append_int(text, 8)
+        |    text
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [join]):
+            match (header_owners(loop), join.arms):
+                ([header], [first, second]):
+                    assert entering(join) == [header]
+                    assert consumes_in(first, header)
+                    assert consumes_in(second, header)
+                    assert transfers_soundly(program)
+                (headers, arms):
+                    assert False, "expected one header owner and two arms, not ${headers.length()} and ${arms.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and one join, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- A loop in a join arm takes the owner entering that join at its header; the
+-- other arm leaves the List unchanged and moves the owner into its yield.
+pure test func loop_in_a_join_arm_takes_the_entering_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect(flag: Bool) -> List[Int]:
+        |    var values: List[Int] = [1]
+        |    if flag:
+        |        var again: Bool = True
+        |        while again:
+        |            values = append(values, 2)
+        |            again = False
+        |    values
+        |func main() -> Int:
+        |    unused = collect(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [values]):
+            match join.arms:
+                [looping, kept]:
+                    arm_loops = loops(looping.operations)
+
+                    match arm_loops:
+                        [loop]:
+                            assert entering(join) == [values]
+                            assert taken(loop) == [values]
+                            assert drops_in(looping.operations, values) == 0
+                            assert moves_through_yield(kept, values)
+                            assert transfers_soundly(program)
+                        _:
+                            assert False, "expected one loop in the looping arm, not ${arm_loops.length()}"
+                _:
+                    assert False, "expected two arms, not ${join.arms.length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and one literal, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- The loop in the arm reads the entering owner in its body, not as an
+-- initial: its header acquires nothing from it, and the arm drops it once,
+-- after the loop step rather than inside the loop.
+pure test func entering_owner_read_by_a_loop_body_drops_after_the_loop() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func measure(flag: Bool) -> List[Int]:
+        |    original: List[Int] = [1, 2]
+        |    var total: List[Int] = []
+        |    if flag:
+        |        var again: Bool = True
+        |        while again:
+        |            total = append(total, length(original))
+        |            again = False
+        |    total
+        |func main() -> Int:
+        |    unused = measure(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [original, _]):
+            match join.arms:
+                [looping, skipped]:
+                    var after_loop: Bool = False
+                    var seen_loop: Bool = False
+
+                    for operation in looping.operations:
+                        match operation:
+                            own.ExecuteLoop(_):
+                                seen_loop = True
+                            own.DropOwner(owner, _):
+                                after_loop = after_loop.or(
+                                    seen_loop.and(own.owner_number(owner).equals(original))
+                                )
+                            _:
+                                void
+
+                    arm_loops = loops(looping.operations)
+
+                    match arm_loops:
+                        [loop]:
+                            assert entering(join).contains(original)
+
+                            assert taken(loop)
+                                .contains(original)
+                                .not()
+
+                            assert drops_in(flatten_loop_block(loop.body), original) == 0
+                            assert drops_in(looping.operations, original) == 1
+                            assert after_loop
+                            assert drops_on_entry(skipped, original)
+                            assert transfers_soundly(program)
+                        _:
+                            assert False, "expected one loop in the looping arm, not ${arm_loops.length()}"
+                _:
+                    assert False, "expected two arms, not ${join.arms.length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and two literals, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- Moves at last use: a store or an outgoing edge occurrence takes the owner
+-- whose last use it is instead of acquiring and dropping it.
+
+-- Owners defined by these operations' definitions.
+private pure func defined_owners(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var owners: List[Int] = []
+
+    for operation in operations:
+        match operation:
+            own.DefineValue(definition):
+                match definition.result:
+                    own.OwnedResult(owner): owners = owners.append(own.owner_number(owner))
+                    _: void
+            _:
+                void
+
+    owners
+
+
+private pure func acquired_owners(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var owners: List[Int] = []
+
+    for operation in operations:
+        match operation:
+            own.AcquireOwner(owner, _, _): owners = owners.append(own.owner_number(owner))
+            _: void
+
+    owners
+
+
+-- The owners stored by the constructions among these operations, in order.
+private pure func stored_owners(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var payloads: List[own.StoredPayload] = []
+
+    for operation in operations:
+        match operation:
+            own.DefineValue(definition):
+                match definition.operation:
+                    own.ConstructListDefinition(stored):
+                        payloads = payloads.concat(stored)
+                    own.ConstructDefinition(_, stored, _):
+                        payloads = payloads.concat(stored)
+                    own.ConstructRecordDefinition(_, fields, _):
+                        payloads = payloads.concat(
+                            fields.map(pure func(field) -> own.StoredPayload:
+                                field.value
+                            )
+                        )
+                    _:
+                        void
+            _:
+                void
+
+    var owners: List[Int] = []
+
+    for payload in payloads:
+        match payload:
+            own.OwnedPayload(_, owner): owners = owners.append(own.owner_number(owner))
+            own.UnmanagedPayload(_): void
+
+    owners
+
+
+-- The operations of the one function, other than main, that stores an owned
+-- payload: the last one in instance order.
+private pure func storing_operations(program: own.OwnershipProgram) -> List[own.OwnershipOperation]:
+    var found: List[own.OwnershipOperation] = []
+
+    for function in program.functions:
+        all = flatten(function.operations)
+
+        if (
+            stored_owners(all)
+                .is_empty()
+                .not()
+        ):
+            found = all
+
+    found
+
+
+pure test func a_dying_owner_moves_into_a_record_field() -> Result[Void, TestFailure]:
+    body: String =
+        |record Box { items: List[Int] }
+        |pure func wrap(count: Int) -> Box:
+        |    items: List[Int] = [count]
+        |    { items = items }
+        |func main() -> Int:
+        |    box = wrap(3)
+        |    length(box.items)
+        |
+
+    program ?= transfer_facts(body)
+    operations = storing_operations(program)
+
+    _ ?= verify(program)
+
+    match (stored_owners(operations), literal_owners(operations)):
+        ([stored], [items]):
+            assert stored == items
+            assert acquired_owners(operations).is_empty()
+            assert drops_in(operations, items) == 0
+        (stored, literals):
+            assert False, "expected one stored owner and one literal, not ${stored.length()} and ${literals.length()}"
+
+    Ok(void)
+
+
+-- One obligation fills one slot: the second occurrence acquires from the
+-- owner the first one moves.
+pure test func a_repeated_payload_moves_once_and_acquires_once() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func pair(count: Int) -> List[List[Int]]:
+        |    items: List[Int] = [count]
+        |    [items, items]
+        |func main() -> Int:
+        |    length(pair(3))
+        |
+
+    program ?= transfer_facts(body)
+    operations = storing_operations(program)
+
+    _ ?= verify(program)
+
+    match (stored_owners(operations), literal_owners(operations), acquired_owners(operations)):
+        ([first, second], [items, _], [acquired]):
+            assert first == items
+            assert second == acquired
+            assert drops_in(operations, items) == 0
+        (stored, literals, acquisitions):
+            assert False, "expected two stored owners, two literals and one acquisition, not ${stored.length()}, ${literals.length()} and ${acquisitions.length()}"
+
+    Ok(void)
+
+
+pure test func a_store_before_a_later_read_acquires() -> Result[Void, TestFailure]:
+    body: String =
+        |record Box { items: List[Int] }
+        |pure func measure(count: Int) -> Bool:
+        |    items: List[Int] = [count]
+        |    box: Box = { items = items }
+        |    less_than(length(items), length(box.items))
+        |func main() -> Int:
+        |    unused = measure(3)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = storing_operations(program)
+
+    _ ?= verify(program)
+
+    match (stored_owners(operations), literal_owners(operations), acquired_owners(operations)):
+        ([stored], [items], [acquired, ..._]):
+            assert stored == acquired
+            assert drops_in(operations, items) == 1
+        (stored_found, literals, acquisitions):
+            assert False, "expected one stored owner, one literal and an acquisition, not ${stored_found.length()}, ${literals.length()} and ${acquisitions.length()}"
+
+    Ok(void)
+
+
+-- The back edge moves the update's result into the header rather than
+-- acquiring it and retiring the result's owner.
+private pure func loop_exits(block: own.OwnedLoopBlock) -> List[own.OwnedLoopExit]:
+    match block.tail:
+        own.ExitLoop(exit):
+            [exit]
+        own.MatchLoop(matched):
+            var exits: List[own.OwnedLoopExit] = []
+
+            for arm in matched.arms:
+                exits = exits.concat(loop_exits(arm.body))
+
+            exits
+
+
+pure test func a_back_edge_moves_a_body_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        values = append(values, 7)
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    found_loops = loops(collect_operations(program))
+
+    match found_loops:
+        [loop]:
+            body_operations = flatten_loop_block(loop.body)
+            var moved: List[Int] = []
+            var exits = 0
+
+            for exit in loop_exits(loop.body):
+                match exit:
+                    own.Recur(transfers, _):
+                        exits = exits + 1
+
+                        for transfer in transfers:
+                            match transfer:
+                                own.OwnedReturn(_, owner):
+                                    moved = moved.append(own.owner_number(owner))
+                                own.UnmanagedReturn(_):
+                                    void
+                    own.Break(_):
+                        void
+
+            assert exits == 1
+
+            assert moved
+                .is_empty()
+                .not()
+
+            for owner in moved:
+                assert defined_owners(body_operations).contains(owner)
+
+            assert transfers_soundly(program)
+        _:
+            assert False, "expected one loop, not ${found_loops.length()}"
+
+    Ok(void)
+
+
+-- A yielding arm moves the values it made into the join's carriers. The arm
+-- that leaves both Lists unchanged moves their entering owners instead of
+-- acquiring each value and dropping each owner.
+pure test func a_yield_moves_arm_owners_into_carriers() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func choose(flag: Bool) -> Bool:
+        |    var left: List[Int] = []
+        |    var right: List[Int] = []
+        |    if flag:
+        |        left = [1]
+        |        right = [2]
+        |    less_than(length(left), length(right))
+        |func main() -> Int:
+        |    unused = choose(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [left, right, ..._]):
+            match yielding_arms(join):
+                [update, kept]:
+                    assert entering(join) == [left, right]
+                    assert drops_in(update.operations, left) == 1
+                    assert drops_in(update.operations, right) == 1
+
+                    assert yielded_owners(update)
+                        .drop(1)
+                        .all_match(
+                            pure func(owner): defined_owners(update.operations).contains(owner)
+                        )
+
+                    assert moves_through_yield(kept, left)
+                    assert moves_through_yield(kept, right)
+                    assert acquired_owners(kept.operations).is_empty()
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected two yielding arms, not ${yielding_arms(join).length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and the two initial literals, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- The `else` arm leaves the accumulator unchanged around a nested `break`:
+-- it moves the header's owner into its yield, and the `break`, which ends
+-- the iteration instead, moves it into the loop's result. The nested `if`
+-- carries nothing, so nothing enters it.
+pure test func an_unchanged_arm_around_a_break_moves_the_header() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect(limit: Int) -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        if less_than(length(values), 6):
+        |            values = append(values, 1)
+        |        else:
+        |            if less_than(limit, length(values)):
+        |                break
+        |    values
+        |func main() -> Int:
+        |    unused = collect(8)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [outer, inner]):
+            match (header_owners(loop), outer.arms, abrupt_arms(inner)):
+                ([header], [growing, kept], [exit]):
+                    assert entering(outer) == [header]
+                    assert entering(inner).is_empty()
+                    assert consumes_in(growing, header)
+                    assert moves_through_yield(kept, header)
+                    assert drops_in(exit.operations, header) == 0
+                    assert breaks_with(exit, header)
+                    assert transfers_soundly(program)
+                (headers, outer_arms, exiting):
+                    assert False, "expected one header owner, two outer arms and one abrupt inner arm, not ${headers.length()}, ${outer_arms.length()} and ${exiting.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and two joins, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- An arm that reads a List and then leaves it unchanged moves its owner, as
+-- one that never reads it does: the yield is its last read.
+pure test func an_arm_that_reads_an_unchanged_value_moves_its_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func measure(flag: Bool) -> Bool:
+        |    var values: List[Int] = [1]
+        |    var lengths: List[Int] = []
+        |    if flag:
+        |        values = append(values, 2)
+        |    else:
+        |        lengths = append(lengths, length(values))
+        |    less_than(length(lengths), length(values))
+        |func main() -> Int:
+        |    unused = measure(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [values, lengths, ..._]):
+            match yielding_arms(join):
+                [growing, measuring]:
+                    assert entering(join) == [values, lengths]
+                    assert consumes_in(growing, values)
+                    assert moves_through_yield(growing, lengths)
+                    assert consumes_in(measuring, lengths)
+                    assert moves_through_yield(measuring, values)
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected two yielding arms, not ${yielding_arms(join).length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and the two initial literals, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- An arm that yields an unchanged List as both the result and a carrier
+-- moves its entering owner into the result and acquires the carrier from it.
+pure test func an_unchanged_value_yielded_twice_moves_once_and_acquires_once() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func choose(flag: Bool) -> Bool:
+        |    var held: List[Int] = [1]
+        |    selected = match flag:
+        |        True:
+        |            held = append(held, 2)
+        |            held
+        |        False:
+        |            held
+        |    less_than(length(selected), length(held))
+        |func main() -> Int:
+        |    unused = choose(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [held, ..._]):
+            match yielding_arms(join):
+                [_, kept]:
+                    assert entering(join) == [held]
+                    assert acquisitions_from(kept.operations, held) == 1
+                    assert drops_in(kept.operations, held) == 0
+
+                    match (yielded_owners(kept), acquired_owners(kept.operations)):
+                        ([result, carrier], [acquired]):
+                            assert result == held
+                            assert carrier == acquired
+                        (owners, acquisitions):
+                            assert False, "expected two yielded owners and one acquisition, not ${owners.length()} and ${acquisitions.length()}"
+
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected two yielding arms, not ${yielding_arms(join).length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and the initial literal, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- Edges ask the same rule as stores: an arm that yields one value in two
+-- carriers moves its owner into the first and acquires the second from it.
+pure test func a_value_yielded_twice_moves_once_and_acquires_once() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func choose(flag: Bool) -> Bool:
+        |    var left: List[Int] = []
+        |    var right: List[Int] = []
+        |    if flag:
+        |        made: List[Int] = [1]
+        |        left = made
+        |        right = made
+        |    less_than(length(left), length(right))
+        |func main() -> Int:
+        |    unused = choose(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+    found_joins = joins(operations)
+
+    match found_joins:
+        [join]:
+            var moved_once = 0
+
+            for arm in yielding_arms(join):
+                match arm.exit:
+                    own.Yield(outputs):
+                        owners = outputs.carried.map(pure func(transfer) -> Int:
+                            match transfer:
+                                own.OwnedReturn(_, owner): own.owner_number(owner)
+                                own.UnmanagedReturn(_): -1
+                        )
+
+                        match (
+                            owners,
+                            literal_owners(arm.operations),
+                            acquired_owners(arm.operations)
+                        ):
+                            ([first, second], [made], [acquired]):
+                                if (
+                                    first
+                                        .equals(made)
+                                        .and(second.equals(acquired))
+                                        .and(drops_in(arm.operations, made).equals(0))
+                                ):
+                                    moved_once = moved_once + 1
+                            _:
+                                void
+                    own.TransferLoop(_, _):
+                        void
+
+            assert moved_once == 1
+            assert transfers_soundly(program)
+        _:
+            assert False, "expected one join, not ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- The recurring arm of `loop`: one iteration's operations and its back edge.
+private pure func iteration(loop: own.OwnedLoop) -> Option[own.OwnedLoopBlock]:
+    match loop.body.tail:
+        own.ExitLoop(_):
+            None
+        own.MatchLoop(matched):
+            matched.arms
+                .map(pure func(arm) -> own.OwnedLoopBlock:
+                    arm.body
+                )
+                .find(pure func(block):
+                    match block.tail:
+                        own.ExitLoop(own.Recur(_, _)): True
+                        _: False
+                )
+
+
+-- The position of the first operation `accepts` takes, among these operations
+-- and not their nested blocks.
+private pure func first_position(
+    operations: List[own.OwnershipOperation],
+    accepts: pure (own.OwnershipOperation) -> Bool
+) -> Option[Int]:
+    var position = 0
+    var found: Option[Int] = None
+
+    for operation in operations:
+        if accepts(operation):
+            found = Some(position)
+            break
+
+        position = position + 1
+
+    found
+
+
+-- A call that consumes its first operand: an update in place.
+private pure func is_consuming_call(operation: own.OwnershipOperation) -> Bool:
+    match operation:
+        own.DefineValue(definition):
+            match definition.operation:
+                own.CallDefinition(_, arguments):
+                    match arguments.get(0):
+                        Some(own.ConsumedArgument(_, _)): True
+                        _: False
+                _:
+                    False
+        _:
+            False
+
+
+-- The one loop of `body`'s program and its iteration, once insertion and
+-- verification succeed.
+private pure func only_iteration(body: String) -> Option[own.OwnedLoopBlock]:
+    match transfer_facts(body):
+        None:
+            None
+        Some(program):
+            match loops(collect_operations(program)):
+                [loop]:
+                    if transfers_soundly(program):
+                        loop.iteration()
+                    else:
+                        None
+                _:
+                    None
+
+
+-- The record header the iteration inherits ends at its last read there: the
+-- update's projections. So the header's drop, or its release when the new
+-- record reuses its cell, precedes the update, which finds the field unique.
+pure test func an_inherited_record_drops_before_its_field_grows() -> Result[Void, TestFailure]:
+    body: String =
+        |record Bag { items: List[Int], extra: List[Int] }
+        |pure func walk() -> Bag:
+        |    var bag: Bag = { items = [], extra = [] }
+        |    while less_than(length(bag.items), 12):
+        |        bag = { bag | items = append(bag.items, 7) }
+        |    bag
+        |func main() -> Int:
+        |    walked = walk()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    found_loops = loops(collect_operations(program))
+
+    match found_loops:
+        [loop]:
+            headers = header_owners(loop)
+
+            match loop.iteration():
+                None:
+                    assert False, "the loop has no recurring iteration"
+                Some(block):
+                    dropped = block.operations.first_position(
+                        pure func(operation: own.OwnershipOperation) -> Bool:
+                            match operation:
+                                own.DropOwner(owner, _) | own.ReleaseForReuse(owner, _, _):
+                                    headers.contains(own.owner_number(owner))
+                                _:
+                                    False
+                    )
+
+                    updated = block.operations.first_position(is_consuming_call)
+
+                    match (dropped, updated):
+                        (Some(at), Some(update)):
+                            assert at < update
+                            assert transfers_soundly(program)
+                        _:
+                            assert False, "expected a drop of a header owner and a consuming update, not ${debug.to_string(dropped)} and ${debug.to_string(updated)}"
+        _:
+            assert False, "expected one loop, not ${found_loops.length()}"
+
+    Ok(void)
+
+
+-- An inherited owner a slot takes at its last read is not also dropped there.
+pure test func an_inherited_owner_an_update_takes_is_not_dropped() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        values = append(values, 7)
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    found_loops = loops(collect_operations(program))
+
+    match found_loops:
+        [loop]:
+            match loop.iteration():
+                None:
+                    assert False, "the loop has no recurring iteration"
+                Some(block):
+                    owners = header_owners(loop)
+
+                    assert owners
+                        .is_empty()
+                        .not()
+
+                    for owner in owners:
+                        assert drops_in(block.operations, owner) == 0
+
+                    for owner in owners:
+                        assert consumed_owners(block.operations).contains(owner)
+
+                    assert transfers_soundly(program)
+        _:
+            assert False, "expected one loop, not ${found_loops.length()}"
+
+    Ok(void)
+
+
+-- Inherited owners the iteration never reads, here the condition's Lists, stay
+-- live to the back edge, which retires them after the iteration's definitions.
+pure test func an_inherited_owner_the_iteration_never_reads_retires_at_its_edge() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func count_up() -> Int:
+        |    var total: Int = 0
+        |    while less_than(length(append([7], total)), 4):
+        |        total = add(total, 1)
+        |    total
+        |func main() -> Int:
+        |    counted = count_up()
+        |    0
+        |
+
+    block ?= only_iteration(body)
+
+    var last_definition = -1
+    var drops: List[Int] = []
+    var position = 0
+
+    for operation in block.operations:
+        match operation:
+            own.DefineValue(_): last_definition = position
+            own.DropOwner(_, _): drops = drops.append(position)
+            _: void
+
+        position = position + 1
+
+    assert drops
+        .is_empty()
+        .not()
+
+    for dropped in drops:
+        assert dropped > last_definition
+
+    Ok(void)
+
+
+pure test "nested accumulator headers take their dying owners":
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        var again: Bool = True
+        |        while again:
+        |            values = append(values, 7)
+        |            again = False
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    assert nested_transfers(body)
+
+
+pure test "a String accumulator takes its dying owner":
+    body: String =
+        |pure func collect() -> String:
+        |    var text: String = "a"
+        |    while less_than(text_length(text), 12):
+        |        var again: Bool = True
+        |        while again:
+        |            text = append_int(text, 7)
+        |            again = False
+        |    text
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    assert nested_transfers(body)
+
+
+pure test "a body read of the initial keeps the entry acquisition":
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    original: List[Int] = [1]
+        |    var values = original
+        |    while less_than(length(values), 12):
+        |        values = append(values, length(original))
+        |    values
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    assert only_loop_acquires(body)
+
+
+pure test "two headers fed by one owner both acquire":
+    body: String =
+        |pure func collect() -> List[Int]:
+        |    original: List[Int] = [1]
+        |    var left = original
+        |    var right = original
+        |    while less_than(length(left), 12):
+        |        left = append(left, 1)
+        |        right = append(right, 2)
+        |    concat(left, right)
+        |func main() -> Int:
+        |    unused = collect()
+        |    0
+        |
+
+    assert only_loop_acquires(body)
+
+
+pure test "a projected owner transfers into its header":
+    body: String =
+        |record State { items: List[Int], count: Int }
+        |pure func collect(state: State) -> List[Int]:
+        |    var items = state.items
+        |    while less_than(length(items), 12):
+        |        items = append(items, 7)
+        |    items
+        |func main() -> Int:
+        |    state: State = { items = [], count = 0 }
+        |    unused = collect(state)
+        |    0
+        |
+
+    assert projections_transfer(body)
+
+
+pure test "projections of one record each take their own owner":
+    body: String =
+        |record State { left: List[Int], right: List[Int] }
+        |pure func collect(state: State) -> List[Int]:
+        |    var left = state.left
+        |    var right = state.right
+        |    while less_than(length(left), 12):
+        |        left = append(left, 1)
+        |        right = append(right, 2)
+        |    concat(left, right)
+        |func main() -> Int:
+        |    state: State = { left = [], right = [] }
+        |    unused = collect(state)
+        |    0
+        |
+
+    assert projections_transfer(body)
+
+
+pure test "a loop in an abrupt arm takes a loop-body owner through its loop row":
+    assert loop_in_abrupt_arm_takes_body_owner_through_loop_row()
+
+
+pure test "an earlier break still retires an owner a later loop takes":
+    assert earlier_break_retires_an_owner_taken_later()
+
+
+pure test "a call takes a loop's variable that nothing reads after the loop":
+    assert call_takes_the_header("    finished\n") == Some(True)
+
+
+pure test "a call leaves a loop's variable that is read after the loop":
+    assert call_takes_the_header("    length(values)\n") == Some(False)
+
+
+pure test "a statement if takes the dying accumulator":
+    assert statement_if_takes_the_dying_accumulator()
+
+
+pure test "each value match arm discharges the entering owner once":
+    assert value_match_arms_each_discharge_the_entering_owner()
+
+
+pure test "a propagation chain forwards live prefix owners":
+    assert propagation_chain_forwards_live_prefix_owners()
+
+
+pure test "an else-if chain forwards the entering owner":
+    assert else_if_chain_forwards_the_entering_owner()
+
+
+pure test "an owner read after the join does not enter it":
+    assert owner_read_after_the_join_does_not_enter()
+
+
+pure test "a snapshot keeps its owner out of the join":
+    assert snapshot_keeps_its_owner_out_of_the_join()
+
+
+pure test "a nested join with a break arm takes the forwarded owner":
+    assert nested_join_with_a_break_arm_takes_the_forwarded_owner()
+
+
+pure test "a break after an in-arm consumption retires nothing again":
+    assert break_after_an_in_arm_consumption_retires_nothing_again()
+
+
+pure test "an Option accumulator matched on itself consumes its payload":
+    assert option_accumulator_matched_on_itself_consumes_its_payload()
+
+
+pure test "a String accumulator consumes in each arm":
+    assert string_accumulator_consumes_in_each_arm()
+
+
+pure test "a loop in a join arm takes the entering owner":
+    assert loop_in_a_join_arm_takes_the_entering_owner()
+
+
+pure test "an entering owner read by a loop body drops after the loop":
+    assert entering_owner_read_by_a_loop_body_drops_after_the_loop()
+
+
+pure test "a dying owner moves into a record field":
+    assert a_dying_owner_moves_into_a_record_field()
+
+
+pure test "a repeated payload moves once and acquires once":
+    assert a_repeated_payload_moves_once_and_acquires_once()
+
+
+pure test "a store before a later read acquires":
+    assert a_store_before_a_later_read_acquires()
+
+
+pure test "a back edge moves a body owner":
+    assert a_back_edge_moves_a_body_owner()
+
+
+pure test "a yield moves arm owners into carriers":
+    assert a_yield_moves_arm_owners_into_carriers()
+
+
+pure test "a value yielded twice moves once and acquires once":
+    assert a_value_yielded_twice_moves_once_and_acquires_once()
+
+
+pure test "an unchanged arm around a break moves the header":
+    assert an_unchanged_arm_around_a_break_moves_the_header()
+
+
+pure test "an arm that reads an unchanged value moves its owner":
+    assert an_arm_that_reads_an_unchanged_value_moves_its_owner()
+
+
+pure test "an unchanged value yielded twice moves once and acquires once":
+    assert an_unchanged_value_yielded_twice_moves_once_and_acquires_once()
+
+
+pure test "an inherited record drops before its field grows":
+    assert an_inherited_record_drops_before_its_field_grows()
+
+
+pure test "an inherited owner an update takes is not dropped":
+    assert an_inherited_owner_an_update_takes_is_not_dropped()
+
+
+pure test "an inherited owner the iteration never reads retires at its edge":
+    assert an_inherited_owner_the_iteration_never_reads_retires_at_its_edge()

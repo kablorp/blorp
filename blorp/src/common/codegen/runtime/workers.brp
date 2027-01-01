@@ -1,0 +1,272 @@
+---
+Stateless bounded worker pools (`DECLARED_SERVICES_AND_WORKERS_PLAN.md`, L4):
+a permit-bounded scope whose body runs on a sibling task `B(G)` inside
+`group->scope` (preserving `region.brp`'s `I-Nest` invariant when `B(G)` parks
+on a channel inside an `ensemble` block), whose `workers.run` executes inline
+under a permit with zero fiber hops, whose `workers.launch` frees finished
+tasks' records on every `limit`th launch and retains any inner `blorp_frame`
+delta so inner `allow` guards or `mock` blocks cannot UAR, and whose
+`workers.map`/`workers.each` transfer permits to `<= min(count, limit)` worker
+fibers with zero hold-and-wait. A group therefore links about `2 * limit` task
+records (up to `limit` live plus up to `limit` finished), and more only while a
+walk waits for `blorp_tree_lock` as other carriers keep launching.
+
+Emitted in two parts: `WORKERS_HEADER_RUNTIME` before `SCHEDULER_RUNTIME`
+(enabling `BLORP_WORKERS_RUNTIME` and `BLORP_TASK_WAIT_WORKER_PERMIT`), and
+`WORKERS_RUNTIME` after `SCHEDULER_RELEASE_RUNTIME` and `frame_body_runtime`.
+---
+
+
+WORKERS_HEADER_RUNTIME: String =
+    raw
+        |
+        |#define BLORP_WORKERS_RUNTIME 1
+        |struct blorp_task;
+        |struct blorp_worker_group;
+        |static enum blorp_wait_claim blorp_workers_cancel_wait(struct blorp_task *task);
+        |
+
+
+WORKERS_RUNTIME: String =
+    raw
+        |
+        |#include <stddef.h>
+        |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |_Static_assert(sizeof(void *)<=sizeof(int64_t),"WorkerGroup handle requires 64-bit pointer storage");
+        |enum {BLORP_WORKERS_LOCK_SHARDS=16};
+        |_Static_assert(BLORP_WORKERS_LOCK_SHARDS==16,"blorp_workers_locks initializer expects 16 shards");
+        |static struct blorp_kernel_lock blorp_workers_locks[BLORP_WORKERS_LOCK_SHARDS]={BLORP_LOCK_16};
+        |enum {BLORP_WORKERS_GRANTED=1,BLORP_WORKERS_CANCELLED=2};
+        |struct blorp_worker_group {
+        |    struct blorp_scope scope;
+        |    struct blorp_task body;
+        |    int64_t limit;
+        |    int64_t active;
+        |    /* Launches into this group so far; every `limit`th frees finished records. Atomic because the tasks of one
+        |       `concurrent:` block may launch into one group from several carriers. */
+        |    _Atomic int64_t launches;
+        |    struct blorp_task_queue waiting;
+        |    void (*run_body)(struct blorp_worker_group *group,void *frame);
+        |    void *frame;
+        |#ifdef BLORP_FRAME_RUNTIME
+        |    const struct blorp_frame *frames;
+        |#endif
+        |};
+        |struct blorp_worker_task {
+        |    struct blorp_task task;
+        |    struct blorp_worker_group *group;
+        |    void (*run)(const void *ops,void *environment);
+        |    const void *ops;
+        |    void *environment;
+        |#ifdef BLORP_FRAME_RUNTIME
+        |    struct blorp_frame *delta_frames;
+        |    size_t delta_count;
+        |    const struct blorp_frame *frames;
+        |#endif
+        |};
+        |_Static_assert(offsetof(struct blorp_worker_task,task)==0,"a launched worker task starts with its blorp_task");
+        |static struct blorp_kernel_lock *blorp_workers_lock_of(const struct blorp_worker_group *group){
+        |return &blorp_workers_locks[((uintptr_t)group>>6)&(BLORP_WORKERS_LOCK_SHARDS-1)];
+        |}
+        |#ifdef BLORP_FRAME_RUNTIME
+        |/* Snapshots any dynamic frames pushed above `base` (group->frames) onto the heap, retaining each callable environment
+        |   so inner allow-guard or mock stack frames may pop before a launched fiber finishes. Fast path (head == base):
+        |   0 allocations. */
+        |static struct blorp_frame *blorp_workers_frame_snapshot(const struct blorp_frame *head,const struct blorp_frame *base,size_t *out_count){
+        |*out_count=0;
+        |if(head==base)return NULL;
+        |size_t count=0;
+        |const struct blorp_frame *cur=head;
+        |for(;cur!=NULL&&cur!=base;cur=cur->prev)count++;
+        |if(cur!=base)blorp_scheduler_broken("worker group frame chain broke LIFO");
+        |if(count==0)return NULL;
+        |struct blorp_frame *const copy=calloc(count,sizeof *copy);
+        |if(copy==NULL){
+        |(void)fprintf(stderr,"blorp: out of memory snapshotting dynamic frames for workers.launch\n");
+        |abort();
+        |}
+        |size_t index=0;
+        |for(const struct blorp_frame *cur=head;index<count;cur=cur->prev,index++){
+        |copy[index]=*cur;
+        |copy[index].prev=index+1<count?&copy[index+1]:base;
+        |if(copy[index].retain!=NULL)copy[index].retain(copy[index].environment);
+        |}
+        |*out_count=count;
+        |return copy;
+        |}
+        |static void blorp_workers_frame_release(struct blorp_frame *copy,size_t count){
+        |if(copy==NULL)return;
+        |for(size_t index=0;index<count;index++){
+        |if(copy[index].drop!=NULL)copy[index].drop(copy[index].environment,0);
+        |}
+        |free(copy);
+        |}
+        |#endif
+        |/* Unlinks `target` from `queue` if still present. */
+        |static void blorp_workers_queue_unlink(struct blorp_task_queue *queue,struct blorp_task *target){
+        |struct blorp_task *previous=NULL;
+        |for(struct blorp_task *cur=queue->head;cur!=NULL;previous=cur,cur=cur->next){
+        |if(cur!=target)continue;
+        |if(previous==NULL)queue->head=cur->next;
+        |else previous->next=cur->next;
+        |if(queue->tail==cur)queue->tail=previous;
+        |cur->next=NULL;
+        |return;
+        |}
+        |}
+        |/* Called under blorp_task_lock(task) from blorp_task_cancel_locked when `task` is parked in cancellable launch. */
+        |static enum blorp_wait_claim blorp_workers_cancel_wait(struct blorp_task *task){
+        |struct blorp_worker_group *const group=task->worker_group;
+        |if(group==NULL)return BLORP_WAIT_LOST;
+        |struct blorp_kernel_lock *const lock=blorp_workers_lock_of(group);
+        |blorp_kernel_lock(lock);
+        |blorp_workers_queue_unlink(&group->waiting,task);
+        |const enum blorp_wait_claim claim=blorp_wait_end(task->fiber,task->generation,BLORP_WORKERS_CANCELLED);
+        |blorp_kernel_unlock(lock);
+        |return claim;
+        |}
+        |/* Releases one permit, passing it FIFO to the next live waiter or decrementing `active`. */
+        |void blorp_workers_release(struct blorp_worker_group *group){
+        |struct blorp_task *woken=NULL;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |struct blorp_kernel_lock *const lock=blorp_workers_lock_of(group);
+        |blorp_kernel_lock(lock);
+        |for(;;){
+        |struct blorp_task *const waiter=group->waiting.head;
+        |if(waiter==NULL){
+        |if(group->active<=0)blorp_scheduler_broken("worker group released a permit with none active");
+        |group->active--;
+        |break;
+        |}
+        |group->waiting.head=waiter->next;
+        |if(group->waiting.head==NULL)group->waiting.tail=NULL;
+        |waiter->next=NULL;
+        |claim=blorp_wait_end(waiter->fiber,waiter->generation,BLORP_WORKERS_GRANTED);
+        |if(claim!=BLORP_WAIT_LOST){
+        |woken=waiter;
+        |break;
+        |}
+        |}
+        |blorp_kernel_unlock(lock);
+        |if(woken!=NULL&&claim==BLORP_WAIT_QUEUE){
+        |blorp_scheduler_batch_push(woken->scope->scheduler,&woken->turn);
+        |blorp_carriers_wake();
+        |}
+        |}
+        |/* Acquires one permit from `group`. When `cancellable` is 1 (`launch`), returns 0 if cancelled before or racing a
+        |   grant (passing any raced permit on). When `cancellable` is 0 (`run`, `each`, `map`), always acquires and returns 1. */
+        |int blorp_workers_acquire(struct blorp_worker_group *group,int cancellable){
+        |struct blorp_task *const self=blorp_task_current();
+        |if(self==NULL)blorp_scheduler_broken("worker group used off a fiber");
+        |if(cancellable&&atomic_load_explicit(&self->cancelled,memory_order_acquire))return 0;
+        |struct blorp_kernel_lock *const lock=blorp_workers_lock_of(group);
+        |blorp_kernel_lock(lock);
+        |if(cancellable&&atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_kernel_unlock(lock);
+        |return 0;
+        |}
+        |if(group->active<group->limit){
+        |group->active++;
+        |blorp_kernel_unlock(lock);
+        |return 1;
+        |}
+        |blorp_kernel_unlock(lock);
+        |uint64_t generation=0;
+        |int park=0;
+        |int immediate=1;
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(lock);
+        |if(cancellable&&atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |immediate=0;
+        |}else if(group->active<group->limit){
+        |group->active++;
+        |}else{
+        |generation=blorp_wait_arm(self->fiber);
+        |self->wait=cancellable?BLORP_TASK_WAIT_WORKER_PERMIT:BLORP_TASK_WAIT_JOIN;
+        |self->generation=generation;
+        |self->worker_group=group;
+        |blorp_task_queue_push(&group->waiting,self);
+        |park=1;
+        |}
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |if(!park)return immediate;
+        |blorp_fiber_park(self->fiber);
+        |const int64_t outcome=blorp_wait_outcome(self->fiber,generation);
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |self->worker_group=NULL;
+        |blorp_task_unlock(self);
+        |if(outcome!=BLORP_WORKERS_GRANTED)return 0;
+        |if(cancellable&&atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_workers_release(group);
+        |return 0;
+        |}
+        |return 1;
+        |}
+        |static void blorp_workers_task_run(void *argument){
+        |struct blorp_worker_task *const item=argument;
+        |#ifdef BLORP_FRAME_RUNTIME
+        |item->task.frames=item->frames;
+        |#endif
+        |item->run(item->ops,item->environment);
+        |blorp_workers_release(item->group);
+        |}
+        |/* Frees heap-allocated launched tasks taken out of `group->scope`, skipping stack-allocated `group->body`. */
+        |static void blorp_workers_task_release(struct blorp_task *task){
+        |if(task->entry!=blorp_workers_task_run)return;
+        |struct blorp_worker_task *const item=(struct blorp_worker_task *)task;
+        |#ifdef BLORP_FRAME_RUNTIME
+        |blorp_workers_frame_release(item->delta_frames,item->delta_count);
+        |#endif
+        |free(item);
+        |}
+        |/* Starts a launched task after its caller has already acquired one permit via blorp_workers_acquire(group, 1) and
+        |   retained any environment. Every `limit`th launch frees finished tasks' records: a walk costs about `limit` steps under
+        |   blorp_tree_lock, so a launch's share is constant. The group then links about 2 * limit records (up to `limit` live
+        |   plus up to `limit` finished), and more only while a walk waits for that lock as other carriers keep launching. */
+        |void blorp_workers_start_acquired(struct blorp_worker_group *group,void (*run)(const void *ops,void *environment),const void *ops,void *environment){
+        |if((atomic_fetch_add_explicit(&group->launches,1,memory_order_relaxed)+1)%group->limit==0){
+        |(void)blorp_scope_release_finished(&group->scope,blorp_workers_task_release);
+        |}
+        |struct blorp_worker_task *const item=calloc(1,sizeof *item);
+        |if(item==NULL){
+        |(void)fprintf(stderr,"blorp: out of memory allocating workers.launch task\n");
+        |abort();
+        |}
+        |item->group=group;
+        |item->run=run;
+        |item->ops=ops;
+        |item->environment=environment;
+        |#ifdef BLORP_FRAME_RUNTIME
+        |item->delta_frames=blorp_workers_frame_snapshot(blorp_frame_head(),group->frames,&item->delta_count);
+        |item->frames=item->delta_frames!=NULL?item->delta_frames:group->frames;
+        |#endif
+        |blorp_scope_start(&group->scope,&item->task,blorp_workers_task_run,item);
+        |}
+        |static void blorp_workers_body_enter(void *argument){
+        |struct blorp_worker_group *const group=argument;
+        |group->body.acts_for=group->scope.parent;
+        |group->run_body(group,group->frame);
+        |}
+        |/* The runtime of workers(limit, body): opens `group->scope`, runs `body` on sibling task `B(G)` so opener stays JOINING (`I-Nest`),
+        |   waits for `B(G)` and every launched task, then releases any remaining launched task records. */
+        |void blorp_workers_run_scope(int64_t limit,void (*run_body)(struct blorp_worker_group *group,void *frame),void *frame){
+        |struct blorp_worker_group group={
+        |.limit=limit<1?1:limit,
+        |.run_body=run_body,
+        |.frame=frame
+        |#ifdef BLORP_FRAME_RUNTIME
+        |,.frames=blorp_frame_head()
+        |#endif
+        |};
+        |atomic_init(&group.launches,0);
+        |blorp_scope_open(&group.scope);
+        |blorp_scope_start(&group.scope,&group.body,blorp_workers_body_enter,&group);
+        |blorp_scope_wait(&group.scope);
+        |(void)blorp_scope_release_finished(&group.scope,blorp_workers_task_release);
+        |if(group.active!=0||group.waiting.head!=NULL)blorp_scheduler_broken("worker group ended with permits active or waiters queued");
+        |}
+        |

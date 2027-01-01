@@ -1,0 +1,123 @@
+---
+The client's address behind reverse proxies: `forwarded_client` reads the request's
+`x-forwarded-for` field, to which a proxy may append the address it received the
+request from, and believes only what the caller's own proxies wrote.
+
+Not here: the `Forwarded` field (RFC 7239), `x-forwarded-proto`, `x-forwarded-host`,
+and trusting proxies by address range.
+
+Import it as `network/forwarded: forwarded_client`.
+---
+import:
+    _base: Int, String, List, Bool(False), Option(Some, None)
+    list: List methods
+    network/http: RequestHead, get_field_values
+    network/ip_address: IpAddress, to_ip_address
+    option: Option methods
+    string: String methods
+
+
+private FIELD: String = "x-forwarded-for"
+private SEPARATOR: String = ","
+private PORT_MARK: String = ":"
+private OPEN_BRACKET: String = "["
+private CLOSE_BRACKET: String = "]"
+private MAX_PORT: Int = 65_535
+private MAX_PORT_DIGITS: Int = 5
+
+
+-- One to five decimal digits, at most MAX_PORT. `parse_int` also takes a sign.
+private pure func is_port(text: String) -> Bool:
+    signed = text
+        .starts_with("+")
+        .or(text.starts_with("-"))
+
+    match text.parse_int():
+        Some(port):
+            (port <= MAX_PORT)
+                .and(text.byte_length() <= MAX_PORT_DIGITS)
+                .and(signed.not())
+        None:
+            False
+
+
+-- The address of `[IPv6]` or `[IPv6]:port`, given what follows the `[`.
+private pure func bracketed_address(opened: String) -> Option[IpAddress]:
+    parts ?= opened.split_once(CLOSE_BRACKET)
+    (host, rest) = parts
+
+    ends_well = match rest.strip_prefix(PORT_MARK):
+        Some(port): is_port(port)
+        None: rest == ""
+
+    -- Only IPv6 text holds a colon, and only IPv6 is written in brackets.
+    is_ipv6 = host.contains(PORT_MARK)
+
+    if is_ipv6.and(ends_well):
+        host.to_ip_address()
+    else:
+        None
+
+
+-- The address an entry names: bare, `IPv4:port`, `[IPv6]` or `[IPv6]:port`.
+private pure func entry_address(entry: String) -> Option[IpAddress]:
+    match entry.strip_prefix(OPEN_BRACKET):
+        Some(opened):
+            opened.bracketed_address()
+        None:
+            -- Of the accepted forms, only `IPv4:port` splits in two: an IPv6 address has two
+            -- colons at least.
+            match entry.split(PORT_MARK):
+                [host, port]:
+                    if is_port(port):
+                        host.to_ip_address()
+                    else:
+                        None
+                _:
+                    entry.to_ip_address()
+
+
+---
+The address of the client that `trusted_proxies` proxies in front of this server saw,
+where `peer` is the address of the connection, which is the nearest of those proxies.
+It is the entry `trusted_proxies` places from the right of `x-forwarded-for`, whose
+lines are read in order as one comma-separated list. An empty entry holds its place.
+
+Only that entry and those to its right were written by your proxies. Whatever is further
+left may be the client's own invention and is never used.
+
+Count only the proxies that append to the field or overwrite it. Many forward the
+client's field unchanged, as a layer-4 balancer always does and nginx's `proxy_pass`
+does unless `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for` is set. A
+number too high, or a client that reaches the server past a proxy, lets the client
+choose the result; a number too low gives a proxy's address.
+
+The entry may be a bare IPv4 or IPv6 address, `IPv4:port`, `[IPv6]:port` or `[IPv6]`,
+where a port is one to five digits up to 65535; the port is dropped. An IPv6 address
+without brackets is always read whole, never as address and port.
+
+The result is `peer` when `trusted_proxies` is 0 or less, when the field has fewer
+entries than that, and when the entry is none of those forms, as for a host name or
+`unknown`. Behind a proxy, `peer` is the nearest proxy's address, often loopback or a
+private one: grant no trust on this result, such as "loopback is the administrator", and
+expect rate limits and audit logs to put every such client under one address.
+---
+pure func forwarded_client(head: RequestHead, peer: IpAddress, trusted_proxies: Int) -> IpAddress:
+    if trusted_proxies <= 0:
+        peer
+    else:
+        entries = head
+            .get_field_values(FIELD)
+            .join(SEPARATOR)
+            .split(SEPARATOR)
+
+        -- Empty entries are kept, unlike in `network/http`'s list reading: dropping one that
+        -- a proxy appended would shift the count left into text the client wrote.
+        match entries.get(entries.length() - trusted_proxies):
+            Some(entry):
+                entry
+                    .trim()
+                    .entry_address()
+                    .get_or(peer)
+            None:
+                peer

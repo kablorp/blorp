@@ -1,0 +1,300 @@
+import:
+    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+    path: Path, PathError, to_path
+    ../../src/common/analysis/load/load: LoadFailure, resolve_all_manifest_tests_at
+    ../../src/common/analysis/load/manifest: MANIFEST_FILENAME, ResolvedManifestTest
+    ../../src/common/cli/report: rendered_failure
+    ../../src/common/cli/source_walk: walk_sources
+    ../../src/common/syntax/source: is_test_file
+    ../../src/common/syntax/syntax: singleton_diagnostic
+    ./components: run_components
+    ./e2e_runner: prepare_e2e_programs, run_e2e_programs, run_tsan_programs
+    ./file_access: list_entries
+    ./selection:
+        COMPONENT_ROOTS,
+        ComponentRun,
+        E2eSuite,
+        EndToEndGroup(PlatformGroup, LanguageGroup, SelectedGroup),
+        EndToEndRun,
+        Invocation(
+            Components,
+            PrepareEndToEnd,
+            PlatformEndToEnd,
+            LanguageEndToEnd,
+            SelectedEndToEnd,
+            ThreadSanitizer
+        ),
+        LANGUAGE_TARGET,
+        PLATFORM_TARGET,
+        PrepareEndToEndRun,
+        SuiteProgram,
+        TSAN_TARGET,
+        TestTarget,
+        ThreadSanitizerRun,
+        component_groups,
+        e2e_suites,
+        named_target,
+        parse_invocation,
+        scan_entries,
+        selected_suites,
+        selected_tsan_sources,
+        shard_groups,
+        suite_programs,
+        target_problems
+
+
+-- The e2e suites whose tests share disk-cached C probes, so a shard runs all of a
+-- file's tests (`--shard-files`). Every other e2e suite shards by test.
+private WHOLE_FILE_SUITES: List[String] = [
+    "blorp/test/test_common/test_codegen/test_runtime/allocation_sites_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/audio_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/blocking_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/channel_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/clock_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/console_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/dns_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/exit_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/fiber_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/float32_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/fs_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/integer_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/list_reuse_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/mock_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/peak_heap_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/poller_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/pool_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/process_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/record_reuse_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/recursive_union_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/release_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/scheduler_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/service_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/static_object_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/string_literal_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/string_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/system_job_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/tcp_accept_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/tcp_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/terminal_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/tls_guard_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/tls_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/union_reuse_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/value_record_suite.test.brp",
+    "blorp/test/test_common/test_codegen/test_runtime/workers_suite.test.brp",
+    "blorp/test/test_compile/files.test.brp",
+    "blorp/test/test_compile/https.test.brp"
+]
+
+
+private TEMPORARY_PREFIX: String = "blorp-test."
+private USAGE_STATUS: Int = 2
+
+
+private func test_sources_under(directory: String) -> Result[List[String], String]:
+    entries ?= list_entries(directory)
+    scan = scan_entries(directory, entries)
+    var found: Result[List[String], String] = Ok(scan.test_sources)
+
+    for subdirectory in scan.subdirectories:
+        found = match found:
+            Ok(sources):
+                test_sources_under(subdirectory).map(
+                    pure func(nested: List[String]): sources.concat(nested)
+                )
+            Err(error):
+                Err(error)
+
+    found
+
+
+private func test_sources_under_roots(roots: List[String]) -> Result[List[String], String]:
+    var found: Result[List[String], String] = Ok([])
+
+    for root in roots:
+        found = match found:
+            Ok(sources):
+                test_sources_under(root).map(
+                    pure func(nested: List[String]): sources.concat(nested)
+                )
+            Err(error):
+                Err(error)
+
+    found
+
+
+private pure func load_failure_text(failure: LoadFailure) -> String:
+    failure.sources.rendered_failure(failure.diagnostic.singleton_diagnostic())[1]
+
+
+-- Walks the target's `paths` as `blorp test --target` does, so both run the same
+-- files.
+private func walked_target(target: ResolvedManifestTest) -> Result[TestTarget, String]:
+    walk ?= target.paths.walk_sources([], is_test_file)
+
+    match walk.unreadable:
+        [unreadable, ..._]:
+            Err(
+                "`[tests.${target.target_name}]` of blorp.toml: could not read ${unreadable.path}: ${unreadable.reason}\nhelp: correct the path, or remove it from the target's `paths`"
+            )
+        []:
+            Ok({
+                name = target.target_name,
+                sources = walk.files.map(pure func(file: Path): "${file}")
+            })
+
+
+-- The test targets of ./blorp.toml, in its order.
+private func read_targets() -> Result[List[TestTarget], String]:
+    declared ?= resolve_all_manifest_tests_at(MANIFEST_FILENAME).map_err(load_failure_text)
+    var targets: Result[List[TestTarget], String] = Ok([])
+
+    for target in declared:
+        targets = match targets:
+            Ok(walked): walked_target(target).map(pure func(next: TestTarget): walked.append(next))
+            Err(error): Err(error)
+
+    targets
+
+
+-- Ok only when every test source below COMPONENT_ROOTS is in exactly one target.
+private func check_targets(targets: List[TestTarget]) -> Result[Void, String]:
+    scanned ?= test_sources_under_roots(COMPONENT_ROOTS)
+    problems = target_problems(targets, scanned, WHOLE_FILE_SUITES)
+
+    if problems.is_empty():
+        Ok(void)
+    else:
+        Err(problems.join("\n"))
+
+
+-- Only the full run checks the targets, since a narrow run names its own sources,
+-- and only its first shard, so the check runs once.
+private func run_component_mode(run: ComponentRun) -> Result[Int, String]:
+    targets ?= read_targets()
+
+    _: Void ?= if (
+        run.sources
+            .is_empty()
+            .and(run.shard.index == 0)
+    ):
+        check_targets(targets)
+    else:
+        Ok(void)
+
+    groups ?= component_groups(targets, run.sources)
+    Ok(run_components(run.tools, shard_groups(groups, run.shard)))
+
+
+-- The programs of an e2e group: all of its target's suites, or those `requested`
+-- names from either target. `prepare-e2e` and every shard derive the same ones.
+private func group_programs(
+    group: EndToEndGroup,
+    requested: List[String]
+) -> Result[List[SuiteProgram], String]:
+    targets ?= read_targets()
+    platform ?= targets.named_target(PLATFORM_TARGET)
+    language ?= targets.named_target(LANGUAGE_TARGET)
+    platform_suites = platform.e2e_suites(WHOLE_FILE_SUITES)
+    language_suites = language.e2e_suites(WHOLE_FILE_SUITES)
+
+    match group:
+        PlatformGroup:
+            Ok("all".suite_programs(platform_suites))
+        LanguageGroup:
+            Ok("all".suite_programs(language_suites))
+        SelectedGroup:
+            platform_suites
+                .concat(language_suites)
+                .selected_suites(requested)
+                .map(pure func(selected: List[E2eSuite]) -> List[SuiteProgram]:
+                    "selected".suite_programs(selected)
+                )
+
+
+private func run_prepare_e2e(run: PrepareEndToEndRun) -> Result[Int, String]:
+    programs ?= run.group.group_programs(run.requested)
+    _ ?= prepare_e2e_programs(run.tools, programs)
+    Ok(0)
+
+
+-- `prepare-e2e` prepared the fixture binary cache and pre-built the `.test.brp`
+-- binaries before any shard started, and rejected a request that names no suite.
+private func run_e2e_mode(
+    run: EndToEndRun,
+    group: EndToEndGroup,
+    requested: List[String]
+) -> Result[Int, String]:
+    programs ?= group.group_programs(requested)
+
+    Ok(
+        in_work_directory(run.temporary_parent, func(work_directory: String) -> Int:
+            run_e2e_programs(run, work_directory, programs)
+        )
+    )
+
+
+private func run_tsan_mode(run: ThreadSanitizerRun) -> Result[Int, String]:
+    targets ?= read_targets()
+    listed ?= targets.named_target(TSAN_TARGET)
+    sources ?= listed.sources.selected_tsan_sources(run.requested)
+
+    Ok(
+        in_work_directory(run.temporary_parent, func(work_directory: String) -> Int:
+            run_tsan_programs(run, work_directory, sources)
+        )
+    )
+
+
+-- `run` runs in a work directory made inside `temporary_parent`, which is
+-- removed when it ends, pass or fail; failing to remove it fails the run.
+private func in_work_directory(temporary_parent: String, run: (String) -> Int) -> Int:
+    match temporary_parent.to_path():
+        Err(error):
+            print_error("${temporary_parent}: ${error}")
+            1
+        Ok(parent):
+            outcome: Result[Int, String] = temporary_directory(
+                parent,
+                TEMPORARY_PREFIX,
+                pure func(error: TemporaryDirectoryError) -> String:
+                    "${error}"
+                ,
+                func(work_directory: Path): Ok(run("${work_directory}"))
+            )
+
+            match outcome:
+                Ok(status):
+                    status
+                Err(error):
+                    print_error(error)
+                    1
+
+
+private func run_mode(invocation: Invocation) -> Result[Int, String]:
+    match invocation:
+        Components(run): run_component_mode(run)
+        PrepareEndToEnd(run): run_prepare_e2e(run)
+        PlatformEndToEnd(run): run_e2e_mode(run, PlatformGroup, [])
+        LanguageEndToEnd(run): run_e2e_mode(run, LanguageGroup, [])
+        SelectedEndToEnd(run, requested): run_e2e_mode(run, SelectedGroup, requested)
+        ThreadSanitizer(run): run_tsan_mode(run)
+
+
+-- This ordinary entrypoint runs real suites with the explicit configuration Make
+-- passes as arguments; the driver reads no environment variables. `Environment` is
+-- for the working directory, which the manifest's paths are relative to.
+func main(arguments: List[String]) -> Int:
+    match parse_invocation(arguments):
+        Err(message):
+            allow Console:
+                print_error(message)
+
+            USAGE_STATUS
+        Ok(invocation):
+            allow Clock, Console, Environment, FileRead, FileWrite, Process:
+                match run_mode(invocation):
+                    Ok(status):
+                        status
+                    Err(message):
+                        print_error(message)
+                        1

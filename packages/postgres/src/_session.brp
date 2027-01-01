@@ -1,0 +1,571 @@
+---
+Transport-agnostic Postgres 3.0 wire protocol exchange shared by single-connection
+`postgres` (`Session`) and pooled `postgres/pool` (`PostgresPool`).
+
+Parameterized over `send_bytes` and `recv_chunk` callbacks that thread transport
+state linearly (`Void` for plain TCP, `TlsSession` for TLS 1.3), so neither
+module duplicates SCRAM-SHA-256 authentication, framing, settlement, or row
+decoding, and `postgres.brp` stays free of `Clock`.
+---
+import:
+    base64: to_base64_url
+    bytes: Bytes, from_list, String methods
+    network/tcp: Connection, ConnectionError, Received, receive, send
+    random: random_bytes
+    sql: Statement
+    time: Duration
+    ./_rows: build_row
+    ./_text: wire_parameter
+    ./_wire:
+        ColumnHeader,
+        Frame,
+        Inbox,
+        LoginMessage(
+            CleartextRequested,
+            LoginAccepted,
+            Md5Requested,
+            OtherRequested,
+            SaslChallenge,
+            SaslOffered,
+            SaslSignature
+        ),
+        Message(
+            Authentication,
+            CommandComplete,
+            CopyStarted,
+            DataRow,
+            ErrorResponse,
+            ParameterStatus,
+            ReadyForQuery,
+            RowDescription
+        ),
+        Report,
+        Split(BadLength, Complete, Incomplete, TooLarge),
+        TransactionStatus(Idle),
+        decode_message,
+        extended_query,
+        sasl_initial_response,
+        sasl_response,
+        split_frame,
+        startup_message
+    ./scram: client_final, client_first, read_server_first, server_final_matches
+    ./values: DecodeError, PgParameter, Row
+
+
+record WireReply {
+    rows: List[Row],
+    tag: String
+}
+
+
+union WireAnswer:
+    Accepted(WireReply)
+    Declined(Report)
+
+
+union WireError:
+    LoginRefused(String, String)
+    UnsupportedLogin(String)
+    ServerNotVerified
+    Timeout
+    ConnectionLost
+    ProtocolViolation(String)
+    InvalidSettings(String)
+    ServerEnded(String, String)
+    MessageTooLarge
+    CopyNotSupported
+
+
+private SCRAM_MECHANISM: String = "SCRAM-SHA-256"
+private EMPTY_INBOX: Inbox = { bytes = from_list([]), offset = 0 }
+
+
+private CLEARTEXT_REFUSED: String = "the server asked for the password in cleartext, which this client will not send\nhelp: set the user's method in pg_hba.conf to scram-sha-256, so that the password never crosses the network"
+
+
+private MD5_REFUSED: String = "the server asked for an MD5 login, which this client does not speak\nhelp: set password_encryption to scram-sha-256 on the server, set the user's password again, and use scram-sha-256 in pg_hba.conf"
+
+
+private SCRAM_NOT_OFFERED: String = "the server offers no login this client speaks: SCRAM-SHA-256 without channel binding\nhelp: set password_encryption to scram-sha-256 on the server, and set the user's password again"
+
+
+private PASSWORD_NEEDED: String = "the server asks for a password and Settings has none\nhelp: set `password = Some(...)` in Settings"
+
+
+private PASSWORD_NOT_ASCII: String = "the password is not ASCII, and this client does not implement SASLprep (RFC 4013), which SCRAM asks for\nhelp: use a password of ASCII characters"
+
+
+private pure func joined(pieces: List[Bytes]) -> Bytes:
+    if pieces.length() < 2:
+        pieces.fold(from_list([]), pure func(all: Bytes, piece: Bytes) -> Bytes:
+            all + piece
+        )
+    else:
+        half = pieces.length() / 2
+        joined(pieces.take(half)) + joined(pieces.drop(half))
+
+
+private func fill_over(
+    transport: t,
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError],
+    timeout: Duration,
+    inbox: Inbox,
+    missing: Int
+) -> Result[(Inbox, t), WireError]:
+    var cur = transport
+    var pieces: List[Bytes] = [inbox.bytes.slice(inbox.offset, inbox.bytes.length())]
+    var wanted = missing
+    var failure: Option[WireError] = None
+
+    while (wanted > 0).and(failure.is_none()):
+        match recv_chunk(cur, timeout):
+            Ok((next_t, data)):
+                cur = next_t
+                pieces = pieces.append(data)
+                wanted = wanted - data.length()
+            Err(error):
+                failure = Some(error)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(({ bytes = joined(pieces), offset = 0 }, cur))
+
+
+private func next_frame_over(
+    transport: t,
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError],
+    timeout: Duration,
+    inbox: Inbox
+) -> Result[(Frame, Inbox, t), WireError]:
+    var cur = transport
+    var held = inbox
+    var found: Frame = { kind = 0, body = from_list([]) }
+    var complete = False
+    var failure: Option[WireError] = None
+
+    while (
+        complete
+            .not()
+            .and(failure.is_none())
+    ):
+        match split_frame(held):
+            Incomplete(missing):
+                match fill_over(cur, recv_chunk, timeout, held, missing):
+                    Ok((more, next_t)):
+                        held = more
+                        cur = next_t
+                    Err(error):
+                        failure = Some(error)
+            BadLength(length):
+                failure = Some(ProtocolViolation("a message of length ${length}"))
+            TooLarge:
+                failure = Some(MessageTooLarge)
+            Complete(frame, after):
+                found = frame
+                held = { held | offset = after }
+                complete = True
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok((found, held, cur))
+
+
+private func next_message_over(
+    transport: t,
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError],
+    timeout: Duration,
+    inbox: Inbox
+) -> Result[(Message, Inbox, t), WireError]:
+    framed ?= next_frame_over(transport, recv_chunk, timeout, inbox)
+    (frame, next, next_t) = framed
+
+    match decode_message(frame):
+        Err(reason):
+            Err(ProtocolViolation(reason))
+        Ok(CopyStarted):
+            Err(CopyNotSupported)
+        Ok(ParameterStatus("client_encoding", encoding)):
+            if encoding == "UTF8":
+                Ok((ParameterStatus("client_encoding", encoding), next, next_t))
+            else:
+                Err(
+                    ProtocolViolation(
+                        "the server reports client_encoding ${encoding}, and this client reads UTF8"
+                    )
+                )
+        Ok(ParameterStatus("standard_conforming_strings", setting)):
+            if setting == "on":
+                Ok((ParameterStatus("standard_conforming_strings", setting), next, next_t))
+            else:
+                Err(
+                    ProtocolViolation(
+                        "the server reports standard_conforming_strings ${setting}, and this client reads strings with it on"
+                    )
+                )
+        Ok(message):
+            Ok((message, next, next_t))
+
+
+private func settle_over(
+    transport: t,
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError],
+    timeout: Duration,
+    inbox: Inbox
+) -> Result[t, WireError]:
+    var cur = transport
+    var held = inbox
+    var failure: Option[WireError] = None
+    var at_boundary = False
+
+    while (
+        at_boundary
+            .not()
+            .and(failure.is_none())
+    ):
+        match split_frame(held):
+            Complete(_, after):
+                held = { held | offset = after }
+            BadLength(length):
+                failure = Some(ProtocolViolation("a message of length ${length}"))
+            TooLarge:
+                failure = Some(MessageTooLarge)
+            Incomplete(missing):
+                if held.offset == held.bytes.length():
+                    at_boundary = True
+                else:
+                    match fill_over(cur, recv_chunk, timeout, held, missing):
+                        Ok((more, next_t)):
+                            held = more
+                            cur = next_t
+                        Err(error):
+                            failure = Some(error)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(cur)
+
+
+private union LoginPhase:
+    Start
+    FirstSent(String, String)
+    FinalSent(Bytes)
+    Verified
+    Authenticated
+
+
+private SCRAM_NONCE_BYTES: Int = 24
+
+
+private func random_nonce() -> String:
+    random_bytes(SCRAM_NONCE_BYTES).to_base64_url()
+
+
+func log_in_over(
+    transport: t,
+    user: String,
+    password: Option[String],
+    database: String,
+    timeout: Duration,
+    send_bytes: scoped (t, Bytes, Duration) -> Result[t, WireError],
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError]
+) -> Result[t, WireError]:
+    startup ?= startup_message(user, database).map_err(pure func(reason: String) -> WireError:
+        InvalidSettings(reason)
+    )
+
+    after_startup ?= send_bytes(transport, startup, timeout)
+    log_in_loop_over(after_startup, user, password, timeout, send_bytes, recv_chunk)
+
+
+private func log_in_loop_over(
+    transport: t,
+    user: String,
+    password: Option[String],
+    timeout: Duration,
+    send_bytes: scoped (t, Bytes, Duration) -> Result[t, WireError],
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError]
+) -> Result[t, WireError]:
+    var cur = transport
+    var held = EMPTY_INBOX
+    var phase: LoginPhase = Start
+    var failure: Option[WireError] = None
+    var ready = False
+
+    while (
+        ready
+            .not()
+            .and(failure.is_none())
+    ):
+        match next_message_over(cur, recv_chunk, timeout, held):
+            Err(error):
+                failure = Some(error)
+            Ok((ErrorResponse(report), _, _)):
+                failure = Some(LoginRefused(report.sqlstate, report.message))
+            Ok((Authentication(login), rest, next_t)):
+                held = rest
+
+                match authenticate_over(next_t, user, password, timeout, send_bytes, phase, login):
+                    Ok((next_phase, after_send)):
+                        phase = next_phase
+                        cur = after_send
+                    Err(error):
+                        failure = Some(error)
+            Ok((ReadyForQuery(_), rest, next_t)):
+                held = rest
+                cur = next_t
+
+                match phase:
+                    Authenticated: ready = True
+                    _: failure = Some(ProtocolViolation("ReadyForQuery before the login finished"))
+            Ok((_, rest, next_t)):
+                held = rest
+                cur = next_t
+
+    match failure:
+        Some(error): Err(error)
+        None: settle_over(cur, recv_chunk, timeout, held)
+
+
+private func authenticate_over(
+    transport: t,
+    user: String,
+    password: Option[String],
+    timeout: Duration,
+    send_bytes: scoped (t, Bytes, Duration) -> Result[t, WireError],
+    phase: LoginPhase,
+    message: LoginMessage
+) -> Result[(LoginPhase, t), WireError]:
+    match (message, phase):
+        (LoginAccepted, Start | Verified):
+            Ok((Authenticated, transport))
+        (SaslOffered(mechanisms), Start):
+            begin_scram_over(transport, user, password, timeout, send_bytes, mechanisms)
+        (SaslChallenge(text), FirstSent(nonce, secret)):
+            answer_challenge_over(
+                transport,
+                user,
+                timeout,
+                send_bytes,
+                nonce,
+                secret,
+                text
+                    .to_text()
+                    .get_or("")
+            )
+        (SaslSignature(text), FinalSent(expected)):
+            if server_final_matches(
+                text
+                    .to_text()
+                    .get_or(""),
+                expected
+            ):
+                Ok((Verified, transport))
+            else:
+                Err(ServerNotVerified)
+        (CleartextRequested, _):
+            Err(UnsupportedLogin(CLEARTEXT_REFUSED))
+        (Md5Requested, _):
+            Err(UnsupportedLogin(MD5_REFUSED))
+        (OtherRequested(code), _):
+            Err(
+                UnsupportedLogin(
+                    "the server asked for authentication method ${code}, which this client does not speak\nhelp: use scram-sha-256 in pg_hba.conf"
+                )
+            )
+        _:
+            Err(
+                ProtocolViolation(
+                    "a login message out of turn, such as an end to the login before the server proved that it knows the password"
+                )
+            )
+
+
+private func begin_scram_over(
+    transport: t,
+    user: String,
+    password: Option[String],
+    timeout: Duration,
+    send_bytes: scoped (t, Bytes, Duration) -> Result[t, WireError],
+    mechanisms: Bytes
+) -> Result[(LoginPhase, t), WireError]:
+    offered = mechanisms
+        .split(from_list([0]))
+        .map(pure func(name: Bytes) -> Option[String]:
+            name.to_text()
+        )
+
+    match password:
+        None:
+            Err(UnsupportedLogin(PASSWORD_NEEDED))
+        Some(secret):
+            if (
+                offered
+                    .contains(Some(SCRAM_MECHANISM))
+                    .not()
+            ):
+                Err(UnsupportedLogin(SCRAM_NOT_OFFERED))
+            else if (
+                secret
+                    .is_ascii()
+                    .not()
+            ):
+                Err(UnsupportedLogin(PASSWORD_NOT_ASCII))
+            else:
+                nonce = random_nonce()
+                first = sasl_initial_response(SCRAM_MECHANISM, client_first(user, nonce))
+
+                match send_bytes(transport, first, timeout):
+                    Ok(next_t): Ok((FirstSent(nonce, secret), next_t))
+                    Err(error): Err(error)
+
+
+private func answer_challenge_over(
+    transport: t,
+    user: String,
+    timeout: Duration,
+    send_bytes: scoped (t, Bytes, Duration) -> Result[t, WireError],
+    nonce: String,
+    password: String,
+    server_first_text: String
+) -> Result[(LoginPhase, t), WireError]:
+    match read_server_first(server_first_text, nonce):
+        Err(reason):
+            Err(ProtocolViolation(reason))
+        Ok(server_first):
+            answer = client_final(user, password, nonce, server_first_text, server_first)
+
+            match send_bytes(transport, sasl_response(answer.message), timeout):
+                Ok(next_t): Ok((FinalSent(answer.expected_server_signature), next_t))
+                Err(error): Err(error)
+
+
+func read_reply_over(
+    transport: t,
+    recv_chunk: scoped (t, Duration) -> Result[(t, Bytes), WireError],
+    timeout: Duration
+) -> Result[(WireAnswer, TransactionStatus, t), WireError]:
+    var cur = transport
+    var held = EMPTY_INBOX
+    var headers: List[ColumnHeader] = []
+    var rows: List[Row] = []
+    var tag = ""
+    var status: TransactionStatus = Idle
+    var declined: Option[Report] = None
+    var failure: Option[WireError] = None
+    var ready = False
+
+    while (
+        ready
+            .not()
+            .and(failure.is_none())
+    ):
+        match next_message_over(cur, recv_chunk, timeout, held):
+            Err(error):
+                failure = Some(error)
+            Ok((message, rest, next_t)):
+                held = rest
+                cur = next_t
+
+                match message:
+                    ReadyForQuery(found):
+                        status = found
+                        ready = True
+                    ErrorResponse(report):
+                        if declined.is_none():
+                            declined = Some(report)
+                    CommandComplete(text):
+                        tag = text
+                    RowDescription(found):
+                        headers = found
+                    DataRow(values):
+                        match build_row(headers, values):
+                            Ok(row): rows = rows.append(row)
+                            Err(reason): failure = Some(ProtocolViolation(reason))
+                    Authentication(_):
+                        failure = Some(
+                            ProtocolViolation("a login message in the middle of a statement")
+                        )
+                    _:
+                        void
+
+    final_status = status
+    final_rows = rows
+    final_tag = tag
+
+    match (failure, declined):
+        (Some(ConnectionLost), Some(report)):
+            Err(ServerEnded(report.sqlstate, report.message))
+        (Some(error), _):
+            Err(error)
+        (None, Some(report)):
+            settle_over(cur, recv_chunk, timeout, held).map(
+                pure func(settled: t) -> (WireAnswer, TransactionStatus, t):
+                    (Declined(report), final_status, settled)
+            )
+        (None, None):
+            settle_over(cur, recv_chunk, timeout, held).map(
+                pure func(settled: t) -> (WireAnswer, TransactionStatus, t):
+                    (Accepted({ rows = final_rows, tag = final_tag }), final_status, settled)
+            )
+
+
+pure func decode_rows(
+    rows: List[Row],
+    reader: pure (Row) -> Result[t, DecodeError]
+) -> Result[List[t], DecodeError]:
+    var found: List[t] = []
+    var refused: Option[DecodeError] = None
+
+    for row in rows:
+        match reader(row):
+            Ok(value):
+                found = found.append(value)
+            Err(error):
+                refused = Some(error)
+                break
+
+    match refused:
+        Some(error): Err(error)
+        None: Ok(found)
+
+
+pure func statement_wire_bytes(written: Statement[PgParameter]) -> Bytes:
+    extended_query(written.code, written.parameters.map(wire_parameter))
+
+
+pure func rows_changed(tag: String) -> Int:
+    tag
+        .split(" ")
+        .last()
+        .and_then(pure func(word: String) -> Option[Int]:
+            word.parse_int()
+        )
+        .get_or(0)
+
+
+pure func tcp_wire_error(error: ConnectionError) -> WireError:
+    match error:
+        ConnectionError.TimedOut: WireError.Timeout
+        _: WireError.ConnectionLost
+
+
+func tcp_send(conn: Connection, data: Bytes, timeout: Duration) -> Result[Void, WireError]:
+    match conn.send(data, timeout):
+        Ok(_): Ok(void)
+        Err(error): Err(error.tcp_wire_error())
+
+
+func tcp_recv(conn: Connection, timeout: Duration) -> Result[Bytes, WireError]:
+    conn
+        .receive(timeout)
+        .received_bytes()
+
+
+private pure func received_bytes(
+    received: Result[Received, ConnectionError]
+) -> Result[Bytes, WireError]:
+    match received:
+        Ok(Received.Chunk(data)): Ok(data)
+        Ok(Received.NothingYet): Err(WireError.Timeout)
+        Ok(Received.EndOfInput) | Ok(Received.Cancelled): Err(WireError.ConnectionLost)
+        Err(error): Err(error.tcp_wire_error())

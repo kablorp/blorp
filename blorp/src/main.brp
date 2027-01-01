@@ -1,0 +1,316 @@
+---
+The `blorp` command: reads the command word, dispatches to the command that owns
+it, and answers `blorp help`.
+---
+import:
+    -- Generated in the build directory by Make and never tracked: None, or in a
+    -- release the date and commit it was built from. Build it first with
+    -- `make -C blorp compiler`.
+    ../build/generated/build_stamp: BUILD_STAMP
+    ./common/cli/usage: EXIT_USAGE, error_message
+    ./compile/compile_command: COMPILE_HELP, CompileRequest, compile_request, parse_compile
+    ./dep/dep_check: run_dep_check, run_dep_hash, run_dep_pack
+    ./dep/dep_command:
+        DEP_HELP,
+        DepCheckRequest,
+        DepCommand(DepCheckCmd, DepHashCmd, DepInstallCmd, DepPackCmd, DepVendorCmd, ShowDepHelp),
+        DepHashRequest,
+        DepInstallRequest,
+        DepPackRequest,
+        DepVendorRequest,
+        parse_dep,
+        parse_dep_help
+    ./dep/dep_install: run_dep_install, run_dep_vendor
+    ./doc/doc_command: DOC_HELP, DocRequest, doc_request, parse_doc
+    ./format/format_command: FORMAT_HELP, FormatRequest, format_request, parse_format
+    ./lsp/lsp_command: LSP_HELP, parse_lsp, serve
+    ./run/run_command: RUN_HELP, RunCommand(Start, ShowHelp), RunRequest, parse_run, run_request
+    ./test/test_command: TEST_HELP, TestRequest, parse_test, test_request
+
+
+-- What the command line asks for. `Help` holds the text to print.
+union Command:
+    Compile(CompileRequest)
+    DepHash(DepHashRequest)
+    DepCheck(DepCheckRequest)
+    DepPack(DepPackRequest)
+    DepVendor(DepVendorRequest)
+    DepInstall(DepInstallRequest)
+    Doc(DocRequest)
+    Format(FormatRequest)
+    Run(RunRequest)
+    Test(TestRequest)
+    LanguageServer
+    Version
+    Help(String)
+
+
+private HELP_FLAGS: List[String] = ["-h", "--help"]
+
+
+private OVERVIEW: String =
+    |blorp compiles, runs and tests Blorp programs and formats Blorp source.
+    |
+    |usage: blorp COMMAND [ARGUMENT ...]
+    |
+    |commands:
+    |  compile  write the C for a program
+    |  run      compile a program, link it and run it
+    |  test     find test files and run their tests
+    |  dep      check, hash, pack, install and vendor package dependencies
+    |  format   put source files in the canonical layout
+    |  doc      show the documentation of the library or your code
+    |  lsp      serve the Language Server Protocol to an editor
+    |  version  print the version of blorp
+    |  help     show this overview, or the help of one command
+    |
+    |run blorp help COMMAND for the options of a command
+    |
+    |exit status: 0 success; 1 the code needs fixing; 2 bad usage;
+    |3 a path could not be read or written; 4 a fault in blorp (report it)
+
+
+private HELP_HELP: String =
+    |usage: blorp help [COMMAND]
+    |
+    |Shows the overview of blorp, or the options of one command.
+
+
+private VERSION_HELP: String =
+    |usage: blorp version
+    |
+    |Prints the version of blorp on one line. A released blorp adds the date and
+    |the first 8 characters of the commit it was built from, as in
+    |0.0.1.dev-20261229-2d426fb0.
+
+
+-- The version this source is working toward.
+private UPCOMING_VERSION: String = "0.0.1.dev"
+
+
+-- What `blorp version` prints. `stamp` is the date and commit of a release,
+-- which the release's build writes (scripts/blorp-seed-build); every other
+-- build has none, for the reason blorp/Makefile gives at BUILD_STAMP.
+pure func version_text(stamp: Option[String]) -> String:
+    match stamp:
+        Some(date_and_commit): "${UPCOMING_VERSION}-${date_and_commit}"
+        None: UPCOMING_VERSION
+
+
+private pure func unknown_command(command: String) -> String:
+    error_message("unknown command `${command}`", "run blorp help to list the commands")
+
+
+private pure func run_command(parsed: RunCommand) -> Command:
+    match parsed:
+        Start(request): Run(request)
+        ShowHelp: Help(RUN_HELP)
+
+
+private pure func dep_command(parsed: DepCommand) -> Command:
+    match parsed:
+        DepHashCmd(request): DepHash(request)
+        DepCheckCmd(request): DepCheck(request)
+        DepPackCmd(request): DepPack(request)
+        DepVendorCmd(request): DepVendor(request)
+        DepInstallCmd(request): DepInstall(request)
+        ShowDepHelp(text): Help(text)
+
+
+private pure func parse_help(words: List[String]) -> Result[Command, String]:
+    match words:
+        []:
+            Ok(Help(OVERVIEW))
+        ["compile"]:
+            Ok(Help(COMPILE_HELP))
+        ["dep"]:
+            Ok(Help(DEP_HELP))
+        ["dep", sub]:
+            parse_dep_help(sub).map(pure func(text: String) -> Command:
+                Help(text)
+            )
+        ["dep", sub, extra, ..._]:
+            Err(
+                error_message(
+                    "blorp help dep takes at most one subcommand, but `${extra}` follows `${sub}`",
+                    "run blorp help dep SUBCOMMAND"
+                )
+            )
+        ["format"]:
+            Ok(Help(FORMAT_HELP))
+        ["doc"]:
+            Ok(Help(DOC_HELP))
+        ["run"]:
+            Ok(Help(RUN_HELP))
+        ["test"]:
+            Ok(Help(TEST_HELP))
+        ["lsp"]:
+            Ok(Help(LSP_HELP))
+        ["version"]:
+            Ok(Help(VERSION_HELP))
+        ["help"]:
+            Ok(Help(HELP_HELP))
+        [command]:
+            Err(unknown_command(command))
+        [command, extra, ..._]:
+            Err(
+                error_message(
+                    "blorp help takes at most one command, but `${extra}` follows `${command}`",
+                    "run blorp help COMMAND"
+                )
+            )
+
+
+-- `words` are the command line after the program name.
+pure func parse_command(words: List[String]) -> Result[Command, String]:
+    match words:
+        []:
+            Err(OVERVIEW)
+        [command, ...arguments]:
+            wants_help = HELP_FLAGS.any_match(pure func(flag: String): arguments.contains(flag))
+
+            match command:
+                "compile":
+                    if wants_help:
+                        Ok(Help(COMPILE_HELP))
+                    else:
+                        arguments
+                            .parse_compile()
+                            .map(pure func(request: CompileRequest): Compile(request))
+                "dep":
+                    arguments
+                        .parse_dep()
+                        .map(dep_command)
+                "format":
+                    if wants_help:
+                        Ok(Help(FORMAT_HELP))
+                    else:
+                        arguments
+                            .parse_format()
+                            .map(pure func(request: FormatRequest): Format(request))
+                "doc":
+                    if wants_help:
+                        Ok(Help(DOC_HELP))
+                    else:
+                        arguments
+                            .parse_doc()
+                            .map(pure func(request: DocRequest): Doc(request))
+                "run":
+                    -- Only the words before the input can ask for help; the
+                    -- program's own words are its own.
+                    arguments
+                        .parse_run()
+                        .map(run_command)
+                "test":
+                    if wants_help:
+                        Ok(Help(TEST_HELP))
+                    else:
+                        arguments
+                            .parse_test()
+                            .map(pure func(request: TestRequest): Test(request))
+                "lsp":
+                    if wants_help:
+                        Ok(Help(LSP_HELP))
+                    else:
+                        arguments
+                            .parse_lsp()
+                            .map(pure func(_: Void): LanguageServer)
+                "version":
+                    if wants_help:
+                        Ok(Help(VERSION_HELP))
+                    else:
+                        match arguments:
+                            []:
+                                Ok(Version)
+                            [extra, ..._]:
+                                Err(
+                                    error_message(
+                                        "blorp version takes no arguments, but `${extra}` was given",
+                                        "run blorp version alone"
+                                    )
+                                )
+                "help":
+                    if wants_help:
+                        Ok(Help(HELP_HELP))
+                    else:
+                        arguments.parse_help()
+                _:
+                    if HELP_FLAGS.contains(command):
+                        Ok(Help(OVERVIEW))
+                    else if command == "--version":
+                        -- The first thing many people try; the version is a command here.
+                        Err(error_message("unknown option `--version`", "run blorp version"))
+                    else if command.starts_with("-"):
+                        Err(
+                            error_message(
+                                "unknown option `${command}`",
+                                "options follow a command; run blorp help to list the commands"
+                            )
+                        )
+                    else:
+                        Err(unknown_command(command))
+
+
+func main(args: List[String]) -> Int:
+    match (
+        args
+            .drop(1)
+            .parse_command()
+    ):
+        Ok(Compile(request)):
+            allow Clock, Console, FileRead, FileWrite, Environment:
+                request.compile_request()
+        Ok(DepHash(request)):
+            allow Console, FileRead:
+                request.run_dep_hash()
+        Ok(DepCheck(request)):
+            allow Console, FileRead, Environment:
+                request.run_dep_check()
+        Ok(DepPack(request)):
+            allow Console, FileRead, FileWrite, Environment:
+                request.run_dep_pack()
+        Ok(DepVendor(request)):
+            allow Console, FileRead, FileWrite, Environment:
+                request.run_dep_vendor()
+        Ok(DepInstall(request)):
+            allow (
+                Clock,
+                Console,
+                FileRead,
+                FileWrite,
+                Environment,
+                Network(network/dns.lookup, network/tcp.connection),
+                Certificates(certificates.system_trust),
+                Random(random.random_bytes)
+            ):
+                request.run_dep_install()
+        Ok(Format(request)):
+            allow Console, FileRead, FileWrite:
+                request.format_request()
+        Ok(Doc(request)):
+            allow Console, FileRead:
+                request.doc_request()
+        Ok(Run(request)):
+            allow Clock, Console, FileRead, FileWrite, Process, Environment:
+                request.run_request()
+        Ok(Test(request)):
+            allow Clock, Console, FileRead, FileWrite, Process, Environment:
+                request.test_request()
+        Ok(LanguageServer):
+            allow Console, FileRead, Environment:
+                serve()
+        Ok(Version):
+            allow Console:
+                print(version_text(BUILD_STAMP))
+
+            0
+        Ok(Help(text)):
+            allow Console:
+                print(text)
+
+            0
+        Err(usage):
+            allow Console:
+                print_error(usage)
+
+            EXIT_USAGE

@@ -1,0 +1,312 @@
+---
+The parser reads Float32's format from its builtin type and from its labels,
+and a conversion between Float formats as its direction, so each later phase
+receives the format as data. A Float literal keeps its spelling, with a folded
+minus, and its nearest value in each format.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/parse: ParsedModuleContents, module_contents, parse_module
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        PlainOperation(
+            FloatAdd,
+            FloatSubtract,
+            FloatMultiply,
+            FloatDivide,
+            FloatRemainder,
+            FloatToString,
+            FloatCopySign,
+            FloatUnary,
+            FloatBinary,
+            FloatToInt,
+            FloatConvert,
+            IntToFloat,
+            FloatToBits,
+            FloatFromBits
+        ),
+        ExpressionBase(FloatExpression),
+        FloatBinaryFunction(ArcTangent, Power),
+        FloatConversion(WidenToFloat, NarrowToFloat32),
+        FloatFormat(Float64Format, Float32Format),
+        FloatUnaryFunction(
+            SquareRoot,
+            Floor,
+            Ceiling,
+            Round,
+            Sine,
+            Cosine,
+            Tangent,
+            NaturalLogarithm
+        ),
+        ParsedBody(ParsedBuiltinBody, ParsedValueBody),
+        ParsedBuiltinType(FloatBuiltin),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedRuntimeOperation(FloatEqualsBuiltin, FloatLessThanBuiltin, PlainBuiltin),
+        WrittenFloat
+
+
+private pure func parsed(source: String) -> Result[ParsedModuleContents, Diagnostic]:
+    tokens ?= lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names).map_err(
+        pure func(failure) -> Diagnostic:
+            failure.error
+    )
+
+    module ?= parse_module(tokens, ROOT_MODULE_ID)
+    Ok(module_contents(module))
+
+
+-- The operation each free function's builtin body names, in order.
+private pure func operations(source: String) -> List[ParsedRuntimeOperation]:
+    var found: List[ParsedRuntimeOperation] = []
+
+    match parsed(source):
+        Ok(contents):
+            for group in contents.functions:
+                match group:
+                    FreeFunction(function):
+                        match function.body:
+                            ParsedBuiltinBody(builtin_body):
+                                found = found.append(builtin_body.operation)
+                            _:
+                                void
+                    _:
+                        void
+        Err(_):
+            void
+
+    found
+
+
+-- The literal each free function's value body is, in order.
+private pure func literals(source: String) -> List[WrittenFloat]:
+    var found: List[WrittenFloat] = []
+
+    match parsed(source):
+        Ok(contents):
+            for group in contents.functions:
+                match group:
+                    FreeFunction(function):
+                        match function.body:
+                            ParsedValueBody(value):
+                                match value.base:
+                                    FloatExpression(literal): found = found.append(literal)
+                                    _: void
+                            _:
+                                void
+                    _:
+                        void
+        Err(_):
+            void
+
+    found
+
+
+pure test func float32_builtin_type_carries_its_format() -> Result[Void, TestFailure]:
+    contents ?= parsed("type Float32 = builtin\ntype Float = builtin\n")
+
+    kinds = contents.builtin_types.map(pure func(declaration) -> ParsedBuiltinType:
+        declaration.kind
+    )
+
+    match kinds:
+        [FloatBuiltin(_, Float32Format), FloatBuiltin(_, Float64Format)]: void
+        _: assert False, "expected a Float32 and a Float64 builtin, not ${debug.to_string(kinds)}"
+
+    Ok(void)
+
+
+-- A folded minus joins the spelling and negates both values, so `-0.0` stays
+-- negative zero in each format.
+pure test func a_float_literal_keeps_its_spelling_and_both_nearest_values() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func a() -> Float:
+        |    0.1
+        |pure func b() -> Float:
+        |    -2.5e-1
+        |pure func c() -> Float:
+        |    -0.0
+        |
+
+    found = literals(source)
+
+    match found:
+        [tenth, quarter, zero]:
+            assert tenth.spelling == "0.1"
+            assert tenth.nearest.float64 == 0.1
+            assert tenth.nearest.float32 == 0.10000000149011612
+            assert quarter.spelling == "-2.5e-1"
+            assert quarter.nearest.float64 == -0.25
+            assert quarter.nearest.float32 == -0.25
+            assert zero.spelling == "-0.0"
+            assert 1.0.copysign(zero.nearest.float64) == -1.0
+            assert 1.0.copysign(zero.nearest.float32) == -1.0
+        _:
+            assert False, "expected 3 literals, not ${found.length()}"
+
+    Ok(void)
+
+
+-- Parse accepts it: its binary64 is finite, and only check knows its format.
+pure test func a_literal_beyond_binary32_parses_as_an_infinite_float32() -> Result[Void, TestFailure]:
+    found = literals("pure func a() -> Float:\n    1e39\n")
+
+    match found:
+        [huge]:
+            assert huge.nearest.float64 == 1.0e39
+            assert huge.nearest.float32 > 3.4028234663852886e38
+        _:
+            assert False, "expected 1 literal, not ${found.length()}"
+
+    Ok(void)
+
+
+pure test "Float32 builtin type carries its format":
+    assert float32_builtin_type_carries_its_format()
+
+
+pure test "Float32 labels name their operations in the Float32 format":
+    source: String =
+        |pure func a(x: Float32, y: Float32) -> Float32:
+        |    builtin("float32.add")
+        |pure func b(x: Float32, y: Float32) -> Float32:
+        |    builtin("float32.subtract")
+        |pure func c(x: Float32, y: Float32) -> Float32:
+        |    builtin("float32.multiply")
+        |pure func d(x: Float32, y: Float32) -> Float32:
+        |    builtin("float32.divide")
+        |pure func e(x: Float32, y: Float32) -> Float32:
+        |    builtin("float32.remainder")
+        |pure func f(x: Float32) -> String:
+        |    builtin("float32.to_string")
+        |pure func g(x: Float32, y: Float32) -> Bool:
+        |    builtin("float32.equals")
+        |pure func h(x: Float32, y: Float32) -> Bool:
+        |    builtin("float32.less_than")
+        |
+
+    expected: List[ParsedRuntimeOperation] = [
+        PlainBuiltin(FloatAdd(Float32Format)),
+        PlainBuiltin(FloatSubtract(Float32Format)),
+        PlainBuiltin(FloatMultiply(Float32Format)),
+        PlainBuiltin(FloatDivide(Float32Format)),
+        PlainBuiltin(FloatRemainder(Float32Format)),
+        PlainBuiltin(FloatToString(Float32Format)),
+        FloatEqualsBuiltin(Float32Format),
+        FloatLessThanBuiltin(Float32Format)
+    ]
+
+    assert operations(source) == expected
+
+
+pure test "conversion labels name their direction or target format":
+    source: String =
+        |pure func narrow(x: Float) -> Float32:
+        |    builtin("float.to_float32")
+        |pure func widen(x: Float32) -> Float:
+        |    builtin("float32.to_float")
+        |pure func rounded(x: Int) -> Float32:
+        |    builtin("int.to_float32")
+        |pure func nearest(x: Int) -> Float:
+        |    builtin("int.to_float")
+        |
+
+    expected: List[ParsedRuntimeOperation] = [
+        PlainBuiltin(FloatConvert(NarrowToFloat32)),
+        PlainBuiltin(FloatConvert(WidenToFloat)),
+        PlainBuiltin(IntToFloat(Float32Format)),
+        PlainBuiltin(IntToFloat(Float64Format))
+    ]
+
+    assert operations(source) == expected
+
+
+pure test "bit labels name their direction and format":
+    source: String =
+        |pure func a(x: Float) -> Int:
+        |    builtin("float.to_bits")
+        |pure func b(x: Int) -> Float:
+        |    builtin("float.from_bits")
+        |pure func c(x: Float32) -> Int:
+        |    builtin("float32.to_bits")
+        |pure func d(x: Int) -> Float32:
+        |    builtin("float32.from_bits")
+        |
+
+    expected: List[ParsedRuntimeOperation] = [
+        PlainBuiltin(FloatToBits(Float64Format)),
+        PlainBuiltin(FloatFromBits(Float64Format)),
+        PlainBuiltin(FloatToBits(Float32Format)),
+        PlainBuiltin(FloatFromBits(Float32Format))
+    ]
+
+    assert operations(source) == expected
+
+
+pure test "Float32 math, copy_sign and to_int labels carry their format":
+    source: String =
+        |pure func a(x: Float32, s: Float32) -> Float32:
+        |    builtin("float32.copy_sign")
+        |pure func b(x: Float32) -> Float32:
+        |    builtin("float32.sqrt")
+        |pure func c(x: Float32) -> Float32:
+        |    builtin("float32.floor")
+        |pure func d(x: Float32) -> Float32:
+        |    builtin("float32.ceil")
+        |pure func e(x: Float32) -> Float32:
+        |    builtin("float32.round")
+        |pure func f(x: Float32) -> Float32:
+        |    builtin("float32.sin")
+        |pure func g(x: Float32) -> Float32:
+        |    builtin("float32.cos")
+        |pure func h(x: Float32) -> Float32:
+        |    builtin("float32.tan")
+        |pure func i(x: Float32) -> Float32:
+        |    builtin("float32.log")
+        |pure func j(y: Float32, x: Float32) -> Float32:
+        |    builtin("float32.atan2")
+        |pure func k(x: Float32, y: Float32) -> Float32:
+        |    builtin("float32.pow")
+        |pure func l(x: Float32) -> Int:
+        |    builtin("float32.to_int")
+        |pure func m(x: Float, s: Float) -> Float:
+        |    builtin("float.copy_sign")
+        |pure func n(x: Float) -> Float:
+        |    builtin("float.sqrt")
+        |pure func o(x: Float, y: Float) -> Float:
+        |    builtin("float.pow")
+        |pure func p(x: Float) -> Int:
+        |    builtin("float.to_int")
+        |
+
+    expected: List[ParsedRuntimeOperation] = [
+        PlainBuiltin(FloatCopySign(Float32Format)),
+        PlainBuiltin(FloatUnary(Float32Format, SquareRoot)),
+        PlainBuiltin(FloatUnary(Float32Format, Floor)),
+        PlainBuiltin(FloatUnary(Float32Format, Ceiling)),
+        PlainBuiltin(FloatUnary(Float32Format, Round)),
+        PlainBuiltin(FloatUnary(Float32Format, Sine)),
+        PlainBuiltin(FloatUnary(Float32Format, Cosine)),
+        PlainBuiltin(FloatUnary(Float32Format, Tangent)),
+        PlainBuiltin(FloatUnary(Float32Format, NaturalLogarithm)),
+        PlainBuiltin(FloatBinary(Float32Format, ArcTangent)),
+        PlainBuiltin(FloatBinary(Float32Format, Power)),
+        PlainBuiltin(FloatToInt(Float32Format)),
+        PlainBuiltin(FloatCopySign(Float64Format)),
+        PlainBuiltin(FloatUnary(Float64Format, SquareRoot)),
+        PlainBuiltin(FloatBinary(Float64Format, Power)),
+        PlainBuiltin(FloatToInt(Float64Format))
+    ]
+
+    assert operations(source) == expected
+
+
+pure test "a Float literal keeps its spelling and both nearest values":
+    assert a_float_literal_keeps_its_spelling_and_both_nearest_values()
+
+
+pure test "a literal beyond binary32 parses as an infinite Float32":
+    assert a_literal_beyond_binary32_parses_as_an_infinite_float32()

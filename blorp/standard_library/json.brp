@@ -1,0 +1,1153 @@
+---
+JSON as RFC 8259 defines it: `parse` reads text into a `Json` value and `render`
+writes it back.
+
+Numbers keep their exact spelling, and Strings are Unicode scalar Strings.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        Float,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Equatable,
+        Hashable,
+        Stringable
+    dict: Dict, empty
+    int64: Int methods
+    list: List methods
+    order: min
+    result: Result methods
+    string: String methods, from_codepoint
+    uint8: UInt8 methods
+
+
+---
+A validated RFC 8259 JSON number lexeme with exact original spelling.
+---
+union JsonNumber:
+    private Underlying(String)
+
+
+implements Equatable for JsonNumber:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left.number_text() == right.number_text()
+
+
+implements Hashable for JsonNumber:
+    pure func hash(value: Self) -> Int:
+        value
+            .number_text()
+            .hash()
+
+
+implements Stringable for JsonNumber:
+    pure func to_string(value: Self) -> String:
+        value.number_text()
+
+
+---
+A JSON value: null, boolean, number, text string, array, or object.
+---
+union Json:
+    Null
+    Boolean(Bool)
+    Number(JsonNumber)
+    Text(String)
+    Array(List[Json])
+    Object(Dict[String, Json])
+
+
+---
+What a `Json` value is, for an error to name.
+---
+fixed union JsonKind:
+    NullKind
+    BooleanKind
+    NumberKind
+    TextKind
+    ArrayKind
+    ObjectKind
+
+
+---
+Why a `Json` value could not be read. `to_string` gives one line that starts
+with the path to the value, as in `items[2].price is text, not a number`, or
+`the value` for the value the read started at. The line holds no control
+character from the input: a name other than ASCII letters, digits, `_` and `-`
+is written as a JSON string, as in `home."a.b"`, and a refused number is not
+repeated. `Refused`'s words are the program's own and are written as given,
+so do not put text from the input in them: a newline there would break the
+line.
+---
+union JsonReadError:
+    -- The object has no such field; the field is the enclosing InField's.
+    MissingField
+    -- What the value holds, what the read wants.
+    WrongKind(JsonKind, JsonKind)
+    -- A number `int_value` cannot give as an Int: it has a fraction or an
+    -- exponent, or does not fit 64 bits.
+    NotAnInteger(JsonNumber)
+    -- A number too large for a finite Float (`1E400`).
+    FloatTooLarge(JsonNumber)
+    -- The caller's own refusal of a value of the right kind, in words that
+    -- follow the path: Refused("must be circle or square").
+    Refused(String)
+    -- The only places a location lives.
+    InField(String, JsonReadError)
+    -- The index of an array's element, from 0.
+    AtIndex(Int, JsonReadError)
+
+
+---
+Why JSON parsing stopped. Its `to_string` owns the wording; callers match on the kind.
+---
+fixed union ParseErrorKind:
+    ExpectedValue
+    ExpectedNull
+    ExpectedTrue
+    ExpectedFalse
+    ExpectedNumberDigit
+    ExpectedFractionDigit
+    ExpectedExponentDigit
+    -- Only from `number`, which checks a whole lexeme.
+    TrailingNumberData
+    ExpectedArrayDelimiter
+    ExpectedObjectName
+    ExpectedColon
+    ExpectedObjectDelimiter
+    DuplicateName
+    UnclosedString
+    UnescapedControl
+    ExpectedEscape
+    ExpectedHexDigits
+    UnpairedSurrogate
+    TrailingData
+    -- A container opens deeper than MAX_NESTING_DEPTH.
+    TooDeep
+
+
+---
+A JSON parse failure with its zero-based code point `offset` and `kind`.
+---
+fixed record ParseError {
+    offset: Int,
+    kind: ParseErrorKind
+}
+
+
+-- Real documents rarely pass a few dozen levels (serde_json stops at 128).
+-- Measured under AddressSanitizer and UndefinedBehaviorSanitizer on macOS with
+-- an 8 MB stack: 8192 levels parsed and 65536 overflowed, so 512 leaves a wide
+-- margin.
+---
+The deepest container nesting `parse` accepts: this many brackets in a row
+parse, one more fails with `TooDeep`.
+---
+MAX_NESTING_DEPTH: Int = 512
+
+
+private record Parsed[t] {
+    value: t,
+    next: Int
+}
+
+
+-- A loop either still needs input, found its delimiter, or failed.
+private fixed union ScanStatus:
+    Reading
+    Complete
+    Failed(ParseError)
+
+
+-- The ASCII bytes JSON syntax is made of (RFC 8259). A read past the end of
+-- the text is `None`, so no byte value stands for end of input.
+-- A name in a pattern is a capture, so these constants cannot be `match` arms;
+-- byte comparisons are `if` chains instead.
+private BACKSPACE: UInt8 = 8
+private TAB: UInt8 = 9
+private LINE_FEED: UInt8 = 10
+private FORM_FEED: UInt8 = 12
+private CARRIAGE_RETURN: UInt8 = 13
+private SPACE: UInt8 = 32
+private QUOTE: UInt8 = 34
+private PLUS: UInt8 = 43
+private COMMA: UInt8 = 44
+private MINUS: UInt8 = 45
+private DECIMAL_POINT: UInt8 = 46
+private SLASH: UInt8 = 47
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_ONE: UInt8 = 49
+private DIGIT_NINE: UInt8 = 57
+private COLON: UInt8 = 58
+private UPPER_A: UInt8 = 65
+private UPPER_E: UInt8 = 69
+private UPPER_F: UInt8 = 70
+private UPPER_Z: UInt8 = 90
+private OPEN_BRACKET: UInt8 = 91
+private BACKSLASH: UInt8 = 92
+private CLOSE_BRACKET: UInt8 = 93
+private UNDERSCORE: UInt8 = 95
+private LOWER_A: UInt8 = 97
+private LOWER_B: UInt8 = 98
+private LOWER_E: UInt8 = 101
+private LOWER_F: UInt8 = 102
+private LOWER_N: UInt8 = 110
+private LOWER_R: UInt8 = 114
+private LOWER_T: UInt8 = 116
+private LOWER_U: UInt8 = 117
+private LOWER_Z: UInt8 = 122
+private OPEN_BRACE: UInt8 = 123
+private CLOSE_BRACE: UInt8 = 125
+private HIGH_SURROGATE_FIRST: Int = 55296
+private HIGH_SURROGATE_LAST: Int = 56319
+private LOW_SURROGATE_FIRST: Int = 56320
+private LOW_SURROGATE_LAST: Int = 57343
+private SURROGATE_RADIX: Int = 1024
+private SUPPLEMENTARY_FIRST: Int = 65536
+private HEX_DIGITS: String = "0123456789abcdef"
+-- The code points besides the C0 controls that end a line or control a
+-- terminal: DEL and the C1 controls, and the two Unicode separators.
+private DELETE: Int = 127
+private LAST_C1_CONTROL: Int = 159
+private LINE_SEPARATOR: Int = 8232
+private PARAGRAPH_SEPARATOR: Int = 8233
+
+
+implements Stringable for ParseErrorKind:
+    pure func to_string(value: Self) -> String:
+        match value:
+            ExpectedValue: "expected a JSON value"
+            ExpectedNull: "expected 'null'"
+            ExpectedTrue: "expected 'true'"
+            ExpectedFalse: "expected 'false'"
+            ExpectedNumberDigit: "expected a digit in JSON number"
+            ExpectedFractionDigit: "expected a digit after decimal point"
+            ExpectedExponentDigit: "expected a digit in exponent"
+            TrailingNumberData: "unexpected data after JSON number"
+            ExpectedArrayDelimiter: "expected ',' or ']' after array value"
+            ExpectedObjectName: "expected a quoted object name"
+            ExpectedColon: "expected ':' after object name"
+            ExpectedObjectDelimiter: "expected ',' or '}' after object value"
+            DuplicateName: "duplicate object name"
+            UnclosedString: "expected closing quote for JSON string"
+            UnescapedControl: "control character must be escaped in JSON string"
+            ExpectedEscape: "expected a JSON escape after backslash"
+            ExpectedHexDigits: "expected four hexadecimal digits after \\u"
+            UnpairedSurrogate: "unpaired Unicode surrogate"
+            TrailingData: "unexpected data after JSON value"
+            TooDeep: "JSON nesting is deeper than ${MAX_NESTING_DEPTH} levels"
+
+
+-- The fixed wording for an error, without its offset: "expected a JSON value".
+implements Stringable for ParseError:
+    pure func to_string(value: Self) -> String:
+        value.kind.to_string()
+
+
+private pure func within(value: UInt8, first: UInt8, last: UInt8) -> Bool:
+    (value >= first).and(value <= last)
+
+
+-- Whether the byte at `offset` is `expected`; past the end it is not.
+private pure func byte_is(text: String, offset: Int, expected: UInt8) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): byte == expected
+        None: False
+
+
+-- Whether the byte at `offset` lies in first..last; past the end it does not.
+private pure func byte_within(text: String, offset: Int, first: UInt8, last: UInt8) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): byte.within(first, last)
+        None: False
+
+
+private pure func reading(status: ScanStatus) -> Bool:
+    match status:
+        Reading: True
+        _: False
+
+
+-- Every caller, parsing and rendering, cuts at ASCII delimiters or the
+-- String's endpoints, hence scalar boundaries. The None arm is unreachable for
+-- these private ranges.
+private pure func segment(text: String, start: Int, end: Int) -> String:
+    text
+        .byte_slice(start, end)
+        .get_or("")
+
+
+private pure func whitespace(text: String, start: Int) -> Int:
+    var position = start
+
+    while position < text.byte_length():
+        -- RFC 8259 permits exactly space, tab, LF and CR.
+        if (
+            text
+                .byte_is(position, SPACE)
+                .or(text.byte_is(position, TAB))
+                .or(text.byte_is(position, LINE_FEED))
+                .or(text.byte_is(position, CARRIAGE_RETURN))
+        ):
+            position = position + 1
+        else:
+            break
+
+    position
+
+
+-- ASCII decimal digits, per RFC 8259 section 6.
+private pure func digit_at(text: String, offset: Int) -> Bool:
+    text.byte_within(offset, DIGIT_ZERO, DIGIT_NINE)
+
+
+private pure func digits_end(text: String, start: Int) -> Int:
+    var position = start
+
+    while text.digit_at(position):
+        position = position + 1
+
+    position
+
+
+private pure func parse_number(text: String, start: Int) -> Result[Parsed[JsonNumber], ParseError]:
+    beginning = if text.byte_is(start, MINUS):
+        start + 1
+    else:
+        start
+
+    integral: Result[Int, ParseError] = if text.byte_is(beginning, DIGIT_ZERO):
+        Ok(beginning + 1)
+    else if text.byte_within(beginning, DIGIT_ONE, DIGIT_NINE):
+        Ok(digits_end(text, beginning + 1))
+    else:
+        Err({ offset = beginning, kind = ExpectedNumberDigit })
+
+    integer_end ?= integral
+
+    fractional: Result[Int, ParseError] = if text.byte_is(integer_end, DECIMAL_POINT):
+        if text.digit_at(integer_end + 1):
+            Ok(digits_end(text, integer_end + 2))
+        else:
+            Err({ offset = integer_end + 1, kind = ExpectedFractionDigit })
+    else:
+        Ok(integer_end)
+
+    fraction_end ?= fractional
+
+    exponential: Result[Int, ParseError] = if (
+        text
+            .byte_is(fraction_end, LOWER_E)
+            .or(text.byte_is(fraction_end, UPPER_E))
+    ):
+        exponent_start = if (
+            text
+                .byte_is(fraction_end + 1, PLUS)
+                .or(text.byte_is(fraction_end + 1, MINUS))
+        ):
+            fraction_end + 2
+        else:
+            fraction_end + 1
+
+        if text.digit_at(exponent_start):
+            Ok(digits_end(text, exponent_start + 1))
+        else:
+            Err({ offset = exponent_start, kind = ExpectedExponentDigit })
+    else:
+        Ok(fraction_end)
+
+    end ?= exponential
+    Ok({ value = JsonNumber.Underlying(segment(text, start, end)), next = end })
+
+
+-- The scanner counts bytes. A public offset counts code points, so that
+-- `text.slice(offset, ...)` finds the error; it is converted once, on failure.
+-- A scanner reports only the start of a token, an ASCII byte it stopped on or
+-- the end of `text`, never the middle of a character, so `byte_slice` always
+-- succeeds. The None arm is unreachable; it would read as offset 0.
+private pure func in_code_points(
+    scanned: Result[t, ParseError],
+    text: String
+) -> Result[t, ParseError]:
+    match scanned:
+        Ok(value):
+            Ok(value)
+        Err(error):
+            before_error = text
+                .byte_slice(0, error.offset)
+                .get_or("")
+
+            Err({ error | offset = before_error.length() })
+
+
+---
+Validates `text` as a whole JSON number lexeme without surrounding whitespace.
+---
+pure func number(text: String) -> Result[JsonNumber, ParseError]:
+    text
+        .number_lexeme()
+        .in_code_points(text)
+
+
+private pure func number_lexeme(text: String) -> Result[JsonNumber, ParseError]:
+    parsed ?= parse_number(text, 0)
+
+    if parsed.next == text.byte_length():
+        Ok(parsed.value)
+    else:
+        Err({ offset = parsed.next, kind = TrailingNumberData })
+
+
+---
+Returns the exact spelling of `value`.
+---
+pure func number_text(value: JsonNumber) -> String:
+    match value:
+        JsonNumber.Underlying(text): text
+
+
+---
+The JSON number `value`, as in `{"items" => integer(3)}`.
+---
+pure func integer(value: Int) -> Json:
+    Number(JsonNumber.Underlying("".append_int(value)))
+
+
+---
+Parses `value` as an `Int` when its whole lexeme is an optional minus and
+decimal digits that fit in 64-bit signed `Int`.
+
+`-0` parses as `0`. A fraction or exponent returns None even when its value is
+whole (`1.0` and `1e3` are not integer spellings). Never rounds.
+---
+pure func number_int(value: JsonNumber) -> Option[Int]:
+    value
+        .number_text()
+        .parse_int()
+
+
+---
+The `Float` nearest `value`, whatever its spelling, or `None` when it is too
+large for a finite `Float` (`1E400`).
+---
+pure func number_float(value: JsonNumber) -> Option[Float]:
+    value
+        .number_text()
+        .parse_float()
+
+
+---
+The payload of a `Boolean` value, otherwise `None`; no other variant converts.
+---
+pure func get_boolean(value: Json) -> Option[Bool]:
+    match value:
+        Boolean(payload): Some(payload)
+        _: None
+
+
+---
+The payload of a `Number` value, otherwise `None`; no other variant converts.
+---
+pure func get_number(value: Json) -> Option[JsonNumber]:
+    match value:
+        Number(payload): Some(payload)
+        _: None
+
+
+---
+The payload of a `Text` value, otherwise `None`; no other variant converts.
+---
+pure func get_text(value: Json) -> Option[String]:
+    match value:
+        Text(payload): Some(payload)
+        _: None
+
+
+---
+The payload of an `Array` value, otherwise `None`; no other variant converts.
+---
+pure func get_array(value: Json) -> Option[List[Json]]:
+    match value:
+        Array(payload): Some(payload)
+        _: None
+
+
+---
+The payload of an `Object` value, otherwise `None`; no other variant converts.
+---
+pure func get_object(value: Json) -> Option[Dict[String, Json]]:
+    match value:
+        Object(payload): Some(payload)
+        _: None
+
+
+private pure func hex_value(text: String, offset: Int) -> Option[Int]:
+    -- ASCII hex digit ranges, accepting both letter cases.
+    match text.byte_at(offset):
+        None:
+            None
+        Some(byte):
+            if byte.within(DIGIT_ZERO, DIGIT_NINE):
+                Some((byte - DIGIT_ZERO).to_int())
+            else if byte.within(UPPER_A, UPPER_F):
+                Some((byte - UPPER_A).to_int() + 10)
+            else if byte.within(LOWER_A, LOWER_F):
+                Some((byte - LOWER_A).to_int() + 10)
+            else:
+                None
+
+
+private pure func hex_quad(text: String, start: Int) -> Result[Int, ParseError]:
+    var point = 0
+    var failure: Option[ParseError] = None
+
+    for position in start..(start + 4):
+        match text.hex_value(position):
+            Some(value):
+                point = point * 16 + value
+            None:
+                failure = Some({
+                    offset = position.min(text.byte_length()),
+                    kind = ExpectedHexDigits
+                })
+
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(point)
+
+
+private pure func unicode_escape(text: String, slash: Int) -> Result[Parsed[String], ParseError]:
+    first ?= hex_quad(text, slash + 2)
+
+    scalar: Result[Parsed[Int], ParseError] = if (first >= HIGH_SURROGATE_FIRST).and(
+        first <= HIGH_SURROGATE_LAST
+    ):
+        if (
+            text
+                .byte_is(slash + 6, BACKSLASH)
+                .and(text.byte_is(slash + 7, LOWER_U))
+        ):
+            match hex_quad(text, slash + 8):
+                Err(error):
+                    Err(error)
+                Ok(second):
+                    if (second >= LOW_SURROGATE_FIRST).and(second <= LOW_SURROGATE_LAST):
+                        Ok({
+                            value = (
+                                SUPPLEMENTARY_FIRST
+                                + (first - HIGH_SURROGATE_FIRST) * SURROGATE_RADIX
+                                + second
+                                - LOW_SURROGATE_FIRST
+                            ),
+                            next = slash + 12
+                        })
+                    else:
+                        Err({ offset = slash, kind = UnpairedSurrogate })
+        else:
+            Err({ offset = slash, kind = UnpairedSurrogate })
+    else if (first >= LOW_SURROGATE_FIRST).and(first <= LOW_SURROGATE_LAST):
+        Err({ offset = slash, kind = UnpairedSurrogate })
+    else:
+        Ok({ value = first, next = slash + 6 })
+
+    decoded ?= scalar
+
+    -- Four hex digits or a proved surrogate pair always make a scalar.
+    match from_codepoint(decoded.value):
+        Some(value): Ok({ value = value, next = decoded.next })
+        None: Err({ offset = slash, kind = UnpairedSurrogate })
+
+
+private pure func parse_escape(text: String, slash: Int) -> Result[Parsed[String], ParseError]:
+    -- RFC 8259 section 7's short escapes; all other spellings reject.
+    match text.byte_at(slash + 1):
+        None:
+            Err({ offset = text.byte_length(), kind = ExpectedEscape })
+        Some(escape):
+            escaped: Option[String] = if escape == QUOTE:
+                Some("\"")
+            else if escape == BACKSLASH:
+                Some("\\")
+            else if escape == SLASH:
+                Some("/")
+            else if escape == LOWER_B:
+                Some("\u{8}")
+            else if escape == LOWER_F:
+                Some("\u{C}")
+            else if escape == LOWER_N:
+                Some("\n")
+            else if escape == LOWER_R:
+                Some("\r")
+            else if escape == LOWER_T:
+                Some("\t")
+            else:
+                None
+
+            match escaped:
+                Some(value):
+                    Ok({ value = value, next = slash + 2 })
+                None:
+                    if escape == LOWER_U:
+                        unicode_escape(text, slash)
+                    else:
+                        Err({ offset = slash, kind = ExpectedEscape })
+
+
+private pure func parse_string(text: String, start: Int) -> Result[Parsed[String], ParseError]:
+    var position = start + 1
+    var literal_start = position
+    var decoded = ""
+    var status: ScanStatus = Reading
+
+    while reading(status):
+        -- The end of the text ends the loop with the string still Reading.
+        match text.byte_at(position):
+            None:
+                break
+            Some(current):
+                if current == QUOTE:
+                    decoded = decoded + segment(text, literal_start, position)
+                    position = position + 1
+                    status = Complete
+                else if current == BACKSLASH:
+                    decoded = decoded + segment(text, literal_start, position)
+
+                    match parse_escape(text, position):
+                        Err(error):
+                            status = Failed(error)
+                        Ok(escaped):
+                            decoded = decoded + escaped.value
+                            position = escaped.next
+                            literal_start = position
+                else if current < SPACE:
+                    status = Failed({ offset = position, kind = UnescapedControl })
+                else:
+                    position = position + 1
+
+    match status:
+        Failed(error): Err(error)
+        Reading: Err({ offset = text.byte_length(), kind = UnclosedString })
+        Complete: Ok({ value = decoded, next = position })
+
+
+private pure func parse_literal(
+    text: String,
+    start: Int,
+    spelling: String,
+    value: Json,
+    mismatch: ParseErrorKind
+) -> Result[Parsed[Json], ParseError]:
+    var offset = 0
+
+    while offset < spelling.byte_length():
+        if text.byte_at(start + offset) != spelling.byte_at(offset):
+            break
+
+        offset = offset + 1
+
+    if offset == spelling.byte_length():
+        Ok({ value = value, next = start + offset })
+    else:
+        Err({ offset = (start + offset).min(text.byte_length()), kind = mismatch })
+
+
+-- `depth` counts the containers already open around this array.
+private pure func parse_array(
+    text: String,
+    start: Int,
+    depth: Int
+) -> Result[Parsed[Json], ParseError]:
+    var position = whitespace(text, start + 1)
+    var values: List[Json] = []
+    var status: ScanStatus = Reading
+
+    if text.byte_is(position, CLOSE_BRACKET):
+        position = position + 1
+        status = Complete
+
+    while reading(status).and(position < text.byte_length()):
+        match parse_value(text, position, depth + 1):
+            Err(error):
+                status = Failed(error)
+            Ok(parsed):
+                values = values.append(parsed.value)
+                position = whitespace(text, parsed.next)
+
+                if text.byte_is(position, CLOSE_BRACKET):
+                    position = position + 1
+                    status = Complete
+                else if text.byte_is(position, COMMA):
+                    position = whitespace(text, position + 1)
+                else:
+                    status = Failed({ offset = position, kind = ExpectedArrayDelimiter })
+
+    match status:
+        Failed(error): Err(error)
+        Reading: Err({ offset = position, kind = ExpectedValue })
+        Complete: Ok({ value = Array(values), next = position })
+
+
+-- `depth` counts the containers already open around this object.
+private pure func parse_object(
+    text: String,
+    start: Int,
+    depth: Int
+) -> Result[Parsed[Json], ParseError]:
+    var position = whitespace(text, start + 1)
+    var fields: Dict[String, Json] = empty()
+    var status: ScanStatus = Reading
+
+    if text.byte_is(position, CLOSE_BRACE):
+        position = position + 1
+        status = Complete
+
+    while reading(status).and(position < text.byte_length()):
+        if (
+            text
+                .byte_is(position, QUOTE)
+                .not()
+        ):
+            status = Failed({ offset = position, kind = ExpectedObjectName })
+        else:
+            match parse_string(text, position):
+                Err(error):
+                    status = Failed(error)
+                Ok(name):
+                    if fields.contains(name.value):
+                        status = Failed({ offset = position, kind = DuplicateName })
+                    else:
+                        position = whitespace(text, name.next)
+
+                        if (
+                            text
+                                .byte_is(position, COLON)
+                                .not()
+                        ):
+                            status = Failed({ offset = position, kind = ExpectedColon })
+                        else:
+                            match parse_value(text, position + 1, depth + 1):
+                                Err(error):
+                                    status = Failed(error)
+                                Ok(parsed):
+                                    fields = fields.set(name.value, parsed.value)
+                                    position = whitespace(text, parsed.next)
+
+                                    if text.byte_is(position, CLOSE_BRACE):
+                                        position = position + 1
+                                        status = Complete
+                                    else if text.byte_is(position, COMMA):
+                                        position = whitespace(text, position + 1)
+                                    else:
+                                        status = Failed({
+                                            offset = position,
+                                            kind = ExpectedObjectDelimiter
+                                        })
+
+    match status:
+        Failed(error): Err(error)
+        Reading: Err({ offset = position, kind = ExpectedObjectName })
+        Complete: Ok({ value = Object(fields), next = position })
+
+
+-- `depth` counts the containers open around this value; an array or object
+-- here would be nesting level depth + 1.
+private pure func parse_value(
+    text: String,
+    start: Int,
+    depth: Int
+) -> Result[Parsed[Json], ParseError]:
+    position = whitespace(text, start)
+
+    if text.byte_is(position, QUOTE):
+        match parse_string(text, position):
+            Err(error): Err(error)
+            Ok(parsed): Ok({ value = Text(parsed.value), next = parsed.next })
+    else if text.byte_is(position, OPEN_BRACKET):
+        if depth >= MAX_NESTING_DEPTH:
+            Err({ offset = position, kind = TooDeep })
+        else:
+            parse_array(text, position, depth)
+    else if text.byte_is(position, OPEN_BRACE):
+        if depth >= MAX_NESTING_DEPTH:
+            Err({ offset = position, kind = TooDeep })
+        else:
+            parse_object(text, position, depth)
+    else if text.byte_is(position, LOWER_N):
+        parse_literal(text, position, "null", Null, ExpectedNull)
+    else if text.byte_is(position, LOWER_T):
+        parse_literal(text, position, "true", Boolean(True), ExpectedTrue)
+    else if text.byte_is(position, LOWER_F):
+        parse_literal(text, position, "false", Boolean(False), ExpectedFalse)
+    else if (
+        text
+            .byte_is(position, MINUS)
+            .or(text.digit_at(position))
+    ):
+        match parse_number(text, position):
+            Err(error): Err(error)
+            Ok(parsed): Ok({ value = Number(parsed.value), next = parsed.next })
+    else:
+        Err({ offset = position, kind = ExpectedValue })
+
+
+---
+Parses RFC 8259 JSON text into a `Json` value.
+
+Error offsets count code points, with EOF at `text.length()`. Duplicate decoded
+object names and unpaired UTF-16 surrogate escapes are rejected. Containers
+nested deeper than `MAX_NESTING_DEPTH` fail with `TooDeep`.
+---
+pure func parse(text: String) -> Result[Json, ParseError]:
+    text
+        .parse_document()
+        .in_code_points(text)
+
+
+private pure func parse_document(text: String) -> Result[Json, ParseError]:
+    parsed ?= parse_value(text, 0, 0)
+    end = whitespace(text, parsed.next)
+
+    if end == text.byte_length():
+        Ok(parsed.value)
+    else:
+        Err({ offset = end, kind = TrailingData })
+
+
+-- The JSON escape of a code point below 256, which has exactly four hex
+-- digits.
+private pure func control_escape(code: Int) -> String:
+    (
+        "\\u00"
+        + segment(HEX_DIGITS, code / 16, code / 16 + 1)
+        + segment(HEX_DIGITS, code % 16, code % 16 + 1)
+    )
+
+
+private pure func append_quoted(output: String, text: String) -> String:
+    var rendered = output + "\""
+    var literal_start = 0
+    var position = 0
+
+    while True:
+        match text.byte_at(position):
+            None:
+                break
+            Some(current):
+                escaped: Option[String] = if current == QUOTE:
+                    Some("\\\"")
+                else if current == BACKSLASH:
+                    Some("\\\\")
+                else if current == BACKSPACE:
+                    Some("\\b")
+                else if current == FORM_FEED:
+                    Some("\\f")
+                else if current == LINE_FEED:
+                    Some("\\n")
+                else if current == CARRIAGE_RETURN:
+                    Some("\\r")
+                else if current == TAB:
+                    Some("\\t")
+                else if current < SPACE:
+                    Some(control_escape(current.to_int()))
+                else:
+                    None
+
+                match escaped:
+                    None:
+                        void
+                    Some(spelling):
+                        rendered = rendered + segment(text, literal_start, position)
+                        rendered = rendered + spelling
+                        literal_start = position + 1
+
+        position = position + 1
+
+    rendered + segment(text, literal_start, text.byte_length()) + "\""
+
+
+-- One output accumulator flows through nesting and sibling loops. No
+-- intermediate subtree String is built and appended at each ancestor.
+private pure func append_value(output: String, value: Json) -> String:
+    match value:
+        Null:
+            output + "null"
+        Boolean(True):
+            output + "true"
+        Boolean(False):
+            output + "false"
+        Number(number_value):
+            output + number_text(number_value)
+        Text(content):
+            append_quoted(output, content)
+        Array(values):
+            var rendered = output + "["
+            var first: Bool = True
+
+            for element in values:
+                if first:
+                    first = False
+                else:
+                    rendered = rendered + ","
+
+                rendered = append_value(rendered, element)
+
+            rendered + "]"
+        Object(fields):
+            var rendered = output + "{"
+            var first: Bool = True
+
+            for (name, element) in fields.entries():
+                if first:
+                    first = False
+                else:
+                    rendered = rendered + ","
+
+                rendered = append_quoted(rendered, name)
+                rendered = rendered + ":"
+                rendered = append_value(rendered, element)
+
+            rendered + "}"
+
+
+---
+Renders `value` as compact JSON text, preserving exact numeric lexemes and
+`Dict` insertion order.
+
+Rendering uses one native stack frame per nesting level without bounding depth;
+trees produced by `parse` stay within `MAX_NESTING_DEPTH`.
+---
+pure func render(value: Json) -> String:
+    append_value("", value)
+
+
+private pure func kind_of(value: Json) -> JsonKind:
+    match value:
+        Null: NullKind
+        Boolean(_): BooleanKind
+        Number(_): NumberKind
+        Text(_): TextKind
+        Array(_): ArrayKind
+        Object(_): ObjectKind
+
+
+-- The field `name` of an object, None when the object has no such field.
+private pure func member(value: Json, name: String) -> Result[Option[Json], JsonReadError]:
+    match value:
+        Object(fields): Ok(fields.get(name))
+        _: Err(WrongKind(value.kind_of(), ObjectKind))
+
+
+---
+The Int a number holds. Only an integer spelling that fits an Int is read:
+`1.0` and `1e3` are `NotAnInteger`.
+---
+pure func int_value(value: Json) -> Result[Int, JsonReadError]:
+    match value:
+        Number(lexeme):
+            match lexeme.number_int():
+                Some(whole): Ok(whole)
+                None: Err(NotAnInteger(lexeme))
+        _:
+            Err(WrongKind(value.kind_of(), NumberKind))
+
+
+---
+The Float nearest a number, whatever its spelling. A number too large for a
+finite Float is `FloatTooLarge`.
+---
+pure func float_value(value: Json) -> Result[Float, JsonReadError]:
+    match value:
+        Number(lexeme):
+            match lexeme.number_float():
+                Some(nearest): Ok(nearest)
+                None: Err(FloatTooLarge(lexeme))
+        _:
+            Err(WrongKind(value.kind_of(), NumberKind))
+
+
+---
+The String a text value holds.
+---
+pure func text_value(value: Json) -> Result[String, JsonReadError]:
+    match value:
+        Text(content): Ok(content)
+        _: Err(WrongKind(value.kind_of(), TextKind))
+
+
+---
+The Bool a boolean value holds.
+---
+pure func boolean_value(value: Json) -> Result[Bool, JsonReadError]:
+    match value:
+        Boolean(flag): Ok(flag)
+        _: Err(WrongKind(value.kind_of(), BooleanKind))
+
+
+---
+A reader of an array, from a reader of one element: it reads each element in
+order and stops at the first that `read` refuses, whose error comes back inside
+`AtIndex`, the index counted from 0. It nests, as in
+`array_of(array_of(int_value))`.
+---
+pure func array_of(
+    read: pure (Json) -> Result[t, JsonReadError]
+) -> pure (Json) -> Result[List[t], JsonReadError]:
+    pure func(value: Json) -> Result[List[t], JsonReadError]:
+        match value:
+            Array(elements):
+                var values: List[t] = []
+                var failure: Option[JsonReadError] = None
+
+                for element in elements index position:
+                    match read(element):
+                        Ok(item):
+                            values = values.append(item)
+                        Err(error):
+                            failure = Some(AtIndex(position, error))
+                            break
+
+                match failure:
+                    Some(error): Err(error)
+                    None: Ok(values)
+            _:
+                Err(WrongKind(value.kind_of(), ArrayKind))
+
+
+---
+Field `name` of an object read by `read`, whose error comes back inside
+`InField(name, ...)`. An absent field is `InField(name, MissingField)`; a
+`null` one goes to `read`. A value that is not an object is `WrongKind`.
+---
+pure func required_field(
+    value: Json,
+    name: String,
+    read: pure (Json) -> Result[t, JsonReadError]
+) -> Result[t, JsonReadError]:
+    found ?= value.member(name)
+
+    match found:
+        None:
+            Err(InField(name, MissingField))
+        Some(field):
+            read(field).map_err(pure func(error: JsonReadError) -> JsonReadError:
+                InField(name, error)
+            )
+
+
+---
+As `required_field`, but None when the field is absent or `null`. Any other
+value is read, so one of the wrong kind is still an error.
+---
+pure func optional_field(
+    value: Json,
+    name: String,
+    read: pure (Json) -> Result[t, JsonReadError]
+) -> Result[Option[t], JsonReadError]:
+    found ?= value.member(name)
+
+    match found:
+        None:
+            Ok(None)
+        Some(Null):
+            Ok(None)
+        Some(field):
+            match read(field):
+                Ok(present): Ok(Some(present))
+                Err(error): Err(InField(name, error))
+
+
+implements Stringable for JsonKind:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NullKind: "null"
+            BooleanKind: "a boolean"
+            NumberKind: "a number"
+            TextKind: "text"
+            ArrayKind: "an array"
+            ObjectKind: "an object"
+
+
+-- Whether a name may stand unquoted in an error's text. It is an allow-list,
+-- ASCII letters, digits, `_` and `-`, because the text is sent to clients and
+-- logged: anything that could end a line or imitate path syntax is quoted.
+private pure func written_bare(name: String) -> Bool:
+    var bare = name != ""
+
+    for position in 0..name.byte_length():
+        bare = bare.and(
+            name
+                .byte_within(position, LOWER_A, LOWER_Z)
+                .or(name.byte_within(position, UPPER_A, UPPER_Z))
+                .or(name.byte_within(position, DIGIT_ZERO, DIGIT_NINE))
+                .or(name.byte_is(position, UNDERSCORE))
+                .or(name.byte_is(position, MINUS))
+        )
+
+    bare
+
+
+-- `name` as a JSON string that stays on one line: `append_quoted` leaves DEL,
+-- the C1 controls and the line separators as they are, which JSON allows, so
+-- they are escaped here.
+private pure func quoted_name(name: String) -> String:
+    var written = ""
+
+    for point in append_quoted("", name).codepoints():
+        spelled = if point == LINE_SEPARATOR:
+            "\\u2028"
+        else if point == PARAGRAPH_SEPARATOR:
+            "\\u2029"
+        else if (point >= DELETE).and(point <= LAST_C1_CONTROL):
+            control_escape(point)
+        else:
+            -- A code point of a String is always a scalar.
+            from_codepoint(point).get_or("")
+
+        written = written + spelled
+
+    written
+
+
+-- The path to field `name` of the value at `path`, the root's being empty. A
+-- name written bare or quoted is never empty, so only the root's path is.
+private pure func field_path(path: String, name: String) -> String:
+    written = if written_bare(name):
+        name
+    else:
+        quoted_name(name)
+
+    if path == "":
+        written
+    else:
+        "${path}.${written}"
+
+
+-- The line for `error`, met in the value at `path`, the root's being empty.
+private pure func describe(error: JsonReadError, path: String) -> String:
+    subject = if path == "":
+        "the value"
+    else:
+        path
+
+    match error:
+        MissingField: "${subject} is missing"
+        WrongKind(held, wanted): "${subject} is ${held}, not ${wanted}"
+        -- The number is the client's and of any length, so the text leaves
+        -- it out; the variant keeps it.
+        NotAnInteger(_): "${subject} is not written as a whole number an Int can hold"
+        FloatTooLarge(_): "${subject} is too large for a Float"
+        Refused(words): "${subject} ${words}"
+        InField(name, inner): inner.describe(path.field_path(name))
+        AtIndex(index, inner): inner.describe("${path}[${index}]")
+
+
+implements Stringable for JsonReadError:
+    pure func to_string(value: Self) -> String:
+        value.describe("")

@@ -1,0 +1,275 @@
+#!/bin/bash
+# Measure and prove the Blorp self-compile fixpoint.
+#
+# Stages, after the self-compile plan's definition of done:
+#   A   the pinned seed builds blorp/src into compiler A
+#   B   A compiles blorp/src; the C compiler links B
+#   C   B compiles blorp/src; the C compiler links C; C compiles blorp/src
+# The fixpoint holds when B and C emit byte-identical C for blorp/src, and A and
+# B emit identical C and diagnostics for every fixture.
+# The component and native e2e suites do not run here: make -C blorp test runs
+# them with A's test compiler, and scripts/blorp-seed-qualify runs them with B.
+# To run them with this run's B, from the repository root:
+#   make -C blorp test-target-components BLORP_TEST_COMPILER="$PWD/blorp/build/fixpoint/stage_b"
+#   make -C blorp test-e2e BLORP_TEST_COMPILER="$PWD/blorp/build/fixpoint/stage_b"
+# Every stage links at -O0 through the Makefile's own recipes
+# (make -C blorp test-compiler and link-test-compiler), so the compile and
+# link flags have one source. No stage builds or runs the legacy compiler.
+#
+# Usage:
+#   scripts/blorp-fixpoint --frontier   how far the pilot gets on its own source;
+#                                        a measurement, so it always exits 0
+#   scripts/blorp-fixpoint --prove      the source and fixture proof: exit 0 at the fixpoint, 1 at
+#                                        the first failed stage with its reason
+# Setup errors exit 2 in both modes, including a failed stage A build.
+#
+# The frontier is one rung of this ladder, the first that fails:
+# The old per-file parse inventory is DEFERRED until its filesystem driver is
+# self-hosted; the actual seed/A loaders still parse the compiler source.
+#
+#   rejected        A rejects main.brp with a diagnostic in a source file: loading,
+#                   parsing or checking; the pilot does not name the phase
+#   internal-error  A fails on main.brp with exit status 4, a fault in blorp itself
+#   crash           A ends with a signal or an exit status other than 0, 1 or 4
+#   b-links         the C compiler rejects A's C
+#   b-emits         B fails on main.brp
+#   c-links         the C compiler rejects B's C
+#   c-emits         C fails on main.brp
+#   b-equals-c      B and C emit different C (the first differing line is printed)
+#   fixtures        A and B differ on an e2e fixture
+#   fixpoint        every stage passed
+#
+# Artifacts and provenance.txt are written under blorp/build/fixpoint/, which
+# is ignored; a run replaces the previous one.
+
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+
+source_dir=blorp/src
+main_source=$source_dir/main.brp
+library_root=blorp/standard_library
+fixture_root=blorp/test/test_compile/fixtures
+work=$root/blorp/build/fixpoint
+stage_flags=-O0
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "blorp-fixpoint: error: $*" >&2
+    exit 2
+}
+
+mode=""
+case ${1:-} in
+    --frontier|--prove) mode=${1#--} ;;
+    --help|-h) usage; exit 0 ;;
+    "") die "a mode is required: --frontier or --prove" ;;
+    *) die "unknown argument: $1" ;;
+esac
+[ $# -eq 1 ] || die "$1 takes no further arguments"
+
+if command -v shasum > /dev/null 2>&1; then
+    sha() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+else
+    sha() { sha256sum "$1" | cut -d ' ' -f 1; }
+fi
+
+note() {
+    printf '%s\n' "$*" | tee -a "$work/provenance.txt"
+}
+
+# The ladder stops at the first failing rung: a measurement in --frontier, a
+# verdict in --prove.
+stop() {
+    local rung=$1 reason=$2
+    echo
+    if [ "$mode" = frontier ]; then
+        echo "frontier: $rung"
+        echo "  $reason"
+        echo "artifacts: $work"
+        exit 0
+    fi
+    echo "NOT A FIXPOINT at $rung: $reason"
+    echo "artifacts: $work"
+    exit 1
+}
+
+# The pilot's command line is its only interface; a parent's leak mode would
+# add stderr lines, so the environment is isolated as the e2e harness does.
+# Prints nothing; returns the pilot's exit status (128+signal for a signal).
+run_pilot() {
+    local compiler=$1 input=$2 output=$3 stdout=$4 stderr=$5
+    /usr/bin/env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$compiler" \
+        compile "$input" --library-root "$library_root" -o "$output" > "$stdout" 2> "$stderr"
+}
+
+# Classifies A's run on main.brp from its exit status: ok (0), rejected (1, a
+# diagnostic the code needs fixing for), internal-error (4, a fault in blorp
+# itself) or crash (a signal, or a status that compiling a readable file never
+# gives: 2, bad usage, or 3, an unreadable path). The pilot does not name the
+# phase of a rejection.
+classify() {
+    local status=$1
+    case $status in
+        0) echo ok ;;
+        1) echo rejected ;;
+        4) echo internal-error ;;
+        *) echo crash ;;
+    esac
+}
+
+first_line() {
+    head -n 1 "$1"
+}
+
+build_stage() {
+    local generated_c=$1 binary=$2 label=$3 log=$work/$(basename "$2").build.log
+    shift 3
+    echo "== $label"
+    if ! make -C blorp --no-print-directory "$@" \
+        BLORP_COMPILER_C="$generated_c" BLORP_TEST_COMPILER="$binary" \
+        TEST_COMPILER_FLAGS="$stage_flags" > "$log" 2>&1; then
+        tail -n 20 "$log" >&2
+        return 1
+    fi
+}
+
+# Reports the first differing line of B's and C's C.
+first_difference() {
+    local left=$1 right=$2 report line
+    report=$(cmp "$left" "$right" 2>&1 || true)
+    case $report in
+        *" differ: "*"line "*)
+            line=${report##*line }
+            echo "first difference at line $line:"
+            echo "  B: $(sed -n "${line}p" "$left" | cut -c 1-200)"
+            echo "  C: $(sed -n "${line}p" "$right" | cut -c 1-200)" ;;
+        *)
+            echo "one output is a prefix of the other: B's C has $(wc -l < "$left" | tr -d ' ') lines, C's has $(wc -l < "$right" | tr -d ' ')" ;;
+    esac
+}
+
+# --- setup and provenance -------------------------------------------------
+
+rm -rf "$work"
+mkdir -p "$work"
+cc=${BLORP_CC:-clang}
+note "mode=$mode"
+note "revision=$(git rev-parse HEAD)"
+note "suites_under_b=not run here; blorp-seed-qualify runs components and native e2e under B"
+note "source_parse_inventory=DEFERRED (filesystem driver not self-hosted)"
+note "seed_identity=$(scripts/blorp-compiler-bootstrap --print-id)"
+seed_binary=$(scripts/blorp-compiler-bootstrap --print-path)
+note "seed_binary_sha256=$(sha "$seed_binary")"
+note "cc=$cc"
+note "cc_version=$("$cc" --version | head -n 1)"
+note "stage_link=make -C blorp link-test-compiler TEST_COMPILER_FLAGS=$stage_flags (memory diagnostics on)"
+note "library_root=$library_root"
+note "native_resource_budget_checks=DEFERRED; first native strict accounting active"
+note "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# --- stage A: the pinned seed builds the pilot -------------------------
+
+seed_c=$work/seed.c
+stage_a=$work/stage_a
+build_stage "$seed_c" "$stage_a" "stage A: pinned seed emits $source_dir; link A" test-compiler \
+    || die "stage A not built: the pinned seed could not build the pilot; see $work/stage_a.build.log"
+note "seed_c_sha256=$(sha "$seed_c")"
+note "stage_a_sha256=$(sha "$stage_a")"
+
+# The old hosted source-tree inventory is deliberately not executed.
+# A's ordinary source compilation below is the parser/checker frontier.
+
+# --- stage B: A compiles the pilot ----------------------------------------
+
+a_c=$work/a.c
+stage_b=$work/stage_b
+echo "== stage B: A emits $source_dir"
+status=0
+run_pilot "$stage_a" "$main_source" "$a_c" "$work/a.stdout" "$work/a.stderr" || status=$?
+rung=$(classify "$status")
+case $rung in
+    ok) ;;
+    crash) stop crash "stage B not built: A exited with status $status on $main_source" ;;
+    *) stop "$rung" "stage B not built: A rejects $main_source: $(first_line "$work/a.stderr")" ;;
+esac
+note "a_c_sha256=$(sha "$a_c")"
+build_stage "$a_c" "$stage_b" "stage B: link B from A's C" link-test-compiler \
+    || stop b-links "stage B not built: the C compiler rejects A's C; see $work/stage_b.build.log"
+note "stage_b_sha256=$(sha "$stage_b")"
+
+# --- stage C: B compiles the pilot, C compiles it again -------------------
+
+b_c=$work/b.c
+stage_c=$work/stage_c
+c_c=$work/c.c
+echo "== stage C: B emits $source_dir"
+run_pilot "$stage_b" "$main_source" "$b_c" "$work/b.stdout" "$work/b.stderr" \
+    || stop b-emits "stage C not built: B fails on $main_source: $(first_line "$work/b.stderr")"
+note "b_c_sha256=$(sha "$b_c")"
+build_stage "$b_c" "$stage_c" "stage C: link C from B's C" link-test-compiler \
+    || stop c-links "stage C not built: the C compiler rejects B's C; see $work/stage_c.build.log"
+note "stage_c_sha256=$(sha "$stage_c")"
+echo "== C emits $source_dir"
+run_pilot "$stage_c" "$main_source" "$c_c" "$work/c.stdout" "$work/c.stderr" \
+    || stop c-emits "C fails on $main_source: $(first_line "$work/c.stderr")"
+note "c_c_sha256=$(sha "$c_c")"
+
+if cmp -s "$a_c" "$b_c"; then
+    note "a_equals_b_on_source=yes"
+else
+    note "a_equals_b_on_source=no (A was built by the pinned seed; B by A)"
+fi
+if cmp -s "$b_c" "$c_c"; then
+    note "b_equals_c_on_source=yes"
+else
+    note "b_equals_c_on_source=no"
+    first_difference "$b_c" "$c_c"
+    stop b-equals-c "B and C emit different C for $source_dir"
+fi
+
+# --- every e2e fixture under A and under B --------------------------------
+
+echo "== every fixture under A and under B"
+find "$fixture_root" -name '*.brp' | LC_ALL=C sort > "$work/fixtures.txt"
+fixture_total=$(wc -l < "$work/fixtures.txt" | tr -d ' ')
+count=0
+while IFS= read -r fixture; do
+    count=$((count + 1))
+    relative=${fixture#"$fixture_root"/}
+    for stage in a b; do
+        out=$work/fixtures/$stage/$relative
+        mkdir -p "$(dirname "$out")"
+        status=0
+        run_pilot "$work/stage_$stage" "$fixture" "$out.c" "$out.stdout" "$out.stderr" || status=$?
+        echo "$status" > "$out.exit"
+    done
+    out_a=$work/fixtures/a/$relative
+    out_b=$work/fixtures/b/$relative
+    for part in exit stdout stderr; do
+        cmp -s "$out_a.$part" "$out_b.$part" \
+            || stop fixtures "A and B differ on $relative ($part): A $(first_line "$out_a.$part"); B $(first_line "$out_b.$part")"
+    done
+    if [ -e "$out_a.c" ] || [ -e "$out_b.c" ]; then
+        { [ -e "$out_a.c" ] && [ -e "$out_b.c" ] && cmp -s "$out_a.c" "$out_b.c"; } \
+            || stop fixtures "A and B emit different C for $relative"
+    fi
+    if [ $((count % 50)) -eq 0 ] || [ "$count" -eq "$fixture_total" ]; then
+        echo "fixtures: $count/$fixture_total identical"
+    fi
+done < "$work/fixtures.txt"
+note "fixtures_identical_under_a_and_b=$fixture_total"
+
+echo
+if [ "$mode" = frontier ]; then
+    echo "frontier: fixpoint"
+else
+    echo "FIXPOINT: B/C source identity; A/B fixture parity"
+fi
+echo "NOT RUN HERE: components and native e2e under B (blorp-seed-qualify runs them)"
+echo "DEFERRED: per-file source parse inventory"
+echo "artifacts: $work"

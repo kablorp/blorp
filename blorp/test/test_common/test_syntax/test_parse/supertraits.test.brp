@@ -1,0 +1,315 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/parse: ParsedModule, module_contents, parse_module
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        Span,
+        ParsedTrait,
+        TypeSyntax(AtomicType, QualifiedType),
+        TraitBody(BuiltinTraitBody),
+        type_span,
+        trait_methods,
+        trait_supertraits
+
+
+private METHOD: String = "    pure func less_than(left: Self, right: Self) -> Bool\n"
+private ENTRY: String = "func main() -> Int:\n    0\n"
+
+
+private pure func parse_source(source: String) -> Result[ParsedModule, Diagnostic]:
+    tokens ?= lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names).map_err(
+        pure func(failure) -> Diagnostic:
+            failure.error
+    )
+
+    parse_module(tokens, ROOT_MODULE_ID)
+
+
+private pure func spans(span: Span, start: Int, end: Int) -> Bool:
+    span.start
+        .equals(start)
+        .and(span.end.equals(end))
+
+
+-- The module's only trait, when it parses.
+private pure func only_trait(source: String) -> Option[ParsedTrait]:
+    match parse_source(source):
+        Err(_):
+            None
+        Ok(parsed):
+            match module_contents(parsed).traits:
+                [declaration]: Some(declaration)
+                _: None
+
+
+-- Each supertrait is a bare name at the given start and end.
+private pure func bare_supertraits(declaration: ParsedTrait, expected: List[(Int, Int)]) -> Bool:
+    var matched = (
+        declaration.body
+            .trait_supertraits()
+            .length()
+        == expected.length()
+    )
+
+    var position = 0
+
+    for supertrait in declaration.body.trait_supertraits():
+        matched = match (supertrait, expected.get(position)):
+            (AtomicType(name), Some((start, end))): matched.and(spans(name.span, start, end))
+            _: False
+
+        position = position + 1
+
+    matched
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match parse_source(source):
+        Ok(_):
+            False
+        Err(error):
+            spans(error.span, start, end)
+                .and(error.message == message)
+                .and(error.help == help)
+                .and(error.note.is_none())
+
+
+-- The header span still ends at the first colon.
+pure test func a_supertrait_precedes_the_method_block() -> Result[Void, TestFailure]:
+    declaration ?= only_trait("trait Ordered: Equatable:\n" + METHOD)
+
+    assert bare_supertraits(declaration, [(15, 24)])
+
+    assert (
+        declaration.body
+            .trait_methods()
+            .length()
+        == 1
+    )
+
+    assert spans(declaration.span, 0, 14)
+    Ok(void)
+
+
+pure test func supertraits_are_joined_with_plus() -> Result[Void, TestFailure]:
+    declaration ?= only_trait("trait Ring: Addable + Multipliable:\n" + METHOD)
+
+    assert bare_supertraits(declaration, [(12, 19), (22, 34)])
+
+    assert (
+        declaration.body
+            .trait_methods()
+            .length()
+        == 1
+    )
+
+    assert spans(declaration.span, 0, 11)
+    Ok(void)
+
+
+pure test func a_plain_trait_has_no_supertraits() -> Result[Void, TestFailure]:
+    declaration ?= only_trait("trait Ordered:\n" + METHOD)
+
+    assert declaration.body
+        .trait_supertraits()
+        .is_empty()
+
+    assert (
+        declaration.body
+            .trait_methods()
+            .length()
+        == 1
+    )
+
+    assert spans(declaration.span, 0, 14)
+    Ok(void)
+
+
+-- A bundle has no body, and the next declaration follows it.
+pure test func a_bundle_ends_its_line() -> Result[Void, TestFailure]:
+    parsed ?= parse_source("trait Ring: Addable + Multipliable\n" + ENTRY)
+    contents = module_contents(parsed)
+    traits = contents.traits
+
+    match traits:
+        [declaration]:
+            assert bare_supertraits(declaration, [(12, 19), (22, 34)])
+
+            assert declaration.body
+                .trait_methods()
+                .is_empty()
+
+            assert contents.functions.length() == 1
+        _:
+            assert False, "expected 1 trait, not ${traits.length()}"
+
+    Ok(void)
+
+
+pure test func a_bundle_may_be_the_last_line() -> Result[Void, TestFailure]:
+    declaration ?= only_trait("trait Ring: Addable + Multipliable")
+
+    assert bare_supertraits(declaration, [(12, 19), (22, 34)])
+
+    assert declaration.body
+        .trait_methods()
+        .is_empty()
+
+    Ok(void)
+
+
+pure test func a_qualified_supertrait_keeps_its_span() -> Result[Void, TestFailure]:
+    declaration ?= only_trait("trait Ordered: base.Equatable:\n" + METHOD)
+    supertraits = declaration.body.trait_supertraits()
+
+    match supertraits:
+        [QualifiedType(name, [], span)]:
+            assert spans(span, 15, 29)
+            assert spans(name.module.span, 15, 19)
+            assert spans(name.name.span, 20, 29)
+        _:
+            assert False, "expected one qualified supertrait, not ${debug.to_string(supertraits)}"
+
+    Ok(void)
+
+
+pure test "a supertrait precedes the method block":
+    assert a_supertrait_precedes_the_method_block()
+
+
+pure test "supertraits are joined with +":
+    assert supertraits_are_joined_with_plus()
+
+
+pure test "a plain trait has no supertraits":
+    assert a_plain_trait_has_no_supertraits()
+
+
+pure test "a bundle ends its line":
+    assert a_bundle_ends_its_line()
+
+
+pure test "a bundle may be the last line":
+    assert a_bundle_may_be_the_last_line()
+
+
+pure test "a qualified supertrait keeps its span":
+    assert a_qualified_supertrait_keeps_its_span()
+
+
+-- The methods of a trait with supertraits follow a second colon; the error is
+-- at the line end where it belongs.
+pure test "methods after supertraits need a second colon":
+    assert rejects(
+        "trait Ordered: Equatable\n" + METHOD,
+        24,
+        25,
+        "expected ':' before the trait's methods",
+        "write trait A: B: and indent the methods below it"
+    ).and(
+        rejects(
+            "trait Ring: Addable + Multipliable\n" + METHOD,
+            34,
+            35,
+            "expected ':' before the trait's methods",
+            "write trait A: B: and indent the methods below it"
+        )
+    )
+
+
+pure test "a trait needs methods or supertraits":
+    assert rejects(
+        "trait Shape:\n" + ENTRY,
+        13,
+        17,
+        "expected an indented trait method",
+        "declare at least one pure method signature"
+    )
+
+
+pure test "supertraits end at a colon or the line":
+    assert rejects(
+        "trait Ring: Addable Multipliable\n",
+        20,
+        32,
+        "expected ':' or a newline after the supertraits",
+        "add ':' before indented methods, or end the line for a trait without methods"
+    ).and(
+        rejects(
+            "trait Ring: Addable +\n",
+            21,
+            22,
+            "expected a trait name after ':' or '+'",
+            "use an ASCII identifier starting with a letter; keywords and lone '_' are reserved"
+        )
+    )
+
+
+-- A builtin trait has no methods to hold; its header ends at the `=`.
+pure test func a_builtin_trait_ends_its_line() -> Result[Void, TestFailure]:
+    parsed ?= parse_source("trait Sendable = builtin\n" + ENTRY)
+    contents = module_contents(parsed)
+
+    match contents.traits:
+        [declaration]:
+            assert spans(declaration.span, 0, 16)
+
+            match declaration.body:
+                BuiltinTraitBody: assert contents.functions.length() == 1
+                _: assert False, "expected a builtin trait"
+        _:
+            assert False, "expected 1 trait"
+
+    Ok(void)
+
+
+pure test "a builtin trait ends its line":
+    assert a_builtin_trait_ends_its_line()
+
+
+pure test "a builtin trait may be the last line":
+    match only_trait("trait Sendable = builtin"):
+        Some(declaration):
+            match declaration.body:
+                BuiltinTraitBody: assert True
+                _: assert False, "expected a builtin trait"
+        None:
+            assert False, "expected the trait to parse"
+
+
+-- A name after `=` was most likely meant as a supertrait.
+pure test "only builtin follows a trait's =":
+    assert rejects(
+        "trait Printable = Stringable\n",
+        18,
+        28,
+        "expected 'builtin' after '='",
+        "write trait Printable: Stringable for a bundle, or trait Printable: followed by indented method signatures"
+    )
+        .and(
+            rejects(
+                "trait Printable = 5\n",
+                18,
+                19,
+                "expected 'builtin' after '='",
+                "write trait Printable: followed by indented method signatures"
+            )
+        )
+        .and(
+            rejects(
+                "trait Sendable = builtin derived\n",
+                25,
+                32,
+                "expected a newline after builtin",
+                "end the line after trait Name = builtin"
+            )
+        )

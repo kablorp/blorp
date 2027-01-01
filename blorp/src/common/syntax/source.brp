@@ -1,0 +1,294 @@
+import:
+    int64: INT_MAX
+    path as path_ops: Path
+
+
+-- Module IDs index one compilation's inventory; they never cross compilations.
+-- The loader issues ordinals from the inventory's length before appending a row.
+fixed union ModuleId:
+    private Underlying(Int)
+
+
+-- Keep the span carrier scalar: a union field would make every Span managed.
+-- Only this authority translates roles and inventory ordinals into source IDs.
+fixed union SourceId:
+    private Underlying(Int)
+
+
+fixed union ModuleKind:
+    FoundationTypesModule
+    FoundationPreludeModule
+    FoundationMethodsModule
+    LibraryModule
+    InternalLibraryModule
+    DependencyModule
+    InternalDependencyModule
+    UserModule
+    -- A file of tests: user code that is always a root, with `testing` in scope.
+    TestModule
+
+
+-- How a test file's name ends. Only a search for test files, loading a root and
+-- parsing an import read it; later phases read the role.
+TEST_FILE_SUFFIX: String = ".test.brp"
+
+
+pure func is_test_file(path: Path) -> Bool:
+    "${path}".ends_with(TEST_FILE_SUFFIX)
+
+
+-- Whether a module belongs to the standard library, including its three
+-- foundation files.
+pure func is_standard_library(role: ModuleKind) -> Bool:
+    match role:
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule:
+            True
+        DependencyModule | InternalDependencyModule | UserModule | TestModule:
+            False
+
+
+-- Whether a module is a non-foundation standard library module.
+pure func is_library_module(role: ModuleKind) -> Bool:
+    match role:
+        LibraryModule | InternalLibraryModule:
+            True
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | DependencyModule | InternalDependencyModule | UserModule | TestModule:
+            False
+
+
+-- Whether a module of role `asking` is barred from importing one of role
+-- `target` because `target` is internal. Packages are not compared; the loader
+-- does that.
+pure func is_internal_to(target: ModuleKind, asking: ModuleKind) -> Bool:
+    match target:
+        InternalLibraryModule:
+            asking
+                .is_standard_library()
+                .not()
+        InternalDependencyModule:
+            asking
+                .is_dependency_module()
+                .not()
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | DependencyModule | UserModule | TestModule:
+            False
+
+
+-- Whether a module belongs to a manifest-pinned dependency under `<dep>/src/`.
+pure func is_dependency_module(role: ModuleKind) -> Bool:
+    match role:
+        DependencyModule | InternalDependencyModule:
+            True
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule | UserModule | TestModule:
+            False
+
+
+-- Whether a module is the user's own source. Ask this rather than compare with
+-- `UserModule`: this match has no `_`, so a new role must be placed here.
+pure func is_user_code(role: ModuleKind) -> Bool:
+    match role:
+        UserModule | TestModule:
+            True
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule | DependencyModule | InternalDependencyModule:
+            False
+
+
+-- Whether a module of role `asking` may use the private declarations of another
+-- module of role `declaring`: a test file those of a user module (D6). A module
+-- always uses its own, so the caller compares the modules first.
+pure func opens_private_of(asking: ModuleKind, declaring: ModuleKind) -> Bool:
+    match asking:
+        TestModule:
+            match declaring:
+                UserModule:
+                    True
+                FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule | DependencyModule | InternalDependencyModule | TestModule:
+                    False
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule | DependencyModule | InternalDependencyModule | UserModule:
+            False
+
+
+-- Whether a module is supplied by the standard library or a dependency and is
+-- not edited as part of the user's program: the opposite of user code.
+pure func is_readonly_module(role: ModuleKind) -> Bool:
+    role
+        .is_user_code()
+        .not()
+
+
+fixed union SourceRole:
+    CompilerRole
+    ManifestRole
+    ModuleRole
+    InvalidRole
+
+
+private COMPILER_SOURCE_NUMBER: Int = 1
+
+private MANIFEST_SOURCE_NUMBER: Int = 2
+
+private FIRST_MODULE_SOURCE_NUMBER: Int = 3
+
+-- The root is the first row, then the three designated foundation inputs;
+-- later rows are discovered dependencies.
+private ROOT_MODULE_ORDINAL: Int = 0
+
+private FOUNDATION_TYPES_ORDINAL: Int = 1
+
+private FOUNDATION_PRELUDE_ORDINAL: Int = 2
+
+private FOUNDATION_METHODS_ORDINAL: Int = 3
+
+
+COMPILER_SOURCE: SourceId = SourceId.Underlying(COMPILER_SOURCE_NUMBER)
+
+
+MANIFEST_SOURCE: SourceId = SourceId.Underlying(MANIFEST_SOURCE_NUMBER)
+
+
+pure func module_id(ordinal: Int) -> Option[ModuleId]:
+    maximum = INT_MAX - FIRST_MODULE_SOURCE_NUMBER
+
+    if (ordinal >= 0).and(ordinal <= maximum):
+        Some(ModuleId.Underlying(ordinal))
+    else:
+        None
+
+
+pure func module_number(id: ModuleId) -> Int:
+    match id:
+        ModuleId.Underlying(number): number
+
+
+ROOT_MODULE_ID: ModuleId = ModuleId.Underlying(ROOT_MODULE_ORDINAL)
+
+
+FOUNDATION_TYPES_MODULE_ID: ModuleId = ModuleId.Underlying(FOUNDATION_TYPES_ORDINAL)
+
+
+FOUNDATION_PRELUDE_MODULE_ID: ModuleId = ModuleId.Underlying(FOUNDATION_PRELUDE_ORDINAL)
+
+
+FOUNDATION_METHODS_MODULE_ID: ModuleId = ModuleId.Underlying(FOUNDATION_METHODS_ORDINAL)
+
+
+pure func module_source(id: ModuleId) -> SourceId:
+    SourceId.Underlying(FIRST_MODULE_SOURCE_NUMBER + id.module_number())
+
+
+-- A module's file name without directories or extension, for annotations in
+-- generated C comments. It holds no `/`, so the text can never contain `*/`,
+-- whatever the file is called.
+union ModuleStem:
+    private Underlying(String)
+
+
+-- What a function is called in generated C comments, and the source function
+-- a deadlock report names for its code. Callers pass lexer identifier
+-- spellings (a function or type name) and a `ModuleStem`, which holds no `/`,
+-- so the text never contains `*/`.
+union FunctionLabel:
+    -- A declared function, by its module's stem and its name.
+    private DeclaredLabel(ModuleStem, String)
+    -- A lambda in the declared function its stem and name give.
+    private LambdaLabel(ModuleStem, String)
+    -- What the compiler derives: an equality, a debug format, a constructor.
+    private DerivedLabel(String)
+
+
+-- The file name without its extension, so `x.test.brp` is `x.test`. It holds no
+-- `/`, being one path component, so the label never contains `*/`. A path with
+-- no file name (`/`, `..`) has no stem.
+pure func file_stem(path: Path) -> Option[ModuleStem]:
+    path_ops.stem(path).map(pure func(name: String) -> ModuleStem:
+        ModuleStem.Underlying(name)
+    )
+
+
+pure func declared_label(stem: ModuleStem, function_name: String) -> FunctionLabel:
+    FunctionLabel.DeclaredLabel(stem, function_name)
+
+
+-- How diagnostics name the module the stem belongs to.
+pure func stem_text(stem: ModuleStem) -> String:
+    match stem:
+        ModuleStem.Underlying(text): text
+
+
+pure func lambda_label(enclosing: FunctionLabel) -> FunctionLabel:
+    match enclosing:
+        FunctionLabel.DeclaredLabel(stem, name) | FunctionLabel.LambdaLabel(stem, name):
+            FunctionLabel.LambdaLabel(stem, name)
+        FunctionLabel.DerivedLabel(text):
+            FunctionLabel.DerivedLabel("${text} lambda")
+
+
+pure func equality_label(type_name: String) -> FunctionLabel:
+    FunctionLabel.DerivedLabel("equality for ${type_name}")
+
+
+DEBUG_FORMAT_LABEL: FunctionLabel = FunctionLabel.DerivedLabel("debug.to_string")
+
+
+pure func variant_constructor_label(union_name: String, variant_name: String) -> FunctionLabel:
+    FunctionLabel.DerivedLabel("${union_name}.${variant_name}")
+
+
+pure func label_text(label: FunctionLabel) -> String:
+    match label:
+        FunctionLabel.DeclaredLabel(stem, name): "${stem.stem_text()}.${name}"
+        FunctionLabel.LambdaLabel(stem, name): "${stem.stem_text()}.${name} lambda"
+        FunctionLabel.DerivedLabel(text): text
+
+
+-- The source function a deadlock report names for code in this one: a
+-- lambda's is the function it is in.
+pure func source_function(label: FunctionLabel) -> String:
+    match label:
+        FunctionLabel.DeclaredLabel(_, name) | FunctionLabel.LambdaLabel(_, name): name
+        FunctionLabel.DerivedLabel(text): text
+
+
+pure func source_role(id: SourceId) -> SourceRole:
+    match id:
+        SourceId.Underlying(number):
+            if id == COMPILER_SOURCE:
+                CompilerRole
+            else if id == MANIFEST_SOURCE:
+                ManifestRole
+            else if number < FIRST_MODULE_SOURCE_NUMBER:
+                InvalidRole
+            else:
+                ModuleRole
+
+
+pure func source_module(id: SourceId) -> Option[ModuleId]:
+    match id:
+        SourceId.Underlying(number):
+            match id.source_role():
+                CompilerRole | ManifestRole | InvalidRole: None
+                ModuleRole: module_id(number - FIRST_MODULE_SOURCE_NUMBER)
+
+
+record SourceFile {
+    path: String,
+    contents: String
+}
+
+
+-- One module a load read: the path its diagnostics show, the text its spans
+-- index, and the role the loader gave it when it queued the module. The
+-- assembled program records the role too, but a failed load has no assembled
+-- program, and its rows still need their roles: the language server shows
+-- library files' diagnostics differently from user files'.
+record ModuleSource {
+    path: String,
+    contents: String,
+    role: ModuleKind
+}
+
+
+-- Module source rows use the same order as the parser's module inventory.
+record SourceInputs {
+    modules: List[ModuleSource],
+    manifest: Option[SourceFile]
+}

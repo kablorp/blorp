@@ -1,0 +1,1071 @@
+-- Argument parsing, test selection and the target checks of the Blorp test driver.
+-- Everything here is pure: the driver reads its arguments, never environment
+-- variables, and its file system and process work live in the modules that import
+-- this one.
+import:
+    files/entry: Entry, EntryKind(File, Directory)
+    path: Path, parent, to_path
+    process: Command, command
+    ../../src/test/directory_end: EndedTest, TestEnding(Fail), read_report
+    ./harness: CCompiler, LIBRARY_ROOT, stack_probe_arguments, strict_leak_check
+
+
+-- Where the test programs are built, and the source roots whose test files must
+-- have a target. A component program's directory mirrors its sources' under its
+-- target: those of `unit` in `blorp/standard_library/network` build in
+-- `COMPONENT_BUILD_ROOT/unit/standard_library/network`, so two targets with files
+-- in one directory never overwrite each other's C, and no target's name can reach
+-- the driver's own directories. Paths are relative to the repository root, where
+-- Make runs the driver.
+private REPOSITORY_PREFIX: String = "blorp/"
+
+
+COMPONENT_ROOTS: List[String] = [
+    "blorp/standard_library",
+    "blorp/src",
+    "blorp/scripts",
+    "blorp/test"
+]
+
+
+private COMPONENT_BUILD_ROOT: String = "blorp/build/self-hosted-tests/targets"
+E2E_BUILD_ROOT: String = "blorp/build/self-hosted-tests/e2e"
+TSAN_BUILD_ROOT: String = "blorp/build/self-hosted-tests/runtime-tsan"
+private TEST_FILE_SUFFIX: String = ".test.brp"
+-- A directory of programs that cases compile and run, such as the test files that
+-- the end-to-end cases build with `--test-suite`. No target holds them.
+private FIXTURES_DIRECTORY: String = "fixtures"
+
+
+-- The compilers and libraries a component program is built with. The libraries
+-- come from Make's TEST_COMPILER_LIBRARIES, so the driver never names them.
+record Tools {
+    compiler: String,
+    c_compiler: CCompiler,
+    libraries: List[String]
+}
+
+
+-- A `[tests.NAME]` of blorp.toml and the test files its `paths` select, in the
+-- order `blorp test --target NAME` visits them.
+record TestTarget {
+    name: String,
+    sources: List[String]
+}
+
+
+-- The targets that the e2e and ThreadSanitizer modes run. Every other target is a
+-- component target, so a new one needs no change here.
+PLATFORM_TARGET: String = "e2e-platform"
+LANGUAGE_TARGET: String = "e2e-language"
+TSAN_TARGET: String = "tsan"
+
+
+private pure func is_component_target(target: TestTarget) -> Bool:
+    [PLATFORM_TARGET, LANGUAGE_TARGET, TSAN_TARGET]
+        .contains(target.name)
+        .not()
+
+
+-- How messages name a target: as blorp.toml declares it.
+private pure func declared(target_name: String) -> String:
+    "`[tests.${target_name}]`"
+
+
+-- A target the driver runs by name. One with no test file is an error, because
+-- running nothing would report success.
+pure func named_target(targets: List[TestTarget], name: String) -> Result[TestTarget, String]:
+    target ?= targets
+        .find(pure func(target: TestTarget): target.name == name)
+        .to_result(
+            "blorp.toml declares no ${name.declared()}\nhelp: the test driver runs that target by name; restore it, or change the name in ${SELECTION_SOURCE}"
+        )
+
+    if target.sources.is_empty():
+        Err(
+            "${name.declared()} of blorp.toml selects no test file\nhelp: list the target's test files in its `paths`"
+        )
+    else:
+        Ok(target)
+
+
+-- The test files of one target that share a directory: one program, compiled
+-- under that target's `restrict_to`, as `blorp test --target` builds it.
+record ComponentGroup {
+    target: String,
+    directory: String,
+    sources: List[String]
+}
+
+
+NO_COMPONENT_SOURCES: String = "blorp.toml declares no component test files\nhelp: add a `[tests.NAME]` with the `paths` of the tests to run"
+
+
+private PATH_SEPARATOR: String = "/"
+private REPORT_NAME: String = "report"
+private NO_TEST_LIMIT: String = "0"
+
+
+-- The directory a source lives in. A source is never empty; the empty text, which
+-- is no path, is the current directory like a bare file name.
+private pure func directory_of(source: String) -> String:
+    match source.to_path():
+        Ok(path): "${path.parent()}"
+        Err(_): "."
+
+
+-- Directories in order of first appearance, each keeping the target's order, so
+-- each directory's imports compile once and a strict leak or crash is attributed
+-- to that directory.
+pure func group_sources(target: TestTarget) -> List[ComponentGroup]:
+    var directories: List[String] = []
+
+    for source in target.sources:
+        directory = source.directory_of()
+
+        if (
+            directories
+                .contains(directory)
+                .not()
+        ):
+            directories = directories.append(directory)
+
+    directories.map(
+        pure func(directory: String): {
+            target = target.name,
+            directory = directory,
+            sources = target.sources.filter(
+                pure func(source: String): source
+                    .directory_of()
+                    .equals(directory)
+            )
+        }
+    )
+
+
+private pure func in_no_component_target(source: String) -> String:
+    (
+        "${source}: no component target of blorp.toml selects this file\n"
+        + "help: a component test is listed under a target such as ${"unit".declared()}; an e2e suite runs with "
+        + "make -C blorp test-target-e2e TARGET_E2E_SUITES=PATH, and a ThreadSanitizer suite with "
+        + "make -C blorp test-runtime-tsan TARGET_TSAN_SOURCES=PATH"
+    )
+
+
+-- The component programs of a run: those of the `requested` files, each under its
+-- own target, or all of them when nothing is requested. They go directory by
+-- directory, because the programs of one directory tend to cost alike and
+-- `shard_groups` gives neighbours to different shards. No program at all is an
+-- error, because running nothing would report success.
+pure func component_groups(
+    targets: List[TestTarget],
+    requested: List[String]
+) -> Result[List[ComponentGroup], String]:
+    components = targets.filter(is_component_target)
+
+    unknown = requested.filter(pure func(source: String) -> Bool:
+        components
+            .any_match(pure func(target: TestTarget): target.sources.contains(source))
+            .not()
+    )
+
+    chosen = if requested.is_empty():
+        components
+    else:
+        components.map(
+            pure func(target: TestTarget): { target |
+                sources = target.sources.filter(
+                    pure func(source: String): requested.contains(source)
+                )
+            }
+        )
+
+    groups = chosen
+        .fold(
+            [],
+            pure func(groups: List[ComponentGroup], target: TestTarget): groups.concat(
+                group_sources(target)
+            )
+        )
+        .sort_by(pure func(group: ComponentGroup) -> String:
+            group.directory
+        )
+
+    if unknown.length() > 0:
+        Err(
+            unknown
+                .map(in_no_component_target)
+                .join("\n")
+        )
+    else if groups.is_empty():
+        Err(NO_COMPONENT_SOURCES)
+    else:
+        Ok(groups)
+
+
+-- A component program runs every suite of one source directory under strict
+-- leak checking. Ten minutes is far above any observed run, and bounds a hang.
+COMPONENT_TIMEOUT_MS: Int = 600000
+-- An e2e/runtime `--test-target` binary runs a full shard of native cases or
+-- runtime probes (including 300 s TSan probes); thirty minutes bounds hangs.
+E2E_PROGRAM_TIMEOUT_MS: Int = 1800000
+
+
+-- test-target-components linked these before the driver existed: warnings are
+-- errors, and diagnostics make the strict leak check observable.
+private COMPONENT_FLAGS: List[String] = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-O0",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+-- Pre-built e2e and runtime-tsan `--test-target` binaries match the driver's own
+-- link flags: UBSan + strict leak diagnostics, without ASan (macOS ASan+fork
+-- SIGKILL issue documented in blorp/Makefile).
+private E2E_RUNNER_FLAGS: List[String] = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-O0",
+    "-fsanitize=undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+-- The compiler's arguments for a test program of `target` writing `output_c`.
+pure func suite_compile_arguments(
+    target: String,
+    sources: List[String],
+    output_c: String
+) -> List[String]:
+    ["compile", "--test-target", target]
+        .concat(sources)
+        .concat(["--library-root", LIBRARY_ROOT, "-o", output_c])
+
+
+-- The compiler's arguments; `program` is the path of a group's one program,
+-- with its C beside it.
+pure func compile_arguments(group: ComponentGroup, program: String) -> List[String]:
+    suite_compile_arguments(group.target, group.sources, program + ".c")
+
+
+-- The C compiler's arguments for a component program.
+pure func link_arguments(tools: Tools, program: String) -> List[String]:
+    COMPONENT_FLAGS
+        .concat(stack_probe_arguments(tools.c_compiler))
+        .concat([program + ".c", "-o", program])
+        .concat(tools.libraries)
+
+
+-- The C compiler's arguments for a pre-built e2e or runtime-tsan `--test-target` program.
+pure func e2e_link_arguments(
+    tools: Tools,
+    source_c: String,
+    output: String,
+    required: List[String]
+) -> List[String]:
+    E2E_RUNNER_FLAGS
+        .concat(stack_probe_arguments(tools.c_compiler))
+        .concat([source_c, "-o", output])
+        .concat(required)
+        .concat(tools.libraries)
+
+
+-- Everything besides the generated C that determines an e2e/runtime-tsan runner link.
+pure func e2e_toolchain_stamp(tools: Tools, cc_version: String) -> String:
+    [tools.c_compiler.path, cc_version, tools.c_compiler.stack_probe]
+        .concat(E2E_RUNNER_FLAGS)
+        .concat(tools.libraries)
+        .join("\n")
+
+
+-- The file a component program writes its report to, beside the program. It is
+-- appended to, so the driver removes the last run's before each run.
+pure func report_path(directory: String) -> String:
+    directory + PATH_SEPARATOR + REPORT_NAME
+
+
+-- Runs every test, with no limit on one: the driver's own limit covers the program.
+pure func run_command(program: Path, report: String) -> Command:
+    { command(program, ["--blorp-test", report, NO_TEST_LIMIT, "verbose"]) |
+        environment = strict_leak_check()
+    }
+
+
+pure func shard_text(shard: Shard) -> String:
+    "${shard.index}/${shard.count}"
+
+
+-- Runs a pre-built e2e or runtime-tsan `--test-target` program with its shard flag (if any)
+-- and explicit environment variables.
+pure func e2e_run_command(
+    program: Path,
+    report: String,
+    shard_flag: Option[(String, Shard)],
+    environment: Dict[String, Option[String]]
+) -> Command:
+    base = ["--blorp-test", report, NO_TEST_LIMIT, "verbose"]
+
+    arguments = match shard_flag:
+        Some((flag, shard)): base.concat([flag, shard_text(shard)])
+        None: base
+
+    { command(program, arguments) | environment = environment }
+
+
+-- What a program that did not end well was doing, from its report: the test it
+-- started and did not finish, if any, and each test it failed. The program shows its
+-- failures itself, but the driver prints them apart from this line (a shard's output
+-- comes last, in a log of thousands of lines), and a status that no test explains
+-- is what a person reads this line for.
+pure func named_ending(ending: String, report: String) -> String:
+    read = read_report(report, 0)
+
+    unfinished = match read.running:
+        Some(test): ", in ${test}"
+        None: ""
+
+    read.ended
+        .filter(pure func(test: EndedTest) -> Bool:
+            test.ending == Fail
+        )
+        .map(pure func(test: EndedTest) -> String:
+            test.test
+        )
+        .fold(
+            ending + unfinished,
+            pure func(text: String, test: String): "${text}\n  failed: ${test}"
+        )
+
+
+private pure func is_under_root(directory: String, root: String) -> Bool:
+    no_parent_segments = directory
+        .split(PATH_SEPARATOR)
+        .contains("..")
+        .not()
+
+    no_parent_segments.and(
+        directory
+            .equals(root)
+            .or(directory.starts_with(root + PATH_SEPARATOR))
+    )
+
+
+-- The group's program directory: its target, then its place under `blorp/`.
+pure func program_directory(group: ComponentGroup) -> Result[String, String]:
+    in_component_root = COMPONENT_ROOTS.any_match(
+        pure func(root: String): group.directory.is_under_root(root)
+    )
+
+    mirrored: Option[String] = if in_component_root:
+        group.directory.strip_prefix(REPOSITORY_PREFIX)
+    else:
+        None
+
+    mirrored
+        .map(pure func(relative: String): "${COMPONENT_BUILD_ROOT}/${group.target}/${relative}")
+        .to_result(
+            "component source directory ${group.directory} is not under ${COMPONENT_ROOTS.join(", ")}\nhelp: pass repository-relative paths under one of those roots, such as blorp/standard_library/json.test.brp"
+        )
+
+
+-- `NAME.test.brp`, a non-hidden test file.
+private pure func is_test_source(name: String) -> Bool:
+    name
+        .ends_with(TEST_FILE_SUFFIX)
+        .and(
+            name
+                .starts_with(".")
+                .not()
+        )
+
+
+-- What one directory listing holds: its test sources, and the directories to
+-- read next, which are not fixtures. A link is neither: the walk never follows
+-- one, so it cannot loop.
+record DirectoryScan {
+    test_sources: List[String],
+    subdirectories: List[String]
+}
+
+
+private pure func is_test_file(entry: Entry) -> Bool:
+    match entry.kind:
+        File: is_test_source(entry.name)
+        _: False
+
+
+private pure func is_scanned_directory(entry: Entry) -> Bool:
+    match entry.kind:
+        Directory:
+            (entry.name != FIXTURES_DIRECTORY).and(
+                entry.name
+                    .starts_with(".")
+                    .not()
+            )
+        _:
+            False
+
+
+pure func scan_entries(directory: String, entries: List[Entry]) -> DirectoryScan:
+    {
+        test_sources = entries
+            .filter(is_test_file)
+            .map(pure func(entry: Entry): directory + PATH_SEPARATOR + entry.name),
+        subdirectories = entries
+            .filter(is_scanned_directory)
+            .map(pure func(entry: Entry): directory + PATH_SEPARATOR + entry.name)
+    }
+
+
+-- Why `source`, a test file the driver's scan found, is not in exactly one target.
+private pure func misplacement(source: String, targets: List[TestTarget]) -> Option[String]:
+    holders: List[String] = targets
+        .filter(pure func(target: TestTarget): target.sources.contains(source))
+        .map(pure func(target: TestTarget): target.name)
+
+    match holders:
+        []:
+            Some(
+                "${source} is in no test target of blorp.toml\nhelp: add it to the `paths` of the target whose `restrict_to` covers what it touches, such as ${"unit".declared()}"
+            )
+        [_]:
+            None
+        [first, second, ..._]:
+            Some(
+                "${source} is in both ${first.declared()} and ${second.declared()}\nhelp: list each test file under one target"
+            )
+
+
+-- What is wrong with the targets, one message for each file: a scanned test file
+-- in no target or in two, a file a target selects that the scan leaves out, and a
+-- whole-file suite that no e2e target runs.
+pure func target_problems(
+    targets: List[TestTarget],
+    scanned: List[String],
+    whole_files: List[String]
+) -> List[String]:
+    var problems: List[String] = []
+
+    for source in scanned:
+        match misplacement(source, targets):
+            Some(problem): problems = problems.append(problem)
+            None: void
+
+    for target in targets:
+        for source in target.sources:
+            if (
+                scanned
+                    .contains(source)
+                    .not()
+            ):
+                problems = problems.append(
+                    "${target.name.declared()} selects ${source}, which is not a test of the gates\nhelp: take it out of the target's `paths`; a file in a `${FIXTURES_DIRECTORY}` folder runs only through the test that reads it"
+                )
+
+    e2e_sources = targets
+        .filter(
+            pure func(target: TestTarget): [PLATFORM_TARGET, LANGUAGE_TARGET].contains(target.name)
+        )
+        .fold(
+            [],
+            pure func(sources: List[String], target: TestTarget): sources.concat(target.sources)
+        )
+
+    for source in whole_files:
+        if (
+            e2e_sources
+                .contains(source)
+                .not()
+        ):
+            problems = problems.append(
+                "WHOLE_FILE_SUITES names ${source}, which no e2e target runs\nhelp: take it out of WHOLE_FILE_SUITES in ${DRIVER_SOURCE}, or correct its path"
+            )
+
+    problems
+
+
+-- Captured output ends with the newline that print adds again.
+pure func without_final_newline(text: String) -> String:
+    length = text.byte_length()
+
+    match text.byte_slice(length - 1, length):
+        Some(last):
+            if last.equals("\n"):
+                -- length - 1 is the start of the one-byte final character,
+                -- so the slice cannot fail.
+                match text.byte_slice(0, length - 1):
+                    Some(trimmed): trimmed
+                    None: text
+            else:
+                text
+        None:
+            text
+
+
+-- The driver's six modes. Make passes absolute tool paths, so the driver never
+-- searches PATH or guesses a working directory, and the C compiler's
+-- stack-probing flag, STACK_PROBE_FLAG, which it chooses per platform. Make
+-- starts several drivers on one group at once, each with its SHARD,
+-- INDEX/COUNT, which names the share of the group's cases it runs.
+--   components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]
+--       builds and runs one program per component target and directory of
+--       SOURCE..., or of every component target when none are given. On shard 0
+--       of a full run, first fails on any *.test.brp under COMPONENT_ROOTS that
+--       is not in exactly one target of blorp.toml.
+--   prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]
+--       empties the e2e binary cache unless this toolchain filled it, and
+--       compiles and links the e2e `.test.brp` programs for GROUP once
+--       before the group's shards start.
+--   e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
+--       runs the native suites whose results can differ by platform or C
+--       compiler, in a directory made inside TEMPORARY_PARENT.
+--   e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
+--       runs the language fixtures, whose C is the same on every platform,
+--       in a directory made inside TEMPORARY_PARENT.
+--   e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]
+--       runs only the e2e suites of blorp/test/test_compile that SUITE...
+--       names, each by name or path.
+--   runtime-tsan COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [LIBRARY...]
+--       runs the runtime suites whose probes start threads or fibers, built
+--       under ThreadSanitizer, in a directory made inside TEMPORARY_PARENT.
+private COMPONENTS_MODE: String = "components"
+private PREPARE_E2E_MODE: String = "prepare-e2e"
+private PLATFORM_E2E_MODE: String = "e2e-platform"
+private LANGUAGE_E2E_MODE: String = "e2e-language"
+private SELECTED_E2E_MODE: String = "e2e-selected"
+private THREAD_SANITIZER_MODE: String = "runtime-tsan"
+private SOURCES_SEPARATOR: String = "--"
+private SHARD_SEPARATOR: String = "/"
+private PATH_ROOT: String = "/"
+-- The arguments of an e2e group, which a selected run takes before its suites.
+private END_TO_END_ARGUMENTS: Int = 5
+
+
+USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]\n       self-hosted runtime-tsan COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [LIBRARY...] [-- SOURCE...]"
+
+
+NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compiler and temporary-parent paths"
+
+
+NOT_A_SHARD: String = "self-hosted driver requires its shard as INDEX/COUNT, with 0 <= INDEX < COUNT"
+
+
+-- Which shares of a group one driver runs (shard_groups). parse_shard is the
+-- only way to build one, so 0 <= index < count.
+private_create record Shard {
+    index: Int,
+    count: Int
+}
+
+
+-- INDEX/COUNT, in decimal.
+pure func parse_shard(text: String) -> Result[Shard, String]:
+    match text.split(SHARD_SEPARATOR):
+        [index_text, count_text]:
+            match (index_text.parse_int(), count_text.parse_int()):
+                (Some(index), Some(count)):
+                    if (index >= 0).and(index < count):
+                        shard: Shard = { index = index, count = count }
+                        Ok(shard)
+                    else:
+                        Err(NOT_A_SHARD)
+                _:
+                    Err(NOT_A_SHARD)
+        _:
+            Err(NOT_A_SHARD)
+
+
+-- This shard's share of `groups`, in order: group k belongs to the shard k mod
+-- count, so neighbouring groups, which tend to cost alike, go to different
+-- shards. Every shard counts the same groups, because the groups do not depend on
+-- any work.
+pure func shard_groups(groups: List[ComponentGroup], shard: Shard) -> List[ComponentGroup]:
+    var share: List[ComponentGroup] = []
+
+    for group in groups index position:
+        if position % shard.count == shard.index:
+            share = share.append(group)
+
+    share
+
+
+-- Where the suites that can be chosen by name are.
+private NAMED_SUITE_ROOT: String = "blorp/test/test_compile/"
+
+
+-- Where a message sends the reader for what the driver itself names.
+private DRIVER_SOURCE: String = "blorp/test/driver/driver.brp"
+private SELECTION_SOURCE: String = "blorp/test/driver/selection.brp"
+
+
+-- How an e2e `.test.brp` suite is sharded across workers.
+fixed union ShardStrategy:
+    -- Each `test` in the file is an independent share (`--shard`).
+    ByCase
+    -- All tests in one `.test.brp` file stay in one shard (`--shard-files`) so
+    -- its disk-cached C probes build once per shard.
+    ByFile
+
+
+-- An e2e `.test.brp` suite of a target. Any suite can be chosen by its `source`;
+-- `name` is Some(stem) for a `test_compile/` suite, which can also be chosen by
+-- that name, and None for a runtime suite, whose stem is not unique.
+record E2eSuite {
+    name: Option[String],
+    target: String,
+    source: String,
+    strategy: ShardStrategy
+}
+
+
+private pure func shard_strategy(source: String, whole_files: List[String]) -> ShardStrategy:
+    if whole_files.contains(source):
+        ByFile
+    else:
+        ByCase
+
+
+-- The suites of an e2e target: those in `whole_files` shard by file, and the rest
+-- by test.
+pure func e2e_suites(target: TestTarget, whole_files: List[String]) -> List[E2eSuite]:
+    target.sources.map(
+        pure func(source: String): {
+            name = source
+                .strip_prefix(NAMED_SUITE_ROOT)
+                .and_then(pure func(file: String): file.strip_suffix(TEST_FILE_SUFFIX)),
+            target = target.name,
+            source = source,
+            strategy = source.shard_strategy(whole_files)
+        }
+    )
+
+
+-- A pre-built `--test-target` program of an e2e mode. It has at least one source.
+record SuiteProgram {
+    name: String,
+    target: String,
+    sources: List[String],
+    strategy: ShardStrategy
+}
+
+
+-- The programs of `suites`: a program compiles under one target and shards one way.
+-- `mode` begins each name, so that a selected run keeps its own binaries.
+pure func suite_programs(mode: String, suites: List[E2eSuite]) -> List[SuiteProgram]:
+    var programs: List[SuiteProgram] = []
+
+    for target in [PLATFORM_TARGET, LANGUAGE_TARGET]:
+        for (strategy, kind) in [(ShardStrategy.ByCase, "cases"), (ShardStrategy.ByFile, "whole")]:
+            sources: List[String] = suites
+                .filter(
+                    pure func(suite: E2eSuite): (suite.target == target).and(
+                        suite.strategy == strategy
+                    )
+                )
+                .map(pure func(suite: E2eSuite): suite.source)
+
+            if (
+                sources
+                    .is_empty()
+                    .not()
+            ):
+                programs = programs.append({
+                    name = "${mode}.${target}.${kind}",
+                    target = target,
+                    sources = sources,
+                    strategy = strategy
+                })
+
+    programs
+
+
+-- Whether `request` names the suite: by its `.test.brp` file, or by its name if it has one.
+private pure func names_suite(request: String, suite: E2eSuite) -> Bool:
+    request
+        .equals(suite.source)
+        .or(suite.name == Some(request))
+
+
+private pure func suite_names(suites: List[E2eSuite]) -> List[String]:
+    var names: List[String] = []
+
+    for suite in suites:
+        match suite.name:
+            Some(name): names = names.append(name)
+            None: void
+
+    names
+
+
+-- What a request may name. A ThreadSanitizer suite is built and run apart from
+-- the sharded e2e groups, so it is chosen through its own target.
+private pure func selection_help(suites: List[E2eSuite]) -> String:
+    names = suite_names(suites)
+        .sort()
+        .join(", ")
+
+    (
+        "help: choose a suite of ${NAMED_SUITE_ROOT} by name (${names}), or any suite in "
+        + "${PLATFORM_TARGET.declared()} or ${LANGUAGE_TARGET.declared()} in blorp.toml by its path\n"
+        + "help: a ThreadSanitizer suite runs with make -C blorp test-runtime-tsan "
+        + "TARGET_TSAN_SOURCES=PATH"
+    )
+
+
+-- The suites `requested` names, each once in list order, or the rejection that
+-- names every unknown request and what can be chosen.
+pure func selected_suites(
+    suites: List[E2eSuite],
+    requested: List[String]
+) -> Result[List[E2eSuite], String]:
+    unknown = requested.filter(pure func(request: String) -> Bool:
+        suites
+            .any_match(pure func(suite: E2eSuite) -> Bool:
+                names_suite(request, suite)
+            )
+            .not()
+    )
+
+    if requested.is_empty():
+        Err("no e2e suites selected; name them in TARGET_E2E_SUITES\n" + selection_help(suites))
+    else if unknown.length() > 0:
+        rejections = unknown
+            .map(
+                pure func(request: String): "${request}: no suite of ${PLATFORM_TARGET.declared()} or ${LANGUAGE_TARGET.declared()} has this name or path"
+            )
+            .join("\n")
+
+        Err(rejections + "\n" + selection_help(suites))
+    else:
+        Ok(
+            suites.filter(pure func(suite: E2eSuite) -> Bool:
+                requested.any_match(pure func(request: String) -> Bool:
+                    names_suite(request, suite)
+                )
+            )
+        )
+
+
+-- The ThreadSanitizer sources `requested` names by path, each once in list
+-- order, or every listed source when nothing is requested.
+pure func selected_tsan_sources(
+    listed: List[String],
+    requested: List[String]
+) -> Result[List[String], String]:
+    unknown = requested.filter(pure func(request: String) -> Bool:
+        listed
+            .contains(request)
+            .not()
+    )
+
+    if unknown.length() > 0:
+        rejections = unknown
+            .map(
+                pure func(request: String): "${request}: ${TSAN_TARGET.declared()} does not list this path"
+            )
+            .join("\n")
+
+        choices = listed
+            .map(pure func(source: String): "  ${source}")
+            .join("\n")
+
+        Err("${rejections}\nhelp: choose from ${TSAN_TARGET.declared()} in blorp.toml:\n${choices}")
+    else if requested.is_empty():
+        Ok(listed)
+    else:
+        Ok(
+            listed.filter(pure func(source: String) -> Bool:
+                requested.contains(source)
+            )
+        )
+
+
+fixed union EndToEndGroup:
+    PlatformGroup
+    LanguageGroup
+    SelectedGroup
+
+
+record ComponentRun {
+    shard: Shard,
+    tools: Tools,
+    -- Empty selects every component target.
+    sources: List[String]
+}
+
+
+record PrepareEndToEndRun {
+    group: EndToEndGroup,
+    tools: Tools,
+    -- Non-empty only for SelectedGroup.
+    requested: List[String]
+}
+
+
+record EndToEndRun {
+    shard: Shard,
+    compiler: String,
+    c_compiler: CCompiler,
+    temporary_parent: String
+}
+
+
+record ThreadSanitizerRun {
+    tools: Tools,
+    temporary_parent: String,
+    -- Empty runs every listed source.
+    requested: List[String]
+}
+
+
+-- The e2e modes share a run and differ only in their suites.
+union Invocation:
+    Components(ComponentRun)
+    PrepareEndToEnd(PrepareEndToEndRun)
+    PlatformEndToEnd(EndToEndRun)
+    LanguageEndToEnd(EndToEndRun)
+    -- A run of only the suites named, each as given.
+    SelectedEndToEnd(EndToEndRun, List[String])
+    ThreadSanitizer(ThreadSanitizerRun)
+
+
+private pure func is_absolute(path: String) -> Bool:
+    path.starts_with(PATH_ROOT)
+
+
+-- A sharded mode's arguments start with its shard.
+private pure func shard_of(rest: List[String]) -> Result[Shard, String]:
+    text ?= rest
+        .get(0)
+        .to_result(USAGE)
+
+    parse_shard(text)
+
+
+-- Libraries come before the separator and trailing names (sources or suites) after it.
+private pure func split_at_separator(rest: List[String]) -> (List[String], List[String]):
+    var before: List[String] = []
+    var after: List[String] = []
+    var past_separator: Bool = False
+
+    for argument in rest:
+        if past_separator:
+            after = after.append(argument)
+        else if argument.equals(SOURCES_SEPARATOR):
+            past_separator = True
+        else:
+            before = before.append(argument)
+
+    (before, after)
+
+
+private pure func parse_components(rest: List[String]) -> Result[Invocation, String]:
+    shard ?= shard_of(rest)
+
+    compiler ?= rest
+        .get(1)
+        .to_result(USAGE)
+
+    c_compiler ?= rest
+        .get(2)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    if is_absolute(compiler).and(is_absolute(c_compiler)):
+        (libraries, sources) = split_at_separator(rest.drop(4))
+
+        run: ComponentRun = {
+            shard = shard,
+            tools = {
+                compiler = compiler,
+                c_compiler = { path = c_compiler, stack_probe = stack_probe },
+                libraries = libraries
+            },
+            sources = sources
+        }
+
+        invocation: Invocation = Components(run)
+        Ok(invocation)
+    else:
+        Err(NOT_ABSOLUTE)
+
+
+private pure func parse_prepare_e2e(rest: List[String]) -> Result[Invocation, String]:
+    group_text ?= rest
+        .get(0)
+        .to_result(USAGE)
+
+    group: EndToEndGroup ?= match group_text:
+        "e2e-platform": Ok(EndToEndGroup.PlatformGroup)
+        "e2e-language": Ok(EndToEndGroup.LanguageGroup)
+        "e2e-selected": Ok(EndToEndGroup.SelectedGroup)
+        _: Err(USAGE)
+
+    compiler ?= rest
+        .get(1)
+        .to_result(USAGE)
+
+    c_compiler ?= rest
+        .get(2)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    (libraries, requested) = split_at_separator(rest.drop(4))
+
+    _: Void ?= if (group != SelectedGroup).and(
+        requested
+            .is_empty()
+            .not()
+    ):
+        Err(USAGE)
+    else:
+        Ok(void)
+
+    if is_absolute(compiler).and(is_absolute(c_compiler)):
+        run: PrepareEndToEndRun = {
+            group = group,
+            tools = {
+                compiler = compiler,
+                c_compiler = { path = c_compiler, stack_probe = stack_probe },
+                libraries = libraries
+            },
+            requested = requested
+        }
+
+        invocation: Invocation = PrepareEndToEnd(run)
+        Ok(invocation)
+    else:
+        Err(NOT_ABSOLUTE)
+
+
+-- The shard, the two tool paths, the stack-probing flag and the temporary
+-- parent; nothing else.
+private pure func parse_end_to_end(rest: List[String]) -> Result[EndToEndRun, String]:
+    shard ?= shard_of(rest)
+
+    compiler ?= rest
+        .get(1)
+        .to_result(USAGE)
+
+    c_compiler ?= rest
+        .get(2)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    temporary_parent ?= rest
+        .get(4)
+        .to_result(USAGE)
+
+    _: Void ?= if (
+        rest
+            .drop(END_TO_END_ARGUMENTS)
+            .is_empty()
+    ):
+        Ok(void)
+    else:
+        Err(USAGE)
+
+    if (
+        is_absolute(compiler)
+            .and(is_absolute(c_compiler))
+            .and(is_absolute(temporary_parent))
+    ):
+        run: EndToEndRun = {
+            shard = shard,
+            compiler = compiler,
+            c_compiler = { path = c_compiler, stack_probe = stack_probe },
+            temporary_parent = temporary_parent
+        }
+
+        Ok(run)
+    else:
+        Err(NOT_ABSOLUTE)
+
+
+-- The compiler, the C compiler, its stack-probing flag, the temporary parent,
+-- and any link libraries.
+private pure func parse_thread_sanitized(rest: List[String]) -> Result[Invocation, String]:
+    compiler ?= rest
+        .get(0)
+        .to_result(USAGE)
+
+    c_compiler ?= rest
+        .get(1)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(2)
+        .to_result(USAGE)
+
+    temporary_parent ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    if (
+        is_absolute(compiler)
+            .and(is_absolute(c_compiler))
+            .and(is_absolute(temporary_parent))
+    ):
+        (libraries, requested) = split_at_separator(rest.drop(4))
+
+        run: ThreadSanitizerRun = {
+            tools = {
+                compiler = compiler,
+                c_compiler = { path = c_compiler, stack_probe = stack_probe },
+                libraries = libraries
+            },
+            temporary_parent = temporary_parent,
+            requested = requested
+        }
+
+        invocation: Invocation = ThreadSanitizer(run)
+        Ok(invocation)
+    else:
+        Err(NOT_ABSOLUTE)
+
+
+-- `arguments` start with the program name.
+pure func parse_invocation(arguments: List[String]) -> Result[Invocation, String]:
+    words = arguments.drop(1)
+    mode = words.get_or(0, "")
+    rest = words.drop(1)
+
+    if mode.equals(COMPONENTS_MODE):
+        parse_components(rest)
+    else if mode.equals(PREPARE_E2E_MODE):
+        parse_prepare_e2e(rest)
+    else if mode.equals(PLATFORM_E2E_MODE):
+        parse_end_to_end(rest).map(pure func(run: EndToEndRun) -> Invocation:
+            PlatformEndToEnd(run)
+        )
+    else if mode.equals(LANGUAGE_E2E_MODE):
+        parse_end_to_end(rest).map(pure func(run: EndToEndRun) -> Invocation:
+            LanguageEndToEnd(run)
+        )
+    else if mode.equals(SELECTED_E2E_MODE):
+        parse_end_to_end(rest.take(END_TO_END_ARGUMENTS)).map(
+            pure func(run: EndToEndRun) -> Invocation:
+                SelectedEndToEnd(run, rest.drop(END_TO_END_ARGUMENTS))
+        )
+    else if mode.equals(THREAD_SANITIZER_MODE):
+        parse_thread_sanitized(rest)
+    else:
+        Err(USAGE)

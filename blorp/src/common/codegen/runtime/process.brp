@@ -1,0 +1,1179 @@
+import:
+    ../../utils/text: concat
+    ./list: list_root_allocation, list_slot_store
+
+
+-- The process and fs operations, the thread pool, and print and print_error
+-- must request declarations before any headers. glibc declares realpath only
+-- with _XOPEN_SOURCE, and flockfile, which the prints lock their stream with,
+-- only with _POSIX_C_SOURCE. macOS hides F_BARRIERFSYNC unless _DARWIN_C_SOURCE
+-- is defined; fs.write_text uses both. glibc also hides readdir's DT_ codes,
+-- which fs.list_directory reads, unless _DEFAULT_SOURCE is defined.
+PROCESS_POSIX_PRELUDE: String =
+    raw
+        |#ifndef _POSIX_C_SOURCE
+        |#define _POSIX_C_SOURCE 200809L
+        |#elif _POSIX_C_SOURCE < 200809L
+        |#error the Blorp runtime requires POSIX.1-2008 declarations
+        |#endif
+        |#ifndef _XOPEN_SOURCE
+        |#define _XOPEN_SOURCE 700
+        |#endif
+        |#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+        |#define _DARWIN_C_SOURCE
+        |#endif
+        |#ifndef _DEFAULT_SOURCE
+        |#define _DEFAULT_SOURCE
+        |#endif
+        |
+
+
+-- Emitted once for the whole program, however many process operations it
+-- calls. No operation calls every function, so they have external linkage,
+-- as fs's helpers do. The codes are the private ABI between the
+-- natives and standard_library/_launch.brp, which mirrors them: natives return
+-- only Ints, Strings and Lists of them, so an Exit is its kind times
+-- BLORP_PROCESS_EXIT_SPAN plus its status or signal, and an error is its
+-- detail times BLORP_PROCESS_TAG_SPAN plus its tag. The detail is an fs error
+-- code (FS_HELPERS_RUNTIME) for LaunchFailed and DirectoryFailed, an Exit code
+-- for the UTF-8 kinds, and 0 for the rest.
+PROCESS_HELPERS_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <fcntl.h>
+        |#include <limits.h>
+        |#include <poll.h>
+        |#include <pthread.h>
+        |#include <signal.h>
+        |#include <sys/resource.h>
+        |#include <sys/types.h>
+        |#include <sys/stat.h>
+        |#include <sys/wait.h>
+        |#include <unistd.h>
+        |extern char **environ;
+        |enum {
+        |    BLORP_PROCESS_OK = 1,
+        |    BLORP_PROCESS_ERROR = 0,
+        |    BLORP_PROCESS_PRIVATE_FD = STDERR_FILENO + 1,
+        |    BLORP_PROCESS_POLL_MS = 10,
+        |    BLORP_PROCESS_EXEC_FAILURE_EXIT = 127
+        |};
+        |enum {
+        |    BLORP_PROCESS_EXIT_SPAN = 256,
+        |    BLORP_PROCESS_EXITED = 0,
+        |    BLORP_PROCESS_SIGNALED = 1,
+        |    BLORP_PROCESS_CANCELLED = 2
+        |};
+        |enum {
+        |    BLORP_PROCESS_TAG_SPAN = 16,
+        |    BLORP_PROCESS_LAUNCH_FAILED = 1,
+        |    BLORP_PROCESS_NOT_EXECUTABLE = 2,
+        |    BLORP_PROCESS_DIRECTORY_FAILED = 3,
+        |    BLORP_PROCESS_CONTAINS_NUL = 4,
+        |    BLORP_PROCESS_STDOUT_NOT_UTF8 = 5,
+        |    BLORP_PROCESS_STDERR_NOT_UTF8 = 6,
+        |    BLORP_PROCESS_NOT_ON_PATH = 7,
+        |    BLORP_PROCESS_TERMINAL_HELD = 8
+        |};
+        |/* A reply the library cannot decode is a defect in this runtime, never an outcome:
+        | * the natives and the library ship together, so it is reported and the program
+        | * aborts, as on a failed allocation. process.fault reaches it from the library. */
+        |_Noreturn void blorp_process_defect(const char *message) {
+        |    (void)fprintf(stderr, "blorp: process runtime defect: %s\n", message);
+        |    abort();
+        |}
+        |/* Every Exit code and error code is checked here, before any reply carries it. */
+        |int64_t blorp_process_exit(int kind, int value) {
+        |    if (kind < BLORP_PROCESS_EXITED || kind > BLORP_PROCESS_CANCELLED || value < 0 ||
+        |        value >= BLORP_PROCESS_EXIT_SPAN) {
+        |        blorp_process_defect("an Exit outside the codes the library decodes");
+        |    }
+        |    return (int64_t)kind * BLORP_PROCESS_EXIT_SPAN + value;
+        |}
+        |int64_t blorp_process_error(int64_t detail, int tag) {
+        |    if (tag < BLORP_PROCESS_LAUNCH_FAILED || tag > BLORP_PROCESS_TERMINAL_HELD ||
+        |        detail > INT64_MAX / BLORP_PROCESS_TAG_SPAN || detail < INT64_MIN / BLORP_PROCESS_TAG_SPAN) {
+        |        blorp_process_defect("an error code outside the tags the library decodes");
+        |    }
+        |    return detail * BLORP_PROCESS_TAG_SPAN + tag;
+        |}
+        |int blorp_process_close(int *descriptor) {
+        |    if (*descriptor < 0) {
+        |        return 0;
+        |    }
+        |    const int current = *descriptor;
+        |    *descriptor = -1;
+        |    /* Retrying close after EINTR can close a reused descriptor on supported POSIX. */
+        |    if (close(current) == 0) {
+        |        return 0;
+        |    }
+        |    return errno;
+        |}
+        |int blorp_process_private(int descriptor) {
+        |    if (descriptor < 0) {
+        |        return -1;
+        |    }
+        |    int private_descriptor = descriptor;
+        |    if (descriptor < BLORP_PROCESS_PRIVATE_FD) {
+        |        private_descriptor = fcntl(descriptor, F_DUPFD_CLOEXEC, BLORP_PROCESS_PRIVATE_FD);
+        |        const int saved_errno = errno;
+        |        if (close(descriptor) != 0) {
+        |            const int problem = errno;
+        |            if (private_descriptor >= 0) {
+        |                (void)close(private_descriptor);
+        |            }
+        |            errno = problem;
+        |            return -1;
+        |        }
+        |        if (private_descriptor < 0) {
+        |            errno = saved_errno;
+        |            return -1;
+        |        }
+        |    }
+        |    if (fcntl(private_descriptor, F_SETFD, FD_CLOEXEC) != 0) {
+        |        const int saved_errno = errno;
+        |        (void)close(private_descriptor);
+        |        errno = saved_errno;
+        |        return -1;
+        |    }
+        |    return private_descriptor;
+        |}
+        |/* Making descriptors holds the read side; fork holds the write side, as Go's ForkLock
+        | * does, so no child is forked between pipe() and FD_CLOEXEC. Never held while waiting
+        | * for a child. External linkage: a program that never forks would warn on an unused
+        | * static. A native that forks without exec must not inherit it held. */
+        |pthread_rwlock_t blorp_process_fork_lock = PTHREAD_RWLOCK_INITIALIZER;
+        |/* Taking or releasing the fork lock aborts on any failure, as the literal lock does: a
+        | * lock that fails is corrupt, and going on would hang or race later. */
+        |void blorp_process_fork_lock_read(void) {
+        |    if (pthread_rwlock_rdlock(&blorp_process_fork_lock) != 0) {
+        |        abort();
+        |    }
+        |}
+        |void blorp_process_fork_lock_write(void) {
+        |    if (pthread_rwlock_wrlock(&blorp_process_fork_lock) != 0) {
+        |        abort();
+        |    }
+        |}
+        |void blorp_process_fork_lock_release(void) {
+        |    if (pthread_rwlock_unlock(&blorp_process_fork_lock) != 0) {
+        |        abort();
+        |    }
+        |}
+        |/* A fresh pipe with both ends private. Returns 0 or the errno; either end may be
+        | * left open for the caller's cleanup. macOS has no pipe2, so the ends are made private
+        | * after pipe(), under the fork lock's read side. */
+        |int blorp_process_pipe(int ends[2]) {
+        |    blorp_process_fork_lock_read();
+        |    int made[2];
+        |    int number = pipe(made) == 0 ? 0 : errno;
+        |    if (number == 0) {
+        |        ends[0] = blorp_process_private(made[0]);
+        |        number = ends[0] < 0 ? errno : 0;
+        |        ends[1] = blorp_process_private(made[1]);
+        |        if (number == 0 && ends[1] < 0) {
+        |            number = errno;
+        |        }
+        |    }
+        |    blorp_process_fork_lock_release();
+        |    return number;
+        |}
+        |/* SIGINT and SIGQUIT as the caller had them (PROCESS_DECISIONS.md, P9). */
+        |struct blorp_process_dispositions {
+        |    struct sigaction interrupt;
+        |    struct sigaction quit;
+        |};
+        |/* run ignores SIGINT and SIGQUIT, process-wide, from before its fork until its child is
+        | * reaped, and runs on several threads overlap. So the swap is counted, as glibc's system()
+        | * counts it: the first run in saves the caller's dispositions and the last one out
+        | * restores them. The count and the dispositions change only under the fork lock's write
+        | * side, which exit_interrupted holds too, so a fork sees no swap or a whole one. `saved`
+        | * is the caller's while `holders` is above 0. */
+        |struct blorp_process_interrupts {
+        |    int64_t holders;
+        |    struct blorp_process_dispositions saved;
+        |};
+        |struct blorp_process_interrupts blorp_process_interrupt_swap;
+        |/* The soft descriptor limit before blorp_blocking_start raised it: recorded once before
+        | * any fiber or helper exists, read-only afterwards, and restored in every forked child. */
+        |struct rlimit blorp_process_original_nofile;
+        |int blorp_process_restore_nofile = 0;
+        |void blorp_process_record_nofile(struct rlimit original) {
+        |    blorp_process_original_nofile = original;
+        |    blorp_process_restore_nofile = 1;
+        |}
+        |int blorp_process_signal(pid_t child, int group) {
+        |    int status;
+        |    do {
+        |        status = kill(group ? -child : child, SIGKILL);
+        |    } while (status != 0 && errno == EINTR);
+        |    return status == 0 || errno == ESRCH ? 0 : errno;
+        |}
+        |/* Only direct-child termination/reaping is guaranteed. Darwin returns EPERM
+        | * for zombie-only groups, so group signals are best-effort cleanup attempts.
+        | * Keep the leader unreaped until both attempts to prevent PID/PGID reuse. */
+        |int blorp_process_reap(pid_t child, int *status) {
+        |    (void)blorp_process_signal(child, 1);
+        |    int failure = blorp_process_signal(child, 0);
+        |    siginfo_t observed;
+        |    memset(&observed, 0, sizeof observed);
+        |    int waited;
+        |    do {
+        |        waited = waitid(P_PID, (id_t)child, &observed, WEXITED | WNOWAIT);
+        |    } while (waited != 0 && errno == EINTR);
+        |    if (waited != 0) {
+        |        failure = errno;
+        |    }
+        |    /* ECHILD means the reservation is lost; never signal that number again. */
+        |    if (waited == 0) {
+        |        (void)blorp_process_signal(child, 1);
+        |    }
+        |    pid_t reaped;
+        |    do {
+        |        reaped = waitpid(child, status, 0);
+        |    } while (reaped < 0 && errno == EINTR);
+        |    if (reaped != child) {
+        |        return errno;
+        |    }
+        |    return failure;
+        |}
+        |
+
+
+-- What capture and run both need: the checks of their inputs, the child's argv and
+-- environment, the exec report's pipe and its decoding, and the end of the child.
+-- Emitted after the fs helpers, which it calls.
+PROCESS_LAUNCH_RUNTIME: String =
+    raw
+        |enum {
+        |    BLORP_PROCESS_STAGE_SETUP = 1,
+        |    BLORP_PROCESS_STAGE_DIRECTORY = 2,
+        |    BLORP_PROCESS_STAGE_EXEC = 3
+        |};
+        |/* The fs kinds SystemCallError names, which LaunchFailed and DirectoryFailed carry. */
+        |enum {
+        |    BLORP_PROCESS_SYSTEM_CALL_KINDS = BLORP_FS_KIND(NOT_FOUND) | BLORP_FS_KIND(PERMISSION_DENIED) | BLORP_FS_KIND(NOT_A_DIRECTORY)
+        |};
+        |/* The elements of a List[String], whatever its C type is called. */
+        |struct blorp_process_strings {
+        |    struct blorp_string *const *values;
+        |    int64_t length;
+        |};
+        |struct blorp_process_launch {
+        |    char **argv;
+        |    char **envp;
+        |};
+        |static int64_t blorp_process_launch_error(int number) {
+        |    return blorp_process_error(blorp_fs_errno_code_within(number, BLORP_PROCESS_SYSTEM_CALL_KINDS), BLORP_PROCESS_LAUNCH_FAILED);
+        |}
+        |static int blorp_process_nonblocking(int descriptor) {
+        |    const int flags = fcntl(descriptor, F_GETFL);
+        |    if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) != 0) {
+        |        return errno;
+        |    }
+        |    return 0;
+        |}
+        |/* Whether `cancel` is readable, without reading it: the blocking pool drains it. */
+        |static int blorp_process_cancelled(int cancel) {
+        |    if (cancel < 0) {
+        |        return 0;
+        |    }
+        |    struct pollfd watched = {cancel, POLLIN, 0};
+        |    int found;
+        |    do {
+        |        found = poll(&watched, 1, 0);
+        |    } while (found < 0 && errno == EINTR);
+        |    return found > 0 && (watched.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        |}
+        |/* Whether an inherited "NAME=value" entry has a name the command sets or removes. */
+        |static int blorp_process_overridden(const char *inherited, struct blorp_string *const changes[],
+        |                                    size_t count) {
+        |    const size_t length = strcspn(inherited, "=");
+        |    for (size_t index = 0; index < count; index++) {
+        |        const char *change = changes[index]->bytes;
+        |        if (strcspn(change, "=") == length && memcmp(change, inherited, length) == 0) {
+        |            return 1;
+        |        }
+        |    }
+        |    return 0;
+        |}
+        |static int64_t blorp_process_stage_error(int stage, int number) {
+        |    if (stage == BLORP_PROCESS_STAGE_DIRECTORY) {
+        |        return blorp_process_error(blorp_fs_errno_code_within(number, BLORP_PROCESS_SYSTEM_CALL_KINDS), BLORP_PROCESS_DIRECTORY_FAILED);
+        |    }
+        |    if (stage == BLORP_PROCESS_STAGE_EXEC && number == ENOEXEC) {
+        |        return blorp_process_error(0, BLORP_PROCESS_NOT_EXECUTABLE);
+        |    }
+        |    if (stage != BLORP_PROCESS_STAGE_SETUP && stage != BLORP_PROCESS_STAGE_EXEC) {
+        |        blorp_process_defect("an exec report with a stage the child never writes");
+        |    }
+        |    return blorp_process_launch_error(number);
+        |}
+        |/* Reads what the exec report holds now into `reported`, closing it at end of file.
+        | * Returns 0, or the errno of a failed read. */
+        |static int blorp_process_read_report(int *descriptor, int reported[2], size_t *received) {
+        |    const ssize_t amount = read(*descriptor, (unsigned char *)reported + *received,
+        |                                sizeof(int[2]) - *received);
+        |    if (amount > 0) {
+        |        *received += (size_t)amount;
+        |    } else if (amount == 0) {
+        |        (void)blorp_process_close(descriptor);
+        |    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        |        return errno;
+        |    }
+        |    return 0;
+        |}
+        |/* Rejects a NUL in the program, an argument, the environment or the directory before any
+        | * system call. Returns 0, or the error code; `place` is the directory, or NULL for none. */
+        |static int64_t blorp_process_check(const struct blorp_string *program,
+        |                                   struct blorp_process_strings arguments,
+        |                                   struct blorp_process_strings directory,
+        |                                   struct blorp_process_strings environment, const char **place) {
+        |    int nul = blorp_fs_has_nul(program);
+        |    for (int64_t index = 0; index < arguments.length; index++) {
+        |        nul = nul || blorp_fs_has_nul(arguments.values[index]);
+        |    }
+        |    for (int64_t index = 0; index < environment.length; index++) {
+        |        nul = nul || blorp_fs_has_nul(environment.values[index]);
+        |    }
+        |    if (nul) {
+        |        return blorp_process_error(0, BLORP_PROCESS_CONTAINS_NUL);
+        |    }
+        |    *place = NULL;
+        |    if (directory.length > 0) {
+        |        if (blorp_fs_has_nul(directory.values[0])) {
+        |            return blorp_process_error(BLORP_FS_PATH_CONTAINS_NUL, BLORP_PROCESS_DIRECTORY_FAILED);
+        |        }
+        |        *place = directory.values[0]->bytes;
+        |    }
+        |    return 0;
+        |}
+        |/* Returns 0 if the caller can wait for its child, or the error code: with SIGCHLD ignored
+        | * the system would reap the child itself and the wait would report ECHILD, so that is
+        | * reported before anything starts. */
+        |static int64_t blorp_process_check_waitable(void) {
+        |    struct sigaction disposition;
+        |    if (sigaction(SIGCHLD, NULL, &disposition) != 0) {
+        |        return blorp_process_launch_error(errno);
+        |    }
+        |    if (disposition.sa_handler != SIG_DFL || (disposition.sa_flags & SA_NOCLDWAIT) != 0) {
+        |        return blorp_process_launch_error(ECHILD);
+        |    }
+        |    return 0;
+        |}
+        |/* Builds argv and the environment. It cannot fail, so it returns the launch rather than
+        | * filling one: no caller holds a launch that a failure left unset. GCC cannot see that
+        | * every error code is nonzero, and warned that such a launch could reach exec. */
+        |static struct blorp_process_launch blorp_process_prepare(const struct blorp_string *program,
+        |                                                         struct blorp_process_strings arguments,
+        |                                                         struct blorp_process_strings environment) {
+        |    if ((uintmax_t)arguments.length > (uintmax_t)(SIZE_MAX / sizeof(char *) - 2)) {
+        |        abort();
+        |    }
+        |    const size_t count = (size_t)arguments.length;
+        |    char **argv = blorp_memory_allocate((count + 2) * sizeof *argv);
+        |    if (argv == NULL) {
+        |        abort();
+        |    }
+        |    /* Strings already have a trailing NUL; their owners outlive this synchronous call. */
+        |    argv[0] = (char *)program->bytes;
+        |    for (size_t index = 0; index < count; index++) {
+        |        argv[index + 1] = arguments.values[index]->bytes;
+        |    }
+        |    argv[count + 1] = NULL;
+        |    /* The inherited environment, without every name the command sets or removes,
+        |     * then each "NAME=value" it sets. The changes have no NUL, so each is a C string. */
+        |    const size_t changes = (size_t)environment.length;
+        |    size_t inherited = 0;
+        |    while (environ[inherited] != NULL) {
+        |        inherited++;
+        |    }
+        |    char **envp = blorp_memory_allocate((inherited + changes + 1) * sizeof *envp);
+        |    if (envp == NULL) {
+        |        abort();
+        |    }
+        |    size_t kept = 0;
+        |    for (size_t index = 0; index < inherited; index++) {
+        |        if (!blorp_process_overridden(environ[index], environment.values, changes)) {
+        |            envp[kept++] = environ[index];
+        |        }
+        |    }
+        |    for (size_t index = 0; index < changes; index++) {
+        |        if (strchr(environment.values[index]->bytes, '=') != NULL) {
+        |            envp[kept++] = environment.values[index]->bytes;
+        |        }
+        |    }
+        |    envp[kept] = NULL;
+        |    return (struct blorp_process_launch){argv, envp};
+        |}
+        |static void blorp_process_release_launch(struct blorp_process_launch *launch) {
+        |    blorp_memory_release(launch->argv);
+        |    blorp_memory_release(launch->envp);
+        |}
+        |/* What a signal is in the child until exec: ignored if the caller had it ignored, else the
+        | * default, so that a handler of the caller's never runs in the forked child. Async-signal-safe. */
+        |static int blorp_process_child_signal(int number, const struct sigaction *saved) {
+        |    if ((saved->sa_flags & SA_SIGINFO) == 0 && saved->sa_handler == SIG_IGN) {
+        |        return 0;
+        |    }
+        |    struct sigaction action;
+        |    memset(&action, 0, sizeof action);
+        |    action.sa_handler = SIG_DFL;
+        |    return sigemptyset(&action.sa_mask) == 0 && sigaction(number, &action, NULL) == 0 ? 0 : errno;
+        |}
+        |/* Sets SIGINT and SIGQUIT in the child as the caller had them, from a run's swap. Returns 0,
+        | * or the errno. Async-signal-safe. */
+        |static int blorp_process_child_interrupts(const struct blorp_process_dispositions *caller) {
+        |    const int interrupt = blorp_process_child_signal(SIGINT, &caller->interrupt);
+        |    return interrupt != 0 ? interrupt : blorp_process_child_signal(SIGQUIT, &caller->quit);
+        |}
+        |/* The end of every child: only async-signal-safe operations execute between fork and
+        | * execve/_exit. `failure` is the errno of the setup the caller's child already did, or 0.
+        | * Enters the directory, so that a relative program is found from there, then execs. A
+        | * failure reports the stage and errno on `report`, then exits. */
+        |static void blorp_process_child_tail(int failure, int report, const char *directory,
+        |                                     char *const arguments[], char *const environment[]) {
+        |    int stage = BLORP_PROCESS_STAGE_SETUP;
+        |    if (failure == 0 && blorp_process_restore_nofile) {
+        |        (void)setrlimit(RLIMIT_NOFILE, &blorp_process_original_nofile);
+        |    }
+        |    if (failure == 0 && directory != NULL) {
+        |        stage = BLORP_PROCESS_STAGE_DIRECTORY;
+        |        failure = chdir(directory) == 0 ? 0 : errno;
+        |    }
+        |    if (failure == 0) {
+        |        stage = BLORP_PROCESS_STAGE_EXEC;
+        |        execve(arguments[0], arguments, environment);
+        |        failure = errno;
+        |    }
+        |    const int reported[2] = {stage, failure};
+        |    const unsigned char *bytes = (const unsigned char *)reported;
+        |    size_t remaining = sizeof reported;
+        |    while (remaining != 0) {
+        |        const ssize_t written = write(report, bytes, remaining);
+        |        if (written < 0 && errno == EINTR) {
+        |            continue;
+        |        }
+        |        if (written <= 0) {
+        |            break;
+        |        }
+        |        bytes += (size_t)written;
+        |        remaining -= (size_t)written;
+        |    }
+        |    _exit(BLORP_PROCESS_EXEC_FAILURE_EXIT);
+        |}
+        |
+
+
+-- What capture needs beside the shared helpers: the output and input
+-- buffers and the child. Only capture calls these.
+private CAPTURE_SUPPORT: String =
+    raw
+        |enum {
+        |    BLORP_PROCESS_READ_CHUNK = 65536,
+        |    /* The most the final drain takes from a stream: beyond any pipe's buffer, yet bounded. */
+        |    BLORP_PROCESS_DRAIN_LIMIT = 16 * 1024 * 1024,
+        |    /* Room for the decimal text of any Exit code. */
+        |    BLORP_PROCESS_EXIT_TEXT = 24
+        |};
+        |/* What one stream has printed so far, and its pipe until end of file. */
+        |struct blorp_process_output {
+        |    int descriptor;
+        |    char *bytes;
+        |    size_t used;
+        |    size_t capacity;
+        |};
+        |/* The stdin text, and its pipe until all of it is written or the child closes its end. */
+        |struct blorp_process_input {
+        |    int descriptor;
+        |    const char *bytes;
+        |    size_t length;
+        |    size_t written;
+        |};
+        |/* Reads once, or with `drain` until the pipe is empty or DRAIN_LIMIT bytes are taken, so a
+        | * writer that never pauses cannot hold the poll loop past a cancel or the final drain
+        | * open. Returns 0, or the errno of a failed read, and closes the descriptor at end of file.
+        | * Growth has no limit of its own: a failed allocation aborts, as it does everywhere. */
+        |static int blorp_process_read_available(struct blorp_process_output *output, int drain) {
+        |    size_t taken = 0;
+        |    while (output->descriptor >= 0 && taken < BLORP_PROCESS_DRAIN_LIMIT) {
+        |        if (output->capacity - output->used < BLORP_PROCESS_READ_CHUNK) {
+        |            if (output->capacity > SIZE_MAX / 2) {
+        |                abort();
+        |            }
+        |            const size_t grown_capacity = output->capacity * 2;
+        |            char *grown = blorp_memory_resize(output->bytes, grown_capacity);
+        |            if (grown == NULL) {
+        |                abort();
+        |            }
+        |            output->bytes = grown;
+        |            output->capacity = grown_capacity;
+        |        }
+        |        size_t request = output->capacity - output->used;
+        |        if (request > BLORP_FS_REQUEST_MAXIMUM) {
+        |            request = BLORP_FS_REQUEST_MAXIMUM;
+        |        }
+        |        const ssize_t received = read(output->descriptor, output->bytes + output->used, request);
+        |        if (received > 0) {
+        |            output->used += (size_t)received;
+        |            taken += (size_t)received;
+        |            if (!drain) {
+        |                return 0;
+        |            }
+        |        } else if (received == 0) {
+        |            return blorp_process_close(&output->descriptor);
+        |        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        |            return 0;
+        |        } else if (errno != EINTR) {
+        |            return errno;
+        |        }
+        |    }
+        |    return 0;
+        |}
+        |/* Writes what the pipe takes now, and closes it once everything is written, so the
+        | * child reads end of file. EPIPE means the child closed its stdin, which is not an
+        | * error: the rest of the text is dropped. Returns 0, or the errno of another failure. */
+        |static int blorp_process_write_available(struct blorp_process_input *input) {
+        |    while (input->descriptor >= 0 && input->written < input->length) {
+        |        size_t request = input->length - input->written;
+        |        if (request > BLORP_FS_REQUEST_MAXIMUM) {
+        |            request = BLORP_FS_REQUEST_MAXIMUM;
+        |        }
+        |        const ssize_t sent = write(input->descriptor, input->bytes + input->written, request);
+        |        if (sent > 0) {
+        |            input->written += (size_t)sent;
+        |        } else if (sent < 0 && errno == EPIPE) {
+        |            (void)blorp_process_close(&input->descriptor);
+        |        } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+        |            return 0;
+        |        } else if (errno != EINTR) {
+        |            return errno;
+        |        }
+        |    }
+        |    if (input->descriptor >= 0) {
+        |        (void)blorp_process_close(&input->descriptor);
+        |    }
+        |    return 0;
+        |}
+        |/* The child leads its own group, then takes its streams. Only the child creates its
+        | * group: when the parent also called setpgid, Darwin returned EPERM to whichever call
+        | * lost the race. Until the child's call runs, a group signal finds no group and the
+        | * direct signal kills it. `swapped` is the caller's SIGINT and SIGQUIT while a run on
+        | * another thread ignores them, which the child takes back, or NULL. */
+        |static void blorp_process_capture_child(int input, int output, int errors, int report,
+        |                                        const struct blorp_process_dispositions *swapped,
+        |                                        const char *directory, char *const arguments[],
+        |                                        char *const environment[]) {
+        |    int failure = setpgid(0, 0) == 0 ? 0 : errno;
+        |    if (failure == 0 && (dup2(input, STDIN_FILENO) < 0 || dup2(output, STDOUT_FILENO) < 0 ||
+        |                         dup2(errors, STDERR_FILENO) < 0)) {
+        |        failure = errno;
+        |    }
+        |    if (failure == 0 && swapped != NULL) {
+        |        failure = blorp_process_child_interrupts(swapped);
+        |    }
+        |    blorp_process_child_tail(failure, report, directory, arguments, environment);
+        |}
+        |
+
+
+-- Validation, the launch and the poll loop.
+private CAPTURE_BODY: String =
+    raw
+        |    const struct blorp_process_strings argument_strings = {arguments->values, arguments->length};
+        |    const struct blorp_process_strings directory_strings = {directory->values, directory->length};
+        |    const struct blorp_process_strings environment_strings = {environment->values, environment->length};
+        |    const char *place = NULL;
+        |    int64_t failure = blorp_process_check(program, argument_strings, directory_strings,
+        |                                          environment_strings, &place);
+        |    if (failure != 0) {
+        |        *error = failure;
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    if (blorp_process_cancelled(cancel)) {
+        |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_CANCELLED, 0), "", 0, 0, "", 0, 0);
+        |    }
+        |    failure = blorp_process_check_waitable();
+        |    if (failure != 0) {
+        |        *error = failure;
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    struct blorp_process_launch launch =
+        |        blorp_process_prepare(program, argument_strings, environment_strings);
+        |    struct blorp_process_output out = {-1, NULL, 0, 0}, err = {-1, NULL, 0, 0};
+        |    struct blorp_process_input in = {-1, NULL, 0, 0};
+        |    int stdout_pipe[2] = {-1, -1}, stderr_pipe[2] = {-1, -1}, stdin_pipe[2] = {-1, -1};
+        |    int report[2] = {-1, -1};
+        |    int cancelled = 0, number = 0, status = 0;
+        |    pid_t child = -1;
+        |    out.bytes = blorp_memory_allocate(BLORP_PROCESS_READ_CHUNK);
+        |    err.bytes = blorp_memory_allocate(BLORP_PROCESS_READ_CHUNK);
+        |    if (out.bytes == NULL || err.bytes == NULL) {
+        |        abort();
+        |    }
+        |    out.capacity = err.capacity = BLORP_PROCESS_READ_CHUNK;
+        |    number = blorp_process_pipe(stdout_pipe);
+        |    if (number == 0) {
+        |        number = blorp_process_pipe(stderr_pipe);
+        |    }
+        |    if (number == 0 && input->length > 0) {
+        |        number = blorp_process_pipe(stdin_pipe);
+        |    } else if (number == 0) {
+        |        stdin_pipe[0] = blorp_process_private(open("/dev/null", O_RDONLY | O_CLOEXEC));
+        |        number = stdin_pipe[0] < 0 ? errno : 0;
+        |    }
+        |    if (number == 0) {
+        |        number = blorp_process_pipe(report);
+        |    }
+        |    const int parent_ends[] = {stdout_pipe[0], stderr_pipe[0], stdin_pipe[1], report[0]};
+        |    for (size_t index = 0; number == 0 && index < sizeof parent_ends / sizeof *parent_ends; index++) {
+        |        if (parent_ends[index] >= 0) {
+        |            number = blorp_process_nonblocking(parent_ends[index]);
+        |        }
+        |    }
+        |    struct blorp_process_dispositions caller;
+        |    const struct blorp_process_dispositions *swapped = NULL;
+        |    if (number == 0) {
+        |        blorp_process_fork_lock_write();
+        |        if (blorp_process_interrupt_swap.holders > 0) {
+        |            caller = blorp_process_interrupt_swap.saved;
+        |            swapped = &caller;
+        |        }
+        |        child = fork();
+        |        number = child < 0 ? errno : 0;
+        |        if (child != 0) {
+        |            blorp_process_fork_lock_release();
+        |        }
+        |    }
+        |    if (child == 0) {
+        |        blorp_process_capture_child(stdin_pipe[0], stdout_pipe[1], stderr_pipe[1], report[1],
+        |                                    swapped, place, launch.argv, launch.envp);
+        |    }
+        |    if (number != 0) {
+        |        failure = blorp_process_launch_error(number);
+        |        goto cleanup;
+        |    }
+        |    (void)blorp_process_close(&stdout_pipe[1]);
+        |    (void)blorp_process_close(&stderr_pipe[1]);
+        |    (void)blorp_process_close(&stdin_pipe[0]);
+        |    (void)blorp_process_close(&report[1]);
+        |    out.descriptor = stdout_pipe[0];
+        |    err.descriptor = stderr_pipe[0];
+        |    stdout_pipe[0] = stderr_pipe[0] = -1;
+        |    if (input->length > 0) {
+        |        in.descriptor = stdin_pipe[1];
+        |        in.bytes = input->values[0]->bytes;
+        |        in.length = (size_t)input->values[0]->length;
+        |        stdin_pipe[1] = -1;
+        |        blorp_guard_sigpipe();
+        |        number = blorp_process_write_available(&in);
+        |    }
+        |    /* One loop over the three pipes, the exec report and the cancel descriptor. It ends when
+        |     * the child has exited; a grandchild may still hold a pipe, so it never waits for the
+        |     * pipes to close. */
+        |    int reported[2] = {0, 0};
+        |    size_t received = 0;
+        |    while (number == 0) {
+        |        struct pollfd ready[5];
+        |        nfds_t watched = 0;
+        |        const int watched_fds[] = {out.descriptor, err.descriptor, in.descriptor, report[0], cancel};
+        |        for (size_t index = 0; index < 5; index++) {
+        |            if (watched_fds[index] >= 0) {
+        |                ready[watched].fd = watched_fds[index];
+        |                ready[watched].events = index == 2 ? POLLOUT : POLLIN;
+        |                ready[watched].revents = 0;
+        |                watched++;
+        |            }
+        |        }
+        |        if (poll(ready, watched, BLORP_PROCESS_POLL_MS) < 0 && errno != EINTR) {
+        |            number = errno;
+        |            break;
+        |        }
+        |        int cancel_fired = 0;
+        |        for (nfds_t index = 0; number == 0 && index < watched; index++) {
+        |            if (ready[index].revents == 0) {
+        |                continue;
+        |            }
+        |            if (ready[index].fd == out.descriptor) {
+        |                number = blorp_process_read_available(&out, 0);
+        |            } else if (ready[index].fd == err.descriptor) {
+        |                number = blorp_process_read_available(&err, 0);
+        |            } else if (ready[index].fd == in.descriptor) {
+        |                number = blorp_process_write_available(&in);
+        |            } else if (ready[index].fd == report[0]) {
+        |                number = blorp_process_read_report(&report[0], reported, &received);
+        |            } else if (cancel >= 0 && ready[index].fd == cancel &&
+        |                       (ready[index].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        |                cancel_fired = 1;
+        |            }
+        |        }
+        |        siginfo_t observed;
+        |        memset(&observed, 0, sizeof observed);
+        |        if (number == 0 && waitid(P_PID, (id_t)child, &observed, WEXITED | WNOHANG | WNOWAIT) != 0 &&
+        |            errno != EINTR) {
+        |            number = errno;
+        |        }
+        |        const int exited = observed.si_pid == child;
+        |        /* A child that has gone has written its report or never will: read what is there
+        |         * once and stop, so a descriptor an unrelated fork inherited cannot hold us. */
+        |        if (number == 0 && exited && report[0] >= 0) {
+        |            number = blorp_process_read_report(&report[0], reported, &received);
+        |        }
+        |        if (number != 0) {
+        |            break;
+        |        }
+        |        if (received == sizeof reported) {
+        |            failure = blorp_process_stage_error(reported[0], reported[1]);
+        |            break;
+        |        }
+        |        if (received != 0 && (exited || report[0] < 0)) {
+        |            blorp_process_defect("a partial exec report");
+        |        }
+        |        if (!exited && cancel_fired) {
+        |            cancelled = 1;
+        |            break;
+        |        }
+        |        if (exited) {
+        |            break;
+        |        }
+        |    }
+        |    if (number != 0 && failure == 0) {
+        |        failure = blorp_process_launch_error(number);
+        |    }
+        |cleanup:
+        |    if (child > 0) {
+        |        const int problem = blorp_process_reap(child, &status);
+        |        if (problem != 0 && failure == 0) {
+        |            failure = blorp_process_launch_error(problem);
+        |        }
+        |    }
+        |    /* The group is gone, so only what is already buffered is read, up to a limit. */
+        |    if (failure == 0) {
+        |        number = blorp_process_read_available(&out, 1);
+        |        if (number == 0) {
+        |            number = blorp_process_read_available(&err, 1);
+        |        }
+        |        if (number != 0) {
+        |            failure = blorp_process_launch_error(number);
+        |        }
+        |    }
+        |    int *descriptors[] = {&out.descriptor, &err.descriptor, &in.descriptor, &stdout_pipe[0],
+        |                          &stdout_pipe[1], &stderr_pipe[0], &stderr_pipe[1], &stdin_pipe[0],
+        |                          &stdin_pipe[1], &report[0], &report[1]};
+        |    for (size_t index = 0; index < sizeof descriptors / sizeof *descriptors; index++) {
+        |        (void)blorp_process_close(descriptors[index]);
+        |    }
+        |    blorp_process_release_launch(&launch);
+        |    int64_t ended = 0;
+        |    if (cancelled) {
+        |        ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
+        |    } else if (WIFSIGNALED(status)) {
+        |        ended = blorp_process_exit(BLORP_PROCESS_SIGNALED, WTERMSIG(status));
+        |    } else {
+        |        ended = blorp_process_exit(BLORP_PROCESS_EXITED, WEXITSTATUS(status));
+        |    }
+        |    if (failure == 0 && (cancelled || WIFSIGNALED(status))) {
+        |        size_t missing = 0;
+        |        out.used -= blorp_fs_utf8_partial(out.bytes, out.used, &missing);
+        |        err.used -= blorp_fs_utf8_partial(err.bytes, err.used, &missing);
+        |    }
+        |    int64_t out_code_points = 0;
+        |    int64_t err_code_points = 0;
+        |    if (failure == 0 && !blorp_utf8_validate_count(out.bytes, out.used, &out_code_points)) {
+        |        failure = blorp_process_error(ended, BLORP_PROCESS_STDOUT_NOT_UTF8);
+        |    } else if (failure == 0 && !blorp_utf8_validate_count(err.bytes, err.used, &err_code_points)) {
+        |        failure = blorp_process_error(ended, BLORP_PROCESS_STDERR_NOT_UTF8);
+        |    }
+        |    uint8_t succeeded = BLORP_PROCESS_ERROR;
+        |    if (failure == 0) {
+        |        succeeded = blorp_process_reply(captured, ended, out.bytes, out.used, out_code_points,
+        |                                        err.bytes, err.used, err_code_points);
+        |    } else {
+        |        *error = failure;
+        |    }
+        |    blorp_memory_release(out.bytes);
+        |    blorp_memory_release(err.bytes);
+        |    return succeeded;
+        |}
+        |
+
+
+-- The emitter supplies the String-list C type from its existing typed key.
+-- blorp_process_reply has external linkage so native_jobs.brp's cancelled
+-- launch reply can call it too. Its callers have validated `out` and `err` and
+-- pass the scalars each spells.
+pure func process_capture_command_runtime(list_type: String) -> String:
+    "\n"
+        .concat(CAPTURE_SUPPORT)
+        .concat(
+            "uint8_t blorp_process_reply(${list_type} *captured,int64_t ended,const char *out,size_t out_length,int64_t out_code_points,const char *err,size_t err_length,int64_t err_code_points){\n"
+        )
+        .concat(
+            "char text[BLORP_PROCESS_EXIT_TEXT];\nconst int length=snprintf(text,sizeof text,\"%lld\",(long long)ended);\nif(length<0||(size_t)length>=sizeof text){blorp_process_defect(\"an Exit code too long for its text\");}\n"
+        )
+        .concat(list_root_allocation(list_type, "result", "3"))
+        .concat(list_slot_store("result", "0", "blorp_string_from_bytes(text,(int64_t)length)"))
+        .concat(
+            list_slot_store(
+                "result",
+                "1",
+                "blorp_string_from_counted_bytes(out,(int64_t)out_length,out_code_points)"
+            )
+        )
+        .concat(
+            list_slot_store(
+                "result",
+                "2",
+                "blorp_string_from_counted_bytes(err,(int64_t)err_length,err_code_points)"
+            )
+        )
+        .concat("\n*captured=result;\nreturn BLORP_PROCESS_OK;\n}\n")
+        .concat(
+            "uint8_t blorp_process_capture_command_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error,int cancel){\n"
+        )
+        .concat(CAPTURE_BODY)
+        .concat(
+            "uint8_t blorp_process_capture_command(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error){\n"
+        )
+        .concat(
+            "return blorp_process_capture_command_cancellable(program,arguments,directory,environment,input,captured,error,-1);\n}\n"
+        )
+
+
+-- What run needs beside the launch helpers: the counted swap of the caller's two
+-- dispositions. Only run calls these.
+private RUN_SUPPORT: String =
+    raw
+        |/* Ignores both, saving how they were. Returns 0, or the errno; after a failure neither has
+        | * changed. */
+        |static int blorp_process_ignore_interrupts(struct blorp_process_dispositions *saved) {
+        |    struct sigaction ignore;
+        |    memset(&ignore, 0, sizeof ignore);
+        |    ignore.sa_handler = SIG_IGN;
+        |    if (sigemptyset(&ignore.sa_mask) != 0 || sigaction(SIGINT, &ignore, &saved->interrupt) != 0) {
+        |        return errno;
+        |    }
+        |    if (sigaction(SIGQUIT, &ignore, &saved->quit) != 0) {
+        |        const int problem = errno;
+        |        (void)sigaction(SIGINT, &saved->interrupt, NULL);
+        |        return problem;
+        |    }
+        |    return 0;
+        |}
+        |/* Sets both back to `saved`. Returns 0, or the errno of the first failure. */
+        |static int blorp_process_restore_interrupts(const struct blorp_process_dispositions *saved) {
+        |    const int interrupt = sigaction(SIGINT, &saved->interrupt, NULL) == 0 ? 0 : errno;
+        |    const int quit = sigaction(SIGQUIT, &saved->quit, NULL) == 0 ? 0 : errno;
+        |    return interrupt != 0 ? interrupt : quit;
+        |}
+        |/* The first run in ignores both, saving the caller's; every run gets those in `caller`, for
+        | * its child. Under the fork lock's write side. Returns 0, or the errno; after a failure
+        | * nothing has changed. */
+        |static int blorp_process_enter_interrupts(struct blorp_process_dispositions *caller) {
+        |    struct blorp_process_interrupts *swap = &blorp_process_interrupt_swap;
+        |    const int number = swap->holders == 0 ? blorp_process_ignore_interrupts(&swap->saved) : 0;
+        |    if (number == 0) {
+        |        swap->holders++;
+        |        *caller = swap->saved;
+        |    }
+        |    return number;
+        |}
+        |/* The last run out restores the caller's. Under the fork lock's write side. Returns 0, or
+        | * the errno of the first failure. Sets `unbalanced` when no run had ignored them, a
+        | * defect the caller reports once it has released the lock. */
+        |static int blorp_process_leave_interrupts(int *unbalanced) {
+        |    struct blorp_process_interrupts *swap = &blorp_process_interrupt_swap;
+        |    *unbalanced = swap->holders <= 0;
+        |    if (*unbalanced) {
+        |        return 0;
+        |    }
+        |    swap->holders--;
+        |    return swap->holders == 0 ? blorp_process_restore_interrupts(&swap->saved) : 0;
+        |}
+        |
+
+
+-- Validation, the launch and the wait. The child shares the caller's descriptors and
+-- process group, so there are no pipes, no poll loop and no group kill. SIGINT and
+-- SIGQUIT are ignored from before the fork until the child is reaped; the child
+-- starts with each as the caller had it. Once the swap is entered, every path
+-- reaches the one leave after the wait. Inside a terminal scope the child would get
+-- the raw terminal, so run refuses, from the phase its claim returns, under the fork
+-- lock's write side and before the swap, so nothing starts (TerminalHeld,
+-- TERMINAL_INPUT_PLAN.md's G26).
+private RUN_BODY: String =
+    raw
+        |    const struct blorp_process_strings argument_strings = {arguments->values, arguments->length};
+        |    const struct blorp_process_strings directory_strings = {directory->values, directory->length};
+        |    const struct blorp_process_strings environment_strings = {environment->values, environment->length};
+        |    const char *place = NULL;
+        |    int64_t failure = blorp_process_check(program, argument_strings, directory_strings,
+        |                                          environment_strings, &place);
+        |    if (failure != 0) {
+        |        *error = failure;
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    if (blorp_process_cancelled(cancel)) {
+        |        *ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
+        |        return BLORP_PROCESS_OK;
+        |    }
+        |    failure = blorp_process_check_waitable();
+        |    if (failure != 0) {
+        |        *error = failure;
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    struct blorp_process_launch launch =
+        |        blorp_process_prepare(program, argument_strings, environment_strings);
+        |    struct blorp_process_dispositions caller;
+        |    int report[2] = {-1, -1};
+        |    int entered = 0, held = 0, run_claimed = 0, cancelled = 0, status = 0;
+        |    pid_t child = -1;
+        |    int number = blorp_process_pipe(report);
+        |    if (number == 0) {
+        |        number = blorp_process_nonblocking(report[0]);
+        |    }
+        |    if (number == 0) {
+        |        /* What the caller printed comes before what the child prints, on a pipe as on a terminal.
+        |         * The console's flush guards SIGPIPE, so a reader that has gone does not end the caller,
+        |         * and arms the console's guarded close of stdout at exit. A failure is the next write's.
+        |         * Standard error is unbuffered, so its flush sends nothing and needs no guard. */
+        |        (void)blorp_console_flush_stream(stdout);
+        |        (void)fflush(stderr);
+        |        blorp_process_fork_lock_write();
+        |        run_claimed = blorp_terminal_begin_run();
+        |        held = !run_claimed;
+        |        if (run_claimed) {
+        |            number = blorp_process_enter_interrupts(&caller);
+        |            entered = number == 0;
+        |        }
+        |        if (entered) {
+        |            child = fork();
+        |            number = child < 0 ? errno : 0;
+        |        }
+        |        if (child != 0) {
+        |            blorp_process_fork_lock_release();
+        |        }
+        |    }
+        |    if (held) {
+        |        (void)blorp_process_close(&report[0]);
+        |        (void)blorp_process_close(&report[1]);
+        |        blorp_process_release_launch(&launch);
+        |        *error = blorp_process_error(0, BLORP_PROCESS_TERMINAL_HELD);
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    if (child == 0) {
+        |        blorp_process_child_tail(blorp_process_child_interrupts(&caller), report[1], place,
+        |                                 launch.argv, launch.envp);
+        |    }
+        |    (void)blorp_process_close(&report[1]);
+        |    int reported[2] = {0, 0};
+        |    size_t received = 0;
+        |    if (number == 0 && cancel >= 0) {
+        |        for (;;) {
+        |            siginfo_t observed;
+        |            memset(&observed, 0, sizeof observed);
+        |            if (waitid(P_PID, (id_t)child, &observed, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        |                if (errno == EINTR) {
+        |                    continue;
+        |                }
+        |                number = errno;
+        |                break;
+        |            }
+        |            if (observed.si_pid == child) {
+        |                break;
+        |            }
+        |            struct pollfd ready[2] = {{cancel, POLLIN, 0}, {report[0], POLLIN, 0}};
+        |            const nfds_t watched = report[0] >= 0 ? 2 : 1;
+        |            const int found = poll(ready, watched, BLORP_PROCESS_POLL_MS);
+        |            if (found < 0 && errno != EINTR) {
+        |                number = errno;
+        |                break;
+        |            }
+        |            if (found > 0 && watched > 1 && ready[1].revents != 0) {
+        |                number = blorp_process_read_report(&report[0], reported, &received);
+        |                if (number != 0 || received == sizeof reported) {
+        |                    break;
+        |                }
+        |            }
+        |            if (found > 0 && (ready[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        |                /* WNOWAIT reserves child's PID until waitpid; kill only child, never its group. */
+        |                number = blorp_process_signal(child, 0);
+        |                cancelled = 1;
+        |                break;
+        |            }
+        |        }
+        |    }
+        |    if (child > 0) {
+        |        pid_t waited;
+        |        do {
+        |            waited = waitpid(child, &status, 0);
+        |        } while (waited < 0 && errno == EINTR);
+        |        if (waited != child && number == 0) {
+        |            number = errno;
+        |        }
+        |    }
+        |    if (entered) {
+        |        int unbalanced = 0;
+        |        blorp_process_fork_lock_write();
+        |        const int problem = blorp_process_leave_interrupts(&unbalanced);
+        |        blorp_process_fork_lock_release();
+        |        /* After the release, so the defect line never takes stderr's lock under the fork
+        |         * lock, which exit_interrupted takes after it (scheduler.brp's "Lock order"). */
+        |        if (unbalanced) {
+        |            blorp_process_defect("a run restored SIGINT and SIGQUIT that no run had ignored");
+        |        }
+        |        number = number != 0 ? number : problem;
+        |    }
+        |    if (run_claimed) {
+        |        blorp_terminal_end_run();
+        |    }
+        |    /* The child is gone and the descriptor is nonblocking, so one read takes the report or
+        |     * finds none, and a descriptor an unrelated fork inherited cannot hold the call. */
+        |    if (number == 0 && report[0] >= 0 && received < sizeof reported) {
+        |        number = blorp_process_read_report(&report[0], reported, &received);
+        |    }
+        |    (void)blorp_process_close(&report[0]);
+        |    blorp_process_release_launch(&launch);
+        |    if (number != 0) {
+        |        failure = blorp_process_launch_error(number);
+        |    } else if (received == sizeof reported) {
+        |        failure = blorp_process_stage_error(reported[0], reported[1]);
+        |    } else if (received != 0) {
+        |        blorp_process_defect("a partial exec report");
+        |    }
+        |    if (failure != 0) {
+        |        *error = failure;
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    if (cancelled) {
+        |        *ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
+        |    } else {
+        |        *ended = WIFSIGNALED(status) ? blorp_process_exit(BLORP_PROCESS_SIGNALED, WTERMSIG(status))
+        |                                     : blorp_process_exit(BLORP_PROCESS_EXITED, WEXITSTATUS(status));
+        |    }
+        |    return BLORP_PROCESS_OK;
+        |}
+        |
+
+
+-- The emitter supplies the String-list C type from its existing typed key. The reply
+-- is the Exit code, which needs no text since nothing travels beside it.
+pure func process_run_runtime(list_type: String) -> String:
+    "\n"
+        .concat(RUN_SUPPORT)
+        .concat(
+            "uint8_t blorp_process_run_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,int64_t *ended,int64_t *error,int cancel){\n"
+        )
+        .concat(RUN_BODY)
+        .concat(
+            "uint8_t blorp_process_run(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,int64_t *ended,int64_t *error){\n"
+        )
+        .concat(
+            "return blorp_process_run_cancellable(program,arguments,directory,environment,ended,error,-1);\n}\n"
+        )
+
+
+-- The first absolute PATH entry, valid as UTF-8, that holds a regular file of
+-- this name the process may execute (faccessat with AT_EACCESS). A name that
+-- is empty or has a '/' is not searched for.
+PROCESS_FIND_PROGRAM_RUNTIME: String =
+    raw
+        |uint8_t blorp_process_find_program(const struct blorp_string *name, struct blorp_string **path,
+        |                                   int64_t *error) {
+        |    if (blorp_fs_has_nul(name)) {
+        |        *error = blorp_process_error(0, BLORP_PROCESS_CONTAINS_NUL);
+        |        return BLORP_PROCESS_ERROR;
+        |    }
+        |    const char *search = getenv("PATH");
+        |    const int searchable = name->length > 0 && search != NULL &&
+        |        memchr(name->bytes, '/', (size_t)name->length) == NULL;
+        |    for (const char *entry = search; searchable;) {
+        |        const size_t length = strcspn(entry, ":");
+        |        if (length > 0 && entry[0] == '/' && blorp_utf8_is_valid(entry, length)) {
+        |            char *directory = blorp_fs_copy_path(entry, length);
+        |            char *candidate = blorp_fs_join_path(directory, name->bytes);
+        |            blorp_memory_release(directory);
+        |            struct stat status;
+        |            if (stat(candidate, &status) == 0 && S_ISREG(status.st_mode) &&
+        |                faccessat(AT_FDCWD, candidate, X_OK, AT_EACCESS) == 0) {
+        |                *path = blorp_string_from_bytes(candidate, (int64_t)strlen(candidate));
+        |                blorp_memory_release(candidate);
+        |                return BLORP_PROCESS_OK;
+        |            }
+        |            blorp_memory_release(candidate);
+        |        }
+        |        if (entry[length] == '\0') {
+        |            break;
+        |        }
+        |        entry += length + 1;
+        |    }
+        |    *error = blorp_process_error(0, BLORP_PROCESS_NOT_ON_PATH);
+        |    return BLORP_PROCESS_ERROR;
+        |}
+        |
+
+
+-- The library calls this from a branch only a runtime defect can reach.
+PROCESS_FAULT_RUNTIME: String =
+    raw
+        |uint8_t blorp_process_fault(const struct blorp_string *message, int64_t *error) {
+        |    (void)error;
+        |    blorp_process_defect(message->bytes);
+        |}
+        |
+
+
+-- Ends this process by SIGINT, as Ctrl-C would have, so that a shell running it in a loop
+-- stops too (PROCESS_DECISIONS.md, P11). It returns only if SIGINT cannot end the process,
+-- as when a parent left SIGINT blocked across exec; the library discards the error, which
+-- is the errno of the failed call, or 0 when the signal was raised and did nothing.
+-- It flushes as run does, so a reader that has gone cannot turn SIGINT into SIGPIPE.
+-- It holds the fork lock's write side from its sigaction to its raise, so no run on
+-- another thread ignores SIGINT again in between. Inside that section, with every
+-- signal blocked, it claims the terminal and gives it back if a scope holds it, so a
+-- program that ends this way leaves the terminal cooked. The raised SIGINT waits,
+-- blocked, until the caller's mask is put back, so it ends the process with the claim
+-- kept, and the claim is released only if it did not: a caller that had SIGINT
+-- blocked keeps it blocked.
+-- It holds stdout's and stderr's locks from before its flush until the fork lock is
+-- released, so no print job on another helper writes between the flush and the raise:
+-- print writes its line and newline under one flockfile, so a racing line is whole or
+-- not begun (FIBERS_PLAN.md, "S3 results"). They come before the fork lock, as
+-- scheduler.brp's "Lock order" gives. A print blocked on a full pipe holds its stream's
+-- lock, so this waits behind it, as a call in place waits at that print.
+PROCESS_EXIT_INTERRUPTED_RUNTIME: String =
+    raw
+        |uint8_t blorp_process_exit_interrupted(int64_t *error) {
+        |    flockfile(stdout);
+        |    flockfile(stderr);
+        |    (void)blorp_console_flush_stream(stdout);
+        |    (void)fflush(stderr);
+        |    struct sigaction default_action;
+        |    memset(&default_action, 0, sizeof default_action);
+        |    default_action.sa_handler = SIG_DFL;
+        |    int number = 0;
+        |    sigset_t caller;
+        |    blorp_process_fork_lock_write();
+        |    const enum blorp_terminal_phase was = blorp_terminal_claim_blocked(&caller);
+        |    if (was == BLORP_TERMINAL_HELD) {
+        |        blorp_terminal_give_back();
+        |    }
+        |    if (sigemptyset(&default_action.sa_mask) != 0 || sigaction(SIGINT, &default_action, NULL) != 0 ||
+        |        raise(SIGINT) != 0) {
+        |        number = errno;
+        |    }
+        |    if (number == 0 && sigismember(&caller, SIGINT) == 0) {
+        |        sigset_t interrupt;
+        |        (void)sigemptyset(&interrupt);
+        |        (void)sigaddset(&interrupt, SIGINT);
+        |        (void)pthread_sigmask(SIG_UNBLOCK, &interrupt, NULL);
+        |    }
+        |    blorp_terminal_release_blocked(was == BLORP_TERMINAL_HELD ? BLORP_TERMINAL_IDLE : was, &caller);
+        |    blorp_process_fork_lock_release();
+        |    funlockfile(stderr);
+        |    funlockfile(stdout);
+        |    *error = number;
+        |    return BLORP_PROCESS_ERROR;
+        |}
+        |

@@ -1,0 +1,706 @@
+---
+Checking runtime permission predicates in `allow` (MANIFEST_PERMISSIONS_PLAN.md,
+L5): a gateway's target is its parameters, validated where the gateway is
+declared; a predicate is a pure function of the target's types, checked and
+charged in the scope around the `allow`, in the statement, value and
+`?=`-split forms. Each rejection checks its location, message and help. The
+programs load through the mock file system, with test gateways in library
+modules beside the standard library.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs:
+        VirtualFs,
+        add_file,
+        add_standard_library_at,
+        empty_fs,
+        load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT: String = "blorp/build/permission_guard_tests/main.brp"
+
+private GATEWAYS: String = "${LIBRARY_ROOT}/test_guard_gateways.brp"
+
+
+-- Test gateways: one per kind of target, including callables, and a thin
+-- wrapper.
+private GATEWAY_SOURCE: String =
+    |import:
+    |    _base: Bool, Int, List, Result(Ok), String
+    |    path: Path
+    |
+    |
+    |union GuardError:
+    |    Denied
+    |
+    |
+    |func open_named(name: String) -> Result[Int, GuardError]:
+    |    guarded by FileRead(name) else GuardError.Denied
+    |    Ok(1)
+    |
+    |
+    |func copy_named(source: Path, destination: Path) -> Result[Int, GuardError]:
+    |    guarded by FileWrite(source, destination) else GuardError.Denied
+    |    Ok(0)
+    |
+    |
+    |func open_twice(name: String) -> Result[Int, GuardError]:
+    |    open_named(name)
+    |
+    |
+    |func run_impure(action: (Int) -> Bool) -> Result[Int, GuardError]:
+    |    guarded by FileRead(action) else GuardError.Denied
+    |    Ok(1)
+    |
+    |
+    |func run_scoped(action: scoped pure (Int) -> Bool) -> Result[Int, GuardError]:
+    |    guarded by FileRead(action) else GuardError.Denied
+    |    Ok(2)
+    |
+
+
+private test func check_with(source: String, extra: List[SourceFile]) -> Result[Void, String]:
+    empty_fs()
+        .add_standard_library_at(LIBRARY_ROOT)
+        .check_in(source, extra)
+
+
+private test func check_in(
+    fs: VirtualFs,
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, String]:
+    overrides = [{ path = ROOT, contents = source }].concat(extra)
+
+    match load_program_with_sources_in_fs(
+        fs,
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        overrides,
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Err(_):
+            Err("source load rejected")
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_): Ok(void)
+                Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private test func with_gateways(gateways: String) -> List[SourceFile]:
+    [{ path = GATEWAYS, contents = gateways }]
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match check_with(source, with_gateways(GATEWAY_SOURCE)):
+        Ok(_): Ok(void)
+        Err(rendered): testing.fail("unexpectedly rejected:\n${rendered}")
+
+
+-- Passes when the program is rejected with `error`, its location and message
+-- as rendered, followed by `help`.
+private test func rejects_in(
+    source: String,
+    extra: List[SourceFile],
+    error: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    check_with(source, extra).rejected_with(source, error, help)
+
+
+private test func rejected_with(
+    outcome: Result[Void, String],
+    source: String,
+    error: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    match outcome:
+        Ok(_):
+            testing.fail("unexpectedly accepted:\n${source}")
+        Err(rendered):
+            expected = "${error}\nhelp: ${help}"
+
+            if find_text(rendered, expected, 0).is_some():
+                Ok(void)
+            else:
+                testing.fail("expected [${expected}] in:\n${rendered}")
+
+
+private test func rejects(source: String, error: String, help: String) -> Result[Void, TestFailure]:
+    rejects_in(source, with_gateways(GATEWAY_SOURCE), error, help)
+
+
+-- A gateway module whose `open_bad` takes `parameters` and is `body`.
+private pure func open_bad_gateway(parameters: String, body: String) -> String:
+    "import:\n    _base: Bool, Int, List, Result(Ok), String\n    files/read: Reader\n    console/output: print\n\n\nunion GuardError:\n    Denied\n\n\nfunc label(name: String) -> String:\n    name\n\n\nfunc noisy() -> GuardError:\n    print(\"refused\")\n    GuardError.Denied\n\n\nfunc open_bad(${parameters}) -> Result[Int, GuardError]:\n${body}"
+
+
+-- Names `open_bad` in a guarded `allow`, which needs its target.
+private GUARDS_OPEN_BAD: String = "import:\n    test_guard_gateways: open_bad\nfunc main() -> Int:\n    allow FileRead(test_guard_gateways.open_bad if pure func(value) -> Bool: True):\n        void\n    0\n"
+
+
+-- Checks `open_bad`'s body, which only a reached gateway has checked.
+private REACHES_OPEN_BAD: String = "import:\n    test_guard_gateways: open_bad\nfunc main() -> Int:\n    allow FileRead:\n        ignored = open_bad(\"a\")\n    0\n"
+
+
+test "a predicate is a pure function of what the gateway checks":
+    assert accepts(
+        |import:
+        |    test_guard_gateways: open_named
+        |
+        |pure func short(name: String) -> Bool:
+        |    name.length() < 20
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.open_named if short):
+        |        opened = open_named("hosts")
+        |    0
+        |
+    )
+
+
+test "an untyped lambda predicate takes the target's types":
+    assert accepts(
+        |import:
+        |    path: Path
+        |    test_guard_gateways: copy_named
+        |
+        |func main() -> Int:
+        |    allow FileWrite(test_guard_gateways.copy_named if pure func(source, destination) -> Bool: source == destination):
+        |        void
+        |    0
+        |
+    )
+
+
+test "a predicate guards an allow's value form and its ?= split form":
+    assert accepts(
+        |import:
+        |    test_guard_gateways: GuardError, open_named
+        |
+        |pure func short(name: String) -> Bool:
+        |    name.length() < 20
+        |
+        |func opened() -> Result[Int, GuardError]:
+        |    allow FileRead(test_guard_gateways.open_named if short):
+        |        first ?= open_named("a")
+        |        second ?= open_named("b")
+        |        Ok(first + second)
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.open_named if short):
+        |        count = open_named("hosts")
+        |    0
+        |
+    )
+
+
+test "a predicate of the wrong type names the type the gateway checks":
+    source: String =
+        |import:
+        |    path: Path
+        |    test_guard_gateways: copy_named
+        |
+        |pure func short(name: String) -> Bool:
+        |    name.length() < 20
+        |
+        |func main() -> Int:
+        |    allow FileWrite(test_guard_gateways.copy_named if short):
+        |        void
+        |    0
+
+    assert rejects(
+        source,
+        "main.brp:9:55: error: the predicate for `copy_named` must be `pure (Path, Path) -> Bool`, got `pure (String) -> Bool`",
+        "the predicate after `if` is a pure function taking the parameters named in `copy_named`'s `guarded by` clause, in order, and returning `Bool`, such as `if pure func(...) -> Bool: ...`"
+    )
+
+
+-- A predicate is pure and returns only a Bool, and runs within the gateway's
+-- call: it may call a lent pure callable, which cannot escape, but never an
+-- impure one.
+test "a predicate may call a callable target only when it is pure":
+    assert accepts(
+        |import:
+        |    test_guard_gateways: run_scoped
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.run_scoped if pure func(action: pure (Int) -> Bool) -> Bool: action(1)):
+        |        ran = run_scoped(pure func(value: Int) -> Bool: value > 0)
+        |    0
+        |
+    )
+
+    impure_target: String =
+        |import:
+        |    test_guard_gateways: run_impure
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.run_impure if pure func(action: (Int) -> Bool) -> Bool: action(1)):
+        |        ran = run_impure(func(value: Int) -> Bool: value > 0)
+        |    0
+
+    assert rejects(
+        impure_target,
+        "main.brp:5:96: error: pure functions cannot call an impure callable",
+        "use a pure callable type, or remove pure from the calling function"
+    )
+
+
+test "an impure function is not a predicate":
+    source: String =
+        |import:
+        |    test_guard_gateways: open_named
+        |
+        |func short(name: String) -> Bool:
+        |    name.length() < 20
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.open_named if short):
+        |        void
+        |    0
+
+    assert rejects(
+        source,
+        "main.brp:8:54: error: the predicate for `open_named` must be pure",
+        "a predicate only decides whether a call may run; give `allow` a `pure func`"
+    )
+
+    impure_lambda: String =
+        |import:
+        |    test_guard_gateways: open_named
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.open_named if func(name: String) -> Bool: True):
+        |        void
+        |    0
+
+    assert rejects(
+        impure_lambda,
+        "main.brp:5:54: error: the predicate for `open_named` must be pure",
+        "a predicate only decides whether a call may run; give `allow` a `pure func`"
+    )
+
+
+test "a predicate cannot capture a lent resource":
+    source: String =
+        |import:
+        |    test_guard_gateways: open_named
+        |
+        |resource union Lent:
+        |    private Underlying(Int)
+        |
+        |func scan(lent: Lent) -> Int:
+        |    allow FileRead(test_guard_gateways.open_named if pure func(name: String) -> Bool:
+        |        match lent:
+        |            Lent.Underlying(handle): handle == name.length()
+        |    ):
+        |        0
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(
+        source,
+        "main.brp:8:54: error: pure closures cannot capture the resource type Lent",
+        "remove pure and invoke the closure inside the resource scope"
+    )
+
+
+test "a thin wrapper has no check for a predicate to guard":
+    source: String =
+        |import:
+        |    test_guard_gateways: open_twice
+        |
+        |pure func short(name: String) -> Bool:
+        |    name.length() < 20
+        |
+        |func main() -> Int:
+        |    allow FileRead(test_guard_gateways.open_twice if short):
+        |        void
+        |    0
+
+    assert rejects(
+        source,
+        "main.brp:8:20: error: `test_guard_gateways.open_twice` is not a permission gateway, so it cannot take a predicate",
+        "give the predicate to the gateway that `test_guard_gateways.open_twice` calls"
+    )
+
+
+-- The predicate expression runs before the guarded block's grant, so what it
+-- calls must be allowed around the block, as pred_bypass.brp and pred_split.brp
+-- found the spike did not require.
+private PREDICATE_FROM_CALL: String =
+    |import:
+    |    console/output: print
+    |    test_guard_gateways: GuardError, open_named
+    |
+    |pure func short(name: String) -> Bool:
+    |    name.length() < 20
+    |
+    |func chosen() -> pure (String) -> Bool:
+    |    print("choosing")
+    |    short
+    |
+
+
+test "a predicate expression needs its own permissions outside the block":
+    assert rejects(
+        (
+            PREDICATE_FROM_CALL
+            + "func main() -> Int:\n    allow FileRead(test_guard_gateways.open_named if chosen()), Console:\n        print(\"in block\")\n    0\n"
+        ),
+        "main.brp:12:54: error: `chosen` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    )
+
+    -- In the `?=` form, `step` needs `Console` from its caller.
+    assert rejects(
+        (
+            PREDICATE_FROM_CALL
+            + "func step(name: String) -> Result[Int, GuardError]:\n    allow FileRead(test_guard_gateways.open_named if chosen()), Console:\n        count ?= open_named(name)\n        print(\"in block\")\n    Ok(0)\nfunc main() -> Int:\n    ignored = step(\"a\")\n    0\n"
+        ),
+        "main.brp:17:15: error: `step` requires permission `Console(console/output.print)`, which is not allowed here",
+        "wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation\nblorp/build/permission_guard_tests/main.brp:12:54: note: `step` calls `chosen`"
+    )
+
+
+test "a predicate expression may use what an enclosing allow grants":
+    assert accepts(
+        (
+            PREDICATE_FROM_CALL
+            + "func main() -> Int:\n    allow FileRead, Console:\n        allow FileRead(test_guard_gateways.open_named if chosen()), Console:\n            print(\"in block\")\n    0\n"
+        )
+    )
+
+    assert accepts(
+        (
+            PREDICATE_FROM_CALL
+            + "func step(name: String) -> Result[Int, GuardError]:\n    allow FileRead, Console:\n        allow FileRead(test_guard_gateways.open_named if chosen()), Console:\n            count ?= open_named(name)\n            print(\"in block\")\n    Ok(0)\nfunc main() -> Int:\n    ignored = step(\"a\")\n    0\n"
+        )
+    )
+
+    -- The `?=` form's requirement reaches the caller's `allow`, which grants it.
+    assert accepts(
+        (
+            PREDICATE_FROM_CALL
+            + "func step(name: String) -> Result[Int, GuardError]:\n    allow FileRead(test_guard_gateways.open_named if chosen()), Console:\n        count ?= open_named(name)\n        print(\"in block\")\n    Ok(0)\nfunc main() -> Int:\n    allow Console, FileRead:\n        ignored = step(\"a\")\n    0\n"
+        )
+    )
+
+
+-- A guarded `allow` is placed as an `allow`: its guard frame adds no rule.
+test "a guarded allow in a pure function is reported as an allow":
+    source: String =
+        |import:
+        |    test_guard_gateways: open_named
+        |
+        |pure func opened() -> Int:
+        |    allow FileRead(test_guard_gateways.open_named if pure func(name) -> Bool: True):
+        |        1
+        |
+        |func main() -> Int:
+        |    opened()
+
+    assert rejects(
+        source,
+        "main.brp:5:5: error: `allow` cannot be used in a pure function",
+        "remove `pure`, or remove `allow`"
+    )
+
+
+-- A gateway module whose `open_bad` takes `parameters` and declares `clause`,
+-- on line 21.
+private pure func clause_gateway(parameters: String, clause: String) -> String:
+    open_bad_gateway(parameters, "    guarded by ${clause}\n\n    Ok(0)\n")
+
+
+-- A gateway module holding `functions`, from line 9.
+private pure func clause_module(functions: String) -> String:
+    "import:\n    _base: Bool, Int, Result(Ok), String\n\n\nunion GuardError:\n    Denied\n\n\n${functions}"
+
+
+private CLAUSE_TARGET_HELP: String = "a `guarded by` clause names one parameter, or several distinct ones"
+
+
+test "a clause's targets are the gateway's parameters":
+    assert rejects_in(
+        GUARDS_OPEN_BAD,
+        with_gateways(clause_gateway("name: String", "FileRead(nme) else GuardError.Denied")),
+        "test_guard_gateways.brp:21:25: error: `nme` is not a parameter of `open_bad`",
+        CLAUSE_TARGET_HELP
+    )
+
+    assert rejects_in(
+        GUARDS_OPEN_BAD,
+        with_gateways(clause_gateway("value: List[t]", "FileRead(value) else GuardError.Denied")),
+        "test_guard_gateways.brp:20:22: error: a gateway's target cannot depend on its type parameters",
+        "use a parameter whose type is the same in every call, so that one predicate type fits every instance of the gateway"
+    )
+
+    assert rejects_in(
+        GUARDS_OPEN_BAD,
+        with_gateways(clause_gateway("reader: Reader", "FileRead(reader) else GuardError.Denied")),
+        "test_guard_gateways.brp:20:23: error: a gateway's target cannot be a resource",
+        "a predicate is pure and cannot take a resource; use a plain value that names it, such as its path"
+    )
+
+
+test "a clause's denial is pure and has the gateway's error type":
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(clause_gateway("name: String", "FileRead(name) else noisy()")),
+        "test_guard_gateways.brp:21:36: error: a gateway's denial must be pure",
+        "the denial is returned when a predicate in `allow` refuses the call; build it from the parameters with pure functions"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(clause_gateway("name: String", "FileRead(name) else 1")),
+        "test_guard_gateways.brp:21:36: error: expression does not match the expected type",
+        "use an expression of type GuardError here"
+    )
+
+
+test "a clause gateway is a public, impure library function returning Result":
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "private func open_inner(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\n\n\nfunc open_bad(name: String) -> Result[Int, GuardError]:\n    open_inner(name)\n"
+            )
+        ),
+        "test_guard_gateways.brp:10:5: error: a permission gateway must be a public module function",
+        "declare the gateway on the public function; private helpers inherit its gateway automatically"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "pure func open_bad(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\n"
+            )
+        ),
+        "test_guard_gateways.brp:10:5: error: a permission gateway cannot be a pure function",
+        "remove `pure` from the gateway function, or stop declaring it a gateway"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "func open_bad(name: String) -> Int:\n    guarded by FileRead(name) else GuardError.Denied\n\n    0\n"
+            )
+        ),
+        "test_guard_gateways.brp:10:5: error: a `guarded by` clause with a denial needs its function to return `Result`",
+        "return `Result[t, e]`, whose `Err` the denial must be, or end the clause after the domain to take no predicate"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "@tail_recursive\nfunc open_bad(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    open_bad(name)\n"
+            )
+        ),
+        "test_guard_gateways.brp:9:1: error: a permission gateway cannot be @tail_recursive",
+        "check the permission in a gateway that calls a private @tail_recursive helper, so each call is checked once"
+    )
+
+
+-- Only standard library modules may declare a gateway, and they cannot
+-- declare a `test func`, so that rule refuses a clause gateway's `test func`.
+test "a test func cannot declare a clause gateway":
+    assert rejects_in(
+        "import:\n    test_guard_gateways: GuardError\nfunc main() -> Int:\n    0\n",
+        with_gateways(
+            clause_module(
+                "test func open_bad(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\n"
+            )
+        ),
+        "test_guard_gateways.brp:9:1: error: a library cannot declare a `test func`",
+        "declare it in the module of the program whose tests use it"
+    )
+
+
+test "application code cannot declare a clause gateway":
+    assert rejects(
+        "import:\n    test_guard_gateways: GuardError\nfunc open_mine(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\nfunc main() -> Int:\n    ignored = open_mine(\"a\")\n    0\n",
+        "main.brp:4:5: error: only standard library modules can declare a permission gateway",
+        "use `allow` in application code to grant or narrow permissions"
+    )
+
+
+-- Gateways declared with a bare clause, granted by name alone, over a builtin
+-- whose effect the compiler's table gives.
+private BARE_GATEWAY_SOURCE: String =
+    |import:
+    |    _base: Int, Result, Void
+    |
+    |func wait_bare() -> Void:
+    |    guarded by Process
+    |
+    |    ignored = native_wait()
+    |    void
+    |
+    |
+    |func poll_bare() -> Void:
+    |    guarded by Process
+    |
+    |    ignored = native_wait()
+    |    void
+    |
+    |
+    |private func native_wait() -> Result[Void, Int]:
+    |    builtin("termination.wait")
+    |
+
+
+private test func with_bare_gateways() -> List[SourceFile]:
+    [{ path = "${LIBRARY_ROOT}/test_bare_gateways.brp", contents = BARE_GATEWAY_SOURCE }]
+
+
+test "a bare gateway returning Void is granted by name":
+    source: String =
+        |import:
+        |    test_bare_gateways: wait_bare
+        |
+        |func main() -> Int:
+        |    allow Process(test_bare_gateways.wait_bare):
+        |        wait_bare()
+        |    0
+        |
+
+    assert check_with(source, with_bare_gateways()) == Ok(void)
+
+
+test "a bare gateway needs its own grant, not another gateway's of its domain":
+    source: String =
+        |import:
+        |    test_bare_gateways: wait_bare
+        |
+        |func main() -> Int:
+        |    allow Process(test_bare_gateways.poll_bare):
+        |        wait_bare()
+        |    0
+        |
+
+    assert rejects_in(
+        source,
+        with_bare_gateways(),
+        "main.brp:6:9: error: `wait_bare` requires permission `Process(test_bare_gateways.wait_bare)`, which is not allowed here",
+        "list `test_bare_gateways.wait_bare` in the enclosing `allow Process(...)`, or move this call outside it"
+    )
+
+
+test "a bare gateway takes no predicate":
+    source: String =
+        |import:
+        |    test_bare_gateways: wait_bare
+        |
+        |func main() -> Int:
+        |    allow Process(test_bare_gateways.wait_bare if pure func() -> Bool: True):
+        |        wait_bare()
+        |    0
+        |
+
+    assert rejects_in(
+        source,
+        with_bare_gateways(),
+        "main.brp:5:19: error: `test_bare_gateways.wait_bare` cannot take a predicate: its `guarded by` clause names no parameters",
+        "remove the predicate: `allow Process(test_bare_gateways.wait_bare)`"
+    )
+
+
+test "a method cannot declare a bare clause":
+    assert rejects_in(
+        "import:\n    test_guard_gateways: Waiter\nfunc main() -> Int:\n    0\n",
+        with_gateways(
+            clause_module(
+                "record Waiter {\n    id: Int\n}\n\n\nimplements Stringable for Waiter:\n    pure func to_string(value: Waiter) -> String:\n        guarded by Process\n        \"waiter\"\n"
+            )
+        ),
+        "test_guard_gateways.brp:16:9: error: a `guarded by` clause belongs on the first line of a public module function's body",
+        "declare the gateway as a public module function, with the clause directly under its `:`"
+    )
+
+
+private INTERNAL_CLAUSE_HELP: String = "remove the clause, and guard the public function that calls it"
+
+
+test "an internal library module cannot declare a clause, bare or full":
+    root: String = "import:\n    test_guard_gateways: judged\nfunc main() -> Int:\n    0\n"
+
+    caller: SourceFile = {
+        path = GATEWAYS,
+        contents = "import:\n    _base: Int\n    test_guard_internal/_inner: judge\n\n\nfunc judged() -> Int:\n    judge(\"a\")\n"
+    }
+
+    internal = pure func(clause: String) -> SourceFile:
+        {
+            path = "${LIBRARY_ROOT}/test_guard_internal/_inner.brp",
+            contents = "import:\n    _base: Int, Result(Ok), String\n\n\nfunc judge(name: String) -> Int:\n    guarded by ${clause}\n\n    0\n"
+        }
+
+    assert rejects_in(
+        root,
+        [caller, internal("FileRead")],
+        "_inner.brp:6:5: error: `test_guard_internal/_inner.judge` cannot take a clause: functions of an internal module seal into the gateway that calls them",
+        INTERNAL_CLAUSE_HELP
+    )
+
+    assert rejects_in(
+        root,
+        [caller, internal("FileRead(name) else 1")],
+        "_inner.brp:6:5: error: `test_guard_internal/_inner.judge` cannot take a clause: functions of an internal module seal into the gateway that calls them",
+        INTERNAL_CLAUSE_HELP
+    )
+
+
+test "a bare gateway cannot call another bare gateway of its domain":
+    library: String =
+        |import:
+        |    _base: Void
+        |
+        |func outer_wait() -> Void:
+        |    guarded by Process
+        |
+        |    inner_wait()
+        |
+        |
+        |func inner_wait() -> Void:
+        |    guarded by Process
+        |
+        |    void
+        |
+
+    source: String =
+        |import:
+        |    test_nested_gateways: outer_wait
+        |
+        |func main() -> Int:
+        |    allow Process:
+        |        outer_wait()
+        |    0
+        |
+
+    assert rejects_in(
+        source,
+        [{ path = "${LIBRARY_ROOT}/test_nested_gateways.brp", contents = library }],
+        "test_nested_gateways.brp:5:5: error: gateway `test_nested_gateways.outer_wait` cannot call another `Process` gateway `test_nested_gateways.inner_wait`",
+        "call private helpers instead of another public `Process` gateway, or make `test_nested_gateways.outer_wait` a thin wrapper without a `guarded by` clause"
+    )

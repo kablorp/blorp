@@ -1,0 +1,266 @@
+---
+A resource union that holds two declared resources beside plain data, as a library's lent
+exchange holds a `Connection`, its own progress state and the request's settings. The
+exchange is lent as both are: none of the three can be kept, and the plain payload can. Each
+program is checked against the real library, and each rejection marks its span.
+---
+import:
+    testing: TestFailure
+    ./library_rejection: diagnose, rejects
+
+
+-- `Progress` is private and holds a plain number; `Connection` is another module's.
+private EXCHANGE: String =
+    |import:
+    |    channel: ChannelSender
+    |    first: First(Finished, Timeout)
+    |    network/tcp: Connection, Listener, peer_port, serve
+    |    workers: WorkerGroup, launch
+    |
+    |record Settings { name: String }
+    |
+    |private resource union Progress:
+    |    State(Int)
+    |
+    |resource union Exchange:
+    |    private Underlying(Connection, Progress, Settings)
+    |
+    |private func stage(progress: Progress) -> Int:
+    |    match progress:
+    |        State(address): address
+    |
+    |
+
+
+private MAIN: String =
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private RETURNED_HELP: String = "consume the resource inside its scope and return an ordinary value instead"
+
+
+private STORED_HELP: String = "pass the resource directly to an impure function instead of binding or wrapping it"
+
+
+private LAUNCHED_HELP: String = "open what the work needs inside it, or pass it plain values"
+
+
+private test func refused(uses: String, message: String, help: String) -> Result[Void, TestFailure]:
+    rejects(EXCHANGE + uses + MAIN, message, help)
+
+
+-- A function that matches the exchange, with `result` as its type and `body` as its one arm.
+private pure func matching(result: String, body: String) -> String:
+    |private func attempt(exchange: Exchange, group: WorkerGroup) -> ${result}:
+    |    match exchange:
+    |        Exchange.Underlying(conn, progress, settings):
+    |            ${body}
+    |
+
+
+test "an exchange is built from two lent resources, read and passed on":
+    uses: String =
+        |func with_exchange(conn: Connection, settings: Settings, body: scoped (Exchange) -> t) -> t:
+        |    with_progress(func(progress: Progress) -> t:
+        |        body(Exchange.Underlying(conn, progress, settings))
+        |    )
+        |private func with_progress(body: scoped (Progress) -> t) -> t:
+        |    body(Progress.State(7))
+        |func examine(exchange: Exchange) -> (Int, Int, Settings):
+        |    match exchange:
+        |        Exchange.Underlying(conn, progress, settings):
+        |            (conn.peer_port(), stage(progress), settings)
+        |
+
+    assert diagnose(EXCHANGE + uses + MAIN).is_ok()
+
+
+test "neither resource can be returned from the exchange":
+    connection: String =
+        |func keep(exchange: Exchange) -> [[Connection]]:
+        |    match exchange:
+        |        Exchange.Underlying(conn, _, _): conn
+        |
+
+    progress: String =
+        |private func keep(exchange: Exchange) -> [[Progress]]:
+        |    match exchange:
+        |        Exchange.Underlying(_, progress, _): progress
+        |
+
+    assert refused(connection, "the resource type Connection cannot be returned", RETURNED_HELP)
+    assert refused(progress, "the resource type Progress cannot be returned", RETURNED_HELP)
+
+
+test "neither resource can be stored from the exchange":
+    assert refused(
+        matching("Int", "kept = [[conn]]\n            0"),
+        "the resource type Connection cannot be stored",
+        STORED_HELP
+    )
+
+    assert refused(
+        matching("Int", "kept = [[progress]]\n            0"),
+        "the resource type Progress cannot be stored",
+        STORED_HELP
+    )
+
+
+test "neither resource, nor the exchange, can be captured by a launched task":
+    assert refused(
+        matching(
+            "Void",
+            "group.launch([[func() -> Void:\n                seen = conn.peer_port()\n                void]]\n            )"
+        ),
+        "this work captures conn, a resource, but launch runs the work on another fiber while holding a permit",
+        LAUNCHED_HELP
+    )
+
+    assert refused(
+        matching(
+            "Void",
+            "group.launch([[func() -> Void:\n                seen = stage(progress)\n                void]]\n            )"
+        ),
+        "this work captures progress, a resource, but launch runs the work on another fiber while holding a permit",
+        LAUNCHED_HELP
+    )
+
+    whole: String =
+        |func read(exchange: Exchange) -> Void:
+        |    void
+        |func keep(exchange: Exchange, group: WorkerGroup) -> Void:
+        |    group.launch([[func() -> Void: read(exchange)]])
+        |
+
+    assert refused(
+        whole,
+        "this work captures exchange, a resource, but launch runs the work on another fiber while holding a permit",
+        LAUNCHED_HELP
+    )
+
+
+-- Each connection's handler runs on a fiber of its own, beside the one that lent the exchange.
+test "neither a later resource nor the exchange can be captured by a nested serve":
+    later: String =
+        |private func keep(exchange: Exchange, server: Listener) -> Void:
+        |    match exchange:
+        |        Exchange.Underlying(_, progress, _):
+        |            server.serve(1, [[func(_: Connection) -> Void:
+        |                seen = stage(progress)
+        |                void]]
+        |            )
+        |
+
+    whole: String =
+        |func read(exchange: Exchange) -> Void:
+        |    void
+        |func keep(exchange: Exchange, server: Listener) -> Void:
+        |    server.serve(1, [[func(_: Connection) -> Void: read(exchange)]])
+        |
+
+    assert refused(
+        later,
+        "this handler captures progress, a resource, but serve runs each connection's handler on another fiber",
+        "open what the handler needs inside it, or pass it plain values"
+    )
+
+    assert refused(
+        whole,
+        "this handler captures exchange, a resource, but serve runs each connection's handler on another fiber",
+        "open what the handler needs inside it, or pass it plain values"
+    )
+
+
+test "a later resource cannot be used by a concurrent task":
+    uses: String =
+        |private func keep(exchange: Exchange) -> Int:
+        |    match exchange:
+        |        Exchange.Underlying(_, progress, _):
+        |            concurrent:
+        |                left = stage([[progress]])
+        |                right = 1
+        |
+        |            left + right
+        |
+
+    assert refused(
+        uses,
+        "progress is a resource, so a concurrent task cannot use it",
+        "use the resource before or after the block"
+    )
+
+
+test "a later resource cannot be used in a first: branch":
+    uses: String =
+        |private func keep(exchange: Exchange) -> Void:
+        |    match exchange:
+        |        Exchange.Underlying(_, progress, _):
+        |            outcome = first:
+        |                [[stage]](progress)
+        |                stage(progress)
+        |
+        |            void
+        |
+
+    assert refused(
+        uses,
+        "`stage` on resource progress cannot run in a first: branch",
+        "only terminal/input.read_input, terminal/keys.read_events, network/tcp.serve, network/http_server.serve_http and network/http_server.serve_http_streamed can stop when another branch wins without losing input; call one of them directly in first:, or use progress before or after first:"
+    )
+
+
+-- A channel's element is Sendable, so no channel can carry either, and no other value holds one.
+test "no channel can carry either resource or the exchange":
+    assert refused(
+        "func keep(out: [[ChannelSender[Connection]]]) -> Void:\n    void\n",
+        "the resource type Connection cannot be a type argument",
+        "use a whole Connection parameter on an impure function instead"
+    )
+
+    assert refused(
+        "private func keep(out: [[ChannelSender[Progress]]]) -> Void:\n    void\n",
+        "the resource type Progress cannot be a type argument",
+        "use a whole Progress parameter on an impure function instead"
+    )
+
+    assert refused(
+        "func keep(out: [[ChannelSender[Exchange]]]) -> Void:\n    void\n",
+        "the resource type Exchange cannot be a type argument",
+        "use a whole Exchange parameter on an impure function instead"
+    )
+
+
+-- Another module's resource has no constructor here, and its plain contents do not stand in.
+test "an exchange cannot be built without a lent connection":
+    plain: String =
+        |func forge(body: scoped (Exchange) -> Int) -> Int:
+        |    body(Exchange.[[Underlying]](3, Progress.State(7), { name = "" }))
+        |
+
+    minted: String =
+        |func forge(body: scoped (Exchange) -> Int) -> Int:
+        |    body(Exchange.Underlying(Connection.[[Underlying]](3), Progress.State(7), { name = "" }))
+        |
+
+    assert refused(
+        plain,
+        "argument type does not match the parameter type: expected Connection, found Int",
+        "use an expression of type Connection here"
+    )
+
+    assert refused(
+        minted,
+        "Connection.Underlying is private to module network/tcp",
+        "only network/tcp creates Connection values, and it exports no function that returns one"
+    )
+
+
+test "a wrapper of an exchange is refused beside other payloads":
+    assert refused(
+        "resource union Outer:\n    private Holds(Int, [[Exchange]])\n",
+        "the resource union Outer cannot hold Exchange, which itself holds a resource",
+        "hold the Connection that Exchange holds"
+    )

@@ -1,0 +1,326 @@
+---
+System certificate trust and server verification.
+
+`system_trust` loads this machine's trusted certificate authorities without exposing
+underlying filesystem paths or raw certificate files: on macOS it delegates to
+`Security.framework` (with network fetches disabled), and on Linux it reads the
+machine's system CA bundle and verifies chains in pure Blorp. Permissions are
+identical on every operating system.
+
+Import as `certificates: CertificateFault, ServerProof, SignatureScheme, SystemTrust, VerifyError, system_trust, verify_server`.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        Void,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    binary: append_uint8, append_uint16_be
+    bytes: Bytes, from_list, to_list
+    int64: Int methods
+    list: List methods
+    network/_certificate_names: to_host
+    network/_certificate_paths: Refusal, judge_claim
+    network/_roots: Root, to_roots
+    network/_tls_handshake: Claim
+    option: Option methods
+    result: Result methods
+    string: String methods
+    time: Duration, elapsed, now, to_nanoseconds
+
+
+---
+An opaque handle to this machine's trusted certificate authorities, obtained from
+`system_trust`. Neither filesystem paths nor raw PEM files are exposed.
+---
+union SystemTrust:
+    -- macOS: Security.framework knows user/enterprise trust settings, withdrawn
+    -- roots, and some revoked certificates.
+    private Platform
+    -- Linux: parsed system roots (at least one).
+    private Roots(List[Root])
+
+
+---
+A TLS 1.3 handshake signature scheme (RFC 8446, section 4.2.3).
+---
+fixed union SignatureScheme:
+    EcdsaP256Sha256
+    EcdsaP384Sha384
+    RsaPssSha256
+    RsaPssSha384
+    RsaPssSha512
+
+
+---
+A server's cryptographic proof that it holds the private key of its leaf
+certificate: the signature scheme, the signed transcript bytes (`content`), and the
+`signature` bytes.
+---
+record ServerProof {
+    scheme: SignatureScheme,
+    content: Bytes,
+    signature: Bytes
+}
+
+
+---
+Why a server's certificate was refused. No setting disables verification: a private
+server whose certificate is valid for its users should be trusted by the machine's
+certificate store.
+---
+fixed union CertificateFault:
+    -- It has expired, or is not valid yet.
+    Expired
+    -- It is for another host.
+    WrongName
+    -- Only macOS checks this, and not for every revoked certificate.
+    Revoked
+    -- No path leads to a root that this machine trusts.
+    Untrusted
+    -- It cannot be read, or its key may not sign a handshake.
+    Unusable
+    -- macOS's own Security error code for any other refusal.
+    OtherCertificateFault(Int)
+
+
+implements Stringable for CertificateFault:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Expired:
+                "it has expired or is not valid yet; check this machine's clock, then tell the server's owner"
+            WrongName:
+                "it is for another host; check the host name"
+            Revoked:
+                "its issuer has revoked it; do not trust this server"
+            Untrusted:
+                "no authority that this machine trusts has signed it; for a server of your own, see certificates in the standard library's README; otherwise the server may leave out an intermediate certificate, this machine's list of authorities may be old, or something on the network may pose as it"
+            Unusable:
+                "it cannot be read, or may not be used for TLS; try another network, then tell the server's owner"
+            OtherCertificateFault(number):
+                "macOS gives the reason ${number}; run `security error ${number}` to read it"
+
+
+---
+Why `verify_server` did not accept a server's certificate chain and handshake proof.
+---
+fixed union VerifyError:
+    CertificateRefused(CertificateFault)
+    -- The signature did not verify under the leaf certificate's public key.
+    Unproven
+    TimedOut
+    Cancelled
+    OutOfResources
+
+
+implements Stringable for VerifyError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            VerifyError.CertificateRefused(fault):
+                "the server's certificate was refused: ${fault}"
+            VerifyError.Unproven:
+                "the server did not prove that it holds its certificate's private key"
+            VerifyError.TimedOut:
+                "certificate verification timed out; raise the timeout and try again"
+            VerifyError.Cancelled:
+                "certificate verification was cancelled"
+            VerifyError.OutOfResources:
+                "too many certificate verifications are running, or no thread or descriptor is left"
+
+
+-- Runtime codes (BLORP_CERT_* in src/common/codegen/runtime/certificates.brp).
+private USE_SYSTEM_JUDGE_CODE: Int = 1
+private TIMED_OUT_CODE: Int = 1
+private CANCELLED_CODE: Int = 2
+private OUT_OF_RESOURCES_CODE: Int = 3
+private UNPROVEN_CODE: Int = 4
+private EXPIRED_CODE: Int = 5
+private WRONG_NAME_CODE: Int = 6
+private REVOKED_CODE: Int = 7
+private UNTRUSTED_CODE: Int = 8
+private UNUSABLE_CODE: Int = 9
+
+-- RFC 8446, section 4.2.3 signature scheme wire values.
+private ECDSA_SECP256R1_SHA256: Int = 0x0403
+private ECDSA_SECP384R1_SHA384: Int = 0x0503
+private RSA_PSS_RSAE_SHA256: Int = 0x0804
+private RSA_PSS_RSAE_SHA384: Int = 0x0805
+private RSA_PSS_RSAE_SHA512: Int = 0x0806
+
+
+private func native_load_trust() -> Result[List[UInt8], Int]:
+    builtin("certificates.load_trust")
+
+
+private func native_verify_server(
+    host: String,
+    chain: List[UInt8],
+    scheme: Int,
+    signature: List[UInt8],
+    content: List[UInt8],
+    nanoseconds: Int
+) -> Result[Void, Int]:
+    builtin("certificates.verify_server")
+
+
+-- Public for unit tests binding literal runtime codes; not intended as user API.
+pure func decode_verify_error(code: Int) -> VerifyError:
+    if code == TIMED_OUT_CODE:
+        VerifyError.TimedOut
+    else if code == CANCELLED_CODE:
+        VerifyError.Cancelled
+    else if code == OUT_OF_RESOURCES_CODE:
+        VerifyError.OutOfResources
+    else if code == UNPROVEN_CODE:
+        VerifyError.Unproven
+    else if code == EXPIRED_CODE:
+        VerifyError.CertificateRefused(CertificateFault.Expired)
+    else if code == WRONG_NAME_CODE:
+        VerifyError.CertificateRefused(CertificateFault.WrongName)
+    else if code == REVOKED_CODE:
+        VerifyError.CertificateRefused(CertificateFault.Revoked)
+    else if code == UNTRUSTED_CODE:
+        VerifyError.CertificateRefused(CertificateFault.Untrusted)
+    else if code == UNUSABLE_CODE:
+        VerifyError.CertificateRefused(CertificateFault.Unusable)
+    else:
+        VerifyError.CertificateRefused(CertificateFault.OtherCertificateFault(code))
+
+
+private pure func scheme_code(scheme: SignatureScheme) -> Int:
+    match scheme:
+        EcdsaP256Sha256: ECDSA_SECP256R1_SHA256
+        EcdsaP384Sha384: ECDSA_SECP384R1_SHA384
+        RsaPssSha256: RSA_PSS_RSAE_SHA256
+        RsaPssSha384: RSA_PSS_RSAE_SHA384
+        RsaPssSha512: RSA_PSS_RSAE_SHA512
+
+
+-- A trailing root dot is stripped so direct callers behave identically on macOS and Linux.
+private pure func without_final_dot(host: String) -> String:
+    if host.ends_with("."):
+        host.slice(0, host.length() - 1)
+    else:
+        host
+
+
+-- Maximum DER certificate length representable by `with_sized`'s 24-bit length prefix
+-- (matches TLS 1.3 RFC 8446 certificate_list framing).
+private MAX_CERTIFICATE_BYTES: Int = 0xFFFFFF
+
+
+-- `part` prefixed by its length in three big-endian bytes, as the C verifier reads a chain.
+private pure func with_sized(all: Bytes, part: Bytes) -> Bytes:
+    count = part.length()
+
+    (
+        all
+            .append_uint8(count.shift_right(16))
+            .append_uint16_be(count.bit_and(0xFFFF))
+        + part
+    )
+
+
+private pure func refusal_error(refusal: Refusal) -> VerifyError:
+    match refusal:
+        Refusal.Unusable: VerifyError.CertificateRefused(CertificateFault.Unusable)
+        Refusal.Untrusted: VerifyError.CertificateRefused(CertificateFault.Untrusted)
+        Refusal.Expired: VerifyError.CertificateRefused(CertificateFault.Expired)
+        Refusal.WrongName: VerifyError.CertificateRefused(CertificateFault.WrongName)
+        Refusal.Forged: VerifyError.Unproven
+
+
+---
+Loads this machine's certificate trust store, or returns `None` when no readable
+system root certificate list is available.
+
+Requires `Certificates(certificates.system_trust)`.
+---
+func system_trust() -> Option[SystemTrust]:
+    guarded by Certificates
+
+    match native_load_trust():
+        Ok(file):
+            roots = to_roots(from_list(file))
+
+            if roots.is_empty():
+                None
+            else:
+                Some(SystemTrust.Roots(roots))
+        Err(code):
+            if code == USE_SYSTEM_JUDGE_CODE:
+                Some(SystemTrust.Platform)
+            else:
+                None
+
+
+private func verify_with_roots(
+    roots: List[Root],
+    host: String,
+    chain: List[Bytes],
+    code: Int,
+    proof: ServerProof,
+    timeout: Duration
+) -> Result[Void, VerifyError]:
+    deadline = elapsed() + timeout
+
+    claim: Claim = {
+        chain = chain,
+        proof = { scheme = code, signature = proof.signature, signed = proof.content }
+    }
+
+    _ ?= judge_claim(claim, to_host(host), roots, now()).map_err(refusal_error)
+
+    if elapsed() < deadline:
+        Ok(void)
+    else:
+        Err(VerifyError.TimedOut)
+
+
+---
+Verifies that `chain` (DER-encoded certificates, leaf first) is trusted by `trust`
+for `host` and that `proof` proves possession of the leaf certificate's private
+key, within relative `timeout`.
+
+Requires `Clock(time.elapsed, time.now)` on every operating system.
+---
+func verify_server(
+    trust: SystemTrust,
+    host: String,
+    chain: List[Bytes],
+    proof: ServerProof,
+    timeout: Duration
+) -> Result[Void, VerifyError]:
+    if timeout.to_nanoseconds() <= 0:
+        Err(VerifyError.TimedOut)
+    else if chain.any_match(pure func(certificate: Bytes) -> Bool:
+        certificate.length() > MAX_CERTIFICATE_BYTES
+    ):
+        Err(VerifyError.CertificateRefused(CertificateFault.Unusable))
+    else:
+        normalized_host = host.without_final_dot()
+        code = proof.scheme.scheme_code()
+
+        match trust:
+            SystemTrust.Platform:
+                encoded_chain = chain.fold(
+                    from_list([]),
+                    pure func(all: Bytes, certificate: Bytes) -> Bytes:
+                        all.with_sized(certificate)
+                )
+
+                native_verify_server(
+                    normalized_host,
+                    encoded_chain.to_list(),
+                    code,
+                    proof.signature.to_list(),
+                    proof.content.to_list(),
+                    timeout.to_nanoseconds()
+                ).map_err(decode_verify_error)
+            SystemTrust.Roots(roots):
+                verify_with_roots(roots, normalized_host, chain, code, proof, timeout)

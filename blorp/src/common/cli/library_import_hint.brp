@@ -1,0 +1,138 @@
+---
+The help for a program that names a type nothing declares: the standard library
+modules that publicly declare it, and the import that brings each in.
+
+The library is read and parsed only when a diagnostic asks for it, so a compile
+that succeeds, or fails for another reason, pays nothing. The spelling that
+selects a module serves only this help, which `blorp/AGENTS.md` principle 4
+allows.
+---
+import:
+    ../syntax/lex: lex
+    ../syntax/names: PROGRAM_NAMES, name_spelling
+    ../syntax/parse: module_contents, parse_module
+    ../syntax/source: ROOT_MODULE_ID, module_source
+    ../syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(UnknownTypeProblem),
+        Diagnostics,
+        RecordVisibility(PublicRecord, PrivateCreateRecord, PrivateRecord),
+        Visibility(Public, Private),
+        builtin_type_name
+    ./library_modules: LibraryModule
+
+
+-- The types a module shares, by the name an import writes for it.
+private record SharedTypes {
+    name: String,
+    types: List[String]
+}
+
+
+-- `errors`, with the import named in the help of each unknown type that a
+-- library module declares. `library_modules` is called only when one asks.
+func with_import_hints(
+    errors: Diagnostics,
+    library_modules: () -> List[LibraryModule]
+) -> Diagnostics:
+    asked = [errors.first]
+        .concat(errors.remaining)
+        .any_match(pure func(error: Diagnostic): error.asks_for_import())
+
+    if asked:
+        shared = library_modules().map(shared_types)
+
+        {
+            first = errors.first.with_import_hint(shared),
+            remaining = errors.remaining.map(pure func(error: Diagnostic) -> Diagnostic:
+                error.with_import_hint(shared)
+            )
+        }
+    else:
+        errors
+
+
+private pure func asks_for_import(error: Diagnostic) -> Bool:
+    match error.kind:
+        UnknownTypeProblem(_): True
+        _: False
+
+
+-- Several modules may declare one spelling; each import is named, in path order.
+private pure func with_import_hint(error: Diagnostic, shared: List[SharedTypes]) -> Diagnostic:
+    match error.kind:
+        UnknownTypeProblem(spelling):
+            imports = shared
+                .filter(pure func(row: SharedTypes) -> Bool:
+                    row.types.contains(spelling)
+                )
+                .map(pure func(row: SharedTypes) -> String:
+                    "${row.name}: ${spelling}"
+                )
+
+            if imports.is_empty():
+                error
+            else:
+                { error |
+                    help = "${spelling} is in the standard library; import it: ${imports.join(" or ")}"
+                }
+        _:
+            error
+
+
+private pure func shared_types(module: LibraryModule) -> SharedTypes:
+    { name = module.name, types = module.text.declared_types() }
+
+
+private pure func shares_union(visibility: Visibility) -> Bool:
+    match visibility:
+        Public: True
+        Private(_): False
+
+
+private pure func shares_record(visibility: RecordVisibility) -> Bool:
+    match visibility:
+        PublicRecord | PrivateCreateRecord(_): True
+        PrivateRecord(_): False
+
+
+-- The spellings of the unions, records and builtin types that `text` declares
+-- for other modules to name; a builtin type is always public. Text that does
+-- not parse declares none; the library's own tests own its parse errors.
+private pure func declared_types(text: String) -> List[String]:
+    var types: List[String] = []
+
+    match lex(ROOT_MODULE_ID.module_source(), text, PROGRAM_NAMES.names):
+        Err(_):
+            void
+        Ok(lexed):
+            match lexed.parse_module(ROOT_MODULE_ID):
+                Err(_):
+                    void
+                Ok(parsed):
+                    contents = parsed.module_contents()
+
+                    for declaration in contents.unions:
+                        if declaration.visibility.shares_union():
+                            match contents.names.name_spelling(declaration.type_name.id):
+                                Some(spelling): types = types.append(spelling)
+                                None: void
+
+                    for declaration in contents.records:
+                        if declaration.visibility.shares_record():
+                            match contents.names.name_spelling(declaration.type_name.id):
+                                Some(spelling): types = types.append(spelling)
+                                None: void
+
+                    for declaration in contents.builtin_types:
+                        match contents.names.name_spelling(declaration.kind.builtin_type_name().id):
+                            Some(spelling): types = types.append(spelling)
+                            None: void
+
+                    for declaration in contents.services:
+                        if declaration.visibility.shares_union():
+                            match contents.names.name_spelling(declaration.name.id):
+                                Some(spelling): types = types.append(spelling)
+                                None: void
+
+    types

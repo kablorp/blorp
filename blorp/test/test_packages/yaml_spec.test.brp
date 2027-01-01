@@ -1,0 +1,489 @@
+---
+Curated YAML 1.2.2 specification (Chapters 5-10) and `yaml-test-suite`
+conformance tests for the `yaml` package.
+---
+import:
+    string: from_codepoint
+    yaml:
+        ParseErrorKind(
+            DuplicateNodeProperty,
+            ExpectedDocumentStart,
+            ExpectedEscape,
+            ExpectedFlowDelimiter,
+            ExpectedHexDigits,
+            ExpectedValue,
+            InvalidAnchor,
+            InvalidBlockScalarHeader,
+            InvalidBlockScalarIndentation,
+            InvalidCharacter,
+            InvalidDirective,
+            InvalidIndentation,
+            InvalidSimpleKey,
+            InvalidTabIndentation,
+            InvalidUnicodeScalar,
+            TrailingData,
+            UnclosedString
+        ),
+        Yaml(Boolean, Mapping, Null, Number, Sequence, Tagged, Text),
+        integer,
+        number,
+        parse,
+        parse_documents
+
+
+private pure func fail_kind(source: String, expected: ParseErrorKind) -> Bool:
+    match parse(source):
+        Err(err): err.kind == expected
+        Ok(_): False
+
+
+private pure func fail_docs_kind(source: String, expected: ParseErrorKind) -> Bool:
+    match parse_documents(source):
+        Err(err): err.kind == expected
+        Ok(_): False
+
+
+private pure func cp(code: Int) -> String:
+    from_codepoint(code).get_or("")
+
+
+-- === Chapter 5: Characters, BOM, Line Breaks ===
+
+pure test "Ch 5: c-printable vs nb-json inside quoted strings and BOM handling":
+    bom = cp(65279)
+    del_ch = cp(127)
+    c1_ch = cp(159)
+    nonchar = cp(65534)
+
+    -- nb-json allows DEL, C1 controls, BOM, and U+FFFE inside double and single quotes.
+    assert (
+        parse("\"" + del_ch + c1_ch + bom + nonchar + "\"")
+        == Ok(Text(del_ch + c1_ch + bom + nonchar))
+    )
+
+    assert (
+        parse("'" + del_ch + c1_ch + bom + nonchar + "'")
+        == Ok(Text(del_ch + c1_ch + bom + nonchar))
+    )
+
+    -- Outside quoted strings, non-printable / BOM characters are rejected.
+    assert fail_kind("a" + del_ch, InvalidCharacter)
+    assert fail_kind("a" + c1_ch, InvalidCharacter)
+    assert fail_kind("a" + nonchar, InvalidCharacter)
+    assert fail_kind("a" + bom, InvalidCharacter)
+    assert fail_kind("\"" + cp(0) + "\"", InvalidCharacter)
+    assert fail_kind("'" + cp(11) + "'", InvalidCharacter)
+
+    -- BOM in l-document-prefix: stream start, after `...`, and before `---` without `...`.
+    assert parse(bom + "hello") == Ok(Text("hello"))
+    assert parse_documents(bom + "a\n...\n" + bom + "b") == Ok([Text("a"), Text("b")])
+    assert parse_documents("a\n" + bom + "---\nb") == Ok([Text("a"), Text("b")])
+    -- BOM is not stripped inside flow collections (`InvalidCharacter`, not `ExpectedFlowDelimiter`).
+    assert fail_kind("[\n" + bom + "---\n]", InvalidCharacter)
+
+
+pure test "Ch 5: CR, LF, and CRLF are line breaks; NEL, LS, PS are not":
+    nel = cp(133)
+    ls = cp(8232)
+    ps = cp(8233)
+
+    assert (
+        parse("a: 1\r\nb: 2\rc: 3\n")
+        == Ok(
+            Mapping([
+                (Text("a"), Number(integer(1))),
+                (Text("b"), Number(integer(2))),
+                (Text("c"), Number(integer(3)))
+            ])
+        )
+    )
+
+    assert parse("|\r\n  line1\r  line2\r\n") == Ok(Text("line1\nline2\n"))
+    assert parse("hello" + nel + "world") == Ok(Text("hello" + nel + "world"))
+    assert parse("hello" + ls + "world") == Ok(Text("hello" + ls + "world"))
+    assert parse("hello" + ps + "world") == Ok(Text("hello" + ps + "world"))
+
+
+-- === Chapter 6: Indentation, Tabs, Comments, Directives, Properties ===
+
+pure test "Ch 6: tab rules distinguish block indentation from blank lines and separation":
+    -- Tabs on blank lines, comment lines, after indicators before scalar, and before `:` are valid.
+    assert (
+        parse("a: 1\n\t\nb: 2")
+        == Ok(Mapping([(Text("a"), Number(integer(1))), (Text("b"), Number(integer(2)))]))
+    )
+
+    assert (
+        parse("a: 1\n\t# comment\nb: 2")
+        == Ok(Mapping([(Text("a"), Number(integer(1))), (Text("b"), Number(integer(2)))]))
+    )
+
+    assert parse("-\t1\n-\t2") == Ok(Sequence([Number(integer(1)), Number(integer(2))]))
+    assert parse("- \"a\"\t: 1") == Ok(Sequence([Mapping([(Text("a"), Number(integer(1)))])]))
+    assert parse("a:\n  \thello") == Ok(Mapping([(Text("a"), Text("hello"))]))
+
+    -- Tabs used as block indentation or to indent nested block collections are rejected.
+    assert fail_kind("a: 1\n\tb: 2", InvalidTabIndentation)
+    assert fail_kind("-\t- 1", InvalidTabIndentation)
+    assert fail_kind("-\t a: 1", InvalidTabIndentation)
+    assert fail_kind("a:\n\t1", InvalidTabIndentation)
+    assert fail_kind("a:\n  \t- 1", InvalidTabIndentation)
+    assert fail_kind("\t- 1", InvalidTabIndentation)
+
+
+pure test "Ch 6: directives, comments, and node properties follow [211] and section 6.9":
+    -- `%YAML 1.3` accepted with 1.2.2 semantics; `%YAML 2.0` and duplicate `%YAML` rejected.
+    assert parse("%YAML 1.2\n---\nok") == Ok(Text("ok"))
+    assert parse("%YAML 1.3\n---\nok") == Ok(Text("ok"))
+    assert parse("%FOO bar baz\n---\nok") == Ok(Text("ok"))
+    assert fail_kind("%YAML 2.0\n---\nok", InvalidDirective)
+    assert fail_kind("%YAML 1.2\n%YAML 1.2\n---\nok", InvalidDirective)
+    assert fail_kind("%TAG !e! a\n%TAG !e! b\n---\nok", InvalidDirective)
+    assert fail_kind("%TAG !e! [bad\n---\n!e!a x", InvalidDirective)
+    assert fail_kind("%TAG !e! tag:example.com%ZZ\n---\n!e!a x", InvalidDirective)
+    assert fail_kind("%YAML 1.2", ExpectedDocumentStart)
+    assert fail_kind("%FOO bar\n", ExpectedDocumentStart)
+    assert fail_kind("%YAML 1.2\n...", ExpectedDocumentStart)
+    assert fail_docs_kind("a: 1\n%YAML 1.2\n---\nb", InvalidDirective)
+    assert fail_docs_kind("[1]\n%YAML 1.2\n---\nb", InvalidDirective)
+    assert parse_documents("a\n...\n%YAML 1.2\n---\nb") == Ok([Text("a"), Text("b")])
+
+    -- `#` inside plain scalar without preceding space is content, not comment.
+    assert parse("color: #ff0000") == Ok(Mapping([(Text("color"), Null)]))
+    assert parse("color: a#b # trailing") == Ok(Mapping([(Text("color"), Text("a#b"))]))
+
+    -- Anchor names include `:` (`&a:`) and stop at flow indicators (`[&a, *a]`).
+    assert parse("- &a: 1\n- *a:") == Ok(Sequence([Number(integer(1)), Number(integer(1))]))
+    assert parse("[&a 1, *a]") == Ok(Sequence([Number(integer(1)), Number(integer(1))]))
+    assert parse("[&a, *a]") == Ok(Sequence([Null, Null]))
+
+    -- Duplicate properties and properties on aliases are rejected.
+    assert fail_kind("&a &b 1", DuplicateNodeProperty)
+    assert fail_kind("!a !b 1", DuplicateNodeProperty)
+    assert fail_kind("&a 1\n---", TrailingData).not()
+    assert fail_kind("[&a 1, !t *a]", InvalidAnchor)
+    assert fail_kind("[&a 1, &b *a]", InvalidAnchor)
+
+    -- Anchor and tag work in either order.
+    assert parse("&a !t 1") == Ok(Tagged("!t", Text("1")))
+    assert parse("!t &a 1") == Ok(Tagged("!t", Text("1")))
+
+
+-- === Chapter 7: Flow Scalars & Flow Collections ===
+
+pure test "Ch 7: double-quoted escapes cover all 21 YAML 1.2.2 forms, surrogates, and escaped breaks":
+    -- All 18 short escapes (including `\<TAB>` and `\<SPACE>`).
+    short_src = "\"\\0\\a\\b\\t\\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\""
+
+    expected_short = (
+        cp(0)
+        + cp(7)
+        + cp(8)
+        + "\t\t\n"
+        + cp(11)
+        + cp(12)
+        + "\r"
+        + cp(27)
+        + " \"/\\"
+        + cp(133)
+        + cp(160)
+        + cp(8232)
+        + cp(8233)
+    )
+
+    assert parse(short_src) == Ok(Text(expected_short))
+
+    -- `\xXX`, `\uXXXX`, `\UXXXXXXXX`, and `\u` surrogate pairs.
+    assert parse("\"\\x41\\u0042\\U0001F600\\uD834\\uDD1E\"") == Ok(Text("AB😀𝄞"))
+    assert fail_kind("\"\\uD800\"", InvalidUnicodeScalar)
+    assert fail_kind("\"\\uDC00\"", InvalidUnicodeScalar)
+    assert fail_kind("\"\\uD800\\u0041\"", InvalidUnicodeScalar)
+    assert fail_kind("\"\\U00110000\"", InvalidUnicodeScalar)
+    assert fail_kind("\"\\x4\"", ExpectedHexDigits)
+    assert fail_kind("\"\\z\"", ExpectedEscape)
+
+    -- [112] s-double-escaped: preserves space before `\`, discards prefix, keeps extra empty lines.
+    assert parse("\"a \\\n  b\"") == Ok(Text("a b"))
+    assert parse("\"a\\\n  b\"") == Ok(Text("ab"))
+    assert parse("\"a \\\n  \n  b\"") == Ok(Text("a \nb"))
+    assert parse("\"a \\\n\n\n  b\"") == Ok(Text("a \n\nb"))
+    -- Escaped space before unescaped newline is preserved while folding the break.
+    assert parse("\"a \\ \n  b\"") == Ok(Text("a   b"))
+    -- Unescaped multiline folding.
+    assert parse("\"  a  \n  b  \n\n  c  \"") == Ok(Text("  a b\nc  "))
+
+
+pure test "Ch 7: single-quoted scalars, plain folding, c-forbidden, and reserved indicators":
+    assert parse("'it''s ''ok'''") == Ok(Text("it's 'ok'"))
+    assert parse("'line1  \n  line2\n\n  line3'") == Ok(Text("line1 line2\nline3"))
+
+    -- c-forbidden (`---`/`...` at col 0) rejected in single-quoted, double-quoted, and flow.
+    assert parse("'a\n---\nb'") == Err({ offset = 0, kind = UnclosedString })
+    assert parse("\"a\n...\nb\"") == Err({ offset = 0, kind = UnclosedString })
+    assert fail_kind("[\n---\n]", ExpectedFlowDelimiter)
+    assert fail_kind("{\n...\n}", ExpectedFlowDelimiter)
+
+    -- Flow collections in block context enforce s-flow-line-prefix(n + 1).
+    assert fail_kind("a: [\n1\n]", InvalidIndentation)
+    assert fail_kind("a: {\nb: 1\n}", InvalidIndentation)
+    assert fail_kind("a: [\n  1\n]", InvalidIndentation)
+    assert fail_kind("a: [\n\"hello\nworld\"\n]", InvalidIndentation)
+    assert fail_kind("a: [\n\t1\n  ]", InvalidTabIndentation)
+    assert parse("a: [\n  1\n  ]") == Ok(Mapping([(Text("a"), Sequence([Number(integer(1))]))]))
+
+    assert (
+        parse("a: [\n  \"hello\n  world\"\n  ]")
+        == Ok(Mapping([(Text("a"), Sequence([Text("hello world")]))]))
+    )
+
+    -- Plain scalar multiline folding and indicator boundaries.
+    assert parse("hello  \n  world\n\n  again") == Ok(Text("hello world\nagain"))
+    assert parse("a: foo,bar[0]") == Ok(Mapping([(Text("a"), Text("foo,bar[0]"))]))
+    assert parse("a: :foo") == Ok(Mapping([(Text("a"), Text(":foo"))]))
+    assert parse("a: -foo") == Ok(Mapping([(Text("a"), Text("-foo"))]))
+    assert parse("a: ?foo") == Ok(Mapping([(Text("a"), Text("?foo"))]))
+
+    -- Reserved / forbidden plain-scalar starters.
+    assert fail_kind("@foo", InvalidCharacter)
+    assert fail_kind("`foo", InvalidCharacter)
+    assert fail_kind("[-]", ExpectedValue)
+    assert fail_kind("[ - ]", ExpectedValue)
+    assert fail_kind("[ | ]", ExpectedValue)
+    assert fail_kind("[ > ]", ExpectedValue)
+    assert fail_kind("a: %foo", ExpectedValue)
+
+
+pure test "Ch 7: flow sequences, flow mappings, adjacent JSON values, and simple-key rules":
+    -- Trailing commas, omitted values/keys, single-pair mappings in flow sequences.
+    assert parse("[1, 2, ]") == Ok(Sequence([Number(integer(1)), Number(integer(2))]))
+    assert parse("{a: 1, }") == Ok(Mapping([(Text("a"), Number(integer(1)))]))
+
+    assert (
+        parse("[a: 1, b: 2]")
+        == Ok(
+            Sequence([
+                Mapping([(Text("a"), Number(integer(1)))]),
+                Mapping([(Text("b"), Number(integer(2)))])
+            ])
+        )
+    )
+
+    assert parse("[ : 1 ]") == Ok(Sequence([Mapping([(Null, Number(integer(1)))])]))
+    assert parse("{ : 1 }") == Ok(Mapping([(Null, Number(integer(1)))]))
+    assert parse("{ ? : 1 }") == Ok(Mapping([(Null, Number(integer(1)))]))
+    assert parse("{ a }") == Ok(Mapping([(Text("a"), Null)]))
+
+    -- JSON adjacent `:` works for quoted/collection keys (with or without tag/anchor), not plain.
+    assert (
+        parse("{\"a\":1,\"b\":2}")
+        == Ok(Mapping([(Text("a"), Number(integer(1))), (Text("b"), Number(integer(2)))]))
+    )
+
+    assert parse("{a:1}") == Ok(Mapping([(Text("a:1"), Null)]))
+    assert parse("{!t \"a\":1}") == Ok(Mapping([(Tagged("!t", Text("a")), Number(integer(1)))]))
+
+    assert (
+        parse("{&x \"a\":1, b: *x}")
+        == Ok(Mapping([(Text("a"), Number(integer(1))), (Text("b"), Text("a"))]))
+    )
+
+    assert (
+        parse("{[1, 2]:3}")
+        == Ok(Mapping([(Sequence([Number(integer(1)), Number(integer(2))]), Number(integer(3)))]))
+    )
+
+    -- Multiline flow implicit keys must be rejected; explicit `?` allows multiline keys.
+    assert fail_kind("{\"a\nb\": 1}", InvalidSimpleKey)
+    assert fail_kind("{[1,\n2]: 3}", InvalidSimpleKey)
+    assert fail_kind("{[1,\n2]:3}", InvalidSimpleKey)
+
+    assert (
+        parse("{ ? [1,\n2]\n: 3 }")
+        == Ok(Mapping([(Sequence([Number(integer(1)), Number(integer(2))]), Number(integer(3)))]))
+    )
+
+    -- Empty flow commas, unclosed and mismatched delimiters are rejected.
+    assert fail_kind("[,]", ExpectedValue)
+    assert fail_kind("[1,,2]", ExpectedValue)
+    assert fail_kind("{,}", ExpectedValue)
+    assert fail_kind("{a: 1,, b: 2}", ExpectedValue)
+    assert fail_kind("[1, 2", ExpectedFlowDelimiter)
+    assert fail_kind("{a: 1", ExpectedFlowDelimiter)
+    assert fail_kind("[1}", ExpectedFlowDelimiter)
+    assert fail_kind("{a: 1]", ExpectedFlowDelimiter)
+
+
+-- === Chapter 8: Block Scalars & Block Collections ===
+
+pure test "Ch 8: literal and folded block scalars across chomp, indent, and more-indented lines":
+    -- Clip, Strip, Keep chomping.
+    assert parse("|\n  a\n  b\n\n") == Ok(Text("a\nb\n"))
+    assert parse("|-\n  a\n  b\n\n") == Ok(Text("a\nb"))
+    assert parse("|+\n  a\n  b\n\n") == Ok(Text("a\nb\n\n"))
+    assert parse("|\n  a") == Ok(Text("a"))
+
+    -- Empty block scalars under all three chomping modes.
+    assert (
+        parse("a: |\n\n\nb: 1")
+        == Ok(Mapping([(Text("a"), Text("")), (Text("b"), Number(integer(1)))]))
+    )
+
+    assert (
+        parse("a: |-\n\n\nb: 1")
+        == Ok(Mapping([(Text("a"), Text("")), (Text("b"), Number(integer(1)))]))
+    )
+
+    assert (
+        parse("a: |+\n\n\nb: 1")
+        == Ok(Mapping([(Text("a"), Text("\n\n")), (Text("b"), Number(integer(1)))]))
+    )
+
+    -- Root explicit indent `|2` uses baseline 0 + 2 = 2 (not -1 + 2 = 1).
+    assert parse("|2\n    indented\n  normal\n") == Ok(Text("  indented\nnormal\n"))
+    -- Explicit indent allows leading space-only line deeper than content indent as content.
+    assert parse("a: |2\n    \n  hi\n") == Ok(Mapping([(Text("a"), Text("  \nhi\n"))]))
+    -- Auto indent rejects leading space-only line deeper than first content line.
+    assert fail_kind("|\n    \n  hi\n", InvalidBlockScalarIndentation)
+    -- Header syntax checks (`|#` missing space, `|0`, duplicates, trailing junk).
+    assert fail_kind("|# comment\n  a", InvalidBlockScalarHeader)
+    assert parse("| # comment\n  a\n") == Ok(Text("a\n"))
+    assert fail_kind("|0\n  a", InvalidBlockScalarHeader)
+    assert fail_kind("|--\n  a", InvalidBlockScalarHeader)
+    assert fail_kind("|12\n  a", InvalidBlockScalarHeader)
+    assert parse("|-2\n  a\n") == Ok(Text("a"))
+    assert parse("|2-\n  a\n") == Ok(Text("a"))
+
+    -- Folded `>` including blank lines and more-indented lines (YAML 1.2.2 §8.1.3).
+    folded_src = ">\n  normal1\n  normal2\n\n  para2\n    more1\n    more2\n\n  normal3\n"
+    assert parse(folded_src) == Ok(Text("normal1 normal2\npara2\n  more1\n  more2\n\nnormal3\n"))
+
+    -- `#` inside block scalar at content indent is literal; less-indented `#` ends scalar.
+    assert (
+        parse("a: |\n  # literal\n# comment\nb: 1")
+        == Ok(Mapping([(Text("a"), Text("# literal\n")), (Text("b"), Number(integer(1)))]))
+    )
+
+
+pure test "Ch 8: compact collections, indentless sequences, explicit keys, and tagged blocks":
+    -- Compact nested sequence and mapping inside sequence.
+    assert (
+        parse("- - 1\n  - 2\n- a: 3\n  b: 4\n")
+        == Ok(
+            Sequence([
+                Sequence([Number(integer(1)), Number(integer(2))]),
+                Mapping([(Text("a"), Number(integer(3))), (Text("b"), Number(integer(4)))])
+            ])
+        )
+    )
+
+    -- Indentless sequence under mapping key (with and without tag).
+    assert (
+        parse("items:\n- 1\n- 2\nnext: 3")
+        == Ok(
+            Mapping([
+                (Text("items"), Sequence([Number(integer(1)), Number(integer(2))])),
+                (Text("next"), Number(integer(3)))
+            ])
+        )
+    )
+
+    assert (
+        parse("items: !list\n- 1\n- 2")
+        == Ok(
+            Mapping([
+                (
+                    Text("items"),
+                    Tagged("!list", Sequence([Number(integer(1)), Number(integer(2))]))
+                )
+            ])
+        )
+    )
+
+    -- Explicit `?`/`:` complex keys, compact collections after explicit `:`, omitted key/value.
+    assert (
+        parse("? [1, 2]\n: pair\n? a\n:\n: omitted_key\nomitted_val:\n")
+        == Ok(
+            Mapping([
+                (Sequence([Number(integer(1)), Number(integer(2))]), Text("pair")),
+                (Text("a"), Null),
+                (Null, Text("omitted_key")),
+                (Text("omitted_val"), Null)
+            ])
+        )
+    )
+
+    assert (
+        parse("? a\n: - b\n  - c\n")
+        == Ok(Mapping([(Text("a"), Sequence([Text("b"), Text("c")]))]))
+    )
+
+    assert parse("? a\n: b: c\n") == Ok(Mapping([(Text("a"), Mapping([(Text("b"), Text("c"))]))]))
+
+    assert parse(": - b\n  - c\n") == Ok(Mapping([(Null, Sequence([Text("b"), Text("c")]))]))
+
+    -- Tag on next line applies to the whole mapping; tag on same line applies to the key.
+    assert parse("!whole\na: 1") == Ok(Tagged("!whole", Mapping([(Text("a"), Number(integer(1)))])))
+    assert parse("!key a: 1") == Ok(Mapping([(Tagged("!key", Text("a")), Number(integer(1)))]))
+
+    -- Block collection cannot start on the same line as `---`.
+    assert fail_kind("--- a: 1", ExpectedValue)
+    assert fail_kind("--- - 1", InvalidIndentation)
+
+
+pure test "Ch 7-9: 1024-code-point simple key limit, comment spacing, and document markers":
+    -- Exactly 1024 code points (ASCII and 2-byte UTF-8) pass; 1025 fail with InvalidSimpleKey.
+    var k1024 = ""
+    var u1024 = ""
+
+    for _ in 0..1024:
+        k1024 = k1024 + "a"
+        u1024 = u1024 + "é"
+
+    assert parse(k1024 + ": 1") == Ok(Mapping([(Text(k1024), Number(integer(1)))]))
+    assert fail_kind(k1024 + "a: 1", InvalidSimpleKey)
+    assert parse(u1024 + ": 1") == Ok(Mapping([(Text(u1024), Number(integer(1)))]))
+    assert fail_kind(u1024 + "é: 1", InvalidSimpleKey)
+
+    -- Empty flow collections as keys (with and without spaces before `:`).
+    assert (
+        parse("{ []: 1, {}: 2 }")
+        == Ok(Mapping([(Sequence([]), Number(integer(1))), (Mapping([]), Number(integer(2)))]))
+    )
+
+    assert (
+        parse("{[]:1,{}:2}")
+        == Ok(Mapping([(Sequence([]), Number(integer(1))), (Mapping([]), Number(integer(2)))]))
+    )
+
+    -- Anchors and tags on empty nodes, and colons inside plain scalars.
+    assert parse("a: &x\nb: *x") == Ok(Mapping([(Text("a"), Null), (Text("b"), Null)]))
+
+    assert (
+        parse("a: !!str\nb: !custom")
+        == Ok(Mapping([(Text("a"), Text("")), (Text("b"), Tagged("!custom", Text("")))]))
+    )
+
+    assert (
+        parse("http://example.com:8080: ok")
+        == Ok(Mapping([(Text("http://example.com:8080"), Text("ok"))]))
+    )
+
+    -- `#` immediately after quoted scalar or flow close is not a comment.
+    assert fail_kind("\"a\"#bad", TrailingData)
+    assert fail_kind("'a'#bad", TrailingData)
+    assert fail_kind("[1]#bad", TrailingData)
+    assert parse("\"a\" # ok") == Ok(Text("a"))
+    assert parse("[1] # ok") == Ok(Sequence([Number(integer(1))]))
+
+    -- Document markers with comments, non-marker prefixes, and content after `...`.
+    assert parse("--- # comment\n") == Ok(Null)
+    assert parse("a\n... # comment\n") == Ok(Text("a"))
+    assert parse("---foo") == Ok(Text("---foo"))
+    assert parse("...foo") == Ok(Text("...foo"))
+    assert fail_kind("a\n... foo", TrailingData)
+
+    -- `%TAG` prefix stays verbatim (does not percent-decode `%21`).
+    assert (
+        parse("%TAG !e! tag:example.com,2000:a%21\n---\n!e!b x")
+        == Ok(Tagged("tag:example.com,2000:a%21b", Text("x")))
+    )

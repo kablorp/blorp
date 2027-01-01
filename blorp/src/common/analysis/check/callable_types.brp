@@ -1,0 +1,204 @@
+---
+Precomputed nominal reachability of impure callable types across checked
+records and unions, indexed densely by `RecordId` and `UnionId`. Used by body
+checking to reject concrete impure `var` bindings and reused by permission
+checking to classify callable-carrying parameters and values. Permission
+blocks ask a narrower question, `type_gives_impure_callable`, with flags of
+its own.
+---
+import:
+    bool: and, or
+    list: repeat
+    ../../syntax/syntax: Purity(Pure, Impure)
+    ../ids: record_number, union_number
+    ./declarations: CheckedDeclarations
+    ./model:
+        AggregateId(RecordAggregate, UnionAggregate),
+        TypeRef(
+            VoidType,
+            IntegerType,
+            FloatType,
+            StringType,
+            ListType,
+            ChannelEndType,
+            TupleType,
+            NominalType,
+            ParameterType,
+            CallableType
+        )
+
+
+-- Each list is empty when no type is flagged.
+record NominalFlags {
+    records: List[Bool],
+    unions: List[Bool]
+}
+
+
+-- The nominal types whose fields hold an impure callable anywhere in their
+-- types, and those from whose fields one can be got. A pure function that only
+-- takes a callback is among the first alone.
+record NominalCallableFacts {
+    holding: NominalFlags,
+    giving: NominalFlags
+}
+
+
+-- What a walk of a type counts besides an impure callable: a type parameter,
+-- which may stand for one, and the parameters of a pure callable.
+private fixed record CallableWalk {
+    type_parameters: Bool,
+    callback_parameters: Bool
+}
+
+
+private HOLDS: CallableWalk = { type_parameters = False, callback_parameters = True }
+
+private MAY_CARRY: CallableWalk = { type_parameters = True, callback_parameters = True }
+
+private GIVES: CallableWalk = { type_parameters = False, callback_parameters = False }
+
+
+private pure func any_ref_contains_impure(
+    types: List[TypeRef],
+    flags: NominalFlags,
+    walk: CallableWalk
+) -> Bool:
+    var found: Bool = False
+
+    for value_type in types:
+        if ref_contains_impure(value_type, flags, walk):
+            found = True
+            break
+
+    found
+
+
+private pure func ref_contains_impure(
+    value_type: TypeRef,
+    flags: NominalFlags,
+    walk: CallableWalk
+) -> Bool:
+    match value_type:
+        CallableType(Impure, _, _):
+            True
+        CallableType(Pure, parameters, returned):
+            or(
+                walk.callback_parameters.and(any_ref_contains_impure(parameters, flags, walk)),
+                ref_contains_impure(returned, flags, walk)
+            )
+        ListType(element) | ChannelEndType(_, element):
+            ref_contains_impure(element, flags, walk)
+        TupleType(elements):
+            any_ref_contains_impure(elements, flags, walk)
+        NominalType(owner, arguments):
+            flagged = match owner:
+                RecordAggregate(id):
+                    flags.records
+                        .get(id.record_number())
+                        .get_or(False)
+                UnionAggregate(id):
+                    flags.unions
+                        .get(id.union_number())
+                        .get_or(False)
+
+            or(flagged, any_ref_contains_impure(arguments, flags, walk))
+        ParameterType(_):
+            walk.type_parameters
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            False
+
+
+private pure func nominal_flags(
+    declarations: CheckedDeclarations,
+    walk: CallableWalk
+) -> NominalFlags:
+    var record_impure: List[Bool] = []
+    var union_impure: List[Bool] = []
+    var changed: Bool = True
+
+    while changed:
+        changed = False
+        var index = 0
+
+        for declared_record in declarations.records:
+            if (
+                record_impure
+                    .get_or(index, False)
+                    .not()
+            ):
+                for field in declared_record.fields:
+                    if ref_contains_impure(
+                        field.value_type.value_type,
+                        { records = record_impure, unions = union_impure },
+                        walk
+                    ):
+                        if record_impure.is_empty():
+                            record_impure = repeat(False, declarations.records.length())
+
+                        record_impure = record_impure.set(index, True)
+                        changed = True
+                        break
+
+            index = index + 1
+
+        index = 0
+
+        for declared_union in declarations.unions:
+            if (
+                union_impure
+                    .get_or(index, False)
+                    .not()
+            ):
+                var found: Bool = False
+
+                for variant in declared_union.variants:
+                    for field in variant.fields:
+                        if ref_contains_impure(
+                            field.value_type,
+                            { records = record_impure, unions = union_impure },
+                            walk
+                        ):
+                            if union_impure.is_empty():
+                                union_impure = repeat(False, declarations.unions.length())
+
+                            union_impure = union_impure.set(index, True)
+                            changed = True
+                            found = True
+                            break
+
+                    if found:
+                        break
+
+            index = index + 1
+
+    { records = record_impure, unions = union_impure }
+
+
+pure func nominal_callable_facts(declarations: CheckedDeclarations) -> NominalCallableFacts:
+    holding = declarations.nominal_flags(HOLDS)
+
+    -- Every type that gives an impure callable holds one.
+    giving = if and(holding.records.is_empty(), holding.unions.is_empty()):
+        holding
+    else:
+        declarations.nominal_flags(GIVES)
+
+    { holding = holding, giving = giving }
+
+
+pure func type_contains_impure_callable(facts: NominalCallableFacts, value_type: TypeRef) -> Bool:
+    ref_contains_impure(value_type, facts.holding, HOLDS)
+
+
+-- Whether an impure callable can be got from a value of `value_type`: by a
+-- field, an element, or the result of calling a function it holds.
+pure func type_gives_impure_callable(facts: NominalCallableFacts, value_type: TypeRef) -> Bool:
+    ref_contains_impure(value_type, facts.giving, GIVES)
+
+
+-- Includes generic `ParameterType` so polymorphic containers (`id[T]`, `List[T]`)
+-- can track an impure callable when a caller instantiates `T` with one, while
+-- concrete pure callbacks (`pure (Int) -> Bool`) return False.
+pure func type_may_carry_callable(facts: NominalCallableFacts, value_type: TypeRef) -> Bool:
+    ref_contains_impure(value_type, facts.holding, MAY_CARRY)

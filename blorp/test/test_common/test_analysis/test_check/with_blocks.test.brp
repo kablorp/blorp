@@ -1,0 +1,1111 @@
+---
+Type-checking, opener classification, 2-pass `else` inference, outer-`var`
+rules, `?=`, Rule H, Bite 2/3/5 checks, `assert` in test `with`, and
+Principle 7 diagnostics for `with` blocks.
+---
+import:
+    bool: and, not
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: COMPILER_SPAN, Diagnostics, diagnostic
+    ../../../support/mock_fs:
+        empty_fs,
+        load_program_with_sources_in_fs,
+        load_test_program_with_sources_in_fs
+
+
+private APP_ROOT: String = "/work/with_app.brp"
+private TEST_ROOT: String = "/work/with_suite.test.brp"
+
+
+private test func diagnose_at(
+    root: String,
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, Diagnostics]:
+    sources = [{ path = root, contents = source }].concat(extra)
+
+    match load_program_with_sources_in_fs(empty_fs(), root, EmbeddedLibrary, sources, None):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({ first = diagnostic(COMPILER_SPAN, "load failed", "check paths"), remaining = [] })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void:
+                    void
+                )
+                .map_err(render_failure)
+
+
+private test func compiles_c_at(root: String, source: String, is_test_suite: Bool) -> Bool:
+    loaded_res = if is_test_suite:
+        load_test_program_with_sources_in_fs(empty_fs(), root, [], EmbeddedLibrary, [
+            { path = root, contents = source }
+        ])
+    else:
+        load_program_with_sources_in_fs(
+            empty_fs(),
+            root,
+            EmbeddedLibrary,
+            [{ path = root, contents = source }],
+            None
+        )
+
+    match loaded_res:
+        Err(_):
+            False
+        Ok(loaded):
+            match check(loaded.program):
+                Err(_): False
+                Ok(_): generate_c(loaded.program).is_ok()
+
+
+private test func accepts(source: String) -> Bool:
+    diagnose_at(APP_ROOT, source, []).is_ok()
+
+
+private test func rejects(source: String, msg: String, help: String) -> Bool:
+    match diagnose_at(APP_ROOT, source, []):
+        Err(d): and(d.first.message.contains(msg), d.first.help.contains(help))
+        Ok(_): False
+
+
+private test func rejects_without(source: String, msg: String, forbidden: String) -> Bool:
+    match diagnose_at(APP_ROOT, source, []):
+        Err(d):
+            and(
+                d.first.message.contains(msg),
+                and(
+                    not(d.first.message.contains(forbidden)),
+                    not(d.first.help.contains(forbidden))
+                )
+            )
+        Ok(_):
+            False
+
+
+test "marked openers of each kind, mixed order, pure openers, and generic/bounded openers":
+    src =
+        |import:
+        |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+        |    path: PathError, to_path
+        |    workers: workers
+        |
+        |union AppErr:
+        |    BadPath(PathError)
+        |    Dir(TemporaryDirectoryError)
+        |    Custom(String)
+        |
+        |@with_compatible
+        |pure func pure_box[a: Equatable](x: a, body: scoped pure (a) -> t) -> t:
+        |    body(x)
+        |
+        |@with_compatible
+        |func err_first(
+        |    n: Int,
+        |    on_error: pure (String) -> err,
+        |    body: scoped (Int) -> Result[t, err]
+        |) -> Result[t, err]:
+        |    if n < 0:
+        |        Err(on_error("neg"))
+        |    else:
+        |        body(n)
+        |
+        |pure func check_pure() -> Bool:
+        |    with pure_box(7) as x:
+        |        x == 7
+        |
+        |func run_mixed() -> Result[Int, AppErr]:
+        |    allow (FileRead, FileWrite):
+        |        parent ?= to_path("/tmp").map_err(AppErr.BadPath)
+        |        with (
+        |            workers(2) as w,
+        |            temporary_directory(parent, "w1-") as _ else AppErr.Dir,
+        |            err_first(5) as n else AppErr.Custom
+        |        ):
+        |            Ok(n)
+        |
+        |func main() -> Void:
+        |    p = check_pure()
+        |    r = run_mixed()
+        |    void
+        |
+
+    assert accepts(src)
+
+    -- Generic bound failure on opener is enforced.
+    bad_bound =
+        |record NoEq { f: pure (Int) -> Int }
+        |@with_compatible
+        |pure func equal_box[a: Equatable](x: a, body: scoped pure (a) -> t) -> t:
+        |    body(x)
+        |func main() -> Void:
+        |    item: NoEq = { f = pure func(n: Int) -> Int: n }
+        |    v = with equal_box(item) as _:
+        |        1
+        |    void
+        |
+
+    assert rejects(bad_bound, "automatic equality", "Equatable")
+
+
+test "service start (infallible and fallible), UFCS held Rule H (Bite 2), and hold rejection":
+    -- Bite 2: UFCS `held` opener must preserve HeldPromise / Rule H.
+    valid_and_rule_h =
+        |import:
+        |    service: ActionStep
+        |
+        |union Act:
+        |    Inc
+        |
+        |service Counter():
+        |    workers = 1
+        |    init = func() -> Int: 0
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s + 1, s + 1)
+        |
+        |service Other():
+        |    workers = 1
+        |    init = func() -> Int: 0
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s, s)
+        |
+        |@with_compatible
+        |func tx(
+        |    c: Counter,
+        |    on_error: pure (String) -> err,
+        |    body: held (Counter) -> Result[t, err]
+        |) -> Result[t, err]:
+        |    match c.hold(func(one: Counter) -> Result[t, err]: body(one)):
+        |        Some(r): r
+        |        None: Err(on_error("closed"))
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        with (Counter.start() as c, Other.start() as o):
+        |            res = with c.tx() as one:
+        |                got = one.call(Inc)
+        |                Ok(1)
+        |            void
+        |
+
+    assert accepts(valid_and_rule_h)
+
+    -- Bite 2 negative: capturing `o` (another service) inside `with c.tx() as one:` violates Rule H!
+    rule_h_violation =
+        |import:
+        |    service: ActionStep
+        |
+        |union Act:
+        |    Inc
+        |
+        |service Counter():
+        |    workers = 1
+        |    init = func() -> Int: 0
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s + 1, s + 1)
+        |
+        |service Other():
+        |    workers = 1
+        |    init = func() -> Int: 0
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s, s)
+        |
+        |@with_compatible
+        |func tx(
+        |    c: Counter,
+        |    on_error: pure (String) -> err,
+        |    body: held (Counter) -> Result[t, err]
+        |) -> Result[t, err]:
+        |    match c.hold(func(one: Counter) -> Result[t, err]: body(one)):
+        |        Some(r): r
+        |        None: Err(on_error("closed"))
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        with (Counter.start() as c, Other.start() as o):
+        |            res = with c.tx() as one:
+        |                got = o.call(Inc)
+        |                Ok(1)
+        |            void
+        |
+
+    assert rejects(rule_h_violation, "held", "")
+
+    -- `.hold()` directly in `with` is rejected with a dedicated help line.
+    hold_direct =
+        |import:
+        |    service: ActionStep
+        |
+        |union Act:
+        |    Inc
+        |
+        |service Counter():
+        |    workers = 1
+        |    init = func() -> Int: 0
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s + 1, s + 1)
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        with Counter.start() as c:
+        |            with c.hold() as one:
+        |                got = one.call(Inc)
+        |                void
+        |
+
+    assert rejects(hold_direct, "`.hold()` cannot be used in a `with` block", "transaction")
+
+
+test "2-pass else inference, mismatched errors (Bite 3), and unannotated lambdas":
+    -- Pass 2 unannotated `else pure func(e): ...` (both inline and block) unifies across clauses.
+    pass2_ok =
+        |@with_compatible
+        |func open_a(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |
+        |@with_compatible
+        |func open_b(on_error: pure (Int) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(2)
+        |
+        |union AppErr:
+        |    A(String)
+        |    B(Int)
+        |
+        |func main() -> Void:
+        |    r = with (
+        |        open_a() as a else pure func(e):
+        |            AppErr.A(e)
+        |        ,
+        |        open_b() as b else pure func(n): AppErr.B(n)
+        |    ):
+        |        Ok(a + b)
+        |    void
+        |
+
+    assert accepts(pass2_ok)
+
+    -- Bite 3: two fallible openers with different errors and no `else` fail cleanly.
+    mismatch =
+        |@with_compatible
+        |func open_a(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |
+        |@with_compatible
+        |func open_b(on_error: pure (Int) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(2)
+        |
+        |func main() -> Void:
+        |    r = with (open_a() as a, open_b() as b):
+        |        Ok(a + b)
+        |    void
+        |
+
+    assert rejects(mismatch, "different error types", "else <mapper>")
+
+
+test "local var allowed, outer var snapshotted in clause 2+, outer var rejected in body":
+    -- Clause 2 reads outer `var` (snapshotted!), body mutates its own local `var`.
+    ok_src =
+        |@with_compatible
+        |func open_n(n: Int, body: scoped (Int) -> t) -> t:
+        |    body(n)
+        |
+        |func main() -> Void:
+        |    var port = 8080
+        |    port = 9090
+        |    ans = with (open_n(1) as a, open_n(port) as b):
+        |        var total = a + b
+        |        total = total + 1
+        |        total
+        |    void
+        |
+
+    assert accepts(ok_src)
+
+    -- Outer `var` read inside `with` body fails with `with`-specific message (never says "lambda").
+    bad_read =
+        |@with_compatible
+        |func open_n(n: Int, body: scoped (Int) -> t) -> t:
+        |    body(n)
+        |
+        |func main() -> Void:
+        |    var x = 1
+        |    with open_n(0) as _:
+        |        y = x + 1
+        |        void
+        |
+
+    assert rejects_without(bad_read, "a `with` block cannot read an outer `var`", "lambda")
+
+    -- Outer `var` assignment inside `with` body fails with `with`-specific message (never says "lambda").
+    bad_assign =
+        |@with_compatible
+        |func open_n(n: Int, body: scoped (Int) -> t) -> t:
+        |    body(n)
+        |
+        |func main() -> Void:
+        |    var x = 1
+        |    with open_n(0) as _:
+        |        x = 2
+        |
+
+    assert rejects_without(bad_assign, "a `with` block cannot assign to an outer binding", "lambda")
+
+
+test "propagation inside with, Bite 5 in test func, and assert in test with":
+    -- `?=` in fallible `with`, infallible `Result`/`Option` `with`, and inside nested `allow`.
+    prop_src =
+        |@with_compatible
+        |func open_inf(body: scoped (Int) -> t) -> t:
+        |    body(10)
+        |
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(20)
+        |
+        |pure func step_res(x: Int) -> Result[Int, String]:
+        |    Ok(x + 1)
+        |
+        |pure func step_opt(x: Int) -> Option[Int]:
+        |    Some(x + 2)
+        |
+        |func main() -> Void:
+        |    r1 = with open_fal() as x:
+        |        v ?= step_res(x)
+        |        Ok(v)
+        |    r2 = with open_inf() as x:
+        |        v ?= step_opt(x)
+        |        Some(v)
+        |    r3 = with open_fal() as x:
+        |        allow Console:
+        |            v ?= step_res(x)
+        |        Ok(v)
+        |    void
+        |
+
+    assert compiles_c_at(APP_ROOT, prop_src, False)
+
+    -- Bite 5: `res = with ...:` with `?=` inside a `test func` MUST clear `context.test` so
+    -- `?=` uses `ResultPropagation(AppErr)`, NOT `TestPropagation`, and generates valid C!
+    bite5_src =
+        |import:
+        |    testing: TestFailure
+        |
+        |union AppErr:
+        |    Boom(String)
+        |
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(5)
+        |
+        |pure func fallible_step(x: Int) -> Result[Int, AppErr]:
+        |    if x > 0:
+        |        Ok(x)
+        |    else:
+        |        Err(AppErr.Boom("bad"))
+        |
+        |test func check_expr_with() -> Result[Void, TestFailure]:
+        |    res = with open_fal() as n else AppErr.Boom:
+        |        v ?= fallible_step(n)
+        |        Ok(v + 1)
+        |    assert res == Ok(6)
+        |    Ok(void)
+        |
+        |test "statement with and nested loop with assert":
+        |    with open_fal() as n:
+        |        assert n == 5
+        |    for i in 0..2:
+        |        with open_fal() as n:
+        |            assert n + i >= 5
+        |    assert check_expr_with()
+        |
+
+    assert compiles_c_at(TEST_ROOT, bite5_src, True)
+
+
+test "remaining Principle 7 checker diagnostics and placement rejections":
+    -- #3: forgetting `.start(...)` on a service.
+    forgot_start =
+        |import:
+        |    service: ActionStep
+        |
+        |union Act:
+        |    Go
+        |
+        |service Svc(n: Int):
+        |    workers = n
+        |    init = func() -> Int: 0
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s, s)
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        with Svc(1) as s:
+        |            got = s.call(Go)
+        |            void
+        |
+
+    assert rejects(forgot_start, "`Svc` is a service, not a function", "Svc.start(...)")
+
+    -- #4: leaving `on_error` in the argument list of a fallible opener.
+    extra_err =
+        |import:
+        |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+        |    path: PathError, to_path
+        |
+        |union AppErr:
+        |    BadPath(PathError)
+        |    Dir(TemporaryDirectoryError)
+        |
+        |func run_bad() -> Result[Int, AppErr]:
+        |    allow (FileRead, FileWrite):
+        |        parent ?= to_path("/tmp").map_err(AppErr.BadPath)
+        |        with temporary_directory(parent, "w1-", AppErr.Dir) as _:
+        |            Ok(1)
+        |
+        |func main() -> Void:
+        |    r = run_bad()
+        |    void
+        |
+
+    assert rejects(
+        extra_err,
+        "error mapper goes after `else`, not in the argument list",
+        "else <mapper>"
+    )
+
+    -- #6: non-opener returning `Result`.
+    non_opener_res =
+        |import:
+        |    files/read: read_text
+        |    path: to_path
+        |
+        |func main() -> Void:
+        |    allow FileRead:
+        |        match to_path("a.txt"):
+        |            Ok(p):
+        |                r = with read_text(p) as txt:
+        |                    Ok(txt)
+        |                void
+        |            Err(_):
+        |                void
+        |
+
+    assert rejects(
+        non_opener_res,
+        "`read_text` returns a `Result`, which `with` cannot open",
+        "write `name ?= read_text(...)`"
+    )
+
+    -- `else` on infallible opener.
+    else_on_inf =
+        |import:
+        |    workers: workers
+        |
+        |func main() -> Void:
+        |    with workers(2) as _ else pure func(e: Int) -> Int: e:
+        |        void
+        |
+
+    assert rejects(
+        else_on_inf,
+        "this opener cannot fail; remove the `else` clause",
+        "remove `else ...`"
+    )
+
+    -- `WithInExpression`, `WithInConstant`, `WithBlockWithoutValue`, discarded fallible statement, `?=` in Void `with`.
+    in_expr =
+        |@with_compatible
+        |func open_n(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |func id(x: Int) -> Int:
+        |    x
+        |func main() -> Void:
+        |    v = id(with open_n() as x:
+        |        x
+        |    )
+        |    void
+        |
+
+    assert rejects(
+        in_expr,
+        "a `with` block cannot appear inside another expression",
+        "bind its result"
+    )
+
+    in_const =
+        |@with_compatible
+        |pure func open_p(body: scoped pure (Int) -> t) -> t:
+        |    body(1)
+        |X: Int = with open_p() as x:
+        |    x
+        |func main() -> Void:
+        |    v = X
+        |    void
+        |
+
+    assert rejects(in_const, "`with` cannot be used in a constant initializer", "function body")
+
+    no_val =
+        |@with_compatible
+        |func open_n(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |func main() -> Void:
+        |    x = with open_n() as n:
+        |        y = n + 1
+        |    void
+        |
+
+    assert rejects(no_val, "this `with` block has no final expression", "value expression")
+
+    discard_fal =
+        |@with_compatible
+        |func open_f(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |func main() -> Void:
+        |    allow Console:
+        |        with open_f() as n:
+        |            Ok(n)
+        |        print("after")
+        |
+
+    assert rejects(
+        discard_fal,
+        "a fallible `with` block returns a `Result` that cannot be discarded",
+        "result = with"
+    )
+
+    void_prop =
+        |@with_compatible
+        |func open_n(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |func main() -> Void:
+        |    allow Console:
+        |        with open_n() as n:
+        |            v ?= Some(n)
+        |        print("after")
+        |
+
+    assert rejects(
+        void_prop,
+        "`?=` cannot be used in a `with` block whose result is discarded",
+        "bind the `with` block's result"
+    )
+
+
+test "review regressions: B1 if/concurrent/first, B2/B3 capture, S1-S6, fallible service, N3/N4":
+    -- B1: non-Void `with` inside `if` without `else` rejected; statement-ending `with` accepted.
+    if_non_void =
+        |@with_compatible
+        |func open_inf(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |func main() -> Void:
+        |    if True:
+        |        with open_inf() as x:
+        |            x + 1
+        |
+
+    assert rejects(if_non_void, "Void", "")
+
+    if_stmt_with =
+        |@with_compatible
+        |func open_inf(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |func main() -> Void:
+        |    if True:
+        |        with open_inf() as x:
+        |            for i in 0..2:
+        |                void
+        |
+
+    assert compiles_c_at(APP_ROOT, if_stmt_with, False)
+
+    -- B1 + S6: `if` without `else` asserting `with` and `allow ...: res = with ...: ?=` in `test`.
+    test_if_and_allow =
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(41)
+        |pure func step(x: Int) -> Result[Int, String]:
+        |    Ok(x + 1)
+        |test "if without else and with in allow":
+        |    if True:
+        |        with open_fal() as n:
+        |            assert n == 41
+        |    allow Console:
+        |        res = with open_fal() as x:
+        |            v ?= step(x)
+        |            Ok(v)
+        |    assert res == Ok(42)
+        |
+
+    assert compiles_c_at(TEST_ROOT, test_if_and_allow, True)
+
+    -- B2: impure `with` in `concurrent:` and `first:`, plus nested `with` reading outer `var`.
+    concurrent_and_first =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    service: ActionStep
+        |    time: milliseconds
+        |
+        |union Act:
+        |    Get
+        |
+        |service Counter():
+        |    workers = 1
+        |    init = func() -> Int: 1
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s, s)
+        |
+        |func main() -> Void:
+        |    allow (Clock, Console):
+        |        concurrent:
+        |            with Counter.start() as ctr:
+        |                v = ctr.call(Get)
+        |                print("done")
+        |            print("peer")
+        |        r = first:
+        |            timeout(milliseconds(10))
+        |            with Counter.start() as ctr:
+        |                ctr.call(Get).get_or(0)
+        |        void
+        |
+
+    assert compiles_c_at(APP_ROOT, concurrent_and_first, False)
+
+    nested_with_var =
+        |@with_compatible
+        |func open_a(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |@with_compatible
+        |func open_b(n: Int, body: scoped (Int) -> t) -> t:
+        |    body(n)
+        |func main() -> Void:
+        |    var x = 1
+        |    with open_a() as _:
+        |        with open_b(x) as _:
+        |            void
+        |
+
+    assert rejects_without(nested_with_var, "a `with` block cannot read an outer `var`", "lambda")
+
+    -- B3: user lambda inside clause 2+ opener cannot capture outer `var`.
+    clause2_lambda_var =
+        |@with_compatible
+        |func open_a(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |@with_compatible
+        |func open_b(n: Int, f: pure () -> Int, body: scoped (Int) -> t) -> t:
+        |    body(n + f())
+        |func main() -> Void:
+        |    var x = 10
+        |    res = with (
+        |        open_a() as a,
+        |        open_b(x, pure func() -> Int: x) as b
+        |    ):
+        |        a + b
+        |    void
+        |
+
+    assert rejects(clause2_lambda_var, "mutable", "")
+
+    -- S1: `Ok(if ...)` rejected inside `with` tail.
+    ok_if_tail =
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |func main() -> Void:
+        |    r = with open_fal() as x:
+        |        Ok(
+        |            if x > 0:
+        |                x
+        |            else:
+        |                0
+        |        )
+        |    void
+        |
+
+    assert rejects(ok_if_tail, "if", "")
+
+    -- S2: invalid `else` mappers with unannotated `Ok(...)` tail report mapper errors immediately.
+    impure_mapper =
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |func bad_map(e: String) -> String:
+        |    e
+        |func main() -> Void:
+        |    r = with open_fal() as a else bad_map:
+        |        Ok(a)
+        |    void
+        |
+
+    assert rejects(impure_mapper, "an `else` error mapper must be `pure`", "")
+
+    non_fn_mapper =
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |func main() -> Void:
+        |    r = with open_fal() as a else 42:
+        |        Ok(a)
+        |    void
+        |
+
+    assert rejects(non_fn_mapper, "an `else` error mapper must be a `pure` function", "")
+
+    -- S3: unannotated `else` lambda returning `Void` normalizes cleanly to C.
+    void_else_lam =
+        |@with_compatible
+        |func open_fal(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |pure func drop_err(_: String) -> Void:
+        |    void
+        |func main() -> Void:
+        |    r = with open_fal() as a else pure func(e): drop_err(e):
+        |        Ok(a)
+        |    void
+        |
+
+    assert compiles_c_at(APP_ROOT, void_else_lam, False)
+
+    -- S4 + generic UFCS receiver + N4 trait-method diagnostic.
+    generic_ufcs =
+        |record Box[a] { item: a }
+        |record Holder[a] { box: Box[a] }
+        |@with_compatible
+        |func open_box(b: Box[a], body: scoped (a) -> t) -> t:
+        |    body(b.item)
+        |func main() -> Void:
+        |    h: Holder[Int] = { box = { item = 7 } }
+        |    v = with h.box.open_box() as x:
+        |        x + 1
+        |    void
+        |
+
+    assert compiles_c_at(APP_ROOT, generic_ufcs, False)
+
+    trait_method_opener =
+        |import:
+        |    int64: to_string
+        |func main() -> Void:
+        |    x = 5
+        |    v = with x.to_string() as s:
+        |        s
+        |    void
+        |
+
+    assert rejects(trait_method_opener, "is not a `with` resource opener", "")
+
+    -- S5: infallible `with` propagating `Result` gives `?=`-specific tail mismatch.
+    infallible_prop_mismatch =
+        |@with_compatible
+        |func open_inf(body: scoped (Int) -> t) -> t:
+        |    body(10)
+        |pure func step(x: Int) -> Result[Int, String]:
+        |    Ok(x + 1)
+        |func main() -> Void:
+        |    r = with open_inf() as x:
+        |        v ?= step(x)
+        |        v + 1
+        |    void
+        |
+
+    assert rejects(infallible_prop_mismatch, "propagates a `Result` with `?=`", "")
+
+    -- S7: fallible `Service.start` (happy path with `else`, `pure` rejection, extra mapper arg) + N3 `VoidTail` discard.
+    fallible_svc =
+        |import:
+        |    service: ActionStep
+        |
+        |union Act:
+        |    Get
+        |
+        |union AppErr:
+        |    Start(String)
+        |
+        |service Fallible(ok: Bool):
+        |    workers = 1
+        |    init = func() -> Result[Int, String]:
+        |        if ok:
+        |            Ok(1)
+        |        else:
+        |            Err("nope")
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s, s)
+        |
+        |func run_svc() -> Result[Int, AppErr]:
+        |    allow Clock:
+        |        with Fallible.start(True) as s else AppErr.Start:
+        |            Ok(s.call(Get).get_or(0))
+        |
+        |func main() -> Void:
+        |    r = run_svc()
+        |    void
+        |
+
+    assert compiles_c_at(APP_ROOT, fallible_svc, False)
+
+    fallible_svc_extra_arg =
+        |import:
+        |    service: ActionStep
+        |
+        |union Act:
+        |    Get
+        |
+        |union AppErr:
+        |    Start(String)
+        |
+        |service Fallible(ok: Bool):
+        |    workers = 1
+        |    init = func() -> Result[Int, String]:
+        |        Ok(1)
+        |    on action = func(s: Int, _: Act) -> ActionStep[Int, Int]: ActionStep.Reply(s, s)
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        r = with Fallible.start(True, AppErr.Start) as s:
+        |            Ok(1)
+        |        void
+        |
+
+    assert rejects(
+        fallible_svc_extra_arg,
+        "goes after `else`, not in the `start(...)` argument list",
+        "else <mapper>"
+    )
+
+    void_tail_discard =
+        |@with_compatible
+        |func open_f(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |func main() -> Void:
+        |    with open_f() as n:
+        |        Ok(n)
+        |
+
+    assert rejects(
+        void_tail_discard,
+        "a fallible `with` block returns a `Result` that cannot be discarded",
+        ""
+    )
+
+    -- S7: `SkipInFailureTestFunc` when fallible opener's error is `TestStop` in `test func -> Result[Void, TestFailure]`.
+    skip_in_failure_fn =
+        |import:
+        |    testing: TestFailure, TestStop
+        |
+        |@with_compatible
+        |func open_stop(on_error: pure (TestStop) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |
+        |test func check_stop() -> Result[Void, TestFailure]:
+        |    with open_stop() as n:
+        |        assert n == 1
+        |    Ok(void)
+        |
+        |test "run":
+        |    assert check_stop()
+        |
+
+    match load_test_program_with_sources_in_fs(empty_fs(), TEST_ROOT, [], EmbeddedLibrary, [
+        { path = TEST_ROOT, contents = skip_in_failure_fn }
+    ]):
+        Err(_):
+            assert False
+        Ok(loaded):
+            match check(loaded.program).map_err(render_failure):
+                Err(d): assert d.first.message.contains("cannot skip a test")
+                Ok(_): assert False
+
+
+test "marked openers check, open with a `with` block and take a direct call":
+    src =
+        |union OpenError:
+        |    Missing
+        |
+        |@with_compatible
+        |func fallible(
+        |    count: Int,
+        |    fail: pure (OpenError) -> problem,
+        |    use: scoped (Int) -> Result[value, problem]
+        |) -> Result[value, problem]:
+        |    if count < 0:
+        |        Err(fail(OpenError.Missing))
+        |    else:
+        |        use(count)
+        |
+        |@with_compatible
+        |private func infallible(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |
+        |@with_compatible
+        |func keeping(body: held (Int) -> t) -> t:
+        |    body(2)
+        |
+        |@with_compatible
+        |pure func computed(body: scoped pure (Int) -> t) -> t:
+        |    body(3)
+        |
+        |@with_compatible
+        |pure func boxed[a: Equatable](value: a, body: scoped pure (a) -> t) -> t:
+        |    body(value)
+        |
+        |func opened() -> Result[Int, OpenError]:
+        |    with (
+        |        fallible(1) as one,
+        |        infallible() as two,
+        |        keeping() as three,
+        |        computed() as four,
+        |        boxed("five") as _
+        |    ):
+        |        Ok(one + two + three + four)
+        |
+        |pure func keep(error: OpenError) -> OpenError:
+        |    error
+        |
+        |func direct() -> Result[Int, OpenError]:
+        |    total = infallible(func(x: Int) -> Int: x + keeping(func(y: Int) -> Int: y))
+        |
+        |    fallible(total, keep, func(n: Int) -> Result[Int, OpenError]: Ok(n))
+        |
+        |func main() -> Void:
+        |    first = opened()
+        |    second = direct()
+        |    void
+        |
+
+    assert accepts(src)
+
+
+test "a mis-declared marked opener is rejected at its declaration, not at its `with`":
+    src =
+        |union OpenError:
+        |    Missing
+        |
+        |@with_compatible
+        |func opened(
+        |    name: String,
+        |    on_error: pure (OpenError) -> String,
+        |    body: scoped (Int) -> Result[t, e]
+        |) -> Result[t, e]:
+        |    body(name.byte_length())
+        |
+        |func main() -> Int:
+        |    result = with opened("abc") as size else pure func(error): "x":
+        |        Ok(size)
+        |
+        |    match result:
+        |        Ok(size): size
+        |        Err(_): 1
+        |
+
+    assert rejects(
+        src,
+        "the parameter before a `@with_compatible` function's body maps its error to `e`, but `on_error` returns `String`",
+        "write `on_error: pure (OpenError) -> e`, so each `with` block chooses the error it reports"
+    )
+
+
+test "a function without the mark is refused by `with`, whatever its shape":
+    lends =
+        |func twice(count: Int, body: scoped (Int) -> t) -> t:
+        |    body(count * 2)
+        |
+        |func main() -> Void:
+        |    with twice(2) as doubled:
+        |        void
+        |
+
+    assert rejects(
+        lends,
+        "`twice` cannot be used with `with`",
+        "if `twice` lends a value to its last parameter for the length of the call, put `@with_compatible` on the line above its declaration; otherwise call it without `with`"
+    )
+
+    -- A function that takes a callback is told about the mark, even when it
+    -- returns a `Result`.
+    fallible =
+        |func opened(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(1)
+        |
+        |func main() -> Void:
+        |    r = with opened() as n else pure func(text: String) -> String: text:
+        |        Ok(n)
+        |    void
+        |
+
+    assert rejects(fallible, "`opened` cannot be used with `with`", "`@with_compatible`")
+
+
+test "a `with` header writes only the arguments before a marked function's mapper and body":
+    declarations =
+        |record Store { size: Int }
+        |
+        |@with_compatible
+        |func lend(count: Int, body: scoped (Int) -> t) -> t:
+        |    body(count)
+        |
+        |@with_compatible
+        |func lease(store: Store, count: Int, body: scoped (Int) -> t) -> t:
+        |    body(store.size + count)
+        |
+        |@with_compatible
+        |func opened(count: Int, on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:
+        |    body(count)
+        |
+        |pure func same(text: String) -> String:
+        |    text
+        |
+        |pure func twice(count: Int) -> Int:
+        |    count * 2
+        |
+
+    body_written =
+        |func main() -> Void:
+        |    with lend(2, twice) as doubled:
+        |        void
+        |
+
+    assert rejects(
+        declarations + body_written,
+        "do not pass the body callback inside a `with` header",
+        "remove the callback argument from `lend(...)`; the `with` block's indented body is the callback"
+    )
+
+    mapper_written =
+        |func main() -> Void:
+        |    r = with opened(2, same) as count:
+        |        Ok(count)
+        |    void
+        |
+
+    assert rejects(
+        declarations + mapper_written,
+        "this fallible opener's error mapper goes after `else`, not in the argument list",
+        "remove the error-mapper argument from `opened(...)` and write `else <mapper>` after `as <name>`"
+    )
+
+    too_few =
+        |func main() -> Void:
+        |    with lend() as count:
+        |        void
+        |
+
+    assert rejects(
+        declarations + too_few,
+        "`lend` expects 1 argument(s) in a `with` header, but received 0",
+        "pass only the leading arguments to `lend(...)`"
+    )
+
+    -- A receiver is not counted among the arguments the header writes.
+    receiver_too_few =
+        |func main() -> Void:
+        |    store: Store = { size = 1 }
+        |    with store.lease() as count:
+        |        void
+        |
+
+    assert rejects(
+        declarations + receiver_too_few,
+        "`lease` expects 1 argument(s) in a `with` header, but received 0",
+        "pass only the leading arguments to `lease(...)`"
+    )

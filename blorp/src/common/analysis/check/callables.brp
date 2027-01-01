@@ -1,0 +1,1020 @@
+---
+Receiver visibility and accepted call contracts. Namespace owns which functions
+a receiver call reaches; inference selects by type after declaration clashes
+have been rejected. Contracts prove arity and purity once.
+---
+import:
+    ../../syntax/names: NameId, NameTable, foundation_words
+    ../../syntax/source: ModuleId, ModuleKind
+    ../../syntax/syntax:
+        PlainOperation(StringConcat, StringAppendInt),
+        Purity(Impure, Pure),
+        ChannelDirection(Receiving),
+        Span,
+        TypeSyntax,
+        ValueExpression,
+        WrittenName,
+        ReceiverApplication,
+        is_for_tests
+    ../../utils/results: translated_list
+    ../assemble: ParsedModuleRow, TestSource
+    ../ids: DeclarationInventory, RecordId, TraitMethodId, TraitId, FunctionId, VariantId
+    ../namespace/builtins:
+        RuntimeOperation(PlainCall, ListAppend, ListSet, ListConcat),
+        DesignatedUnions,
+        DesignatedDeadlock,
+        DesignatedRace
+    ../namespace/namespace:
+        FunctionSource(DeclaredHere, ImportedAt),
+        Namespace,
+        NamedValue(NamedMethod, NamedFunction),
+        TypeHead,
+        MethodImport,
+        ValueBinding(MethodName),
+        Entry
+    ./callable_types: NominalCallableFacts
+    ./completion_facts: CompletionPermissionScope
+    ./declarations: ResolvedType, TypeScope, resolve_channel_element
+    ./errors:
+        CallError(ArgumentCountMismatch, ImpureCall, ImpureCallableCall),
+        ConcurrencyError(TaskRejection),
+        TaskRule(TaskImpureCall),
+        concurrency_error,
+        ImpureCallee(CalledFunction, CalledMethod),
+        VariantCallback,
+        CheckError,
+        CheckErrorKind(TraitRejection),
+        CheckerInvariant(InvalidResolvedFunction, InvalidFunctionContract, InvalidReceiverScope),
+        call_error,
+        checker_invariant,
+        or_checker_invariant,
+        trait_error,
+        TraitError(
+            MissingImplementation,
+            IntegerWithoutNegation,
+            DifferentMethodFamilies,
+            FamilyFunctionConflict,
+            SendableBoundMissing
+        ),
+        SendableRequirer(AppliedRequirer, HeaderRequirer),
+        EarlierConflict(WrittenEarlier, InheritedFamily, InheritedFunction),
+        MethodCandidateSite
+    ./model:
+        AcceptedTemplate,
+        BindingId,
+        BodyOwner,
+        ReceiverFunction,
+        ReceiverLookup(VisibleMethod, VisibleFunctions),
+        AdmittedReceiverScope,
+        AcceptedTraits,
+        AcceptedMethodCall,
+        any_family_for,
+        TraitRequirement,
+        accepted_method,
+        CallIdentity(RuntimeTarget, MethodTarget, DeclaredTarget, ParameterTarget),
+        BodyRoot(FunctionRoot, InitializerRoot),
+        ConstantHeader,
+        FieldId,
+        FunctionSignature,
+        TypeParameterId,
+        TypeRef(ParameterType, IntegerType, ChannelEndType),
+        canonical_operation_member,
+        CheckedRecord,
+        CheckedService,
+        CheckedUnion
+    ./name_uses: NameUse, Referent(FunctionReferent, TraitMethodReferent), name_use
+    ./scope: CallableBinding, LocalBinding
+    ./signatures: AcceptedFunction, AcceptedBody(BuiltinBody)
+    ./traits: TraitAvailability
+    ./well_formed: TraitAvailability methods
+
+
+-- Where the active body sits, so capture/assignment/purity rejections name
+-- the construct the user wrote (`concurrent:` task, `with` block, or lambda),
+-- and clause 2+ `with` openers snapshot direct outer-`var` reads without
+-- exposing them to nested lambdas.
+fixed union CallerOrigin:
+    OrdinaryBody
+    ConcurrentTaskBody
+    WithBlockBody
+    WithHeaderOpener(BodyOwner)
+
+
+-- The active body owns purity independently of its root declaration.
+fixed record Caller {
+    body: BodyOwner,
+    purity: Purity,
+    origin: CallerOrigin
+}
+
+
+-- Who owns the callable parameters of a call's callee, which decides what an
+-- impure callback is told to change.
+fixed union CallbackOwner:
+    -- A declared function. The module that declares it decides whether its
+    -- caller can make the parameter impure.
+    DeclaredCallee(FunctionId)
+    -- A method, a callable value or a field: no declared function to name.
+    UndeclaredCallee
+    -- A pure callable field of a union variant's constructor.
+    VariantFieldCallee(VariantCallback)
+    -- A `mock` replacement expression (target label attached on Err in bodies.brp
+    -- so CallbackOwner stays a fixed union).
+    MockTargetCallee
+    -- The predicate an `allow` gives the gateway.
+    PredicateCallee(FunctionId)
+
+
+-- A resolved call whose complete arity and purity have been validated.
+-- The accepted signature owns its ordered parameter types and result type;
+-- `callbacks` says who owns the callee's callable parameters.
+record FunctionContract {
+    target: CallIdentity,
+    signature: FunctionSignature,
+    span: Span,
+    callbacks: CallbackOwner
+}
+
+
+-- `arguments` excludes the receiver of a receiver call, which the arity adds.
+pure func function_contract(
+    caller: Caller,
+    name: WrittenName,
+    receiver_call: Bool,
+    arguments: List[ValueExpression],
+    callee: FunctionId,
+    signatures: List[AcceptedFunction]
+) -> Result[FunctionContract, CheckError]:
+    accepted ?= accepted_function(name.span, callee, signatures)
+    signature = accepted.signature
+
+    count = if receiver_call:
+        arguments.length() + 1
+    else:
+        arguments.length()
+
+    arity ?= validate_arity(name, receiver_call, count, DeclaredTarget(callee), signature)
+    pure_call ?= caller.validate_purity(name, CalledFunction(callee), signature)
+
+    Ok({
+        target = accepted.declared_call_target(),
+        signature = signature,
+        span = name.span,
+        callbacks = DeclaredCallee(accepted.id)
+    })
+
+
+-- A call to a function the checker located by identity, such as a Dict
+-- literal's: no written name to report and an arity its caller supplies.
+pure func declared_id_contract(
+    span: Span,
+    callee: FunctionId,
+    signatures: List[AcceptedFunction]
+) -> Result[FunctionContract, CheckError]:
+    accepted ?= accepted_function(span, callee, signatures)
+
+    Ok({
+        target = accepted.declared_call_target(),
+        signature = accepted.signature,
+        span = span,
+        callbacks = DeclaredCallee(accepted.id)
+    })
+
+
+pure func accepted_function(
+    span: Span,
+    callee: FunctionId,
+    signatures: List[AcceptedFunction]
+) -> Result[AcceptedFunction, CheckError]:
+    signatures
+        .get(callee.function_number())
+        .or_checker_invariant(span, InvalidResolvedFunction(callee))
+
+
+-- Single source of truth for update builtins that lower directly as
+-- `RuntimeTarget` rather than declared function calls (and cannot be mocked).
+pure func is_direct_runtime_target(accepted: AcceptedFunction) -> Bool:
+    match accepted.body:
+        BuiltinBody(operation, _):
+            match operation:
+                PlainCall(StringConcat | StringAppendInt) | ListAppend(_) | ListSet(_) | ListConcat(_):
+                    True
+                _:
+                    False
+        _:
+            False
+
+
+-- Accepted update builtins have direct runtime contracts: an update consumes
+-- its first operand. Callable values still name their declared borrowed
+-- wrappers.
+private pure func declared_call_target(accepted: AcceptedFunction) -> CallIdentity:
+    if accepted.is_direct_runtime_target():
+        match accepted.body:
+            BuiltinBody(operation, _): RuntimeTarget(operation)
+            _: DeclaredTarget(accepted.id)
+    else:
+        DeclaredTarget(accepted.id)
+
+
+private pure func validate_arity(
+    name: WrittenName,
+    receiver_call: Bool,
+    actual: Int,
+    callee: CallIdentity,
+    signature: FunctionSignature
+) -> Result[Void, CheckError]:
+    expected = signature.parameters.length()
+
+    if expected == actual:
+        Ok(void)
+    else:
+        Err(
+            call_error(
+                name.span,
+                ArgumentCountMismatch({
+                    callee = name.id,
+                    expected = expected,
+                    actual = actual,
+                    receiver_call = receiver_call,
+                    target = callee
+                })
+            )
+        )
+
+
+private pure func validate_purity(
+    caller: Caller,
+    name: WrittenName,
+    callee: ImpureCallee,
+    signature: FunctionSignature
+) -> Result[Void, CheckError]:
+    if caller.calls_impure_from_pure(signature):
+        Err(caller.impure_call_error(name, ImpureCall(caller.body, callee)))
+    else:
+        Ok(void)
+
+
+-- A task names what it called; any other pure body keeps `rejection`.
+pure func impure_call_error(caller: Caller, name: WrittenName, rejection: CallError) -> CheckError:
+    match caller.origin:
+        ConcurrentTaskBody: concurrency_error(name.span, TaskRejection(TaskImpureCall, name.id))
+        OrdinaryBody | WithBlockBody | WithHeaderOpener(_): call_error(name.span, rejection)
+
+
+pure func calls_impure_from_pure(caller: Caller, signature: FunctionSignature) -> Bool:
+    (caller.purity == Pure).and(signature.purity == Impure)
+
+
+-- What error type an asserting test or `test func` returns: either `TestFailure`
+-- alone, or `TestStop` (which can also skip).
+fixed union TestErrorKind:
+    FailureError
+    StopError
+
+
+-- What an assert, or a `?=` in a test, calls in testing.brp, found by its home and
+-- never through what a test file imports or names.
+record DesignatedTesting {
+    failure: TypeRef,
+    stop: TypeRef,
+    skip_function: FunctionId,
+    failed_stop: FunctionId,
+    is_failed_result: FunctionId,
+    stop_is_failed: FunctionId,
+    result_error: FunctionId,
+    passed: FunctionId,
+    comparison_failure: FunctionId,
+    condition_failure: FunctionId,
+    located_failure: FunctionId,
+    located_stop: FunctionId,
+    placed_failure: FunctionId,
+    placed_stop: FunctionId,
+    error_failure: FunctionId,
+    none_failure: FunctionId,
+    named_value: FunctionId,
+    none_recorded: FunctionId,
+    recorded_result: FunctionId
+}
+
+
+-- The test, or the `test func` that returns a failure or stop, whose body is being
+-- checked, and the source that a failure names.
+record CheckedTest {
+    calls: DesignatedTesting,
+    error_kind: TestErrorKind,
+    -- The `T` of the enclosing `Result[T, TestFailure]` or `Result[T, TestStop]`,
+    -- used when rejecting a skip inside a `TestFailure` `test func`.
+    success_type: TypeRef,
+    source: TestSource,
+    -- Where an assert in the statement being checked records its failure or skip
+    -- before it breaks out, or None where that would not end the test.
+    recorded: Option[BindingId],
+    -- True for a test, which ends with the passing value assembly wrote, and False
+    -- for a `test func`, whose source writes its own. No source spells assembly's,
+    -- so it records no use. Every test has a CheckedTest: assembly gives it the
+    -- stop result type, in a module that has a test source.
+    assembled_tail: Bool
+}
+
+
+record ResolutionContext {
+    traits: TraitAvailability,
+    caller: Caller,
+    root: BodyRoot,
+    module: ModuleId,
+    module_role: ModuleKind,
+    names: NameTable,
+    -- Every module the program loaded, to find the one an `allow` item's path names.
+    modules: List[ParsedModuleRow],
+    inventory: DeclarationInventory,
+    namespace: Namespace,
+    receiver_scope: AdmittedReceiverScope,
+    body_types: TypeScope,
+    signatures: List[AcceptedFunction],
+    unions: List[CheckedUnion],
+    records: List[CheckedRecord],
+    callable_facts: NominalCallableFacts,
+    -- Each constant's header, by ConstantId: a read has its annotation.
+    constants: List[ConstantHeader],
+    designated: DesignatedUnions,
+    race: Option[DesignatedRace[VariantId]],
+    -- Present when the program loads the channel module, as every channel
+    -- block's header names its Channel.
+    deadlock: Option[DesignatedDeadlock[VariantId]],
+    in_source_loop: Bool,
+    -- None where nothing can assert.
+    test: Option[CheckedTest],
+    collect_uses: Bool,
+    completion_scope: CompletionPermissionScope,
+    -- Whether this body may open a `mock` block, as far as its place says.
+    may_mock: Bool,
+    -- Each template's accepted rules, by TemplateId.
+    templates: List[AcceptedTemplate],
+    -- Each declared service's validated header facts, by ServiceId.
+    services: List[CheckedService],
+    -- Present when `testing.brp` is loaded with service-mock helpers.
+    service_mocks: Option[DesignatedServiceMocks],
+    -- The channels of the channel blocks whose lines enclose this body.
+    channels: EnclosingChannels
+}
+
+
+-- Flat, refcount-free record holding the `testing.brp` service-mock helpers.
+fixed record DesignatedServiceMocks {
+    stateful_record: RecordId,
+    state_param: TypeParameterId,
+    start_error_record: RecordId,
+    start_error_field: FieldId,
+    mock_stateful: FunctionId,
+    mock_start_error: FunctionId
+}
+
+
+-- The channels a body's enclosing channel block lines see. Almost every body
+-- is in no block's lines, and every copy of a ResolutionContext copies this
+-- field, so that case holds no list, whose copy would be an atomic count.
+-- The other case holds a channel and the rest, so it is never empty.
+union EnclosingChannels:
+    OutsideChannelBlockLines
+    InChannelBlockLines(ScopedChannel, List[ScopedChannel])
+
+
+-- `enclosing`, with `channel` of a block whose lines it now encloses. The
+-- channels are in no particular order: `live_channel` finds one by its
+-- binding, and binding ids are unique.
+pure func entering(enclosing: EnclosingChannels, channel: ScopedChannel) -> EnclosingChannels:
+    match enclosing:
+        OutsideChannelBlockLines: InChannelBlockLines(channel, [])
+        InChannelBlockLines(first, more): InChannelBlockLines(channel, more.append(first))
+
+
+-- A channel of an enclosing channel block, by its two bindings: the one its
+-- name reads, its ChannelReceiver, and the one `name.sender` reads.
+record ScopedChannel {
+    receiver: LocalBinding,
+    sender: LocalBinding
+}
+
+
+-- Whether the body being checked, or the one around it, is a test's or a
+-- `test func`'s, so that it may use a `test func`.
+pure func in_test_code(context: ResolutionContext) -> Bool:
+    match context.root:
+        FunctionRoot(id):
+            match context.signatures.get(id.function_number()):
+                Some(accepted): accepted.declaration.is_for_tests()
+                None: False
+        InitializerRoot(_):
+            False
+
+
+-- Whether the place being checked may use `function`, which a `test func` limits.
+pure func usable_here(context: ResolutionContext, function: AcceptedFunction) -> Bool:
+    function.declaration
+        .is_for_tests()
+        .not()
+        .or(context.in_test_code())
+
+
+-- The context of statements that an assert cannot leave: those of a block that
+-- gives a value, of a lambda or of a task.
+pure func without_assert_exit(context: ResolutionContext) -> ResolutionContext:
+    match context.test:
+        Some(test): { context | test = Some({ test | recorded = None }) }
+        None: context
+
+
+-- A type written in a body, proved under the enclosing function's bounds, with
+-- the names it uses after `uses`.
+pure func resolve_body_type(
+    context: ResolutionContext,
+    written: TypeSyntax,
+    uses: List[NameUse]
+) -> Result[ResolvedType, CheckError]:
+    resolved ?= context.body_types.resolve_type(written, uses)
+    requirements ?= context.root_requirements(written.type_span())
+
+    _: Void ?= context.traits.prove_well_formed(
+        written,
+        resolved.resolved_value_type(),
+        requirements
+    )
+
+    Ok(resolved)
+
+
+-- A block header's `Channel[t]`: `t`, proved under the enclosing function's
+-- bounds, Sendable among them, as an end's element is (R1, R6). A missing
+-- Sendable bound names the `Channel[t]` the user wrote, not its receiver.
+pure func resolve_header_element(
+    context: ResolutionContext,
+    written: TypeSyntax,
+    uses: List[NameUse]
+) -> Result[ResolvedType, CheckError]:
+    element ?= context.body_types.resolve_channel_element(written, uses)
+    requirements ?= context.root_requirements(written.type_span())
+
+    _: Void ?= context.traits
+        .prove_well_formed(
+            written,
+            ChannelEndType(Receiving, element.resolved_value_type()),
+            requirements
+        )
+        .map_err(pure func(error) -> CheckError:
+            match error.kind:
+                TraitRejection(SendableBoundMissing(AppliedRequirer(ChannelEndType(_, carried)), parameter)):
+                    trait_error(
+                        error.span,
+                        SendableBoundMissing(HeaderRequirer(carried), parameter)
+                    )
+                _:
+                    error
+        )
+
+    Ok(element)
+
+
+-- The trait bounds a body may assume: its function's, and none in a constant's
+-- initializer, which has no type parameters.
+pure func root_requirements(
+    context: ResolutionContext,
+    span: Span
+) -> Result[List[TraitRequirement], CheckError]:
+    match context.root:
+        FunctionRoot(id):
+            context.signatures
+                .get(id.function_number())
+                .map(pure func(accepted) -> List[TraitRequirement]:
+                    accepted.signature.requirements
+                )
+                .or_checker_invariant(span, InvalidFunctionContract)
+        InitializerRoot(_):
+            Ok([])
+
+
+-- A receiver call whose name reaches one function or method, with that use, or
+-- the candidates, perhaps none, that the receiver's inferred type chooses
+-- between.
+union ResolvedReceiver:
+    UniqueReceiver(FunctionContract, NameUse)
+    ReceiverCandidates(List[ReceiverFunction])
+
+
+-- The head of a signature's first parameter type, which UFCS dispatches on.
+pure func receiver_head(signature: FunctionSignature) -> Option[TypeHead]:
+    match signature.parameters.get(0):
+        Some(parameter): parameter.value_type.type_head()
+        None: None
+
+
+pure func listed_function(candidates: List[ReceiverFunction], id: FunctionId) -> Bool:
+    var present: Bool = False
+
+    for candidate in candidates:
+        if candidate.id == id:
+            present = True
+            break
+
+    present
+
+
+-- Build every ordinary receiver candidate once: the named function first,
+-- then qualifying offered functions in method-import order. Repeated routes
+-- keep the first introduction anchor for each function identity.
+pure func receiver_functions(
+    namespace: Namespace,
+    signatures: List[AcceptedFunction],
+    module: ModuleId
+) -> Result[Dict[NameId, ReceiverLookup], CheckError]:
+    var found: Dict[NameId, ReceiverLookup] = {}
+    var failure: Option[CheckError] = None
+
+    for entry in namespace.module_entries(module):
+        match entry.entry_value():
+            Some(NamedFunction(id, source)):
+                site: Option[Span] = match source:
+                    DeclaredHere: None
+                    ImportedAt(span): Some(span)
+
+                match signatures.get(id.function_number()):
+                    Some(_):
+                        found = found.set(
+                            entry.name.id,
+                            VisibleFunctions([{ id = id, import_site = site }])
+                        )
+                    None:
+                        failure = Some(
+                            checker_invariant(entry.name.span, InvalidResolvedFunction(id))
+                        )
+            _:
+                void
+
+        if failure.is_some():
+            break
+
+    for imported in namespace.method_imports(module):
+        if failure.is_some():
+            break
+
+        for entry in namespace.module_entries(imported.target):
+            match entry.offered_function():
+                Some(id):
+                    match signatures.get(id.function_number()):
+                        Some(function):
+                            match function.signature.receiver_head():
+                                Some(head):
+                                    if head == imported.receiver:
+                                        key = entry.name.id
+
+                                        match found.get(key):
+                                            None:
+                                                found = found.set(
+                                                    key,
+                                                    VisibleFunctions([
+                                                        {
+                                                            id = id,
+                                                            import_site = Some(imported.name.span)
+                                                        }
+                                                    ])
+                                                )
+                                            Some(VisibleFunctions(candidates)):
+                                                if (
+                                                    candidates
+                                                        .listed_function(id)
+                                                        .not()
+                                                ):
+                                                    found = found.set(
+                                                        key,
+                                                        VisibleFunctions(
+                                                            candidates.append({
+                                                                id = id,
+                                                                import_site = Some(
+                                                                    imported.name.span
+                                                                )
+                                                            })
+                                                        )
+                                                    )
+                                            Some(VisibleMethod(_)):
+                                                failure = Some(
+                                                    checker_invariant(
+                                                        entry.name.span,
+                                                        InvalidReceiverScope
+                                                    )
+                                                )
+                                None:
+                                    void
+                        None:
+                            failure = Some(
+                                checker_invariant(entry.name.span, InvalidResolvedFunction(id))
+                            )
+                None:
+                    void
+
+            if failure.is_some():
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(found)
+
+
+pure func method_sites(
+    candidates: List[ReceiverFunction],
+    signatures: List[AcceptedFunction],
+    span: Span
+) -> Result[List[MethodCandidateSite], CheckError]:
+    candidates.translated_list(
+        pure func(candidate: ReceiverFunction) -> Result[MethodCandidateSite, CheckError]:
+            accepted_function(span, candidate.id, signatures).map(
+                pure func(accepted: AcceptedFunction) -> MethodCandidateSite:
+                    candidate.method_site(accepted.declaration.function_name.span)
+            )
+    )
+
+
+pure func method_site(candidate: ReceiverFunction, declaration: Span) -> MethodCandidateSite:
+    { function = candidate.id, declaration = declaration, import_site = candidate.import_site }
+
+
+-- Where the candidate entered the caller's module: its selection, else its own
+-- declaration.
+pure func candidate_span(candidate: ReceiverFunction, declaration: Span) -> Span:
+    match candidate.import_site:
+        Some(selection): selection
+        None: declaration
+
+
+pure func classify_receiver(
+    application: ReceiverApplication,
+    context: ResolutionContext
+) -> Result[ResolvedReceiver, CheckError]:
+    name = application.callee
+
+    match context.receiver_scope.names.get(name.id):
+        Some(VisibleMethod(id)):
+            match method_contract(
+                context.caller,
+                name,
+                application.arguments.length() + 1,
+                True,
+                id,
+                context.traits.accepted_traits()
+            ):
+                Ok(contract): Ok(UniqueReceiver(contract, name.name_use(TraitMethodReferent(id))))
+                Err(error): Err(error)
+        Some(VisibleFunctions(candidates)):
+            application.classify_function_receiver(context, candidates)
+        None:
+            application.classify_function_receiver(context, [])
+
+
+-- The one function a unique receiver call reached, read again from the scope
+-- row `classify_receiver` found it in, for that call's rejection.
+pure func unique_receiver_rows(
+    context: ResolutionContext,
+    name: WrittenName
+) -> Result[List[ReceiverFunction], CheckError]:
+    match context.receiver_scope.names.get(name.id):
+        Some(VisibleFunctions(candidates)): Ok(candidates)
+        Some(VisibleMethod(_)) | None: Err(checker_invariant(name.span, InvalidReceiverScope))
+
+
+private pure func classify_function_receiver(
+    application: ReceiverApplication,
+    context: ResolutionContext,
+    candidates: List[ReceiverFunction]
+) -> Result[ResolvedReceiver, CheckError]:
+    name = application.callee
+
+    is_service_op: Bool = if context.services.is_empty():
+        False
+    else:
+        words = context.names.foundation_words()
+        (name.id == words.call_word).or(name.id == words.hold_word)
+
+    if is_service_op:
+        Ok(ReceiverCandidates(candidates))
+    else:
+        match candidates:
+            [candidate]:
+                match context.caller.function_contract(
+                    name,
+                    True,
+                    application.arguments,
+                    candidate.id,
+                    context.signatures
+                ):
+                    Ok(contract):
+                        Ok(UniqueReceiver(contract, name.name_use(FunctionReferent(candidate.id))))
+                    Err(error):
+                        Err(error)
+            _:
+                -- With no candidate, the rejection names the receiver's type, which
+                -- is known only once the receiver is checked.
+                Ok(ReceiverCandidates(candidates))
+
+
+pure func callable_contract(
+    caller: Caller,
+    name: WrittenName,
+    arguments: List[ValueExpression],
+    binding: CallableBinding
+) -> Result[FunctionContract, CheckError]:
+    accepted ?= binding.callable_parameter_contract()
+
+    caller.value_callable_contract(
+        name,
+        arguments,
+        ParameterTarget(accepted.parameter),
+        accepted.signature
+    )
+
+
+-- The resolved binding, not its name, identifies an ordinary stored callable.
+pure func value_callable_contract(
+    caller: Caller,
+    name: WrittenName,
+    arguments: List[ValueExpression],
+    target: CallIdentity,
+    signature: FunctionSignature
+) -> Result[FunctionContract, CheckError]:
+    arity ?= validate_arity(name, False, arguments.length(), target, signature)
+
+    _: Void ?= if caller.calls_impure_from_pure(signature):
+        Err(caller.impure_call_error(name, ImpureCallableCall(caller.body)))
+    else:
+        Ok(void)
+
+    Ok({ target = target, signature = signature, span = name.span, callbacks = UndeclaredCallee })
+
+
+pure func method_contract(
+    caller: Caller,
+    name: WrittenName,
+    count: Int,
+    receiver_call: Bool,
+    method: TraitMethodId,
+    traits: AcceptedTraits
+) -> Result[FunctionContract, CheckError]:
+    contract ?= method_id_contract(name.span, method, traits)
+    arity ?= validate_arity(name, receiver_call, count, MethodTarget(method), contract.signature)
+    pure_call ?= caller.validate_purity(name, CalledMethod(method), contract.signature)
+    Ok(contract)
+
+
+pure func method_id_contract(
+    span: Span,
+    method: TraitMethodId,
+    traits: AcceptedTraits
+) -> Result[FunctionContract, CheckError]:
+    owner ?= traits.declarations
+        .get(
+            method
+                .trait_method_owner()
+                .trait_number()
+        )
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    accepted ?= owner.methods
+        .get(method.trait_method_number())
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    Ok({
+        target = MethodTarget(method),
+        signature = accepted.signature,
+        span = span,
+        callbacks = UndeclaredCallee
+    })
+
+
+-- The receiver is already solved by ordinary equations. Implementation search
+-- proves the obligation; it never supplies missing inference evidence.
+pure func accept_method_call(
+    traits: TraitAvailability,
+    method: TraitMethodId,
+    receiver: TypeRef,
+    assumptions: List[TraitRequirement],
+    span: Span
+) -> Result[AcceptedMethodCall, CheckError]:
+    accepted = accepted_method(method, receiver)
+
+    _: Void ?= match receiver:
+        ParameterType(_):
+            Ok(void)
+        _:
+            match (
+                traits
+                    .accepted_traits()
+                    .method_body(accepted)
+            ):
+                Some(_):
+                    Ok(void)
+                None:
+                    rejection: CheckError = match traits.equality_error(
+                        method.trait_method_owner(),
+                        receiver,
+                        span
+                    ):
+                        Some(error):
+                            error
+                        None:
+                            -- An integer format without the canonical negation, such as
+                            -- UInt8, has its own message: the generic one would send the
+                            -- user to implement Negatable for it.
+                            negation = traits
+                                .accepted_traits().canonical.negation
+                                .map(canonical_operation_member)
+
+                            match (receiver, negation == Some(method)):
+                                (IntegerType(format), True):
+                                    trait_error(span, IntegerWithoutNegation(format))
+                                _:
+                                    trait_error(span, MissingImplementation(method, receiver))
+
+                    Err(rejection)
+
+    justified ?= traits.prove_trait(method.trait_method_owner(), receiver, assumptions, span)
+    Ok(accepted)
+
+
+fixed record MethodBinding {
+    method: TraitMethodId,
+    span: Span
+}
+
+
+-- The selected type exposes this provider's own accepted implementation. Once
+-- exposed, the family remains the same across every implementing Self type.
+pure func provider_owns_method(
+    traits: AcceptedTraits,
+    edge: MethodImport,
+    method: TraitMethodId
+) -> Bool:
+    traits.any_family_for(method.trait_method_owner(), edge.receiver, pure func(family) -> Bool:
+        match family.method_provider:
+            Some(provider):
+                (provider == edge.target).and(
+                    family.methods.any_match(pure func(member): member.method == method)
+                )
+            None:
+                False
+    )
+
+
+private pure func add_family(
+    previous: Option[MethodBinding],
+    method: TraitMethodId,
+    span: Span,
+    module: ModuleId
+) -> Result[Option[MethodBinding], CheckError]:
+    match previous:
+        None:
+            Ok(Some({ method = method, span = span }))
+        Some(held):
+            if held.method == method:
+                Ok(previous)
+            else:
+                if held.span.incoming_diagnostic_site(span, module):
+                    Err(trait_error(span, DifferentMethodFamilies(method, held.method, held.span)))
+                else:
+                    Err(trait_error(held.span, DifferentMethodFamilies(held.method, method, span)))
+
+
+-- What the method imports of one module offer a trait method family under one
+-- name: the first offer, and the first later offer whose method differs from
+-- it. `add_family` keeps the held family while methods match and fails at the
+-- first method that differs from it, so these two decide the same fold that
+-- every offer would.
+fixed union FamilyOffers:
+    Unoffered
+    Offered(MethodBinding)
+    Contested(MethodBinding, MethodBinding)
+
+
+-- `offers` with one more offer, in import order.
+pure func with_offer(offers: FamilyOffers, offer: MethodBinding) -> FamilyOffers:
+    match offers:
+        Unoffered:
+            Offered(offer)
+        Offered(first):
+            if first.method == offer.method:
+                offers
+            else:
+                Contested(first, offer)
+        Contested(_, _):
+            offers
+
+
+-- Whether any import offers a family.
+pure func is_offered(offers: FamilyOffers) -> Bool:
+    match offers:
+        Unoffered: False
+        Offered(_) | Contested(_, _): True
+
+
+private pure func add_offers(
+    previous: Option[MethodBinding],
+    offers: FamilyOffers,
+    module: ModuleId
+) -> Result[Option[MethodBinding], CheckError]:
+    match offers:
+        Unoffered:
+            Ok(previous)
+        Offered(first):
+            previous.add_family(first.method, first.span, module)
+        Contested(first, different):
+            match previous.add_family(first.method, first.span, module):
+                Ok(held): held.add_family(different.method, different.span, module)
+                Err(error): Err(error)
+
+
+pure func admit_method_family(
+    namespace: Namespace,
+    signatures: List[AcceptedFunction],
+    module: ModuleId,
+    name: WrittenName,
+    functions: List[ReceiverFunction],
+    offers: FamilyOffers
+) -> Result[ReceiverLookup, CheckError]:
+    own: Option[MethodBinding] = match namespace.named_value(module, name.id):
+        Some(NamedMethod(id)):
+            match namespace.value_binding(module, name.id):
+                Some(held):
+                    match held.binding:
+                        MethodName(written): Some({ method = id, span = written.span })
+                        _: None
+                None:
+                    None
+        _:
+            None
+
+    found ?= own.add_offers(offers, module)
+
+    match found:
+        None:
+            Ok(VisibleFunctions(functions))
+        Some(family):
+            match functions:
+                []:
+                    Ok(VisibleMethod(family.method))
+                [function, ..._]:
+                    match accepted_function(name.span, function.id, signatures):
+                        Err(error):
+                            Err(error)
+                        Ok(accepted):
+                            function_span = function.candidate_span(
+                                accepted.declaration.function_name.span
+                            )
+
+                            -- A side whose span lies in another source came
+                            -- through the implicit import, as for receivers.
+                            written_here = module.module_source()
+
+                            if family.span.incoming_diagnostic_site(function_span, module):
+                                family_side: EarlierConflict = if (
+                                    family.span.source
+                                    == written_here
+                                ):
+                                    WrittenEarlier(family.span)
+                                else:
+                                    InheritedFamily
+
+                                Err(
+                                    trait_error(
+                                        function_span,
+                                        FamilyFunctionConflict(family.method, family_side)
+                                    )
+                                )
+                            else:
+                                function_side: EarlierConflict = if (
+                                    function_span.source
+                                    == written_here
+                                ):
+                                    WrittenEarlier(function_span)
+                                else:
+                                    InheritedFunction(accepted.declaration.function_name.span)
+
+                                Err(
+                                    trait_error(
+                                        family.span,
+                                        FamilyFunctionConflict(family.method, function_side)
+                                    )
+                                )
+
+
+-- Local written order selects diagnostic sites only. Offsets in different
+-- sources are unrelated; a local introduction takes priority over inheritance.
+private pure func incoming_diagnostic_site(
+    previous: Span,
+    incoming: Span,
+    module: ModuleId
+) -> Bool:
+    if previous.source == incoming.source:
+        (incoming.start < previous.start).not()
+    else if incoming.source == module.module_source():
+        True
+    else if previous.source == module.module_source():
+        False
+    else:
+        True

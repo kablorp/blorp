@@ -1,0 +1,220 @@
+---
+`packages/routing`: what `routed` makes of requests built with
+`network/http_test`, against one endpoint function, plus wire-level `HEAD` and
+`OPTIONS` framing via `serve_request`. Purely in memory.
+---
+import:
+    bytes: Bytes, String methods
+    network/http:
+        DELETE,
+        GET,
+        HEAD,
+        Method,
+        NO_CONTENT,
+        OK,
+        OPTIONS,
+        POST,
+        Response,
+        find_field,
+        to_method
+    network/http_server: Request
+    network/http_test:
+        RecordedResponse,
+        RequestBuilder,
+        build,
+        get_header,
+        serve_request,
+        test_request
+    routing: Endpoint, Routed(Answered, Found), and_on, on, routed
+
+
+union Route:
+    Named(String)
+    OrderShow(Int)
+    Static(List[String])
+
+
+private pure func endpoint_at(path: List[String]) -> Option[Endpoint[Route]]:
+    match path:
+        []:
+            Some(on(GET, Named("home")))
+        ["orders"]:
+            Some(on(GET, Named("list")).and_on(POST, Named("create")))
+        ["orders", id]:
+            id
+                .parse_int()
+                .map(pure func(number: Int): on(GET, OrderShow(number)))
+        ["users", name]:
+            Some(on(GET, Named("user [${name}]")))
+        ["static", ...rest]:
+            Some(on(GET, Static(rest)))
+        ["twice"]:
+            Some(
+                on(GET, Named("first"))
+                    .and_on(POST, Named("post"))
+                    .and_on(GET, Named("second"))
+            )
+        ["head"]:
+            Some(on(HEAD, Named("peek")).and_on(GET, Named("whole")))
+        ["preflight"]:
+            Some(on(OPTIONS, Named("preflight")).and_on(GET, Named("plain")))
+        _:
+            None
+
+
+private pure func shown(route: Route) -> String:
+    match route:
+        Named(name): name
+        OrderShow(id): "show ${id}"
+        Static(segments): "static ${segments.join("|")}"
+
+
+-- The status, and the `Allow` text where there is one.
+private pure func refusal(response: Response) -> String:
+    match response.fields.find_field("allow"):
+        Some(allowed): "${response.status.code} ${allowed}"
+        None: "${response.status.code}"
+
+
+private pure func outcome(method: Method, target: String) -> String:
+    match test_request(method, target).build():
+        Ok(request):
+            match request.routed(endpoint_at):
+                Found(route): shown(route)
+                Answered(response): refusal(response)
+        Err(_):
+            "unreadable"
+
+
+private pure func answer_route(request: Request) -> Response:
+    match request.routed(endpoint_at):
+        Found(route): { status = OK, fields = [], body = shown(route).to_bytes() }
+        Answered(response): response
+
+
+pure test "a listed method reaches its route":
+    assert outcome(GET, "/orders") == "list"
+    assert outcome(POST, "/orders") == "create"
+    assert outcome(GET, "/orders/42") == "show 42"
+
+
+pure test "an unknown path is 404 whatever the method":
+    assert outcome(GET, "/nope") == "404"
+    assert outcome(DELETE, "/orders/abc") == "404"
+    assert outcome(OPTIONS, "/nope") == "404"
+
+
+pure test "a method the endpoint does not name is 405 with Allow":
+    assert outcome(DELETE, "/orders") == "405 GET, HEAD, POST, OPTIONS"
+    assert outcome(POST, "/orders/1") == "405 GET, HEAD, OPTIONS"
+
+    match to_method("BREW"):
+        Some(brew): assert outcome(brew, "/orders/1") == "405 GET, HEAD, OPTIONS"
+        None: assert False, "BREW should be a valid token method"
+
+
+pure test "HEAD takes the GET route":
+    assert outcome(HEAD, "/orders/7") == "show 7"
+
+
+pure test "a HEAD the endpoint names is its own route, listed where it was named":
+    assert outcome(HEAD, "/head") == "peek"
+    assert outcome(GET, "/head") == "whole"
+    assert outcome(DELETE, "/head") == "405 HEAD, GET, OPTIONS"
+
+
+pure test "OPTIONS on a known path is 204 with Allow":
+    assert outcome(OPTIONS, "/orders") == "204 GET, HEAD, POST, OPTIONS"
+
+
+pure test "an OPTIONS the endpoint names is its own route, listed where it was named":
+    assert outcome(OPTIONS, "/preflight") == "preflight"
+    assert outcome(DELETE, "/preflight") == "405 OPTIONS, GET, HEAD"
+
+
+pure test "OPTIONS * is 204 without Allow":
+    assert outcome(OPTIONS, "*") == "204"
+
+
+pure test "a method named twice takes the last route and is listed once":
+    assert outcome(GET, "/twice") == "second"
+    assert outcome(HEAD, "/twice") == "second"
+    assert outcome(DELETE, "/twice") == "405 GET, HEAD, POST, OPTIONS"
+
+
+pure test "the root is the empty path":
+    assert outcome(GET, "/") == "home"
+
+
+pure test "a trailing slash is its own path":
+    assert outcome(GET, "/orders/") == "404"
+    assert outcome(GET, "/users/") == "user []"
+    assert outcome(GET, "/static/") == "static "
+    assert outcome(GET, "/static") == "static "
+
+
+pure test "segments are percent-decoded once":
+    assert outcome(GET, "/orders/%34%32") == "show 42"
+    assert outcome(GET, "/static/a%20b/%2541") == "static a b|%41"
+
+
+pure test "the query is not part of the path":
+    assert outcome(GET, "/orders?from=/x") == "list"
+
+
+pure test "a dot segment names no endpoint, escaped or not":
+    assert outcome(GET, "/static/./a") == "404"
+    assert outcome(GET, "/static/../a") == "404"
+    assert outcome(GET, "/static/%2e%2e/a") == "404"
+
+
+pure test "a segment holding a decoded slash names no endpoint":
+    assert outcome(GET, "/static/..%2F..%2Fetc%2Fpasswd") == "404"
+
+
+pure test "a segment holding NUL names no endpoint":
+    assert outcome(GET, "/static/a%00b") == "404"
+
+
+pure test "an empty segment that is not last names no endpoint":
+    assert outcome(GET, "//") == "404"
+    assert outcome(GET, "/static//etc/passwd") == "404"
+    assert outcome(GET, "//orders") == "404"
+
+
+pure test "escapes that are not UTF-8 name no endpoint":
+    assert outcome(GET, "/static/%FF") == "404"
+
+
+pure test "a response the program replaces keeps Allow":
+    match test_request(POST, "/orders/1").build():
+        Ok(request):
+            match request.routed(endpoint_at):
+                Found(_):
+                    assert False, "routed"
+                Answered(response):
+                    replaced = { response | body = "no".to_bytes() }
+                    assert refusal(replaced) == "405 GET, HEAD, OPTIONS"
+                    assert response.body == "".to_bytes()
+        Err(_):
+            assert False, "unreadable"
+
+
+test "HEAD and OPTIONS wire framing through serve_request":
+    match test_request(HEAD, "/orders/7").build():
+        Ok(head_request):
+            res: RecordedResponse = serve_request(head_request, answer_route)
+            assert res.status == OK
+            assert res.body.is_empty()
+            assert res.get_header("content-length") == Some("6")
+        Err(_):
+            assert False, "unreadable HEAD"
+
+    match test_request(OPTIONS, "/orders").build():
+        Ok(options_request):
+            res: RecordedResponse = serve_request(options_request, answer_route)
+            assert res.status == NO_CONTENT
+            assert res.body.is_empty()
+            assert res.get_header("allow") == Some("GET, HEAD, POST, OPTIONS")
+        Err(_):
+            assert False, "unreadable OPTIONS"

@@ -1,0 +1,924 @@
+---
+String operations: counted UTF-8 text operations and parsing.
+---
+-- String is owned by _base.brp, which also owns its trait implementations.
+import:
+    _base:
+        Int,
+        UInt8,
+        Int32,
+        Float,
+        String,
+        Bool(True, False),
+        Option(Some, None),
+        Addable,
+        Equatable,
+        Hashable,
+        Orderable,
+        Stringable,
+        List
+    _case_tables:
+        CODE_POINT_DIGITS,
+        LOWERCASE_RUNS,
+        LOWERCASE_SPECIALS,
+        RUN_DIGITS,
+        SPECIAL_DIGITS,
+        UPPERCASE_RUNS,
+        UPPERCASE_SPECIALS
+    _packed_tables: hex_number
+    int64: Int methods
+    list: append, repeat, set
+    uint8: UInt8 methods
+
+
+-- The hash starts from a fixed basis and folds each byte in order, wrapping.
+-- It is unseeded: the same String hashes alike in every run.
+private STRING_HASH_BASIS: Int = 0xCBF2_9CE4_8422_2325
+private STRING_HASH_PRIME: Int = 0x100_0000_01B3
+private TAB: UInt8 = 9
+private LINE_FEED: UInt8 = 10
+private CARRIAGE_RETURN: UInt8 = 13
+private SPACE: UInt8 = 32
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+private LOWER_A: UInt8 = 97
+private LOWER_Z: UInt8 = 122
+-- Lowercase `a` is 32 above `A`.
+private ASCII_CASE_OFFSET: UInt8 = 32
+
+-- The layout of _case_tables.brp's records, which are CODE_POINT_DIGITS upper
+-- case hex digits per code point. A run is its first and last code points, the
+-- code point its first maps to, then a one digit stride. A special mapping is
+-- its code point, a one digit count of code points it maps to, then three
+-- slots for them.
+private RUN_LAST_OFFSET: Int = CODE_POINT_DIGITS
+private RUN_MAPPED_FIRST_OFFSET: Int = 2 * CODE_POINT_DIGITS
+private RUN_STRIDE_OFFSET: Int = 3 * CODE_POINT_DIGITS
+private STRIDE_DIGITS: Int = 1
+private SPECIAL_COUNT_OFFSET: Int = CODE_POINT_DIGITS
+private SPECIAL_MAPPED_OFFSET: Int = CODE_POINT_DIGITS + 1
+private COUNT_DIGITS: Int = 1
+
+-- The UTF-8 sequence for a code point below the first limit is two bytes, below
+-- the second three, else four; each limit is the first code point that needs
+-- the longer sequence.
+private TWO_BYTE_LIMIT: Int = 2048
+private THREE_BYTE_LIMIT: Int = 65536
+-- A continuation byte holds six bits of the code point, so CONTINUATION_RADIX
+-- divides one off a code point; these divide two and three off.
+private CONTINUATION_RADIX_SQUARED: Int = 4096
+private CONTINUATION_RADIX_CUBED: Int = 262144
+
+-- UTF-8 (RFC 3629): a byte below 0x80 is a code point of its own, 0x80 to 0xBF
+-- continue one and carry six bits each, and a lead byte of 0xC0, 0xE0 or 0xF0
+-- or more starts two, three or four bytes, keeping five, four or three bits.
+private CONTINUATION_FIRST: Int = 128
+private TWO_BYTE_LEAD_FIRST: Int = 192
+private THREE_BYTE_LEAD_FIRST: Int = 224
+private FOUR_BYTE_LEAD_FIRST: Int = 240
+private CONTINUATION_RADIX: Int = 64
+private TWO_BYTE_LEAD_RADIX: Int = 32
+private THREE_BYTE_LEAD_RADIX: Int = 16
+private FOUR_BYTE_LEAD_RADIX: Int = 8
+
+
+---
+Parses strict ASCII decimal digits (optional leading `+` or `-`, no whitespace)
+as a 64-bit signed `Int`; `None` on invalid syntax or overflow.
+---
+pure func parse_int(text: String) -> Option[Int]:
+    builtin("string.parse_int")
+
+
+---
+Parses strict ASCII decimal digits with `parse_int`'s rules into a `UInt8` from
+`0` to `255`; `None` on invalid syntax or out-of-range values.
+---
+pure func parse_uint8(text: String) -> Option[UInt8]:
+    match text.parse_int():
+        Some(value): value.to_uint8()
+        None: None
+
+
+---
+Parses strict ASCII decimal digits with `parse_int`'s rules into an `Int32`;
+`None` on invalid syntax or out-of-range values.
+---
+pure func parse_int32(text: String) -> Option[Int32]:
+    match text.parse_int():
+        Some(value): value.to_int32()
+        None: None
+
+
+---
+Parses a finite decimal `Float` (no whitespace, `inf`, or `nan`); `None` on
+invalid syntax or overflow.
+---
+pure func parse_float(text: String) -> Option[Float]:
+    builtin("string.parse_float")
+
+
+implements Equatable for String:
+    pure func equals(left: Self, right: Self) -> Bool:
+        builtin("string.equals")
+
+
+---
+The number of Unicode code points in `value`: `"é".length()` is 1 whatever its
+bytes. Every String stores it, so this is O(1).
+---
+pure func length(value: String) -> Int:
+    builtin("string.codepoint_length")
+
+
+---
+The number of UTF-8 bytes in `value`, for buffers, framing and byte offsets.
+---
+pure func byte_length(value: String) -> Int:
+    builtin("string.byte_length")
+
+
+---
+True when every code point of `value` is one byte, which makes `slice` and
+`codepoint_at` O(1).
+---
+pure func is_ascii(value: String) -> Bool:
+    value.length() == value.byte_length()
+
+
+implements Stringable for String:
+    pure func to_string(value: Self) -> String:
+        value
+
+
+-- Lives here rather than `bool.brp` so `_library_prelude.brp` (`bool: Bool methods`)
+-- does not inject the `Stringable.to_string` method family into every library
+-- module (which would conflict with `debug.to_string`).
+implements Stringable for Bool:
+    pure func to_string(value: Self) -> String:
+        match value:
+            True: "True"
+            False: "False"
+
+
+implements Addable for String:
+    pure func add(left: Self, right: Self) -> Self:
+        builtin("string.add")
+
+
+---
+The UTF-8 byte at byte offset `index`, or `None` when out of range.
+---
+pure func byte_at(value: String, index: Int) -> Option[UInt8]:
+    builtin("string.byte_at_uint8")
+
+
+---
+A one-character `String` for the Unicode scalar value `value`, or `None` for
+surrogates and values outside `0` to `0x10FFFF`.
+---
+pure func from_codepoint(value: Int) -> Option[String]:
+    builtin("string.from_codepoint")
+
+
+---
+Returns `self` with the decimal spelling of `value` appended.
+---
+pure func append_int(self: String, value: Int) -> String:
+    builtin("string.append_int")
+
+
+-- Lexicographic unsigned UTF-8 byte order, which matches Unicode scalar order,
+-- so the bytes are compared without decoding code points.
+implements Orderable for String:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        var position = 0
+        var result: Bool = False
+
+        while True:
+            match left.byte_at(position):
+                None:
+                    result = right
+                        .byte_at(position)
+                        .is_some()
+
+                    break
+                Some(left_byte):
+                    match right.byte_at(position):
+                        None:
+                            break
+                        Some(right_byte):
+                            if left_byte != right_byte:
+                                result = left_byte < right_byte
+                                break
+
+                            position = position + 1
+
+        result
+
+
+-- True when `needle` occurs in `value` starting at byte offset `offset`.
+-- Callers ensure 0 <= offset and offset + needle.byte_length() <= value.byte_length().
+private pure func matches_at(value: String, needle: String, offset: Int) -> Bool:
+    var matched: Bool = True
+
+    for position in 0..needle.byte_length():
+        if value.byte_at(offset + position) != needle.byte_at(position):
+            matched = False
+            break
+
+    matched
+
+
+-- First byte offset >= `start` where `needle` occurs in `text`, or `None`.
+private pure func find_from(text: String, needle: String, start: Int) -> Option[Int]:
+    var found: Option[Int] = None
+    limit = text.byte_length() - needle.byte_length()
+    var position = start
+
+    while position <= limit:
+        if text.matches_at(needle, position):
+            found = Some(position)
+            break
+
+        position = position + 1
+
+    found
+
+
+private pure func is_ascii_whitespace(byte: UInt8) -> Bool:
+    if byte == SPACE:
+        True
+    else if byte == TAB:
+        True
+    else if byte == LINE_FEED:
+        True
+    else:
+        byte == CARRIAGE_RETURN
+
+
+private pure func trim_start_index(text: String) -> Int:
+    var start = 0
+    size = text.byte_length()
+
+    while start < size:
+        match text.byte_at(start):
+            Some(byte):
+                if byte.is_ascii_whitespace():
+                    start = start + 1
+                else:
+                    break
+            None:
+                break
+
+    start
+
+
+private pure func trim_end_index(text: String, start: Int) -> Int:
+    var end = text.byte_length()
+
+    while end > start:
+        match text.byte_at(end - 1):
+            Some(byte):
+                if byte.is_ascii_whitespace():
+                    end = end - 1
+                else:
+                    break
+            None:
+                break
+
+    end
+
+
+---
+True when `text` has no code points.
+---
+pure func is_empty(text: String) -> Bool:
+    text.length() == 0
+
+
+---
+True when `text` is empty or holds only the ASCII whitespace that `trim` removes.
+---
+pure func is_blank(text: String) -> Bool:
+    text
+        .trim()
+        .is_empty()
+
+
+---
+True when `value` begins with the exact UTF-8 bytes of `prefix`.
+---
+pure func starts_with(value: String, prefix: String) -> Bool:
+    if prefix.byte_length() > value.byte_length():
+        False
+    else:
+        value.matches_at(prefix, 0)
+
+
+---
+True when `value` ends with the exact UTF-8 bytes of `suffix`.
+---
+pure func ends_with(value: String, suffix: String) -> Bool:
+    if suffix.byte_length() > value.byte_length():
+        False
+    else:
+        value.matches_at(suffix, value.byte_length() - suffix.byte_length())
+
+
+---
+True when `needle` occurs anywhere in `value`; every string contains `""`.
+---
+pure func contains(value: String, needle: String) -> Bool:
+    value
+        .find_from(needle, 0)
+        .is_some()
+
+
+---
+How many times `part` occurs in `text`, found as `split` finds them: leftmost and
+non-overlapping. An empty `part` occurs zero times.
+---
+pure func count(text: String, part: String) -> Int:
+    if part.is_empty():
+        0
+    else:
+        var occurrences = 0
+        var start = 0
+        step = part.byte_length()
+
+        while True:
+            match text.find_from(part, start):
+                None:
+                    break
+                Some(index):
+                    occurrences = occurrences + 1
+                    start = index + step
+
+        occurrences
+
+
+---
+Returns `text` without a leading `prefix`, or `None` when `text` does not start
+with `prefix`.
+---
+pure func strip_prefix(text: String, prefix: String) -> Option[String]:
+    if text.starts_with(prefix):
+        text.byte_slice(prefix.byte_length(), text.byte_length())
+    else:
+        None
+
+
+---
+Returns `text` without a trailing `suffix`, or `None` when `text` does not end
+with `suffix`.
+---
+pure func strip_suffix(text: String, suffix: String) -> Option[String]:
+    if text.ends_with(suffix):
+        text.byte_slice(0, text.byte_length() - suffix.byte_length())
+    else:
+        None
+
+
+private pure func native_bytes_to_text(data: List[UInt8]) -> Option[String]:
+    builtin("bytes.to_text")
+
+
+---
+Returns `text` with ASCII uppercase letters (`A` to `Z`) converted to lowercase,
+leaving every other byte unchanged. Returns `text` directly when none appear.
+---
+pure func to_ascii_lowercase(text: String) -> String:
+    size = text.byte_length()
+    var has_upper: Bool = False
+
+    for position in 0..size:
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (byte >= UPPER_A).and(byte <= UPPER_Z):
+            has_upper = True
+            break
+
+    if has_upper.not():
+        text
+    else:
+        var lowered: List[UInt8] = repeat(0, size)
+
+        for position in 0..size:
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+
+            converted = if (byte >= UPPER_A).and(byte <= UPPER_Z):
+                byte + ASCII_CASE_OFFSET
+            else:
+                byte
+
+            lowered = lowered.set(position, converted)
+
+        -- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps it.
+        native_bytes_to_text(lowered).get_or(text)
+
+
+-- Returns `text` with ASCII lowercase letters converted to uppercase, as
+-- `to_ascii_lowercase` converts the other way. The two loops are kept apart on
+-- purpose: library_loops.test.brp pins that `to_ascii_lowercase` itself updates
+-- its pre-sized byte list in place, which a shared helper would move out of it.
+private pure func ascii_uppercase(text: String) -> String:
+    size = text.byte_length()
+    var has_lower: Bool = False
+
+    for position in 0..size:
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (byte >= LOWER_A).and(byte <= LOWER_Z):
+            has_lower = True
+            break
+
+    if has_lower.not():
+        text
+    else:
+        var raised: List[UInt8] = repeat(0, size)
+
+        for position in 0..size:
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+
+            converted = if (byte >= LOWER_A).and(byte <= LOWER_Z):
+                byte - ASCII_CASE_OFFSET
+            else:
+                byte
+
+            raised = raised.set(position, converted)
+
+        -- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps it.
+        native_bytes_to_text(raised).get_or(text)
+
+
+-- The byte position of the record of `table` with the greatest first code point
+-- at or below `code_point`, or None when every record starts above it. The
+-- records are `record_digits` wide and sorted by that first code point, so this
+-- bisects.
+private pure func record_at_or_below(
+    table: String,
+    record_digits: Int,
+    code_point: Int
+) -> Option[Int]:
+    var low = 0
+    var high = table.byte_length() / record_digits
+
+    while low < high:
+        middle = (low + high) / 2
+
+        if table.hex_number(middle * record_digits, CODE_POINT_DIGITS) <= code_point:
+            low = middle + 1
+        else:
+            high = middle
+
+    if low == 0:
+        None
+    else:
+        Some((low - 1) * record_digits)
+
+
+-- The code point that the run of `runs` holding `code_point` maps it to: its
+-- distance from the run's first code point, added to what that one maps to.
+private pure func run_mapping(runs: String, code_point: Int) -> Option[Int]:
+    match runs.record_at_or_below(RUN_DIGITS, code_point):
+        None:
+            None
+        Some(start):
+            first = runs.hex_number(start, CODE_POINT_DIGITS)
+            last = runs.hex_number(start + RUN_LAST_OFFSET, CODE_POINT_DIGITS)
+            stride = runs.hex_number(start + RUN_STRIDE_OFFSET, STRIDE_DIGITS)
+            distance = code_point - first
+
+            if (code_point <= last).and(distance % stride == 0):
+                Some(runs.hex_number(start + RUN_MAPPED_FIRST_OFFSET, CODE_POINT_DIGITS) + distance)
+            else:
+                None
+
+
+-- The byte position of the special record for `code_point`, or None when it
+-- has none.
+private pure func special_record(specials: String, code_point: Int) -> Option[Int]:
+    match specials.record_at_or_below(SPECIAL_DIGITS, code_point):
+        None:
+            None
+        Some(start):
+            if specials.hex_number(start, CODE_POINT_DIGITS) == code_point:
+                Some(start)
+            else:
+                None
+
+
+-- The continuation byte that carries the six bits of `code_point` that `divisor`
+-- shifts down.
+private pure func continuation_byte(code_point: Int, divisor: Int) -> UInt8:
+    (code_point / divisor % CONTINUATION_RADIX + CONTINUATION_FIRST).wrapped_to_uint8()
+
+
+-- `bytes` followed by the UTF-8 encoding of `code_point`, which is a scalar
+-- value: the case tables hold only those, and `codepoints` yields only those.
+private pure func appended_utf8(bytes: List[UInt8], code_point: Int) -> List[UInt8]:
+    if code_point < CONTINUATION_FIRST:
+        bytes.append(code_point.wrapped_to_uint8())
+    else if code_point < TWO_BYTE_LIMIT:
+        bytes
+            .append((TWO_BYTE_LEAD_FIRST + code_point / CONTINUATION_RADIX).wrapped_to_uint8())
+            .append(continuation_byte(code_point, 1))
+    else if code_point < THREE_BYTE_LIMIT:
+        bytes
+            .append(
+                (THREE_BYTE_LEAD_FIRST + code_point / CONTINUATION_RADIX_SQUARED).wrapped_to_uint8()
+            )
+            .append(continuation_byte(code_point, CONTINUATION_RADIX))
+            .append(continuation_byte(code_point, 1))
+    else:
+        bytes
+            .append(
+                (FOUR_BYTE_LEAD_FIRST + code_point / CONTINUATION_RADIX_CUBED).wrapped_to_uint8()
+            )
+            .append(continuation_byte(code_point, CONTINUATION_RADIX_SQUARED))
+            .append(continuation_byte(code_point, CONTINUATION_RADIX))
+            .append(continuation_byte(code_point, 1))
+
+
+-- `bytes` followed by the encoding of the one to three code points of the
+-- special record at byte `start` of `specials`.
+private pure func appended_special(bytes: List[UInt8], specials: String, start: Int) -> List[UInt8]:
+    mapped_length = specials.hex_number(start + SPECIAL_COUNT_OFFSET, COUNT_DIGITS)
+    var extended = bytes
+
+    for slot in 0..mapped_length:
+        target = specials.hex_number(
+            start + SPECIAL_MAPPED_OFFSET + slot * CODE_POINT_DIGITS,
+            CODE_POINT_DIGITS
+        )
+
+        extended = extended.appended_utf8(target)
+
+    extended
+
+
+-- `text` with each code point mapped by one direction's tables, or `text`
+-- itself when none changes. The result is built as UTF-8 bytes and converted
+-- once, so a long text costs no String per code point.
+private pure func case_converted(text: String, runs: String, specials: String) -> String:
+    var converted: List[UInt8] = []
+    var changed: Bool = False
+
+    for code_point in text.codepoints():
+        match special_record(specials, code_point):
+            Some(start):
+                changed = True
+                converted = converted.appended_special(specials, start)
+            None:
+                match run_mapping(runs, code_point):
+                    Some(target):
+                        changed = True
+                        converted = converted.appended_utf8(target)
+                    None:
+                        converted = converted.appended_utf8(code_point)
+
+    if changed:
+        -- Every code point came from `codepoints` or a table, so the bytes are valid
+        -- UTF-8 and `get_or` keeps `text`, which never shows.
+        native_bytes_to_text(converted).get_or(text)
+    else:
+        text
+
+
+---
+Returns `text` with every letter that has an upper case form converted to it,
+by Unicode's default case conversion, which does not depend on the locale:
+`"Straße".uppercase()` is `"STRASSE"`, as a letter can become several. Letters
+with no upper case form, and every other character, stay. Returns `text`
+directly when nothing changes.
+
+The conversion is the simple mappings of `UnicodeData.txt` replaced by the
+unconditional ones of `SpecialCasing.txt`. Conditional mappings (the Lithuanian,
+Turkish and Azeri ones) are not applied, so `"i".uppercase()` is `"I"` in every
+language. `lowercase` is not an inverse: `"ß"` becomes `"SS"`, which lowercases
+to `"ss"`.
+---
+pure func uppercase(text: String) -> String:
+    if text.is_ascii():
+        ascii_uppercase(text)
+    else:
+        case_converted(text, UPPERCASE_RUNS, UPPERCASE_SPECIALS)
+
+
+---
+Returns `text` with every letter that has a lower case form converted to it,
+by Unicode's default case conversion, which does not depend on the locale:
+`"ÉCOLE".lowercase()` is `"école"`, and `"ǅ".lowercase()` is `"ǆ"`. A capital
+can become several code points: `"İ"` becomes `"i"` followed by U+0307, a
+combining dot above. Returns `text` directly when nothing changes.
+
+The conversion is the simple mappings of `UnicodeData.txt` replaced by the
+unconditional ones of `SpecialCasing.txt`. Conditional mappings are not applied,
+so Σ always lowercases to σ, never to the final sigma ς that Greek writes at the
+end of a word, and `"I"` is `"i"` in every language (Turkish writes `"ı"`).
+Use `to_ascii_lowercase` for protocol text, which folds only `A` to `Z`.
+---
+pure func lowercase(text: String) -> String:
+    if text.is_ascii():
+        to_ascii_lowercase(text)
+    else:
+        case_converted(text, LOWERCASE_RUNS, LOWERCASE_SPECIALS)
+
+
+---
+Splits `text` at each leftmost non-overlapping occurrence of `separator`.
+
+An empty `separator` returns `[text]`, and `""` split on any separator returns
+`[""]`, so `text.split(separator).join(separator) == text` holds for every string
+and separator.
+---
+pure func split(text: String, separator: String) -> List[String]:
+    if separator.is_empty():
+        [text]
+    else:
+        match text.find_from(separator, 0):
+            None:
+                [text]
+            Some(first):
+                var parts: List[String] = []
+                var start = 0
+                var next_match = first
+                step = separator.byte_length()
+                var searching: Bool = True
+
+                while searching:
+                    parts = parts.append(
+                        text
+                            .byte_slice(start, next_match)
+                            .get_or("")
+                    )
+
+                    start = next_match + step
+
+                    match text.find_from(separator, start):
+                        Some(index):
+                            next_match = index
+                        None:
+                            parts = parts.append(
+                                text
+                                    .byte_slice(start, text.byte_length())
+                                    .get_or("")
+                            )
+
+                            searching = False
+
+                parts
+
+
+---
+Splits `text` at the first occurrence of `separator`, returning the parts before
+and after it, or `None` when `separator` is empty or absent.
+---
+pure func split_once(text: String, separator: String) -> Option[(String, String)]:
+    if separator.is_empty():
+        None
+    else:
+        match text.find_from(separator, 0):
+            None:
+                None
+            Some(index):
+                before = text
+                    .byte_slice(0, index)
+                    .get_or("")
+
+                after = text
+                    .byte_slice(index + separator.byte_length(), text.byte_length())
+                    .get_or("")
+
+                Some((before, after))
+
+
+---
+Removes leading and trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
+---
+pure func trim(text: String) -> String:
+    start = text.trim_start_index()
+    end = text.trim_end_index(start)
+
+    if (start == 0).and(end == text.byte_length()):
+        text
+    else:
+        text
+            .byte_slice(start, end)
+            .get_or("")
+
+
+---
+Removes leading ASCII whitespace (` `, `\t`, `\n`, `\r`).
+---
+pure func trim_start(text: String) -> String:
+    start = text.trim_start_index()
+
+    if start == 0:
+        text
+    else:
+        text
+            .byte_slice(start, text.byte_length())
+            .get_or("")
+
+
+---
+Removes trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
+---
+pure func trim_end(text: String) -> String:
+    end = text.trim_end_index(0)
+
+    if end == text.byte_length():
+        text
+    else:
+        text
+            .byte_slice(0, end)
+            .get_or("")
+
+
+---
+Replaces every leftmost non-overlapping occurrence of `needle` in `text` with
+`replacement`.
+
+Returns `text` unchanged when `needle` is empty or does not occur in `text`.
+---
+pure func replace(text: String, needle: String, replacement: String) -> String:
+    if needle.is_empty():
+        text
+    else:
+        match text.find_from(needle, 0):
+            None:
+                text
+            Some(first):
+                var result: String = ""
+                var start = 0
+                var match_at = first
+                step = needle.byte_length()
+                var searching: Bool = True
+
+                while searching:
+                    if match_at > start:
+                        result = (
+                            result
+                            + text
+                                .byte_slice(start, match_at)
+                                .get_or("")
+                        )
+
+                    result = result + replacement
+                    start = match_at + step
+
+                    match text.find_from(needle, start):
+                        Some(next_match):
+                            match_at = next_match
+                        None:
+                            if start < text.byte_length():
+                                result = (
+                                    result
+                                    + text
+                                        .byte_slice(start, text.byte_length())
+                                        .get_or("")
+                                )
+
+                            searching = False
+
+                result
+
+
+-- Every position is below byte_length(value), so the None arm is unreachable.
+implements Hashable for String:
+    pure func hash(value: Self) -> Int:
+        var folded = STRING_HASH_BASIS
+
+        for position in 0..value.byte_length():
+            match value.byte_at(position):
+                Some(byte): folded = (folded + byte.to_int()) * STRING_HASH_PRIME
+                None: void
+
+        folded
+
+
+---
+The code points of `value` from index `start` up to `end`. Both are clamped
+into `0..length`, so it cannot fail, and `start >= end` gives `""`. O(1) when
+`value` is ASCII, else a scan from the start.
+---
+pure func slice(value: String, start: Int, end: Int) -> String:
+    builtin("string.codepoint_slice")
+
+
+---
+The substring from byte offset `start` up to `end`, or `None` when either
+offset is out of bounds, inverted, or not on a UTF-8 scalar boundary.
+---
+pure func byte_slice(value: String, start: Int, end: Int) -> Option[String]:
+    builtin("string.byte_slice")
+
+
+---
+The scalar value of the code point at index `index`, or `None` when out of
+range. O(1) when `value` is ASCII, else a scan from the start: walk non-ASCII
+text with `codepoints`.
+---
+pure func codepoint_at(value: String, index: Int) -> Option[Int]:
+    builtin("string.codepoint_at")
+
+
+---
+The scalar value of every code point in `text`, in order, in one pass.
+---
+pure func codepoints(text: String) -> List[Int]:
+    if text.is_empty():
+        []
+    else:
+        var scalars: List[Int] = repeat(0, text.length())
+        var out = 0
+        var scalar = 0
+        var continuations_left = 0
+
+        -- Every String is valid UTF-8, so each lead byte is followed by exactly
+        -- the continuation bytes it announces.
+        for position in 0..text.byte_length():
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+                .to_int()
+
+            if byte < CONTINUATION_FIRST:
+                scalars = scalars.set(out, byte)
+                out = out + 1
+            else if byte < TWO_BYTE_LEAD_FIRST:
+                scalar = scalar * CONTINUATION_RADIX + byte % CONTINUATION_RADIX
+                continuations_left = continuations_left - 1
+
+                if continuations_left == 0:
+                    scalars = scalars.set(out, scalar)
+                    out = out + 1
+            else if byte < THREE_BYTE_LEAD_FIRST:
+                scalar = byte % TWO_BYTE_LEAD_RADIX
+                continuations_left = 1
+            else if byte < FOUR_BYTE_LEAD_FIRST:
+                scalar = byte % THREE_BYTE_LEAD_RADIX
+                continuations_left = 2
+            else:
+                scalar = byte % FOUR_BYTE_LEAD_RADIX
+                continuations_left = 3
+
+        scalars
+
+
+-- The line from start up to the LF at end, less a CR just before that LF. When
+-- the line is empty the byte before end is the previous LF or nothing, never a
+-- CR, so the CR is always inside the line. The None arm of byte_slice is
+-- unreachable: start is at most end, and end is at most byte_length(text).
+private pure func line_before(text: String, start: Int, end: Int) -> String:
+    stop = if (
+        text
+            .byte_at(end - 1)
+            .get_or(0)
+        == CARRIAGE_RETURN
+    ):
+        end - 1
+    else:
+        end
+
+    text
+        .byte_slice(start, stop)
+        .get_or("")
+
+
+---
+Splits `text` at each LF (`\n`), dropping a CR (`\r`) immediately before it. A
+trailing line without an LF is kept as written, and empty text gives `[]`.
+---
+pure func lines(text: String) -> List[String]:
+    var found: List[String] = []
+    var start = 0
+
+    for position in 0..text.byte_length():
+        if (
+            text
+                .byte_at(position)
+                .get_or(0)
+            == LINE_FEED
+        ):
+            found = found.append(text.line_before(start, position))
+            start = position + 1
+
+    if start < text.byte_length():
+        found = found.append(
+            text
+                .byte_slice(start, text.byte_length())
+                .get_or("")
+        )
+
+    found

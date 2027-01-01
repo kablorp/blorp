@@ -1,0 +1,824 @@
+---
+First's public rules are checked against real library loading. Markers delimit
+one exact diagnostic span; missing imports never trigger automatic loading.
+---
+import:
+    bool: and
+    ../../../../src/common/analysis/assemble: parsed_contents
+    ../../../../src/common/analysis/check/check: analyze
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/source: SourceFile, module_source
+    ../../../../src/common/syntax/syntax: Diagnostics, diagnostic, COMPILER_SPAN
+    ../../../support/marked_rejection: rejects_marked_impure
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/first-rules/root.brp"
+
+
+private PREFIX: String =
+    |import:
+    |    console/output: print
+    |    first: First(Finished, Timeout)
+    |    time: Duration, seconds
+    |
+    |func work() -> Int:
+    |    1
+    |
+    |func text() -> String:
+    |    "ready"
+    |
+    |
+
+
+private test func diagnose(source: String, files: List[SourceFile]) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at("blorp/standard_library"),
+        ROOT,
+        LibraryDirectory("blorp/standard_library"),
+        [{ path = ROOT, contents = source }].concat(files),
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "test sources failed to load",
+                    "list each source once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            analyze(loaded.program)
+                .map(pure func(_): void)
+                .map_err(render_failure)
+
+
+private test func malformed_home(source: String, type_name: String, declaration: String) -> Bool:
+    root: String = "import:\n    first: First\nfunc main() -> Int:\n    0\n"
+
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at("blorp/standard_library"),
+        ROOT,
+        LibraryDirectory("blorp/standard_library"),
+        [
+            { path = ROOT, contents = root },
+            { path = "blorp/standard_library/first.brp", contents = source }
+        ],
+        None
+    ):
+        Ok(loaded):
+            match (parsed_contents(loaded.program).first_home, analyze(loaded.program)):
+                (Some(home), Err(failure)):
+                    problem = render_failure(failure).first
+                    expected = find_text(source, type_name, 0).get_or(-1)
+
+                    and(
+                        problem.span.source == home.module_source(),
+                        and(
+                            problem.span.start == expected,
+                            and(
+                                problem.span.end == expected + type_name.byte_length(),
+                                and(
+                                    (
+                                        problem.message
+                                        == "designated union ${type_name} does not have its designated shape"
+                                    ),
+                                    problem.help == "declare it as ${declaration}"
+                                )
+                            )
+                        )
+                    )
+                _:
+                    False
+        _:
+            False
+
+
+test "a race stands as a whole value":
+    in_call: String =
+        |func handle(value: First[Int]) -> Int:
+        |    0
+        |func race() -> Int:
+        |    handle(
+        |        [[first:
+        |            work()]]
+        |    )
+        |
+
+    in_header_call: String =
+        |func check(value: First[Int]) -> Bool:
+        |    True
+        |func race() -> Int:
+        |    if check(
+        |        [[first:
+        |            work()]]
+        |    ):
+        |        1
+        |    else:
+        |        0
+        |
+
+    parenthesized: String =
+        |func race() -> First[Int]:
+        |    ([[first:
+        |        work()]]
+        |    )
+        |
+
+    assert rejects(
+        PREFIX + in_call,
+        "first: stands only as a binding's value or a body's last expression",
+        "bind it first: answer = first:, then pass answer"
+    )
+
+    assert rejects(
+        PREFIX + in_header_call,
+        "first: stands only as a binding's value or a body's last expression",
+        "bind it first: answer = first:, then pass answer"
+    )
+
+    assert rejects(
+        PREFIX + parenthesized,
+        "first: stands only as a binding's value or a body's last expression",
+        "bind it first: answer = first:, then pass answer"
+    )
+
+
+test "first home must be imported directly":
+    race: String =
+        |func race() -> Int:
+        |    answer = [[first]]:
+        |        1
+        |    0
+        |
+
+    message = "first: needs First, from the first module"
+    help = "import it: first: First(Finished, Timeout)"
+
+    bridge: String =
+        |import:
+        |    first: First
+        |func work() -> Int:
+        |    1
+        |
+
+    lookalike: String =
+        |union First[t]:
+        |    Finished(t)
+        |    Timeout
+        |
+
+    assert rejects(race, message, help)
+
+    assert rejects_marked_impure(
+        "import:\n    ./bridge: work\n" + race,
+        message,
+        help,
+        func(source: String) -> Result[Void, Diagnostics]:
+            diagnose(source, [{ path = "build/first-rules/bridge.brp", contents = bridge }])
+    )
+
+    assert rejects_marked_impure(
+        "import:\n    ./lookalike: First\n" + race,
+        message,
+        help,
+        func(source: String) -> Result[Void, Diagnostics]:
+            diagnose(source, [{ path = "build/first-rules/lookalike.brp", contents = lookalike }])
+    )
+
+
+test "designation validates both nominal shapes":
+    wrong_first: String =
+        |import:
+        |    _base: Int
+        |fixed union Duration:
+        |    private Underlying(Int)
+        |union First[t]:
+        |    Finished(t)
+        |    Unexpected
+        |
+
+    wrong_duration: String =
+        |import:
+        |    _base: UInt8
+        |fixed union Duration:
+        |    private Underlying(UInt8)
+        |union First[t]:
+        |    Finished(t)
+        |    Timeout
+        |
+
+    assert and(
+        malformed_home(
+            wrong_first,
+            "First",
+            "union First[t] with exactly the variants Finished(t) and Timeout"
+        ),
+        malformed_home(
+            wrong_duration,
+            "Duration",
+            "fixed union Duration with one variant carrying Int"
+        )
+    )
+
+
+test "Duration timeout binding preserves returned callback permissions":
+    source: String =
+        |func callback() -> (String) -> Void:
+        |    print
+        |
+        |func race() -> First[(String) -> Void]:
+        |    timeout = seconds(1)
+        |    answer: First[(String) -> Void] = first:
+        |        timeout(timeout)
+        |        callback()
+        |    answer
+        |
+
+    called: String =
+        |func main() -> Int:
+        |    allow Clock:
+        |        match race():
+        |            Finished(write): [[write]]("output")
+        |            Timeout: void
+        |    0
+        |
+
+    assert diagnose(PREFIX + source, []).is_ok()
+
+    assert rejects(
+        PREFIX + source + called,
+        "callback requires permission `Console(console/output.print)`, which is not allowed here",
+        "add `Console(console/output.print)` to the enclosing `allow`, or move this call outside it"
+    )
+
+
+test "propagation cannot leave a race branch":
+    marked: String =
+        |func race() -> First[Int]:
+        |    first:
+        |        if True:
+        |            value [[?=]] Ok(1)
+        |            work()
+        |        else:
+        |            work()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`?=` cannot leave a concurrent task",
+        "match the result inside the task, or use ?= after the block"
+    )
+
+
+test "scoped callables cannot enter a race":
+    marked: String =
+        |func use(callback: (Int) -> Void) -> Int:
+        |    1
+        |
+        |func race(callback: scoped (Int) -> Void) -> First[Int]:
+        |    first:
+        |        use([[callback]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "callback is scoped, so a concurrent task cannot use it",
+        "call it before or after the block"
+    )
+
+
+test "resources cannot enter a race":
+    marked: String =
+        |resource union Writer:
+        |    private Underlying(Int)
+        |
+        |func race(writer: Writer) -> First[Int]:
+        |    first:
+        |        work() + [ [[writer]] ].length()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "writer is a resource, so a concurrent task cannot use it",
+        "use the resource before or after the block"
+    )
+
+
+test "mutable captures are refused":
+    marked: String =
+        |func race() -> First[Int]:
+        |    var count = 1
+        |    first:
+        |        work() + [[count]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a concurrent task cannot read var count",
+        "copy count to an immutable binding before the block"
+    )
+
+
+test "a bound callback named timeout conflicts":
+    marked: String =
+        |func race() -> First[Int]:
+        |    timeout = work
+        |    first:
+        |        [[timeout]](seconds(1))
+        |        work()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+        "rename the function; a line written timeout(...) directly inside first: is the deadline"
+    )
+
+
+test "a race value cannot be ignored":
+    marked: String =
+        |func race() -> Int:
+        |    [[first]]:
+        |        work()
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this first: block's value is unused",
+        "bind it: done = first:, and match done to see whether the deadline came first"
+    )
+
+
+test "pure functions cannot race":
+    pure_fn: String =
+        |pure func race() -> First[Int]:
+        |    [[first]]:
+        |        work()
+        |
+
+    pure_lambda: String =
+        |func race() -> Int:
+        |    f = pure func() -> First[Int]:
+        |        [[first]]:
+        |            work()
+        |    0
+        |
+
+    constant_init: String =
+        |ANSWER: First[Int] = [[first]]:
+        |    work()
+        |
+
+    assert rejects(
+        PREFIX + pure_fn,
+        "first: is impure, so a pure function cannot use it",
+        "remove pure from the function"
+    )
+
+    assert rejects(
+        PREFIX + pure_lambda,
+        "first: is impure, so a pure lambda cannot use it",
+        "remove pure from the lambda"
+    )
+
+    assert rejects(
+        PREFIX + constant_init,
+        "first: is impure and cannot initialize a module constant",
+        "compute this inside an impure function instead"
+    )
+
+
+test "deadline rejects control forms":
+    allow_deadline: String =
+        |func race() -> First[Int]:
+        |    first:
+        |        timeout(
+        |            [[allow]] Clock:
+        |                seconds(1)
+        |        )
+        |        work()
+        |
+
+    if_deadline: String =
+        |func race() -> First[Int]:
+        |    first:
+        |        timeout(
+        |            [[if True:
+        |                seconds(1)
+        |            else:
+        |                seconds(2)]]
+        |        )
+        |        work()
+        |
+
+    first_deadline: String =
+        |func race() -> First[Int]:
+        |    first:
+        |        timeout(
+        |            [[first:
+        |                work()]]
+        |        )
+        |        work()
+        |
+
+    assert rejects(
+        PREFIX + allow_deadline,
+        "an `allow` block is not a value",
+        "bind the name inside the block; it stays visible after the block: write `allow Console:`, then `result = compute()` indented under it"
+    )
+
+    assert rejects(
+        PREFIX + if_deadline,
+        "an if nested inside another expression is not supported yet",
+        "bind the if result to a local before using it here"
+    )
+
+    assert rejects(
+        PREFIX + first_deadline,
+        "first: stands only as a binding's value or a body's last expression",
+        "bind it first: answer = first:, then pass answer"
+    )
+
+
+test "pure branches are refused":
+    marked: String =
+        |func race() -> First[Int]:
+        |    first:
+        |        [[1]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this branch is pure, so first: cannot stop it",
+        "run pure work before or after the race, as its own concurrent: task"
+    )
+
+
+test "a deadline requires duration":
+    marked: String =
+        |func race() -> First[Int]:
+        |    first:
+        |        timeout([[30]])
+        |        work()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "the deadline is a Duration, not Int",
+        "import seconds or milliseconds from time and write e.g. timeout(seconds(30))"
+    )
+
+
+test "a named timeout conflicts with the clause":
+    marked: String =
+        |func timeout(value: Duration) -> Int:
+        |    1
+        |
+        |func race() -> First[Int]:
+        |    first:
+        |        [[timeout]](seconds(1))
+        |        work()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+        "rename the function; a line written timeout(...) directly inside first: is the deadline"
+    )
+
+
+test "a callable parameter conflicts with the clause":
+    marked: String =
+        |func race(timeout: () -> Int) -> First[Int]:
+        |    first:
+        |        [[timeout]](seconds(1))
+        |        work()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+        "rename the function; a line written timeout(...) directly inside first: is the deadline"
+    )
+
+
+test "branches have one type":
+    marked: String =
+        |func race() -> Int:
+        |    answer = first:
+        |        work()
+        |        [[text()]]
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "the branches of first: have different types: this one is String, the first is Int",
+        "give every branch the same type, for example by wrapping each in a variant of one union"
+    )
+
+
+test "a generic first branch needs context":
+    bare_none: String =
+        |func race() -> Int:
+        |    answer = first:
+        |        [[None]]
+        |    0
+        |
+
+    applied_ok: String =
+        |func race() -> Int:
+        |    answer = first:
+        |        [[Ok]](work())
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + bare_none,
+        "cannot infer the result type of this first: block",
+        "annotate the result, as in reply: First[Reply] = first:"
+    )
+
+    assert rejects(
+        PREFIX + applied_ok,
+        "cannot infer the result type of this first: block",
+        "annotate the result, as in reply: First[Reply] = first:"
+    )
+
+
+test "an unimported cancelled teaches the import":
+    marked: String =
+        |func race() -> Bool:
+        |    [[cancelled]]()
+        |
+
+    assert rejects(PREFIX + marked, "unknown function `cancelled`", "import it: first: cancelled")
+
+
+test "timeout is a direct clause":
+    marked: String =
+        |func race() -> Int:
+        |    seconds(1).[[timeout]]()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "no method timeout for Duration is in scope",
+        "timeout(...) is a first: block's deadline, written directly inside it"
+    )
+
+
+test "cancelled as method teaches direct call":
+    marked: String =
+        |func race() -> Bool:
+        |    1.[[cancelled]]()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "no method cancelled for Int is in scope",
+        "cancelled() takes no arguments; import first: cancelled and call cancelled() directly"
+    )
+
+
+test "a deadline requires time.sleep in main":
+    marked: String =
+        |func main() -> Int:
+        |    answer = first:
+        |        [[timeout]](seconds(1))
+        |        work()
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`timeout(...)` requires permission `Clock(time.sleep)`, which is not allowed here",
+        "wrap this first: block in `allow Clock(time.sleep):`, or `allow Clock:` for every Clock operation"
+    )
+
+
+-- Commits (STREAMS_AND_CHANNELS_PLAN.md, 6g): a branch that is one builtin
+-- send or receive, alone or as a variant's only payload. `drain` receives
+-- through a call, so a branch that calls it is work.
+private CHANNEL_PREFIX: String =
+    |import:
+    |    channel: ChannelReceiver, ChannelSender, send, receive
+    |    first: First(Finished, Timeout)
+    |    time: milliseconds
+    |
+    |union Event:
+    |    Tick(Option[Int])
+    |    Sent(Bool)
+    |
+    |func drain(values: ChannelReceiver[Int]) -> Option[Int]:
+    |    values.receive()
+    |
+    |
+
+
+-- A work branch cannot read a var, so the sends that read one are commits.
+test "a send or receive is a commit in either call syntax, alone, wrapped, qualified or beside work":
+    source: String =
+        |func race(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+        |    var count = 1
+        |    direct = first:
+        |        timeout(milliseconds(0))
+        |        send(out, count)
+        |    method = first:
+        |        out.send(count)
+        |    received = first:
+        |        receive(values)
+        |    mixed: First[Event] = first:
+        |        Tick(values.receive())
+        |        Event.Sent(out.send(count))
+        |        Tick(drain(values))
+        |    0
+        |
+
+    assert diagnose(CHANNEL_PREFIX + source, []).is_ok()
+
+
+-- A commit is resolved where the race stands, so its errors come from
+-- there: the mismatch, not the work scope's refusal of the var.
+test "a commit's own error is reported, not a work branch's":
+    marked: String =
+        |func race(out: ChannelSender[Int]) -> First[Bool]:
+        |    var counter = 1
+        |    first:
+        |        out.send(counter + [["x"]])
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "argument type does not match the parameter type",
+        "use interpolation, such as \"n=$\{value}\", to join a value to text"
+    )
+
+
+test "a send or receive through a module alias is a commit, alone or wrapped":
+    source: String =
+        |import:
+        |    channel as ch: ChannelReceiver, ChannelSender
+        |    first: First
+        |
+        |union Event:
+        |    Tick(Option[Int])
+        |
+        |func race(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+        |    var count = 1
+        |    sent = first:
+        |        ch.send(out, count)
+        |    received = first:
+        |        ch.receive(values)
+        |    wrapped: First[Event] = first:
+        |        Tick(ch.receive(values))
+        |    0
+        |
+
+    assert diagnose(source, []).is_ok()
+
+
+test "a function of your own named send is work":
+    marked: String =
+        |import:
+        |    first: First
+        |
+        |func send(items: List[Int], value: Int) -> Bool:
+        |    items.length() > value
+        |
+        |func race(items: List[Int]) -> First[Bool]:
+        |    var count = 1
+        |    first:
+        |        items.send([[count]])
+        |
+
+    assert rejects(
+        marked,
+        "a concurrent task cannot read var count",
+        "copy count to an immutable binding before the block"
+    )
+
+
+test "a commit's type must agree with the other branches":
+    marked: String =
+        |func race(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+        |    done = first:
+        |        values.receive()
+        |        [[out.send(1)]]
+        |    0
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "the branches of first: have different types: this one is Bool, the first is Option[Int]",
+        "give every branch the same type, for example by wrapping each in a variant of one union"
+    )
+
+
+test "a receive inside a larger branch is refused":
+    marked: String =
+        |func race(values: ChannelReceiver[Int]) -> First[Bool]:
+        |    first:
+        |        [[values.receive()]].is_some()
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "this receive is part of a larger first: branch, so its value is lost if the branch loses",
+        "make the receive the whole branch, as in Loaded(values.receive()), or receive before the race"
+    )
+
+
+test "a send inside a larger branch is refused":
+    marked: String =
+        |func race(out: ChannelSender[Int]) -> First[Bool]:
+        |    first:
+        |        [[out.send(1)]].not()
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "this send is part of a larger first: branch, so the branch can lose after the value is delivered",
+        "make the send the whole branch, as in Sent(out.send(value)), or send after the race"
+    )
+
+
+test "a receiving loop inside a branch is refused":
+    marked: String =
+        |func race(values: ChannelReceiver[Int]) -> First[Int]:
+        |    first:
+        |        if True:
+        |            var total = 0
+        |            [[for item in values:
+        |                total = total + item]]
+        |            total
+        |        else:
+        |            0
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "this loop receives inside a first: branch, so a value it took is lost if the branch loses",
+        "race one receive at a time: put the first: inside the loop, with values.receive() as a branch"
+    )
+
+
+test "a send in a branch's nested lambda is not refused":
+    source: String =
+        |func invoke(body: scoped () -> Bool) -> Bool:
+        |    body()
+        |
+        |func race(out: ChannelSender[Int]) -> First[Bool]:
+        |    first:
+        |        invoke(func() -> Bool: out.send(1))
+        |
+
+    assert diagnose(CHANNEL_PREFIX + source, []).is_ok()
+
+
+test "a pure lambda cannot race commits":
+    marked: String =
+        |func race(values: ChannelReceiver[Int]) -> Int:
+        |    take = pure func() -> First[Option[Int]]:
+        |        [[first]]:
+        |            values.receive()
+        |    0
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "first: is impure, so a pure lambda cannot use it",
+        "remove pure from the lambda"
+    )
+
+
+test "a branch's value cannot be a channel end":
+    marked: String =
+        |import:
+        |    channel: ChannelSender
+        |    first: First, cancelled
+        |
+        |func race(out: ChannelSender[Int]) -> Int:
+        |    done = first:
+        |        [[if cancelled():
+        |            out
+        |        else:
+        |            out]]
+        |    0
+        |
+
+    assert rejects(
+        marked,
+        "a first: branch's value cannot be the channel end ChannelSender[Int]",
+        "use the end inside the branch, and make what the call gives its value"
+    )

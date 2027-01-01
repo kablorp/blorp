@@ -1,0 +1,134 @@
+import:
+    ../../src/common/analysis/check/check: check
+    ../../src/common/analysis/namespace/builtins as builtins
+    ../../src/common/codegen/lower/lower as lower
+    ../../src/common/codegen/specialize/specialize as specialized
+    ../../src/common/syntax/source: COMPILER_SOURCE
+    ../../src/common/syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem),
+        entry_function,
+        SystemOperation(FsWriteText)
+    ./fs_native_inputs: library_and_root_program_with_foundation
+    ./input: setup_diagnostic
+    ./module_input: TestFoundation
+
+
+private FS_WRITE_LIBRARY: String =
+    |func write_text(path: String, contents: String) -> Result[Void, Int]:
+    |    builtin("fs.write_text")
+    |
+
+
+-- `fs.write_text` is the one system operation with two String operands, and
+-- its Result[Void, Int] carries no managed payload. `query` calls the builtin
+-- directly, as every program now does: a call of a builtin function runs its
+-- operation, with no instance of the builtin's own.
+FS_WRITE_SOURCE: String =
+    |import:
+    |    native: write_text
+    |func query(path: String, contents: String) -> Result[Void, Int]:
+    |    write_text(path, contents)
+    |func escape(path: String) -> Int:
+    |    match query(path, path):
+    |        Ok(done): 0
+    |        Err(code): code
+    |func main() -> Int:
+    |    allow FileWrite:
+    |        unused = query("input", "contents")
+    |        escaped = escape("input")
+    |    0
+    |
+
+
+record FsWriteSeed {
+    lowered: lower.LoweredProgram,
+    query: lower.LoweredFunction,
+    escape: specialized.FunctionInstanceId,
+    constructors: builtins.DesignatedResult[specialized.VariantInstanceId]
+}
+
+
+pure func fs_write_seed(foundation: TestFoundation) -> Result[FsWriteSeed, Diagnostic]:
+    fs_write_seed_from_source(FS_WRITE_SOURCE, foundation)
+
+
+pure func fs_write_seed_from_source(
+    source: String,
+    foundation: TestFoundation
+) -> Result[FsWriteSeed, Diagnostic]:
+    parsed ?= library_and_root_program_with_foundation(FS_WRITE_LIBRARY, source, foundation)
+    checked ?= check(parsed).map_err(setup_diagnostic)
+    concrete ?= specialized.specialize(checked)
+    lowered ?= lower.lower(concrete)
+    contents = lower.lowered_functions(lowered)
+
+    main ?= contents.functions
+        .get(specialized.function_number(entry_function(contents.entrypoint)))
+        .to_result(invalid_seed())
+
+    match main.steps.filter(pure func(step): called_function(step).is_ok()):
+        [query_call, escape_call, ...remaining]:
+            fs_write_seed_from_calls(lowered, contents, query_call, escape_call)
+        _:
+            Err(invalid_seed())
+
+
+-- The checker's nesting limit and the ban on `?=` inside match arms mean each arm that needs a Result binding lives in its own function.
+private pure func fs_write_seed_from_calls(
+    lowered: lower.LoweredProgram,
+    contents: lower.LoweredFunctions,
+    query_call: lower.LoweredStep,
+    escape_call: lower.LoweredStep
+) -> Result[FsWriteSeed, Diagnostic]:
+    query_id ?= called_function(query_call)
+    escape_id ?= called_function(escape_call)
+
+    query ?= contents.functions
+        .get(specialized.function_number(query_id))
+        .to_result(invalid_seed())
+
+    match query.steps:
+        [lower.Define(_), lower.Define(_), lower.Define(result)]:
+            match result.operation:
+                lower.CallValue(call, [_, _]):
+                    match call:
+                        specialized.RuntimeFunction(builtins.SystemCall(FsWriteText, constructors)):
+                            Ok({
+                                lowered = lowered,
+                                query = query,
+                                escape = escape_id,
+                                constructors = constructors
+                            })
+                        _:
+                            Err(invalid_seed())
+                _:
+                    Err(invalid_seed())
+        _:
+            Err(invalid_seed())
+
+
+private pure func called_function(
+    step: lower.LoweredStep
+) -> Result[specialized.FunctionInstanceId, Diagnostic]:
+    match step:
+        lower.Define(definition):
+            match definition.operation:
+                lower.CallValue(call, _):
+                    match call:
+                        specialized.UserFunction(id): Ok(id)
+                        _: Err(invalid_seed())
+                _:
+                    Err(invalid_seed())
+        _:
+            Err(invalid_seed())
+
+
+private pure func invalid_seed() -> Diagnostic:
+    {
+        span = { source = COMPILER_SOURCE, start = 0, end = 0 },
+        kind = ProgramProblem,
+        note = None,
+        message = "invalid fs-write test seed",
+        help = "keep the explicit query, escape and main fixture"
+    }

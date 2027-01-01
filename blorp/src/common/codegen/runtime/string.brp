@@ -1,0 +1,484 @@
+import:
+    ../../utils/text: concat
+    ./list: list_root_allocation
+
+
+-- String is one managed leaf: its bytes are inline in the
+-- root allocation, so final release has no child ownership to traverse.
+-- Its validated length counts bytes, including embedded NUL and UTF-8 bytes,
+-- and code_points counts the Unicode scalars those bytes spell. Every writer
+-- keeps both; memory diagnostics recount at release (blorp_string_release).
+-- Only a transferred, uniquely owned root may mutate or grow its storage.
+STRING_RUNTIME: String =
+    raw
+        |#include <stdatomic.h>
+        |#include <stddef.h>
+        |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |/* Eight bytes per step: a word is all ASCII when none of its bytes has bit 7 set. */
+        |enum {BLORP_UTF8_WORD_BYTES=sizeof(uint64_t)};
+        |#define BLORP_UTF8_HIGH_BITS UINT64_C(0x8080808080808080)
+        |/* RFC 3629 section 4 byte ranges. Validate counted buffers and count Unicode scalars in one pass.
+        | * Most text is mostly ASCII, so from the start of each ASCII run whole words of it
+        | * are skipped. A word with a non-ASCII byte stops the skip until the next non-ASCII
+        | * scalar, since the run ends within that word; text with no ASCII never tries it.
+        | * On the compiler's own source this takes about an eighth of the instructions that
+        | * a byte at a time did (CLEANUP_PLAN.md, "One-pass UTF-8"). */
+        |static uint8_t blorp_utf8_validate_count(const char *bytes,size_t length,int64_t *code_points) {
+        |size_t position=0;
+        |size_t continuations=0;
+        |uint8_t skip_words=1;
+        |while(position<length){
+        |const unsigned char lead=(unsigned char)bytes[position];
+        |if(lead<=0x7f){
+        |position++;
+        |if(skip_words){
+        |while(length-position>=BLORP_UTF8_WORD_BYTES){
+        |uint64_t word;
+        |memcpy(&word,bytes+position,sizeof word); /* No alignment assumed. */
+        |if((word&BLORP_UTF8_HIGH_BITS)!=0){skip_words=0;break;}
+        |position+=BLORP_UTF8_WORD_BYTES;
+        |}
+        |}
+        |continue;
+        |}
+        |size_t width;
+        |unsigned char second_min=0x80,second_max=0xbf;
+        |if(lead>=0xc2&&lead<=0xdf){width=2;}
+        |else if(lead>=0xe0&&lead<=0xef){
+        |width=3;
+        |/* E0 excludes overlongs; ED excludes surrogate encodings. */
+        |if(lead==0xe0){second_min=0xa0;}
+        |if(lead==0xed){second_max=0x9f;}
+        |}else if(lead>=0xf0&&lead<=0xf4){
+        |width=4;
+        |/* F0 excludes overlongs; F4 excludes scalars above U+10FFFF. */
+        |if(lead==0xf0){second_min=0x90;}
+        |if(lead==0xf4){second_max=0x8f;}
+        |}else{return 0;}
+        |if(length-position<width){return 0;}
+        |const unsigned char second=(unsigned char)bytes[position+1];
+        |if(second<second_min||second>second_max){return 0;}
+        |for(size_t offset=2;offset<width;offset++){
+        |const unsigned char continuation=(unsigned char)bytes[position+offset];
+        |if(continuation<0x80||continuation>0xbf){return 0;}
+        |}
+        |continuations+=width-1;
+        |position+=width;
+        |skip_words=1;
+        |}
+        |*code_points=(int64_t)(length-continuations);
+        |return 1;
+        |}
+        |uint8_t blorp_utf8_is_valid(const char *bytes,size_t length) {
+        |int64_t ignored;
+        |return blorp_utf8_validate_count(bytes,length,&ignored);
+        |}
+        |struct blorp_string {
+        |atomic_size_t references;
+        |int64_t length; /* Bytes, excluding the trailing NUL. */
+        |int64_t code_points; /* Unicode scalars: equal to length exactly when every byte is ASCII. */
+        |size_t capacity; /* Byte capacity, excluding the trailing NUL. */
+        |char bytes[];
+        |};
+        |/* RFC 3629: a continuation byte has the leading bits 10xxxxxx. */
+        |enum {BLORP_UTF8_CONTINUATION_MASK=0xc0,BLORP_UTF8_CONTINUATION_TAG=0x80};
+        |static int blorp_utf8_is_continuation(char byte) {
+        |return ((unsigned char)byte&BLORP_UTF8_CONTINUATION_MASK)==BLORP_UTF8_CONTINUATION_TAG;
+        |}
+        |/* Eight bytes per step: a byte is a continuation when its bit 7 is set and its bit 6 is clear. */
+        |enum {BLORP_UTF8_TOP_BIT_SHIFT=7,BLORP_UTF8_BYTE_SUM_SHIFT=56};
+        |#define BLORP_UTF8_LOW_BITS UINT64_C(0x0101010101010101)
+        |/* The scalars in counted valid UTF-8, where every byte but a continuation starts one. */
+        |static int64_t blorp_utf8_code_points(const char *bytes,size_t length) {
+        |int64_t continuations=0;
+        |size_t position=0;
+        |const size_t words_end=length-length%BLORP_UTF8_WORD_BYTES;
+        |for(;position<words_end;position+=BLORP_UTF8_WORD_BYTES){
+        |uint64_t word;
+        |memcpy(&word,bytes+position,sizeof word); /* No alignment assumed. */
+        |/* word<<1 moves each byte's bit 6 to its own bit 7, so the mask reads only that byte's
+        | * bits (the shift also carries bit 7 into the next byte's bit 0, which the mask drops).
+        | * Each byte of the masked word is then 0 or 0x80; the shift makes it 0 or 1, and the
+        | * multiply sums the eight into the top byte, at most 8, so no byte carries. */
+        |continuations+=(int64_t)((((word&~(word<<1)&BLORP_UTF8_HIGH_BITS)>>BLORP_UTF8_TOP_BIT_SHIFT)*BLORP_UTF8_LOW_BITS)>>BLORP_UTF8_BYTE_SUM_SHIFT);
+        |}
+        |/* Per byte, with no call: -O0 does not inline. */
+        |for(;position<length;position++){
+        |continuations+=((unsigned char)bytes[position]&BLORP_UTF8_CONTINUATION_MASK)==BLORP_UTF8_CONTINUATION_TAG;
+        |}
+        |return (int64_t)length-continuations;
+        |}
+        |static size_t blorp_string_maximum_capacity(void) {
+        |const size_t storage_limit=SIZE_MAX-sizeof(struct blorp_string)-1;
+        |return (uintmax_t)storage_limit>(uintmax_t)INT64_MAX?(size_t)INT64_MAX:storage_limit;
+        |}
+        |/* Every String but a literal has at least this much capacity: a literal's
+        | * capacity is its length, and is never grown in place. Most Strings are short and
+        | * are appended to soon after they are made, and a String made exactly
+        | * full reallocates on its first append; in a self-compile that was about
+        | * three of every four unique appends. Most first growths start below 32
+        | * bytes, and 32 is the largest power of two within the peak memory limit:
+        | * minimums of 48 and 64 measured about 1.5% and 3% more peak memory. */
+        |enum {BLORP_STRING_MINIMUM_CAPACITY=32};
+        |/* Growth doubles the current capacity, so it must never be zero. */
+        |_Static_assert(BLORP_STRING_MINIMUM_CAPACITY>0,"String capacity doubling requires a positive minimum");
+        |/* The one String constructor: unique, with unwritten bytes. The caller
+        | * writes the bytes, which spell code_points scalars, and the trailing NUL. */
+        |static struct blorp_string *blorp_string_allocate(int64_t length,int64_t code_points) {
+        |if(length<0||(uintmax_t)length>(uintmax_t)blorp_string_maximum_capacity()){abort();}
+        |const size_t capacity=(size_t)length<BLORP_STRING_MINIMUM_CAPACITY?BLORP_STRING_MINIMUM_CAPACITY:(size_t)length;
+        |struct blorp_string *result=blorp_memory_allocate(sizeof *result+capacity+1);
+        |if(result==NULL){abort();}
+        |atomic_init(&result->references,1);
+        |result->length=length;
+        |result->code_points=code_points;
+        |result->capacity=capacity;
+        |return result;
+        |}
+        |/* Precondition: the counted bytes are valid UTF-8 that spells code_points scalars. */
+        |static struct blorp_string *blorp_string_from_counted_bytes(const char *bytes,int64_t length,int64_t code_points) {
+        |struct blorp_string *result=blorp_string_allocate(length,code_points);
+        |memcpy(result->bytes,bytes,(size_t)length);
+        |result->bytes[length]='\0';
+        |return result;
+        |}
+        |/* Precondition: the counted bytes already contain valid UTF-8. They are counted
+        | * in the copy, once allocation has refused a length no String can have. */
+        |struct blorp_string *blorp_string_from_bytes(const char *bytes,int64_t length) {
+        |struct blorp_string *result=blorp_string_from_counted_bytes(bytes,length,0);
+        |result->code_points=blorp_utf8_code_points(result->bytes,(size_t)length);
+        |return result;
+        |}
+        |/* The String that bytes from outside spell, validated and counted in one pass;
+        | * 0 when they are not UTF-8, leaving `text` unset and nothing allocated. */
+        |uint8_t blorp_string_from_utf8(const char *bytes,size_t length,struct blorp_string **text) {
+        |int64_t code_points;
+        |if(!blorp_utf8_validate_count(bytes,length,&code_points)){return 0;}
+        |*text=blorp_string_from_counted_bytes(bytes,(int64_t)length,code_points);
+        |return 1;
+        |}
+        |/* Int64 decimal needs at most one sign and 19 digits. */
+        |enum {BLORP_INT64_DECIMAL_CAPACITY=20};
+        |/* Writes value's decimal form at the end of buffer and returns its first
+        | * byte; *length receives the byte count. The digits are not NUL-terminated.
+        | * The magnitude is taken in uint64_t because negating INT64_MIN is undefined. */
+        |static const char *blorp_int64_decimal(int64_t value,char buffer[BLORP_INT64_DECIMAL_CAPACITY],int64_t *length) {
+        |uint64_t magnitude=value<0?0u-(uint64_t)value:(uint64_t)value;
+        |char *const end=buffer+BLORP_INT64_DECIMAL_CAPACITY;
+        |char *start=end;
+        |do {*--start=(char)('0'+magnitude%10u);magnitude/=10u;} while(magnitude!=0u);
+        |if(value<0){*--start='-';}
+        |*length=(int64_t)(end-start);
+        |return start;
+        |}
+        |struct blorp_string *blorp_int_to_string(int64_t value) {
+        |char buffer[BLORP_INT64_DECIMAL_CAPACITY];
+        |int64_t length;
+        |const char *digits=blorp_int64_decimal(value,buffer,&length);
+        |return blorp_string_from_counted_bytes(digits,length,length); /* ASCII digits */
+        |}
+        |int64_t blorp_string_byte_length(const struct blorp_string *value) {
+        |return value->length;
+        |}
+        |int64_t blorp_string_codepoint_length(const struct blorp_string *text) {
+        |return text->code_points;
+        |}
+        |uint8_t blorp_string_byte_at_uint8(const struct blorp_string *value,int64_t index,uint8_t *result) {
+        |if(index<0||index>=value->length){return (uint8_t)0;}
+        |*result=(uint8_t)value->bytes[index];
+        |return (uint8_t)1;
+        |}
+        |/* The byte offset `scalars` code points after `offset`, a character boundary,
+        | * stopping at the end: direct when every byte is ASCII, else one scan. */
+        |static int64_t blorp_string_codepoint_offset(const struct blorp_string *text,int64_t offset,int64_t scalars) {
+        |if(text->length==text->code_points){return offset+scalars;}
+        |for(;scalars>0&&offset<text->length;scalars--){
+        |do{offset++;}while(offset<text->length&&blorp_utf8_is_continuation(text->bytes[offset]));
+        |}
+        |return offset;
+        |}
+        |/* RFC 3629: a lead byte below 0x80 is the whole scalar, one below 0xe0 starts
+        | * two bytes, below 0xf0 three, else four. The lead keeps its low 7-width bits
+        | * and each continuation adds six. 0 leaves `result` unset. */
+        |uint8_t blorp_string_codepoint_at(const struct blorp_string *text,int64_t index,int64_t *result) {
+        |if(index<0||index>=text->code_points){return (uint8_t)0;}
+        |const unsigned char *bytes=(const unsigned char *)text->bytes+blorp_string_codepoint_offset(text,0,index);
+        |const int width=bytes[0]<0x80?1:bytes[0]<0xe0?2:bytes[0]<0xf0?3:4;
+        |int64_t scalar=width==1?bytes[0]:bytes[0]&(0x7f>>width);
+        |for(int position=1;position<width;position++){scalar=(scalar<<6)|(bytes[position]&0x3f);}
+        |*result=scalar;
+        |return (uint8_t)1;
+        |}
+        |enum {BLORP_UNICODE_SCALAR_MAX=0x10ffff,BLORP_SURROGATE_FIRST=0xd800,BLORP_SURROGATE_LAST=0xdfff,BLORP_UTF8_SCALAR_CAPACITY=4};
+        |uint8_t blorp_string_from_codepoint(int64_t scalar,struct blorp_string **result) {
+        |if(scalar<0||scalar>BLORP_UNICODE_SCALAR_MAX||(scalar>=BLORP_SURROGATE_FIRST&&scalar<=BLORP_SURROGATE_LAST)){return (uint8_t)0;}
+        |const uint32_t codepoint=(uint32_t)scalar;
+        |char bytes[BLORP_UTF8_SCALAR_CAPACITY];
+        |int64_t length;
+        |/* RFC 3629: 0xxxxxxx, 110xxxxx 10xxxxxx, 1110xxxx + 2 continuations,
+        | * or 11110xxx + 3 continuations; each continuation carries six bits. */
+        |if(codepoint<=0x7f){
+        |length=1;bytes[0]=(char)codepoint;
+        |}else if(codepoint<=0x7ff){
+        |length=2;bytes[0]=(char)(0xc0|(codepoint>>6));bytes[1]=(char)(0x80|(codepoint&0x3f));
+        |}else if(codepoint<=0xffff){
+        |length=3;bytes[0]=(char)(0xe0|(codepoint>>12));bytes[1]=(char)(0x80|((codepoint>>6)&0x3f));bytes[2]=(char)(0x80|(codepoint&0x3f));
+        |}else{
+        |length=4;bytes[0]=(char)(0xf0|(codepoint>>18));bytes[1]=(char)(0x80|((codepoint>>12)&0x3f));bytes[2]=(char)(0x80|((codepoint>>6)&0x3f));bytes[3]=(char)(0x80|(codepoint&0x3f));
+        |}
+        |*result=blorp_string_from_counted_bytes(bytes,length,1);
+        |return (uint8_t)1;
+        |}
+        |/* A literal is a writable static String, as is a constant's String, with its
+        | * count at BLORP_STATIC_REFERENCES. Normal builds never write that count
+        | * again, so threads that share one never write its cache line: a read does
+        | * not retain, and retain and release skip an uncounted String, one whose
+        | * count is at or above the base. Diagnostic builds count every reference.
+        | * Its bytes initialize the byte array as a string literal or, for a text over
+        | * C's 4,095-character limit, as a braced list of the length bytes. The rest,
+        | * including the NUL, are zero. The union of
+        | * a sized image with the managed struct initializes the flexible array member
+        | * without a compiler extension. The image repeats struct blorp_string's fields,
+        | * as the assertion checks, with a capacity equal to the length, which is safe
+        | * because a static String is never unique, so nothing grows it in place. The bytes are
+        | * unsigned char, so no byte above 127 overflows a signed char. A long
+        | * text's list has far more than C11's 127 macro arguments, which compilers accept. */
+        |#define BLORP_STRING_IMAGE(byte_count) struct {atomic_size_t references;int64_t length;int64_t code_points;size_t capacity;unsigned char bytes[(byte_count)+1];}
+        |#define BLORP_STATIC_STRING(name,byte_count,scalar_count,...) static union {BLORP_STRING_IMAGE(byte_count) image;struct blorp_string value;} name={.image={BLORP_STATIC_REFERENCES,(byte_count),(scalar_count),(byte_count),__VA_ARGS__}}
+        |typedef BLORP_STRING_IMAGE(0) blorp_string_image_probe;
+        |_Static_assert(offsetof(blorp_string_image_probe,length)==offsetof(struct blorp_string,length)&&offsetof(blorp_string_image_probe,code_points)==offsetof(struct blorp_string,code_points)&&offsetof(blorp_string_image_probe,capacity)==offsetof(struct blorp_string,capacity)&&offsetof(blorp_string_image_probe,bytes)==offsetof(struct blorp_string,bytes),"a static String image must lay out like struct blorp_string");
+        |#if BLORP_MEMORY_DIAGNOSTICS
+        |#define blorp_string_is_uncounted(value) 0
+        |#else
+        |#define blorp_string_is_uncounted(value) (atomic_load_explicit(&(value)->references,memory_order_relaxed)>=BLORP_STATIC_REFERENCES)
+        |#endif
+        |void blorp_string_retain(struct blorp_string *value) {
+        |if(blorp_string_is_uncounted(value)){return;}
+        |(void)blorp_size_count_add(&value->references);
+        |}
+        |#if BLORP_MEMORY_DIAGNOSTICS
+        |/* A writer that forgot code_points leaves a count its bytes disagree with.
+        | * Under the leak check every String is recounted once, when it is
+        | * freed, and every literal each time it is read. The recount reads every byte
+        | * a run frees, about 5% of a self-compile at -O2, so other diagnostic runs
+        | * skip it (STRING_PLAN, S9). */
+        |static void blorp_string_check_code_points(const struct blorp_string *value) {
+        |if(blorp_leak_check!=BLORP_LEAK_CHECK_OFF&&blorp_utf8_code_points(value->bytes,(size_t)value->length)!=value->code_points){
+        |blorp_memory_fail("error: target String code point count disagrees with its bytes\n");
+        |}
+        |}
+        |#else
+        |#define blorp_string_check_code_points(value) ((void)0)
+        |#endif
+        |/* Drops one count, and frees the String if it was the last. A normal build
+        | * keeps this out of line, so that its release inlines as the uncounted test
+        | * and a call: no larger than this decrement and its call to free, so the
+        | * emitted drop helpers that inline a release still inline where they are
+        | * used (CONCURRENCY_PLAN.md, landing 1b). Diagnostics count every String,
+        | * so there this is the whole release. */
+        |BLORP_NOINLINE void blorp_string_release_counted(struct blorp_string *value) {
+        |if(blorp_size_count_subtract(&value->references)==1){
+        |blorp_string_check_code_points(value);
+        |blorp_memory_release(value);
+        |}
+        |}
+        |#if BLORP_MEMORY_DIAGNOSTICS
+        |#define blorp_string_release blorp_string_release_counted
+        |#else
+        |void blorp_string_release(struct blorp_string *value) {
+        |if(blorp_string_is_uncounted(value)){return;}
+        |blorp_string_release_counted(value);
+        |}
+        |#endif
+        |/* A read of a static literal, whose address the emitter writes. */
+        |#if BLORP_MEMORY_DIAGNOSTICS
+        |struct blorp_string *blorp_string_literal_acquire(struct blorp_string *literal) {
+        |blorp_string_check_code_points(literal);
+        |blorp_string_retain(literal);
+        |return literal;
+        |}
+        |#else
+        |#define blorp_string_literal_acquire(literal) (literal)
+        |#endif
+        |
+
+
+-- Half-open slices: byte offsets fail inside a character, and code point
+-- indices, which are always boundaries, clamp instead.
+STRING_SLICE_RUNTIME: String =
+    raw
+        |uint8_t blorp_string_byte_slice(
+        |    const struct blorp_string *value,int64_t start,int64_t end,
+        |    struct blorp_string **result
+        |) {
+        |    if(start<0||end<start||end>value->length){
+        |        return (uint8_t)0;
+        |    }
+        |    if(value->length==value->code_points){
+        |        *result=blorp_string_from_counted_bytes(value->bytes+start,end-start,end-start);
+        |        return (uint8_t)1;
+        |    }
+        |    if(start<value->length&&blorp_utf8_is_continuation(value->bytes[start])){
+        |        return (uint8_t)0;
+        |    }
+        |    if(end<value->length&&blorp_utf8_is_continuation(value->bytes[end])){
+        |        return (uint8_t)0;
+        |    }
+        |    *result=blorp_string_from_bytes(value->bytes+start,end-start);
+        |    return (uint8_t)1;
+        |}
+        |/* Code points start..end, both clamped into 0..code_points; start>end gives "".
+        | * Every code point index is a character boundary, so it cannot fail. */
+        |struct blorp_string *blorp_string_codepoint_slice(const struct blorp_string *text,int64_t start,int64_t end) {
+        |const int64_t first=start<0?0:start>text->code_points?text->code_points:start;
+        |const int64_t last=end<first?first:end>text->code_points?text->code_points:end;
+        |const int64_t offset=blorp_string_codepoint_offset(text,0,first);
+        |const int64_t stop=blorp_string_codepoint_offset(text,offset,last-first);
+        |return blorp_string_from_counted_bytes(text->bytes+offset,stop-offset,last-first);
+        |}
+        |
+
+
+-- Counted output preserves embedded NUL and UTF-8 bytes; the String is borrowed.
+-- One counted request; a short transfer stops before LF, including EINTR.
+-- Void conveys no delivery status, and the caller retains its String owner.
+-- Both prints run under SIGPIPE_GUARD_RUNTIME so a closed pipe drops output
+-- rather than ending the program; print also arms STDOUT_EXIT_RUNTIME, which
+-- closes stdout at exit. The trailing LF uses fwrite rather than fputc because
+-- BSD stdio's fputc on unbuffered stderr leaves the byte in _nbuf after EPIPE,
+-- which libc's exit flush would later write. Both hold their stream's lock from
+-- the text to the LF, so a line from another thread never lands inside it;
+-- flockfile needs the POSIX prelude.
+STRING_PRINT_ERROR_RUNTIME: String =
+    raw
+        |BLORP_NOINLINE uint8_t blorp_string_print_error(const struct blorp_string *value) {
+        |blorp_guard_sigpipe();
+        |const size_t length = (size_t)value->length;
+        |flockfile(stderr);
+        |clearerr(stderr);
+        |if (fwrite(value->bytes, 1, length, stderr) == length) {
+        |(void)fwrite("\n", 1, 1, stderr);
+        |}
+        |funlockfile(stderr);
+        |return (uint8_t)0;
+        |}
+        |
+
+
+STRING_PRINT_RUNTIME: String =
+    raw
+        |uint8_t blorp_string_print(const struct blorp_string *value) {
+        |blorp_guard_stdout_exit();
+        |blorp_guard_sigpipe();
+        |const size_t length = (size_t)value->length;
+        |flockfile(stdout);
+        |clearerr(stdout);
+        |if (fwrite(value->bytes, 1, length, stdout) == length) {
+        |(void)fwrite("\n", 1, 1, stdout);
+        |}
+        |funlockfile(stdout);
+        |return (uint8_t)0;
+        |}
+        |
+
+
+-- Wraps a borrowed String in double quotes with Blorp escapes (`\"`, `\\`,
+-- `\n`, `\r`, `\t`, `\0`, and `\u{xx}` for other ASCII control bytes), passing
+-- valid UTF-8 through verbatim. Allocates once with exact byte and code-point
+-- counts.
+DEBUG_QUOTE_STRING_RUNTIME: String =
+    raw
+        |struct blorp_string *blorp_debug_quote_string(const struct blorp_string *value) {
+        |static const char hex[]="0123456789abcdef";
+        |const int64_t length=value->length;
+        |size_t extra=2;
+        |const size_t limit=blorp_string_maximum_capacity();
+        |for(int64_t i=0;i<length;i++){
+        |const unsigned char byte=(unsigned char)value->bytes[i];
+        |size_t add=0;
+        |if(byte=='"'||byte=='\\'||byte=='\n'||byte=='\r'||byte=='\t'||byte=='\0'){add=1;}
+        |else if(byte<0x20||byte==0x7f){add=5;}
+        |if(add>limit-extra){abort();}
+        |extra+=add;
+        |}
+        |if((size_t)length>limit-extra){abort();}
+        |const int64_t out_length=length+(int64_t)extra;
+        |const int64_t out_code_points=value->code_points+(int64_t)extra;
+        |struct blorp_string *result=blorp_string_allocate(out_length,out_code_points);
+        |char *out=result->bytes;
+        |*out++='"';
+        |for(int64_t i=0;i<length;i++){
+        |const unsigned char byte=(unsigned char)value->bytes[i];
+        |switch(byte){
+        |case '"':*out++='\\';*out++='"';break;
+        |case '\\':*out++='\\';*out++='\\';break;
+        |case '\n':*out++='\\';*out++='n';break;
+        |case '\r':*out++='\\';*out++='r';break;
+        |case '\t':*out++='\\';*out++='t';break;
+        |case '\0':*out++='\\';*out++='0';break;
+        |default:
+        |if(byte<0x20||byte==0x7f){
+        |*out++='\\';*out++='u';*out++='{';
+        |*out++=hex[byte>>4];*out++=hex[byte&0x0f];
+        |*out++='}';
+        |}else{
+        |*out++=(char)byte;
+        |}
+        |break;
+        |}
+        |}
+        |*out++='"';
+        |*out='\0';
+        |return result;
+        |}
+        |
+
+
+-- Strict counted ASCII decimal; the String is borrowed and failure allocates nothing.
+STRING_PARSE_INT_RUNTIME: String =
+    raw
+        |uint8_t blorp_string_parse_int(const struct blorp_string *value,int64_t *result) {
+        |int64_t position=0;
+        |uint8_t negative=0;
+        |uint64_t magnitude=0;
+        |if(value->length==0){return (uint8_t)0;}
+        |if(value->bytes[0]=='-'||value->bytes[0]=='+'){
+        |negative=(uint8_t)(value->bytes[0]=='-');position=1;
+        |}
+        |if(position==value->length){return (uint8_t)0;}
+        |const uint64_t limit=(uint64_t)INT64_MAX+(uint64_t)negative;
+        |for(;position<value->length;position++){
+        |const unsigned char byte=(unsigned char)value->bytes[position];
+        |if(byte<'0'||byte>'9'){return (uint8_t)0;}
+        |const uint64_t digit=(uint64_t)(byte-'0');
+        |if(magnitude>(limit-digit)/UINT64_C(10)){return (uint8_t)0;}
+        |magnitude=magnitude*UINT64_C(10)+digit;
+        |}
+        |*result=negative?(magnitude==(uint64_t)INT64_MAX+UINT64_C(1)?INT64_MIN:-(int64_t)magnitude):(int64_t)magnitude;
+        |return (uint8_t)1;
+        |}
+        |
+
+
+-- Counted equality borrows both inputs, including bytes following embedded NUL.
+STRING_EQUALS_RUNTIME: String =
+    |static uint8_t blorp_string_equals(const struct blorp_string *left,const struct blorp_string *right){return left->length==right->length&&(left->length==0||memcmp(left->bytes,right->bytes,(size_t)left->length)==0);}
+    |
+
+
+-- A String's bytes as a fresh List, for the emitter's List[UInt8] C type.
+pure func string_to_bytes_runtime(byte_list_type: String) -> String:
+    "${byte_list_type} blorp_string_to_bytes(const struct blorp_string *text){\n"
+        .concat(list_root_allocation(byte_list_type, "result", "text->length"))
+        .concat("\nmemcpy(result->values,text->bytes,(size_t)text->length);\n")
+        .concat("result->length=text->length;\nreturn result;\n}\n")
+
+
+-- The String the bytes spell, as blorp_string_from_utf8 makes it.
+pure func bytes_to_text_runtime(byte_list_type: String) -> String:
+    "uint8_t blorp_bytes_to_text(${byte_list_type} data,struct blorp_string **text){\n".concat(
+        "return blorp_string_from_utf8((const char *)data->values,(size_t)data->length,text);\n}\n"
+    )

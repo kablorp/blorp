@@ -1,0 +1,94 @@
+-- Guard frame inheritance and delta `blorp_frame` snapshot across inner stack
+-- pop for `WorkerGroup`:
+-- 1. `group.map` and `group.run` inherit an outer `allow` guard frame.
+-- 2. `launch_with_inner_guard` pushes an inner `allow` guard capturing a heap
+--    String, launches a sleeping task on the outer `group`, and returns before
+--    the task wakes — popping the inner stack frame while the launched task
+--    still enforces the inner predicate cleanly with zero leaks.
+import:
+    files/read: ReadError, read_text
+    first: First(Finished, Timeout)
+    path: Path, to_path
+    time: milliseconds, seconds, sleep
+    workers: WorkerGroup, launch, map, run, workers
+
+
+pure func in_etc(path: Path) -> Bool:
+    path
+        .to_string()
+        .starts_with("/etc/")
+
+
+func try_read(name: String) -> String:
+    match to_path(name):
+        Ok(path):
+            match read_text(path):
+                Ok(_): "${name}: read"
+                Err(ReadError.PermissionDenied): "${name}: denied"
+                Err(_): "${name}: other error"
+        Err(_):
+            "${name}: bad path"
+
+
+func launch_with_inner_guard(group: WorkerGroup, target: String, expected: String) -> Void:
+    prefix = "/etc/" + "hosts"
+
+    allow (
+        Clock,
+        Console,
+        FileRead(
+            files/read.read_text if pure func(path: Path) -> Bool:
+                path
+                    .to_string()
+                    .starts_with(prefix)
+        )
+    ):
+        group.launch(func() -> Void:
+            sleep(milliseconds(20))
+            got = try_read(target)
+
+            if got != expected:
+                print("MISMATCH:${got}")
+        )
+
+
+func main() -> Int:
+    allow Clock, Console, FileRead(files/read.read_text if in_etc):
+        workers(2, func(group: WorkerGroup) -> Void:
+            -- 1. Outer guard inherited by map and run.
+            mapped = group.map(["/etc/hosts", "/var/one", "/etc/passwd", "/var/two"], try_read)
+            print(mapped.join("\n"))
+
+            print(
+                (
+                    "run:"
+                    + group.run(func() -> String:
+                        try_read("/var/secret")
+                    )
+                )
+            )
+
+            -- 2. Inner guard popped before launched tasks wake (delta frame snapshot).
+            launch_with_inner_guard(group, "/etc/hosts", "/etc/hosts: read")
+            launch_with_inner_guard(group, "/etc/passwd", "/etc/passwd: denied")
+
+            -- 3. Cancellable launch parked on full permits returns with 0 leaks.
+            raced = first:
+                timeout(milliseconds(10))
+
+                workers(1, func(tiny: WorkerGroup) -> Void:
+                    tiny.launch(func() -> Void:
+                        sleep(seconds(10))
+                    )
+
+                    tiny.launch(func() -> Void:
+                        print("SHOULD_NOT_RUN")
+                    )
+                )
+
+            match raced:
+                Timeout: print("cancelled-launch:timeout")
+                Finished(_): print("cancelled-launch:finished")
+        )
+
+    0

@@ -1,0 +1,386 @@
+---
+Shared content-addressed package cache (`~/.cache/blorp/packages/sha256/<hash>/`,
+overridable via `BLORP_PACKAGE_CACHE`): read-only tamper-evident verification,
+nested-child atomic installation, and race handling.
+---
+import:
+    environment/current_directory: get_current_directory
+    environment/variables: get_variable
+    files/create_directory: create_directories, create_directory
+    files/entry: EntryKind(Directory, File, Other, Symlink), entry_kind
+    files/rename: RenameError(DirectoryNotEmpty, NotADirectory), rename
+    files/temporary_directory: temporary_directory
+    files/write: write_text
+    path as path_ops: Path, is_absolute, join, normalize, parent, to_path
+    ./package_archive:
+        PackageArchive,
+        PackageCollectError(PackageIoError, PackagePolicyError),
+        PackageFile,
+        collect_strict_package_dir,
+        is_lower_hex_64,
+        validate_package_path
+
+
+---
+Environment variable overriding the default `~/.cache/blorp/packages` root.
+---
+PACKAGE_CACHE_ENV: String = "BLORP_PACKAGE_CACHE"
+
+private HOME_ENV: String = "HOME"
+private DEFAULT_CACHE_SUBPATH: String = ".cache/blorp/packages"
+private SHA256_BUCKET: String = "sha256"
+private STAGING_PREFIX: String = ".staging-"
+private STAGING_PAYLOAD_DIR: String = "pkg"
+
+
+---
+Why a cached package entry could not be verified.
+---
+union CacheVerifyError:
+    CacheMissing
+    CacheCorrupted(String)
+    CacheReadFailed(String)
+
+
+private pure func resolve_home_cache_value(home_opt: Option[String]) -> Result[Path, String]:
+    home_raw: String ?= match home_opt:
+        None:
+            Err(
+                "`${HOME_ENV}` is not set; set `${PACKAGE_CACHE_ENV}` to choose a package cache directory"
+            )
+        Some(raw):
+            if raw.is_empty():
+                Err(
+                    "`${HOME_ENV}` is empty; set `${PACKAGE_CACHE_ENV}` to choose a package cache directory"
+                )
+            else:
+                Ok(raw)
+
+    home_path ?= home_raw
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid `${HOME_ENV}` path `${home_raw}`: ${err}; set `${PACKAGE_CACHE_ENV}`"
+        )
+
+    _: Void ?= if home_path.is_absolute():
+        Ok(void)
+    else:
+        Err(
+            "`${HOME_ENV}` (`${home_raw}`) must be an absolute path; set `${PACKAGE_CACHE_ENV}` to choose a package cache directory"
+        )
+
+    sub ?= DEFAULT_CACHE_SUBPATH
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid default cache subpath: ${err}"
+        )
+
+    Ok(path_ops.normalize(path_ops.join(home_path, sub)))
+
+
+private pure func resolve_override_with_cwd(raw: String, cwd: Option[Path]) -> Result[Path, String]:
+    parsed ?= raw
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid `${PACKAGE_CACHE_ENV}` path `${raw}`: ${err}"
+        )
+
+    if parsed.is_absolute():
+        Ok(path_ops.normalize(parsed))
+    else:
+        match cwd:
+            Some(dir): Ok(path_ops.normalize(path_ops.join(dir, parsed)))
+            None: Err("could not read current directory to resolve `${PACKAGE_CACHE_ENV}`")
+
+
+---
+Pure cache-root resolution given `BLORP_PACKAGE_CACHE`, `HOME`, and an optional
+working directory for relative `BLORP_PACKAGE_CACHE` overrides.
+---
+pure func resolve_package_cache_root_from(
+    env_override: Option[String],
+    home_opt: Option[String],
+    cwd: Option[Path]
+) -> Result[Path, String]:
+    match env_override:
+        Some(raw):
+            if (
+                raw
+                    .is_empty()
+                    .not()
+            ):
+                resolve_override_with_cwd(raw, cwd)
+            else:
+                resolve_home_cache_value(home_opt)
+        None:
+            resolve_home_cache_value(home_opt)
+
+
+private func resolve_live_override(raw: String) -> Result[Path, String]:
+    parsed ?= raw
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid `${PACKAGE_CACHE_ENV}` path `${raw}`: ${err}"
+        )
+
+    if parsed.is_absolute():
+        Ok(path_ops.normalize(parsed))
+    else:
+        match get_current_directory():
+            Ok(cwd):
+                Ok(path_ops.normalize(path_ops.join(cwd, parsed)))
+            Err(err):
+                Err("could not read current directory to resolve `${PACKAGE_CACHE_ENV}`: ${err}")
+
+
+private func resolve_live_home_cache_root() -> Result[Path, String]:
+    home_opt ?= get_variable(HOME_ENV).map_err(pure func(err) -> String:
+        "could not read `${HOME_ENV}`: ${err}; set `${PACKAGE_CACHE_ENV}` to choose a package cache directory"
+    )
+
+    resolve_home_cache_value(home_opt)
+
+
+---
+Resolves the package cache root from `BLORP_PACKAGE_CACHE` (if set and
+non-empty) or `${HOME}/.cache/blorp/packages`. Requires an absolute `HOME` when
+falling back.
+---
+func resolve_package_cache_root() -> Result[Path, String]:
+    env_override ?= get_variable(PACKAGE_CACHE_ENV).map_err(pure func(err) -> String:
+        "could not read `${PACKAGE_CACHE_ENV}`: ${err}"
+    )
+
+    match env_override:
+        Some(raw):
+            if (
+                raw
+                    .is_empty()
+                    .not()
+            ):
+                resolve_live_override(raw)
+            else:
+                resolve_live_home_cache_root()
+        None:
+            resolve_live_home_cache_root()
+
+
+---
+Returns `<cache_root>/sha256/<sha256_hex>` after validating that `sha256_hex` is
+a 64-character lowercase hexadecimal digest.
+---
+pure func cache_entry_path(cache_root: Path, sha256_hex: String) -> Result[Path, String]:
+    _: Void ?= if is_lower_hex_64(sha256_hex):
+        Ok(void)
+    else:
+        Err("invalid cache hash `${sha256_hex}`: expected 64 lowercase hexadecimal digits")
+
+    bucket ?= SHA256_BUCKET
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid cache bucket: ${err}"
+        )
+
+    leaf ?= sha256_hex
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid cache hash segment `${sha256_hex}`: ${err}"
+        )
+
+    Ok(path_ops.join(path_ops.join(cache_root, bucket), leaf))
+
+
+---
+Read-only verification of a cached package directory against `expected_hex`.
+Distinguishes missing entries, I/O errors, and corrupted/tampered entries, and
+returns the verified in-memory `PackageArchive`.
+---
+func verify_cached_package(
+    entry_dir: Path,
+    expected_hex: String
+) -> Result[PackageArchive, CacheVerifyError]:
+    match entry_dir.entry_kind():
+        Ok(None):
+            Err(CacheMissing)
+        Ok(Some(Symlink)):
+            Err(
+                CacheCorrupted(
+                    "cached package entry `${entry_dir}` is a symbolic link, not a directory"
+                )
+            )
+        Ok(Some(File | Other)):
+            Err(CacheCorrupted("cached package entry `${entry_dir}` is not a directory"))
+        Err(err):
+            Err(CacheReadFailed("could not inspect cached package `${entry_dir}`: ${err}"))
+        Ok(Some(Directory)):
+            match collect_strict_package_dir(entry_dir):
+                Err(PackageIoError(msg)):
+                    Err(CacheReadFailed(msg))
+                Err(PackagePolicyError(msg)):
+                    Err(CacheCorrupted("cached package `${entry_dir}` failed validation: ${msg}"))
+                Ok(archive):
+                    if archive.sha256_hex == expected_hex:
+                        Ok(archive)
+                    else:
+                        Err(
+                            CacheCorrupted(
+                                "cached package `${entry_dir}` SHA-256 mismatch: expected `sha256:${expected_hex}`, got `sha256:${archive.sha256_hex}`"
+                            )
+                        )
+
+
+private func write_one_package_file(dir: Path, file: PackageFile) -> Result[Void, String]:
+    _ ?= validate_package_path(file.relpath)
+
+    rel ?= file.relpath
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid package file path `${file.relpath}`: ${err}"
+        )
+
+    segments = file.relpath.split("/")
+
+    _: Void ?= if segments.length() <= 1:
+        Ok(void)
+    else:
+        parent_rel = segments
+            .take(segments.length() - 1)
+            .join("/")
+
+        match parent_rel.to_path():
+            Err(err):
+                Err("invalid package parent path `${parent_rel}`: ${err}")
+            Ok(parent_path):
+                path_ops
+                    .join(dir, parent_path)
+                    .create_directories()
+                    .map_err(pure func(err) -> String:
+                        "could not create directory `${parent_rel}`: ${err}"
+                    )
+
+    full = path_ops.join(dir, rel)
+
+    full
+        .write_text(file.text)
+        .map_err(pure func(err) -> String:
+            "could not write `${full}`: ${err}"
+        )
+
+
+private func write_package_files_into(dir: Path, files: List[PackageFile]) -> Result[Void, String]:
+    var failure: Option[String] = None
+
+    for file in files:
+        match write_one_package_file(dir, file):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok(_):
+                void
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+
+private func stage_and_rename_package(
+    staging: Path,
+    payload_seg: Path,
+    target_dir: Path,
+    files: List[PackageFile]
+) -> Result[Bool, String]:
+    payload = path_ops.join(staging, payload_seg)
+
+    _ ?= payload
+        .create_directory()
+        .map_err(pure func(err) -> String:
+            "could not create staging directory `${payload}`: ${err}"
+        )
+
+    _ ?= write_package_files_into(payload, files)
+
+    match rename(payload, target_dir):
+        Ok(_): Ok(True)
+        Err(DirectoryNotEmpty): Ok(False)
+        Err(NotADirectory): Err("target `${target_dir}` already exists and is not a directory")
+        Err(err): Err("could not move staged package into `${target_dir}`: ${err}")
+
+
+---
+Writes validated `files` into a nested child directory inside a temporary
+staging folder under `parent_dir`, then atomically renames the child to
+`target_dir`.
+
+Returns `Ok(True)` when `target_dir` was newly created and `Ok(False)` when
+`rename` hit `DirectoryNotEmpty` (meaning a concurrent writer populated
+`target_dir` first). The outer staging folder is always removed cleanly by
+`temporary_directory`.
+---
+func write_package_tree_atomically(
+    parent_dir: Path,
+    target_dir: Path,
+    staging_prefix: String,
+    files: List[PackageFile]
+) -> Result[Bool, String]:
+    _ ?= parent_dir
+        .create_directories()
+        .map_err(pure func(err) -> String:
+            "could not create directory `${parent_dir}`: ${err}"
+        )
+
+    payload_seg ?= STAGING_PAYLOAD_DIR
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid staging child path: ${err}"
+        )
+
+    temporary_directory(
+        parent_dir,
+        staging_prefix,
+        pure func(err) -> String:
+            "could not stage package in `${parent_dir}`: ${err}"
+        ,
+        func(staging: Path) -> Result[Bool, String]:
+            stage_and_rename_package(staging, payload_seg, target_dir, files)
+    )
+
+
+private func install_missing_cache_entry(
+    target: Path,
+    archive: PackageArchive
+) -> Result[Path, String]:
+    sha_dir = path_ops.parent(target)
+
+    placed ?= write_package_tree_atomically(sha_dir, target, STAGING_PREFIX, archive.files).map_err(
+        pure func(err: String) -> String:
+            "${err}; remove `${target}` if corrupted or set `${PACKAGE_CACHE_ENV}` if the cache is read-only"
+    )
+
+    if placed:
+        Ok(target)
+    else:
+        -- Another process populated `target` concurrently; confirm its bytes match.
+        match verify_cached_package(target, archive.sha256_hex):
+            Ok(_):
+                Ok(target)
+            Err(CacheCorrupted(msg)):
+                Err("${msg}; remove `${target}` and retry")
+            Err(CacheReadFailed(msg)):
+                Err(msg)
+            Err(CacheMissing):
+                Err("package cache entry `${target}` disappeared during installation")
+
+
+---
+Installs a validated `PackageArchive` into `<cache_root>/sha256/<hash>/`.
+Performs zero writes when the entry already exists and verifies cleanly
+(supporting read-only pre-warmed caches); refuses to overwrite corrupted entries.
+---
+func install_archive_to_cache(cache_root: Path, archive: PackageArchive) -> Result[Path, String]:
+    target ?= cache_entry_path(cache_root, archive.sha256_hex)
+
+    match verify_cached_package(target, archive.sha256_hex):
+        Ok(_): Ok(target)
+        Err(CacheCorrupted(msg)): Err("${msg}; remove `${target}` and retry")
+        Err(CacheReadFailed(msg)): Err(msg)
+        Err(CacheMissing): install_missing_cache_entry(target, archive)

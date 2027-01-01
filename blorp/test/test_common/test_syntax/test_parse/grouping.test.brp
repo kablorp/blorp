@@ -1,0 +1,358 @@
+import:
+    bool: and
+    testing: TestFailure
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/parse: ParsedModule, module_contents, parse_module
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        IntegerLiteral(SignedLiteral),
+        Diagnostic,
+        ExpressionBase(
+            ArithmeticExpression,
+            DirectApplication,
+            IfExpression,
+            IntegerExpression,
+            InterpolatedString,
+            NameExpression,
+            NegationExpression,
+            TupleExpression
+        ),
+        ElseBranch,
+        ParsedBody(ParsedValueBody),
+        ParsedFunction,
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(ExpressionStatement, WhileLoop),
+        PostfixOperation(FieldAccess, ReceiverInvocation),
+        ValueExpression,
+        interpolation_holes
+
+
+private HEADER: String = "func main() -> Int:\n"
+
+
+private EXPRESSION_HELP: String = "use a literal, a parameter or variant name, or a call as the entire body"
+
+
+-- The only function in `source`, parsed on its own.
+private pure func only_function(source: String) -> Option[ParsedFunction]:
+    parsed = lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names)
+        .map_err(pure func(failure) -> Diagnostic:
+            failure.error
+        )
+        .and_then(pure func(tokens) -> Result[ParsedModule, Diagnostic]:
+            parse_module(tokens, ROOT_MODULE_ID)
+        )
+
+    match parsed:
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(function)]: Some(function)
+                _: None
+        Err(_):
+            None
+
+
+private pure func only_value(source: String) -> Option[ValueExpression]:
+    match only_function(source):
+        Some(function):
+            match function.body:
+                ParsedValueBody(value): Some(value)
+                _: None
+        None:
+            None
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    parsed = lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names)
+        .map_err(pure func(failure) -> Diagnostic:
+            failure.error
+        )
+        .and_then(pure func(tokens) -> Result[ParsedModule, Diagnostic]:
+            parse_module(tokens, ROOT_MODULE_ID)
+        )
+
+    match parsed:
+        Err(diagnostic):
+            and(
+                and(diagnostic.span.start == start, diagnostic.span.end == end),
+                and(diagnostic.message == message, diagnostic.help == help)
+            )
+        Ok(_):
+            False
+
+
+-- The recorded pairs, outermost first, as `start..end` offsets.
+private pure func pair_offsets(value: ValueExpression) -> List[String]:
+    value.parentheses.map(pure func(pair): "${pair.start}..${pair.end}")
+
+
+-- Parentheses group one expression: the grouped expression is the result,
+-- with its span widened to the parentheses and the pair recorded.
+pure test func parentheses_group_a_literal() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t( 7 )\n")
+
+    match value.base:
+        IntegerExpression(SignedLiteral(number)):
+            assert number == 7
+            assert value.applications.length() == 0
+            assert pair_offsets(value) == ["21..26"]
+            assert value.base_span.start == 23
+            assert value.base_span.end == 24
+            assert value.span.start == 21
+            assert value.span.end == 26
+        _:
+            assert False, "expected an integer, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+pure test func postfix_operations_follow_the_closing_parenthesis() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t(f(1).first).second\n")
+
+    match (value.base, value.applications):
+        (DirectApplication(_, arguments), [FieldAccess(_), FieldAccess(_)]):
+            assert arguments.length() == 1
+            assert value.span.start == 21
+            assert value.span.end == 40
+        _:
+            assert False, "expected a call followed by two field accesses, not ${debug.to_string(value.applications)}"
+
+    Ok(void)
+
+
+pure test func grouped_expression_may_span_lines() -> Result[Void, TestFailure]:
+    source: String = "\t(\n\t\t7\n\t)\n"
+    value ?= only_value(HEADER + source)
+
+    match value.base:
+        IntegerExpression(SignedLiteral(number)):
+            assert number == 7
+            assert value.span.start == 21
+            assert value.span.end == 29
+        _:
+            assert False, "expected an integer, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+-- The formatter keeps the pair around `1 + 2`; the tree shape alone cannot say it.
+pure test func group_records_its_parentheses_on_the_grouped_operand() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t(1 + 2) * 3\n")
+
+    match value.base:
+        ArithmeticExpression(_, _, left, right):
+            assert pair_offsets(left) == ["21..28"]
+            assert right.parentheses.is_empty()
+            assert value.parentheses.is_empty()
+        _:
+            assert False, "expected an arithmetic expression, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+pure test func nested_groups_record_both_pairs_outermost_first() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t((7))\n")
+
+    match value.base:
+        IntegerExpression(SignedLiteral(number)):
+            assert number == 7
+            assert pair_offsets(value) == ["21..26", "22..25"]
+            assert value.base_span.start == 23
+            assert value.base_span.end == 24
+        _:
+            assert False, "expected an integer, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+pure test func group_before_a_postfix_call_stays_one_application_list() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t(x).f()\n")
+
+    match (value.base, value.applications):
+        (NameExpression(_), [ReceiverInvocation(_)]):
+            assert pair_offsets(value) == ["21..24"]
+        _:
+            assert False, "expected a name with one receiver call, not ${debug.to_string(value.applications)}"
+
+    Ok(void)
+
+
+-- A tuple is not a group, so it records no pair.
+pure test func tuple_records_no_parentheses() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t(1, 2)\n")
+
+    match value.base:
+        TupleExpression(elements):
+            assert value.parentheses.is_empty()
+
+            for element in elements:
+                assert element.parentheses.is_empty()
+        _:
+            assert False, "expected a tuple, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+-- Only `-5` folds; `-(5)` stays a negation, and the formatter sees the pair.
+pure test func negated_group_keeps_its_tree_and_records_the_pair() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t-(5)\n")
+
+    match value.base:
+        NegationExpression(_, operand):
+            match operand.base:
+                IntegerExpression(SignedLiteral(number)):
+                    assert number == 5
+                    assert value.parentheses.is_empty()
+                    assert pair_offsets(operand) == ["22..25"]
+                _:
+                    assert False, "expected an integer operand, not ${debug.to_string(operand.base)}"
+        _:
+            assert False, "expected a negation, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+-- The inner pair covers only `a` although the value has an application; each
+-- pair's span, not its list position, says what it wraps.
+pure test func group_inside_a_group_with_a_postfix_keeps_each_span() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t((a).f())\n")
+
+    match (value.base, value.applications):
+        (NameExpression(_), [ReceiverInvocation(_)]):
+            assert pair_offsets(value) == ["21..30", "22..25"]
+            assert value.span.start == 21
+            assert value.span.end == 30
+        _:
+            assert False, "expected a name with one receiver call, not ${debug.to_string(value.applications)}"
+
+    Ok(void)
+
+
+-- A group opening a statement line is read through the parenthesized-line path.
+pure test func group_at_the_start_of_a_statement_is_recorded() -> Result[Void, TestFailure]:
+    function ?= only_function(HEADER + "\t(1 + 2) * 3\n\t0\n")
+    statements = function.statements
+
+    match statements:
+        [ExpressionStatement(value)]:
+            match value.base:
+                ArithmeticExpression(_, _, left, _):
+                    assert pair_offsets(left) == ["21..28"]
+                _:
+                    assert False, "expected an arithmetic expression, not ${debug.to_string(value.base)}"
+        _:
+            assert False, "expected 1 expression statement, not ${statements.length()} statements"
+
+    Ok(void)
+
+
+pure test func parenthesized_if_condition_is_recorded() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\tif (1 == 1):\n\t\t0\n\telse:\n\t\t1\n")
+
+    match value.base:
+        IfExpression(parsed): assert pair_offsets(parsed.condition) == ["24..32"]
+        _: assert False, "expected an if expression, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+pure test func parenthesized_while_condition_is_recorded() -> Result[Void, TestFailure]:
+    function ?= only_function(HEADER + "\twhile (1 == 1):\n\t\tbreak\n\t0\n")
+    statements = function.statements
+
+    match statements:
+        [WhileLoop(loop)]: assert pair_offsets(loop.condition) == ["27..35"]
+        _: assert False, "expected 1 while loop, not ${statements.length()} statements"
+
+    Ok(void)
+
+
+pure test func parenthesized_interpolation_hole_is_recorded() -> Result[Void, TestFailure]:
+    value ?= only_value(HEADER + "\t\"$" + "{(a)}\"\n")
+
+    match value.base:
+        InterpolatedString(parts):
+            holes = parts
+                .interpolation_holes()
+                .map(pure func(part) -> List[String]:
+                    pair_offsets(part)
+                )
+
+            assert holes.contains(["24..27"])
+        _:
+            assert False, "expected an interpolated string, not ${debug.to_string(value.base)}"
+
+    Ok(void)
+
+
+pure test "parentheses group a literal":
+    assert parentheses_group_a_literal()
+
+
+pure test "postfix operations follow the closing parenthesis":
+    assert postfix_operations_follow_the_closing_parenthesis()
+
+
+pure test "grouped expression may span lines":
+    assert grouped_expression_may_span_lines()
+
+
+pure test "group records its parentheses on the grouped operand":
+    assert group_records_its_parentheses_on_the_grouped_operand()
+
+
+pure test "nested groups record both pairs outermost first":
+    assert nested_groups_record_both_pairs_outermost_first()
+
+
+pure test "group before a postfix call stays one application list":
+    assert group_before_a_postfix_call_stays_one_application_list()
+
+
+pure test "tuple records no parentheses":
+    assert tuple_records_no_parentheses()
+
+
+pure test "negated group keeps its tree and records the pair":
+    assert negated_group_keeps_its_tree_and_records_the_pair()
+
+
+pure test "group inside a group with a postfix keeps each span":
+    assert group_inside_a_group_with_a_postfix_keeps_each_span()
+
+
+pure test "group at the start of a statement is recorded":
+    assert group_at_the_start_of_a_statement_is_recorded()
+
+
+pure test "parenthesized if condition is recorded":
+    assert parenthesized_if_condition_is_recorded()
+
+
+pure test "parenthesized while condition is recorded":
+    assert parenthesized_while_condition_is_recorded()
+
+
+pure test "parenthesized interpolation hole is recorded":
+    assert parenthesized_interpolation_hole_is_recorded()
+
+
+pure test "empty parentheses are not an expression":
+    assert rejects(HEADER + "\t()\n", 22, 23, "expected a return expression", EXPRESSION_HELP)
+
+
+pure test "unclosed group is reported at the next token":
+    assert rejects(
+        HEADER + "\t(7 8)\n",
+        24,
+        25,
+        "expected ')' after the grouped expression",
+        "close the parentheses after one expression; UFCS and field reads may follow ')'"
+    )

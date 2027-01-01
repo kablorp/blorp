@@ -1,0 +1,485 @@
+---
+Resource unions in check (rule 9, decision 1). A `resource union` follows the
+resource rules of a `resource type`: it is never stored, returned, captured by
+a pure closure or taken by a pure function, and a default it inherits is
+walked with Self as the resource. That it has no value equality needs the
+library's Equatable, so an e2e rejection tests it. Its module reads its
+handle with `match`; no other module matches it or names its variant. Each root marks the span its one diagnostic covers with `[[` and `]]`.
+---
+import:
+    testing: TestFailure
+    ../../../support/variant_inputs: compiles, rejects
+
+
+-- The module, which the cross-module root imports as `./email`.
+private READER: String =
+    |resource union Reader:
+    |    private Underlying(Int)
+    |func read_chunk(reader: Reader) -> Int:
+    |    match reader:
+    |        Reader.Underlying(handle): handle
+    |
+
+
+private ENTRY: String =
+    |func main() -> Int:
+    |    0
+    |
+
+
+private STORED: String = "the resource type Reader cannot be stored"
+
+
+private STORED_HELP: String = "pass the resource directly to an impure function instead of binding or wrapping it"
+
+
+pure test "its module matches the handle":
+    uses: String =
+        |func examine(reader: Reader) -> Int:
+        |    match reader:
+        |        Reader.Underlying(handle): handle
+        |
+
+    assert compiles(READER + uses + ENTRY, "")
+
+
+pure test "its module matches a literal handle":
+    uses: String =
+        |func examine(reader: Reader) -> Int:
+        |    match reader:
+        |        Reader.Underlying(0): 100
+        |        Reader.Underlying(handle): handle
+        |
+
+    assert compiles(READER + uses + ENTRY, "")
+
+
+-- A method of a trait, implemented for the resource in its module.
+pure test "its module matches self in a trait method":
+    uses: String =
+        |trait Sized:
+        |    func size(self: Self) -> Int
+        |implements Sized for Reader:
+        |    func size(self: Self) -> Int:
+        |        match self:
+        |            Reader.Underlying(handle): handle
+        |
+
+    assert compiles(READER + uses + ENTRY, "")
+
+
+pure test "another module cannot match a resource union":
+    root: String =
+        |import:
+        |    ./email: Reader
+        |func examine(reader: Reader) -> Int:
+        |    match [[reader]]:
+        |        _: 0
+        |
+
+    assert rejects(
+        READER,
+        root + ENTRY,
+        "Reader can be matched only in module ./email",
+        "use the functions ./email exports"
+    )
+
+
+pure test "a resource union cannot be bound to a name":
+    uses: String =
+        |func keep(reader: Reader) -> Int:
+        |    saved = [[reader]]
+        |    0
+        |
+
+    assert rejects("", READER + uses + ENTRY, STORED, STORED_HELP)
+
+
+pure test "a resource union cannot be a payload":
+    uses: String =
+        |union Wrapper:
+        |    Holds([[Reader]])
+        |
+
+    assert rejects("", READER + uses + ENTRY, STORED, STORED_HELP)
+
+
+pure test "a resource union cannot be returned":
+    uses: String =
+        |func keep(reader: Reader) -> [[Reader]]:
+        |    reader
+        |
+
+    assert rejects(
+        "",
+        READER + uses + ENTRY,
+        "the resource type Reader cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+
+pure test "a pure closure cannot capture a resource union":
+    uses: String =
+        |func during(reader: Reader) -> Int:
+        |    body = [[pure func() -> Int:
+        |        match reader:
+        |            Reader.Underlying(handle): handle]]
+        |    0
+        |
+
+    assert rejects(
+        "",
+        READER + uses + ENTRY,
+        "pure closures cannot capture the resource type Reader",
+        "remove pure and invoke the closure inside the resource scope"
+    )
+
+
+pure test "a pure function cannot take a resource union":
+    uses: String =
+        |pure func peek(reader: [[Reader]]) -> Int:
+        |    0
+        |
+
+    assert rejects(
+        "",
+        READER + uses + ENTRY,
+        "pure functions cannot take the resource type Reader",
+        "remove pure and consume the resource synchronously"
+    )
+
+
+pure test "another module cannot match a resource union through an alias":
+    root: String =
+        |import:
+        |    ./email as mail
+        |func examine(reader: mail.Reader) -> Int:
+        |    match [[reader]]:
+        |        _: 0
+        |
+
+    assert rejects(
+        READER,
+        root + ENTRY,
+        "Reader can be matched only in module ./email",
+        "use the functions ./email exports"
+    )
+
+
+-- The default stores Self, which is fine for Self rigid and a misuse once
+-- Self is read as the resource union that inherits it.
+pure test "an inherited default is walked with the resource union":
+    uses: String =
+        |trait Marked:
+        |    func size(self: Self) -> Int
+        |    func mark(self: Self) -> Void:
+        |        kept = self
+        |        void
+        |[[implements Marked for Reader:]]
+        |    func size(self: Self) -> Int:
+        |        read_chunk(self)
+        |
+
+    assert rejects(
+        "",
+        READER + uses + ENTRY,
+        "the resource type Reader cannot use Marked's default mark",
+        "write mark in this implementation without returning or storing the Reader, or do not implement Marked for Reader"
+    )
+
+
+-- A `match` binds a payload as an ordinary value, so a closure over a loan that reached one
+-- would outlive the loan. As in ordinary unions and records, no scoped callable is stored, and
+-- a closure that holds nothing lent is plain data.
+private HATCH: String =
+    |resource union Hatch:
+    |    private Holds(() -> Int)
+    |    private Fixed(Int)
+    |func unwrap(hatch: Hatch) -> () -> Int:
+    |    match hatch:
+    |        Hatch.Holds(read): read
+    |        Hatch.Fixed(value): func() -> Int: value
+    |
+
+
+private SCOPED_HELD: String = "a resource union cannot hold a scoped callable"
+
+
+private SCOPED_HELD_HELP: String = "hold the resource itself as the payload, or a closure that captures only plain data"
+
+
+pure test "a resource union cannot hold a closure that captures a resource":
+    uses: String =
+        |func keep(reader: Reader) -> () -> Int:
+        |    unwrap(Hatch.Holds([[func() -> Int: read_chunk(reader)]]))
+        |
+
+    assert rejects("", READER + HATCH + uses + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+
+
+pure test "a resource union cannot hold a local name for a closure that captures a resource":
+    uses: String =
+        |func keep(reader: Reader) -> () -> Int:
+        |    read = func() -> Int: read_chunk(reader)
+        |    unwrap(Hatch.Holds([[read]]))
+        |
+
+    assert rejects("", READER + HATCH + uses + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+
+
+pure test "a resource union cannot hold a scoped parameter":
+    uses: String =
+        |func keep(body: scoped () -> Int) -> () -> Int:
+        |    unwrap(Hatch.Holds([[body]]))
+        |
+
+    assert rejects("", HATCH + uses + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+
+
+pure test "a resource union cannot hold a held parameter":
+    uses: String =
+        |func keep(body: held () -> Int) -> () -> Int:
+        |    unwrap(Hatch.Holds([[body]]))
+        |
+
+    assert rejects("", HATCH + uses + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+
+
+-- The ordinary union refuses the closure, by its own rule.
+pure test "a union inside a resource union cannot hold a closure that captures a resource":
+    uses: String =
+        |union Callback:
+        |    Call(() -> Int)
+        |resource union Outer:
+        |    private Around(Callback)
+        |func run(outer: Outer) -> Int:
+        |    0
+        |func keep(reader: Reader) -> Int:
+        |    run(Outer.Around(Callback.Call([[func() -> Int: read_chunk(reader)]])))
+        |
+
+    assert rejects(
+        "",
+        READER + uses + ENTRY,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "a resource union holds a closure that captures only plain data":
+    uses: String =
+        |func keep(number: Int) -> () -> Int:
+        |    unwrap(Hatch.Holds(func() -> Int: number))
+        |
+
+    assert compiles(HATCH + uses + ENTRY, "")
+
+
+private HOLDS_ITSELF: String = "a resource union cannot hold itself"
+
+
+private HOLDS_ITSELF_HELP: String = "hold a declared resource, such as a Connection, and plain data beside it"
+
+
+pure test "a resource union cannot hold itself":
+    loop_union: String =
+        |resource union Loop:
+        |    private Underlying([[Loop]])
+        |
+
+    assert rejects("", loop_union + ENTRY, HOLDS_ITSELF, HOLDS_ITSELF_HELP)
+
+
+pure test "a pair of resource unions that hold each other is named":
+    pair: String =
+        |resource union Left:
+        |    private UnderLeft([[Right]])
+        |resource union Right:
+        |    private UnderRight(Left)
+        |
+
+    assert rejects(
+        "",
+        pair + ENTRY,
+        HOLDS_ITSELF + ": Left holds Right, which holds Left",
+        HOLDS_ITSELF_HELP
+    )
+
+
+-- Advising Outer to hold what Left holds would lead round the pair without end.
+pure test "a union over a pair that hold each other reports the pair":
+    chain: String =
+        |resource union Outer:
+        |    private Around(Left)
+        |resource union Left:
+        |    private UnderLeft([[Right]])
+        |resource union Right:
+        |    private UnderRight(Left)
+        |
+
+    assert rejects(
+        "",
+        chain + ENTRY,
+        HOLDS_ITSELF + ": Left holds Right, which holds Left",
+        HOLDS_ITSELF_HELP
+    )
+
+
+-- The union that holds itself is the fault, not the union that holds it.
+pure test "a union over one that holds itself reports the one that does":
+    chain: String =
+        |resource union Outer:
+        |    private Around(Loop)
+        |resource union Loop:
+        |    private Underlying([[Loop]])
+        |
+
+    assert rejects("", chain + ENTRY, HOLDS_ITSELF, HOLDS_ITSELF_HELP)
+
+
+private pure func held_aggregate_rejects(payload: String) -> Result[Void, TestFailure]:
+    rejects(
+        "",
+        READER + "resource union Many:\n    private Underlying(" + payload + ")\n" + ENTRY,
+        STORED,
+        "each payload of a resource union is plain data or one declared resource, not a List, tuple or function type that mentions one: write one payload for each resource, as in `private Underlying(Connection, Connection)`"
+    )
+
+
+pure test "a resource union cannot hold a List of resources":
+    assert held_aggregate_rejects("[[List[Reader]]]")
+
+
+pure test "a resource union cannot hold an Option of a resource":
+    assert held_aggregate_rejects("[[Option[Reader]]]")
+
+
+pure test "a resource union cannot hold a tuple with a resource":
+    assert held_aggregate_rejects("[[(Int, Reader)]]")
+
+
+-- A variant's payloads beside one another: plain data around two lent resources.
+private EXCHANGE: String =
+    |record Parts { name: String }
+    |resource union Exchange:
+    |    private Live(Reader, Parts, Reader)
+    |    private Closed(Int, Parts)
+    |
+
+
+private pure func exchange_rejects(
+    uses: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    rejects("", READER + EXCHANGE + uses + ENTRY, message, help)
+
+
+pure test "a variant holds lent resources beside plain data":
+    uses: String =
+        |func lend(first: Reader, second: Reader, body: scoped (Exchange) -> t) -> t:
+        |    body(Exchange.Live(first, { name = "" }, second))
+        |func examine(exchange: Exchange) -> (Int, Int):
+        |    match exchange:
+        |        Exchange.Live(first, _, second): (read_chunk(first), read_chunk(second))
+        |        Exchange.Closed(code, _): (code, code)
+        |
+
+    assert compiles(READER + EXCHANGE + uses + ENTRY, "")
+
+
+pure test "a plain payload beside a resource is an ordinary value once matched":
+    uses: String =
+        |func keep(exchange: Exchange) -> List[Parts]:
+        |    match exchange:
+        |        Exchange.Live(_, parts, _):
+        |            kept = parts
+        |            [kept]
+        |        Exchange.Closed(_, parts): [parts]
+        |
+
+    assert compiles(READER + EXCHANGE + uses + ENTRY, "")
+
+
+-- Returning or binding it is refused in resource_payloads.test.brp.
+pure test "a closure over a resource payload beside plain data cannot be returned":
+    captured: String =
+        |func keep(exchange: Exchange) -> () -> Int:
+        |    [[match exchange:
+        |        Exchange.Live(_, _, second): func() -> Int: read_chunk(second)
+        |        Exchange.Closed(code, _): func() -> Int: code]]
+        |
+
+    assert exchange_rejects(
+        captured,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+pure test "a union built from resources and plain data is lent as they are":
+    returned: String =
+        |func keep(reader: Reader) -> [[Exchange]]:
+        |    Exchange.Live(reader, { name = "" }, reader)
+        |
+
+    bound: String =
+        |func keep(reader: Reader) -> Int:
+        |    saved = Exchange.[[Live]](reader, { name = "" }, reader)
+        |    0
+        |
+
+    assert exchange_rejects(
+        returned,
+        "the resource type Exchange cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+    assert exchange_rejects(bound, "the resource type Exchange cannot be stored", STORED_HELP)
+
+
+pure test "a scoped or held callable is refused in every payload position":
+    hooks: String =
+        |resource union Hooks:
+        |    private Around(() -> Int, Reader, () -> Int)
+        |func run(hooks: Hooks) -> Int:
+        |    0
+        |func plain() -> Int:
+        |    0
+        |
+
+    first: String =
+        |func keep(reader: Reader) -> Int:
+        |    run(Hooks.Around([[func() -> Int: read_chunk(reader)]], reader, plain))
+        |
+
+    last: String =
+        |func keep(reader: Reader) -> Int:
+        |    run(Hooks.Around(plain, reader, [[func() -> Int: read_chunk(reader)]]))
+        |
+
+    last_scoped: String =
+        |func keep(reader: Reader, body: scoped () -> Int) -> Int:
+        |    run(Hooks.Around(plain, reader, [[body]]))
+        |
+
+    last_held: String =
+        |func keep(reader: Reader, body: held () -> Int) -> Int:
+        |    run(Hooks.Around(plain, reader, [[body]]))
+        |
+
+    assert rejects("", READER + hooks + first + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+    assert rejects("", READER + hooks + last + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+    assert rejects("", READER + hooks + last_scoped + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+    assert rejects("", READER + hooks + last_held + ENTRY, SCOPED_HELD, SCOPED_HELD_HELP)
+
+
+-- The record refuses the resource, so a resource reaches a union only as a payload of its own.
+pure test "a payload cannot be a record that holds a resource":
+    boxed: String =
+        |record Pair { reader: [[Reader]], name: String }
+        |resource union Boxed:
+        |    private Holds(Int, Pair)
+        |
+
+    assert rejects("", READER + boxed + ENTRY, STORED, STORED_HELP)

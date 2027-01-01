@@ -1,0 +1,330 @@
+---
+Verification of the official unbundled packages (`packages/postgres`,
+`packages/routing`, `packages/yaml`):
+  1. Each package passes `check_workspace_package` (`DependencyModule` whole-package
+     typecheck, `.brp`/`.md` policy, `LICENSE.md`, 1 MiB cap) with exact inferred
+     `restrict_to` permissions.
+  2. Importing `postgres`, `postgres/pool`, `routing`, or `yaml` without a
+     `blorp.toml` declaration fails cleanly with module-not-found, proving no
+     packages are bundled into the compiler.
+  3. `postgres/pool.postgres_pool` is rejected in `allow` (dependencies cannot
+     declare gateways) and calling it without `allow` surfaces its primitive
+     standard-library gateways (`network/tcp.connection`,
+     `certificates.system_trust`, `time.*`, `random.random_bytes`).
+---
+import:
+    environment/current_directory: get_current_directory
+    files/entry: entry_kind
+    files/temporary_directory: temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    testing: TestFailure
+    ../../build/generated/embedded_library: EMBEDDED_LIBRARY_PATHS
+    ../../src/common/analysis/check/check: check
+    ../../src/common/analysis/check/render: render_failure
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_manifest_program_at_with_cache
+    ../../src/common/analysis/load/manifest: PackageSpec
+    ../../src/common/cli/report: render_diagnostics
+    ../../src/common/syntax/syntax: COMPILER_SPAN
+    ../../src/dep/dep_check: DepFailure, check_workspace_package
+    ../support/mock_fs: empty_fs, load_program_with_sources_in_fs
+
+
+private STDLIB: LibrarySource = LibraryDirectory("blorp/standard_library")
+
+
+private POSTGRES_RESTRICT_TO: List[String] = [
+    "Network(network/tcp.connection)",
+    "Certificates(certificates.system_trust)",
+    "Clock(time.elapsed, time.now, time.sleep)",
+    "Random(random.random_bytes)"
+]
+
+
+private func check_official(
+    repo_root: Path,
+    name: String,
+    expected_permissions: List[String]
+) -> Result[Void, TestFailure]:
+    spec: PackageSpec = {
+        name = name,
+        path = "packages/${name}",
+        version = "0.0.1",
+        license = "MIT",
+        span = COMPILER_SPAN
+    }
+
+    checked ?= check_workspace_package(repo_root, spec, STDLIB).map_err(
+        pure func(err: DepFailure) -> TestFailure:
+            {
+                message = "official package `${name}` failed dep check (status ${err.status})",
+                detail = Some(err.text),
+                location = None
+            }
+    )
+
+    _ ?= testing.expect_equal(checked.permissions, expected_permissions)
+
+    has_license = checked.archive.files.any_match(pure func(file) -> Bool:
+        file.relpath == "LICENSE.md"
+    )
+
+    if has_license:
+        Ok(void)
+    else:
+        testing.fail("official package `${name}` is missing LICENSE.md")
+
+
+private test func check_all_official_packages() -> Result[Void, TestFailure]:
+    allow Environment, FileRead:
+        repo_root ?= get_current_directory().map_err(pure func(err) -> TestFailure:
+            { message = "${err}", detail = None, location = None }
+        )
+
+        _ ?= check_official(repo_root, "postgres", POSTGRES_RESTRICT_TO)
+        _ ?= check_official(repo_root, "routing", [])
+        check_official(repo_root, "yaml", [])
+
+
+test "official packages under packages/ pass dep check with exact permissions":
+    assert check_all_official_packages()
+
+
+private test func assert_unlisted_package_import_fails(
+    import_line: String,
+    expected_missing_path: String
+) -> Result[Void, TestFailure]:
+    source = "import:\n    ${import_line}\n\nfunc main() -> Int:\n    0\n"
+    root = "/work/app/main.brp"
+
+    match load_program_with_sources_in_fs(
+        empty_fs(),
+        root,
+        EmbeddedLibrary,
+        [{ path = root, contents = source }],
+        None
+    ):
+        Ok(_):
+            testing.fail("expected `${import_line}` without blorp.toml to fail, but it loaded")
+        Err(LoadingFailed(failure)):
+            expected = "could not read module ${expected_missing_path}: no such file"
+
+            if failure.diagnostic.message == expected:
+                Ok(void)
+            else:
+                testing.fail("expected `${expected}`, got `${failure.diagnostic.message}`")
+        Err(other):
+            testing.fail("unexpected source load failure: ${debug.to_string(other)}")
+
+
+test "importing postgres, routing, or yaml without blorp.toml fails as module not found":
+    assert assert_unlisted_package_import_fails(
+        "postgres: PgSql",
+        "<standard library>/postgres.brp"
+    )
+
+    assert assert_unlisted_package_import_fails(
+        "postgres/pool: postgres_pool",
+        "<standard library>/postgres/pool.brp"
+    )
+
+    assert assert_unlisted_package_import_fails("routing: routed", "<standard library>/routing.brp")
+
+    assert assert_unlisted_package_import_fails("yaml: parse", "<standard library>/yaml.brp")
+
+
+pure test "embedded standard library contains no bundled package files":
+    assert EMBEDDED_LIBRARY_PATHS
+        .any_match(pure func(path: String) -> Bool:
+            path
+                .starts_with("postgres/")
+                .or(path == "postgres.brp")
+                .or(path.starts_with("routing/"))
+                .or(path == "routing.brp")
+                .or(path.starts_with("yaml/"))
+                .or(path == "yaml.brp")
+        )
+        .not()
+
+
+test "blorp/packages directory has been removed":
+    allow FileRead:
+        match "blorp/packages".to_path():
+            Ok(path):
+                match entry_kind(path):
+                    Ok(None):
+                        assert True
+                    Ok(Some(kind)):
+                        assert False, "expected blorp/packages to be absent, found ${debug.to_string(kind)}"
+                    Err(err):
+                        assert False, "could not inspect blorp/packages: ${err}"
+            Err(err):
+                assert False, "invalid path: ${err}"
+
+
+private func check_postgres_pool_program_in(
+    dir: Path,
+    repo_root: Path,
+    cache_dir: Path,
+    main_text: String,
+    expected_substrings: List[String]
+) -> Result[Void, TestFailure]:
+    manifest_rel ?= "blorp.toml"
+        .to_path()
+        .map_err(pure func(err) -> TestFailure:
+            { message = "${err}", detail = None, location = None }
+        )
+
+    main_rel ?= "main.brp"
+        .to_path()
+        .map_err(pure func(err) -> TestFailure:
+            { message = "${err}", detail = None, location = None }
+        )
+
+    manifest_path = dir.join(manifest_rel)
+    main_path = dir.join(main_rel)
+
+    manifest_text =
+        |[dependencies]
+        |postgres = { path = "${repo_root}/packages/postgres", restrict_to = ["Network(network/tcp.connection)", "Certificates(certificates.system_trust)", "Clock(time.elapsed, time.now, time.sleep)", "Random(random.random_bytes)"] }
+        |
+        |[programs.probe]
+        |main = "main.brp"
+        |dependencies = ["postgres"]
+        |restrict_to = ["Network", "Certificates", "Clock", "Random"]
+        |
+
+    _ ?= manifest_path
+        .write_text(manifest_text)
+        .map_err(pure func(err) -> TestFailure:
+            { message = "write manifest: ${err}", detail = None, location = None }
+        )
+
+    _ ?= main_path
+        .write_text(main_text)
+        .map_err(pure func(err) -> TestFailure:
+            { message = "write main: ${err}", detail = None, location = None }
+        )
+
+    loaded ?= load_manifest_program_at_with_cache(
+        "${manifest_path}",
+        "probe",
+        STDLIB,
+        Some(cache_dir)
+    ).map_err(pure func(err) -> TestFailure:
+        {
+            message = "failed to load postgres_pool gateway probe: ${err.diagnostic.message}",
+            detail = Some(err.diagnostic.help),
+            location = None
+        }
+    )
+
+    match check(loaded.program):
+        Ok(_):
+            testing.fail("expected postgres_pool probe to be rejected")
+        Err(failure):
+            rendered = loaded.sources.render_diagnostics(failure.render_failure())
+
+            has_all = expected_substrings.all_match(pure func(part: String) -> Bool:
+                rendered.contains(part)
+            )
+
+            if has_all:
+                Ok(void)
+            else:
+                testing.fail("unexpected diagnostic:\n${rendered}")
+
+
+private test func run_postgres_pool_non_gateway_checks(
+    dir: Path,
+    repo_root: Path
+) -> Result[Void, TestFailure]:
+    cache_rel ?= "cache"
+        .to_path()
+        .map_err(pure func(err) -> TestFailure:
+            { message = "${err}", detail = None, location = None }
+        )
+
+    cache_dir = dir.join(cache_rel)
+
+    _ ?= check_postgres_pool_program_in(
+        dir,
+        repo_root,
+        cache_dir,
+        "import:\n    postgres/pool: postgres_pool\nfunc main() -> Void:\n    allow Network(postgres/pool.postgres_pool):\n        void\n",
+        [
+            "`postgres/pool.postgres_pool` does not name a gateway of a loaded module",
+            "list a gateway by the module path of a standard library module and its function"
+        ]
+    )
+
+    bare_call =
+        |import:
+        |    network/ip_address: LOOPBACK_IPV4
+        |    postgres: Encryption(Unencrypted), PostgresError
+        |    postgres/pool: PoolSettings, PostgresPool, postgres_pool
+        |    time: seconds
+        |
+        |pure func same_err(err: PostgresError) -> PostgresError:
+        |    err
+        |
+        |func main() -> Void:
+        |    settings: PoolSettings = {
+        |        connection = {
+        |            address = LOOPBACK_IPV4,
+        |            port = 5432,
+        |            user = "app",
+        |            password = None,
+        |            database = "app",
+        |            encryption = Unencrypted,
+        |            timeout = seconds(5)
+        |        },
+        |        workers = 1,
+        |        keepalive = None
+        |    }
+        |
+        |    ignored = postgres_pool(
+        |        settings,
+        |        same_err,
+        |        func(_: PostgresPool) -> Result[Void, PostgresError]: Ok(void)
+        |    )
+        |
+        |    void
+        |
+
+    check_postgres_pool_program_in(dir, repo_root, cache_dir, bare_call, [
+        "Network(network/tcp.connection)",
+        "Certificates(certificates.system_trust)",
+        "Clock(time.elapsed, time.now, time.sleep)",
+        "Random(random.random_bytes)"
+    ])
+
+
+private test func check_postgres_pool_non_gateway() -> Result[Void, TestFailure]:
+    allow Environment, FileRead, FileWrite:
+        repo_root ?= get_current_directory().map_err(pure func(err) -> TestFailure:
+            { message = "${err}", detail = None, location = None }
+        )
+
+        parent ?= "/tmp"
+            .to_path()
+            .map_err(pure func(err) -> TestFailure:
+                { message = "${err}", detail = None, location = None }
+            )
+
+        temporary_directory(
+            parent,
+            "blorp-official-pkg-test-",
+            pure func(err) -> TestFailure:
+                { message = "temp dir failed: ${err}", detail = None, location = None }
+            ,
+            func(dir: Path) -> Result[Void, TestFailure]:
+                run_postgres_pool_non_gateway_checks(dir, repo_root)
+        )
+
+
+test "postgres/pool.postgres_pool is rejected as a non-gateway naming its primitive gateways":
+    assert check_postgres_pool_non_gateway()

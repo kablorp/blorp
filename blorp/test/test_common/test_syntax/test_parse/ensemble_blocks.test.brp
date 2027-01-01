@@ -1,0 +1,412 @@
+---
+`ensemble` heads a block by the pipeline block's head rule
+(STREAMS_AND_CHANNELS_PLAN.md, "Syntax"), and the block is an expression:
+a binding's value, a body's last expression, or an expression statement,
+which check refuses. Everywhere else `ensemble` is a name. The header's
+messages are the pipeline block's, saying "an ensemble block's". Rejections mark
+the exact diagnostic span with `[[` and `]]`.
+---
+import:
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(EnsembleExpression),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(BindingStatement, ExpressionStatement, YieldStatement),
+        ParsedBody(ParsedValueBody),
+        ValueExpression
+    ./parse_rejection: parsed, parse_rejects
+
+
+-- A value written back as an ensemble block's line count, or "value".
+private pure func value_kind(value: ValueExpression) -> String:
+    match value.base:
+        EnsembleExpression(block): "ensemble block of ${block.lines.length()} lines"
+        _: "value"
+
+
+-- The text of the last line of the one function's one ensemble block, a yield.
+private pure func yield_value_text(source: String) -> Result[String, String]:
+    module ?= parsed(source).map_err(pure func(error) -> String:
+        "refused: ${error.message} / ${error.help}"
+    )
+
+    match module_contents(module).functions:
+        [FreeFunction(function)]:
+            match function.statements.get(0):
+                Some(BindingStatement(binding)):
+                    match binding.initializer.base:
+                        EnsembleExpression(block):
+                            match block.lines.last():
+                                Some(YieldStatement(yielded)):
+                                    Ok(
+                                        source
+                                            .byte_slice(
+                                                yielded.value.span.start,
+                                                yielded.value.span.end
+                                            )
+                                            .get_or("")
+                                    )
+                                _:
+                                    Err("expected a yield as the last line")
+                        _:
+                            Err("expected an ensemble block")
+                _:
+                    Err("expected a binding")
+        _:
+            Err("expected one function")
+
+
+-- The one function's statements, then its final value, each written back.
+private pure func written_back(source: String) -> Result[List[String], String]:
+    module ?= parsed(source).map_err(pure func(error) -> String:
+        "refused: ${error.message} / ${error.help}"
+    )
+
+    match module_contents(module).functions:
+        [FreeFunction(function)]:
+            statements = function.statements.map(pure func(statement) -> String:
+                match statement:
+                    BindingStatement(binding): "binding of ${binding.initializer.value_kind()}"
+                    ExpressionStatement(value): "statement of ${value.value_kind()}"
+                    _: "other"
+            )
+
+            tail = match function.body:
+                ParsedValueBody(value): "tail of ${value.value_kind()}"
+                _: "other tail"
+
+            Ok(statements.append(tail))
+        _:
+            Err("expected one function")
+
+
+test "an ensemble block is a binding's value":
+    source: String =
+        |func run() -> Int:
+        |    pages = ensemble work: Channel[Int](4), found: Channel[Int](4):
+        |        fetch_all(work, found.sender)
+        |        dispatch(found, work.sender)
+        |    0
+        |
+
+    assert written_back(source) == Ok(["binding of ensemble block of 2 lines", "tail of value"])
+
+
+test "an ensemble block is a body's last expression, with a wrapped header":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble (
+        |        left: Channel[Int](1),
+        |        right: Channel[Int](1),
+        |    ):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert written_back(source) == Ok(["tail of ensemble block of 2 lines"])
+
+
+-- Check, not the parser, refuses a block whose value is unused.
+test "an ensemble block at a statement's start is an expression statement":
+    source: String =
+        |func run() -> Int:
+        |    ensemble ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |    0
+        |
+
+    assert written_back(source) == Ok(["statement of ensemble block of 1 lines", "tail of value"])
+
+
+test "a name channel reads as before":
+    source: String =
+        |func run(next: Bool) -> Int:
+        |    channel = 5
+        |    other: Int = channel
+        |    channel (5)
+        |    channel(5)
+        |    channel.next()
+        |    if channel:
+        |        1
+        |    else:
+        |        0
+        |
+
+    assert (
+        written_back(source)
+        == Ok([
+            "binding of value",
+            "binding of value",
+            "statement of value",
+            "statement of value",
+            "statement of value",
+            "tail of value"
+        ])
+    )
+
+
+test "a loop over a name channel reads as before":
+    source: String =
+        |func run() -> Int:
+        |    for x in channel:
+        |        work(x)
+        |    0
+        |
+
+    assert written_back(source) == Ok(["other", "tail of value"])
+
+
+test "an ensemble block's header declares each channel with a colon":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble paths [[=]] Channel[Path](0):\n        work(paths)\n    0\n",
+        "an ensemble block's header declares each channel with ':', not '='",
+        "write ':' in place of '=', as paths: Channel[Path](0)"
+    )
+
+
+test "a channel in an ensemble block's header needs a capacity":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble paths: [[Path]]:\n        work(paths)\n    0\n",
+        "a channel in an ensemble block's header needs a capacity",
+        "give one, as paths: Path(64), or (0) for each send to wait for a receive"
+    )
+
+
+test "a channel in an ensemble block's header names its type":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble [[paths]](16):\n        work(paths)\n    0\n",
+        "a channel in an ensemble block's header names the type it carries",
+        "write paths: Channel[String](16)"
+    )
+
+
+test "each channel in an ensemble block's header gives its own type and capacity":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble paths[[,]] lines: Channel[Path](0):\n        work(paths)\n    0\n",
+        "each channel in an ensemble block's header gives its own type and capacity",
+        "write paths: Channel[Path](0), lines: Channel[Path](0)"
+    )
+
+
+test "an unparenthesized ensemble block header has no trailing comma":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble paths: Channel[Path](0)[[,]]:\n        work(paths)\n    0\n",
+        "an unparenthesized header does not allow a trailing comma",
+        "remove the trailing ',', or wrap the channels in parentheses: ensemble (...):"
+    )
+
+
+test "a parenthesized ensemble block header follows a space":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble[[(]]paths: Channel[Int](0)):\n        work(paths)\n    0\n",
+        "expected a space between `ensemble` and `(`",
+        "write `ensemble (...):` with a space before `(`"
+    )
+
+
+test "an ensemble block declares its channels in its header":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = [[ensemble]]:\n        work(paths)\n    0\n",
+        "an ensemble block declares its channels in its header",
+        "write ensemble paths: Channel[String](64):, then use paths in its lines; tasks without channels go in concurrent:"
+    )
+
+
+test "an ensemble block's body starts on the next line":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = ensemble paths: Channel[Int](0): [[work]](paths)\n    0\n",
+        "`ensemble` blocks must be indented on the next line",
+        "put the body on an indented line under `ensemble ...:`"
+    )
+
+
+test "an ensemble block's line cannot leave its task with ?=":
+    source: String =
+        |func run() -> Result[Int, String]:
+        |    x = ensemble paths: Channel[Int](0):
+        |        walk(paths.sender)
+        |        total [[?=]] count(paths)
+        |    Ok(0)
+        |
+
+    assert parse_rejects(
+        source,
+        "`?=` cannot leave a concurrent task",
+        "match the result inside the task, or use ?= after the block"
+    )
+
+
+test "a yield cannot break out of its loop":
+    source: String =
+        |func run() -> Int:
+        |    var total = 0
+        |    while total < 3:
+        |        outcome = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |            a = relay(right, left.sender)
+        |            b = relay(left, right.sender)
+        |            yield match a:
+        |                0:
+        |                    [[break]]
+        |                _:
+        |                    1
+        |        total = total + 1
+        |    total
+        |
+
+    assert parse_rejects(
+        source,
+        "`break` cannot leave a concurrent task",
+        "put the whole loop inside the task, or the loop control outside the block"
+    )
+
+
+test "a yield cannot continue its loop":
+    source: String =
+        |func run() -> Int:
+        |    var total = 0
+        |    while total < 3:
+        |        outcome = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |            a = relay(right, left.sender)
+        |            b = relay(left, right.sender)
+        |            yield match a:
+        |                0:
+        |                    [[continue]]
+        |                _:
+        |                    1
+        |        total = total + 1
+        |    total
+        |
+
+    assert parse_rejects(
+        source,
+        "`continue` cannot leave a concurrent task",
+        "put the whole loop inside the task, or the loop control outside the block"
+    )
+
+
+test "a yield cannot leave its block with ?=":
+    source: String =
+        |func run() -> Result[Int, String]:
+        |    x = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        a = relay(right, left.sender)
+        |        b = relay(left, right.sender)
+        |        yield match a:
+        |            0:
+        |                total [[?=]] count(left)
+        |                total
+        |            _:
+        |                1
+        |    Ok(0)
+        |
+
+    assert parse_rejects(
+        source,
+        "`?=` cannot leave a concurrent task",
+        "match the result inside the task, or use ?= after the block"
+    )
+
+
+-- A control header has no head rule, so there `ensemble` is a name.
+test "an ensemble block is not an if condition":
+    assert parse_rejects(
+        "func run() -> Int:\n    if ensemble [[ring]]: Channel[Int](1):\n        relay(ring, ring.sender)\n    0\n",
+        "expected `:` after if condition",
+        "a block header ends with `:` before its indented body, as in `if condition:` or `func name() -> Type:`"
+    )
+
+
+-- The line is the block's last, so the function's own tail is read after it.
+test "an ensemble block's last line may be a yield":
+    source: String =
+        |func run() -> Int:
+        |    pages = ensemble work: Channel[Int](4), found: Channel[Int](4):
+        |        sent = fetch_all(work, found.sender)
+        |        done = dispatch(found, work.sender)
+        |        yield sent + done
+        |    0
+        |
+
+    assert written_back(source) == Ok(["binding of ensemble block of 3 lines", "tail of value"])
+
+
+-- The block's own lines are read as tasks; only check sees what the yield is.
+test "a yield line reads a call as its value":
+    source: String =
+        |func run() -> Int:
+        |    pages = ensemble work: Channel[Int](4):
+        |        sent = fetch_all(work, work.sender)
+        |        yield report(sent, 1)
+        |    0
+        |
+
+    assert yield_value_text(source) == Ok("report(sent, 1)")
+
+
+test "yield is a reserved word":
+    assert parse_rejects(
+        "func run() -> Int:\n    [[yield]] = 5\n    0\n",
+        "`yield` is a reserved keyword and cannot be used as a name",
+        "choose another identifier such as `yield_name`"
+    )
+
+
+test "a yield needs a value":
+    assert parse_rejects(
+        "func run() -> Int:\n    pages = ensemble work: Channel[Int](4):\n        sent = fetch_all(work, work.sender)\n        yield[[\n]]    0\n",
+        "expected a value after `yield`",
+        "write `yield value` on a line of its own, below the lines of an ensemble block"
+    )
+
+
+-- `stream` and `channel` head no block, so an old head is a name followed by
+-- tokens that do not belong: the parser's ordinary error, at the next word.
+test "a block headed stream or channel is an ordinary syntax error":
+    assert parse_rejects(
+        "func run() -> Int:\n    stream [[numbers]]: Channel[Int](2):\n        work(numbers)\n    0\n",
+        "expected a newline after the return expression",
+        "put each declaration on a new line"
+    )
+
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel [[jobs]]: Channel[Int](4):\n        work(jobs)\n    0\n",
+        "expected a newline after the binding",
+        "put each statement on its own line"
+    )
+
+
+-- Where no header follows, each of the four words is a name: a typed binding,
+-- a call, a method, a loop, a match, a record field and a condition.
+private pure func word_as_name(word: String) -> String:
+    (
+        "func run() -> Int:\n    ${word}: Int = 5\n    ${word} (5)\n    ${word}.next()\n"
+        + "    for x in ${word}:\n        work(x)\n    match ${word}:\n        _: 0\n"
+        + "    point = { ${word} = 1 }\n    if ${word}:\n        1\n    else:\n        0\n"
+    )
+
+
+test "the words pipeline, ensemble, stream and channel read as names where no header follows":
+    for word in ["pipeline", "ensemble", "stream", "channel"]:
+        assert (
+            written_back(word_as_name(word))
+            == Ok([
+                "binding of value",
+                "statement of value",
+                "statement of value",
+                "other",
+                "statement of value",
+                "binding of value",
+                "tail of value"
+            ])
+        ), word
+
+        assert parse_rejects(
+            "func run() -> Int:\n    name = ${word} [[or]] \"x\"\n    0\n",
+            "expected a newline after the binding",
+            "put each statement on its own line"
+        ), word
+
+
+test "channel stays a module name":
+    source: String = "import:\n    channel: Channel\n\nfunc run() -> Int:\n    0\n"
+
+    assert written_back(source) == Ok(["tail of value"])

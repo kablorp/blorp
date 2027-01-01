@@ -1,0 +1,179 @@
+import:
+    console/output: flush
+    files/entry: EntryKind(File)
+    first: First(Finished, Timeout)
+    process: Captured, CaptureError, Command, Exit(Exited, Cancelled), capture
+    time: elapsed, milliseconds
+    ./file_access: make_directories, kind_of, path_of, read_file, remove_file_if_present
+    ./harness: COMPILATION_TIMEOUT_MS, ending, isolated, reported, required_libraries, run_expecting
+    ./selection:
+        COMPONENT_TIMEOUT_MS,
+        ComponentGroup,
+        Tools,
+        program_directory,
+        compile_arguments,
+        link_arguments,
+        report_path,
+        run_command,
+        named_ending,
+        without_final_newline
+    ./timings: print_timings
+
+
+private PROGRAM_NAME: String = "all_suites"
+
+
+private func require_source(source: String) -> Result[Void, String]:
+    kind ?= kind_of(source)
+
+    match kind:
+        Some(File): Ok(void)
+        Some(_): Err("component source is not a file: " + source)
+        None: Err("component source does not exist: " + source)
+
+
+private func require_sources(sources: List[String]) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for source in sources:
+        match outcome:
+            Ok(_): outcome = require_source(source)
+            Err(_): void
+
+    outcome
+
+
+private func print_captured(captured: Captured) -> Void:
+    if captured.stdout.length() > 0:
+        print(without_final_newline(captured.stdout))
+
+    if captured.stderr.length() > 0:
+        flush()
+        print_error(without_final_newline(captured.stderr))
+
+
+private func capture_component(invocation: Command) -> Result[Captured, CaptureError]:
+    result = capture(invocation)
+
+    match result:
+        Ok(captured):
+            if captured.exit == Cancelled:
+                print_captured(captured)
+        Err(_):
+            void
+
+    result
+
+
+-- The report's text, or nothing when the program wrote none. A report that cannot
+-- be read counts as none: the driver removed the last run's before this one, so
+-- there is no stale report to misname a test, and the message stays as it was.
+private func report_text(report: String) -> String:
+    read_file(report).get_or("")
+
+
+-- Not run_expecting: it prints what the program wrote, however it ended, so a
+-- crash or a timeout keeps the output that explains it, and its error does not
+-- quote that output again. Stdout is flushed before the program's stderr is
+-- written, so a log that merges the two shows them in that order. A crash or a
+-- timeout names the test that was running, from the report.
+private func run_program(
+    program: String,
+    invocation: Command,
+    report: String
+) -> Result[Void, String]:
+    outcome = first:
+        timeout(milliseconds(COMPONENT_TIMEOUT_MS))
+        capture_component(invocation)
+
+    match outcome:
+        Finished(Ok(captured)):
+            print_captured(captured)
+
+            if captured.exit == Exited(0):
+                Ok(void)
+            else:
+                Err("${program}: " + named_ending(captured.exit.ending(), report_text(report)))
+        Finished(Err(error)):
+            Err("${program}: ${error}")
+        Timeout:
+            Err(
+                (
+                    "${program}: "
+                    + named_ending(
+                        "timed out after ${COMPONENT_TIMEOUT_MS} ms",
+                        report_text(report)
+                    )
+                )
+            )
+
+
+-- How a component program is named in the driver's output. Its directory alone
+-- could name one program of each target.
+private pure func group_label(group: ComponentGroup) -> String:
+    "${group.directory} [${group.target}]"
+
+
+-- The previous run's C and binary stay in the program directory until this run
+-- replaces them, for inspection.
+private func run_component(tools: Tools, group: ComponentGroup) -> Result[Void, String]:
+    directory ?= program_directory(group)
+    _ ?= require_sources(group.sources)
+    _ ?= make_directories(directory)
+    program = directory + "/" + PROGRAM_NAME
+    began = elapsed()
+    compile ?= isolated(tools.compiler, compile_arguments(group, program))
+    _ ?= run_expecting(program + ".compile", compile, COMPILATION_TIMEOUT_MS, 0)
+    compiled = elapsed()
+    libraries ?= required_libraries(program + ".c")
+
+    link ?= isolated(tools.c_compiler.path, link_arguments(tools, program).concat(libraries))
+    _ ?= run_expecting(program + ".link", link, COMPILATION_TIMEOUT_MS, 0)
+    linked = elapsed()
+    binary ?= path_of(program)
+    report = report_path(directory)
+    _ ?= remove_file_if_present(report)
+    outcome = run_program(program, run_command(binary, report), report)
+
+    -- However the run ended: a program that timed out is the one whose time matters.
+    print_timings(
+        group_label(group),
+        [("compile", compiled - began), ("link", linked - compiled), ("run", elapsed() - linked)],
+        report_text(report)
+    )
+
+    outcome
+
+
+-- Prints one line, flushed, so that a program that crashes cannot take the lines
+-- before it along.
+private func write_line(line: String) -> Void:
+    print(line)
+    flush()
+
+
+-- Runs each group, one line per group so a failure names the phase that owns it,
+-- and returns 0 only when every group passed. Nothing is printed for no groups.
+func run_components(tools: Tools, groups: List[ComponentGroup]) -> Int:
+    if groups.is_empty():
+        0
+    else:
+        write_line("")
+        write_line(">> Blorp component programs Tests")
+        var failed: Int = 0
+
+        for group in groups:
+            if reported(run_component(tools, group)):
+                write_line("  [PASS] ${group_label(group)}")
+            else:
+                write_line("  [FAIL] ${group_label(group)}")
+                failed = failed + 1
+
+        write_line("")
+
+        if failed == 0:
+            write_line("All ${groups.length()} tests passed")
+            0
+        else:
+            write_line("${failed} of ${groups.length()} tests failed")
+            1

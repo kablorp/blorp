@@ -1,0 +1,333 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(FoundationMethodsModule),
+        ModuleSource,
+        FOUNDATION_METHODS_MODULE_ID,
+        ROOT_MODULE_ID
+    ../../../support/loader_rows: module_of
+    ../../../support/mock_fs:
+        VirtualFs,
+        empty_fs,
+        failed_load,
+        load_failure_explanation,
+        load_program_in_fs,
+        load_program_with_sources_in_fs,
+        virtual_path,
+        add_files,
+        add_standard_library_at
+
+
+-- The loader reads `_library_prelude.brp` as the third foundation input. Library
+-- modules receive its selections, so no module may import it, it is never an
+-- application root, and a module it imports cannot reach a library module
+-- that receives it.
+private LIBRARY_ROOT: String = "/stdlib"
+
+
+private ROOT: String = "/work/build/foundation-methods/main.brp"
+
+
+private IMPORT_CYCLE_HELP: String = "move the declarations both modules need into a third module that both import"
+
+
+private MINIMAL_BASE: String =
+    |type Int = builtin
+    |type UInt8 = builtin
+    |type Int32 = builtin
+    |type UInt32 = builtin
+    |type Float = builtin
+    |type Float32 = builtin
+    |type String = builtin
+    |type Void = builtin
+    |type List[t] = builtin
+    |
+    |fixed union Bool:
+    |    True
+    |    False
+    |
+    |union Option[a]:
+    |    Some(a)
+    |    None
+    |
+    |union Result[a, e]:
+    |    Ok(a)
+    |    Err(e)
+    |
+
+
+private MINIMAL_PRELUDE: String =
+    |import:
+    |    _base: Int, UInt8, Int32, Float, Float32, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    |
+
+
+private pure func stdlib_fs() -> VirtualFs:
+    empty_fs().add_standard_library_at(LIBRARY_ROOT)
+
+
+test func an_explicit_library_prelude_import_is_rejected() -> Result[Void, TestFailure]:
+    contents = "import:\n    _library_prelude: unused\n"
+
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            stdlib_fs(),
+            ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            [{ path = ROOT, contents = contents }],
+            None
+        )
+    )
+
+    error = failure.diagnostic
+
+    assert error.message == "_library_prelude cannot be imported explicitly"
+    assert error.help == "remove this import; library modules receive its methods automatically"
+    assert error.span == { source = ROOT_MODULE_ID.module_source(), start = 12, end = 36 }
+    Ok(void)
+
+
+test func the_library_prelude_module_is_not_an_application_root() -> Result[Void, TestFailure]:
+    failure ?= testing.expect_err(
+        load_program_in_fs(
+            stdlib_fs(),
+            LIBRARY_ROOT + "/_library_prelude.brp",
+            LibraryDirectory(LIBRARY_ROOT)
+        ).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    error = failure.diagnostic
+
+    assert error.message == "foundation modules cannot be application roots"
+
+    assert (
+        error.help
+        == "choose an application module; foundation inputs come from the standard library"
+    )
+
+    assert error.span == { source = ROOT_MODULE_ID.module_source(), start = 0, end = 0 }
+    Ok(void)
+
+
+private test func verify_library_prelude_virtual_load() -> Bool:
+    lib_dir = "/work/lib"
+    prelude_path = "${lib_dir}/_library_prelude.brp"
+    main_path = "/work/main.brp"
+
+    fs = empty_fs().add_files([
+        ("${lib_dir}/_base.brp", MINIMAL_BASE),
+        ("${lib_dir}/prelude.brp", MINIMAL_PRELUDE),
+        (
+            prelude_path,
+            |import:
+            |    _base: Bool()
+            |    bool: Bool methods
+            |
+        ),
+        (
+            "${lib_dir}/bool.brp",
+            |import:
+            |    _base: Bool(True, False)
+            |
+            |
+            |pure func flip(self: Bool) -> Bool:
+            |    match self:
+            |        True: False
+            |        False: True
+            |
+        ),
+        (
+            "${lib_dir}/caller.brp",
+            |import:
+            |    _base: Bool(True, False)
+            |
+            |
+            |pure func inverted(flag: Bool) -> Bool:
+            |    flag.flip()
+            |
+        ),
+        (
+            main_path,
+            |import:
+            |    caller: inverted
+            |
+            |
+            |func main() -> Int:
+            |    if inverted(True):
+            |        1
+            |    else:
+            |        0
+            |
+        )
+    ])
+
+    match load_program_in_fs(fs, main_path, LibraryDirectory(lib_dir)):
+        Err(_):
+            False
+        Ok(loaded):
+            row_ok = match loaded.sources.modules.get(FOUNDATION_METHODS_MODULE_ID.module_number()):
+                Some(row): (row.path == prelude_path).and(row.role == FoundationMethodsModule)
+                None: False
+
+            row_ok.and(check(loaded.program).is_ok())
+
+
+test func library_prelude_override_wins_over_disk_file() -> Result[Void, TestFailure]:
+    fs = stdlib_fs()
+    override_path = LIBRARY_ROOT + "/_library_prelude.brp"
+
+    loaded ?= load_program_with_sources_in_fs(
+        fs,
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [
+            { path = ROOT, contents = "func main() -> Int:\n    0\n" },
+            { path = override_path, contents = "" }
+        ],
+        None
+    ).map_err(load_failure_explanation)
+
+    expected_path = fs.virtual_path(override_path)
+    row ?= loaded.sources.modules.get(FOUNDATION_METHODS_MODULE_ID.module_number())
+
+    assert row.path == expected_path
+    assert row.role == FoundationMethodsModule
+    assert row.contents == ""
+    Ok(void)
+
+
+test func library_prelude_cycle_names_library_prelude() -> Result[Void, TestFailure]:
+    lib_dir = "/work/lib"
+    prelude_text = "${lib_dir}/_library_prelude.brp"
+    bool_text = "${lib_dir}/bool.brp"
+    order_text = "${lib_dir}/order.brp"
+    main_text = "/work/main.brp"
+
+    order_source =
+        |import:
+        |    _base: Bool(True)
+        |
+        |
+        |pure func flag() -> Bool:
+        |    True
+        |
+
+    fs = empty_fs().add_files([
+        ("${lib_dir}/_base.brp", MINIMAL_BASE),
+        ("${lib_dir}/prelude.brp", MINIMAL_PRELUDE),
+        (
+            prelude_text,
+            |import:
+            |    _base: Bool()
+            |    bool: Bool methods
+            |
+        ),
+        (
+            bool_text,
+            |import:
+            |    _base: Bool(True, False)
+            |    order: flag
+            |
+        ),
+        (order_text, order_source),
+        (
+            main_text,
+            |func main() -> Int:
+            |    0
+            |
+        )
+    ])
+
+    failure ?= testing.expect_err(
+        load_program_in_fs(fs, main_text, LibraryDirectory(lib_dir)).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    error = failure.diagnostic
+    id ?= failure.sources.modules.module_of(order_text)
+    order_length = order_source.byte_length()
+
+    assert (
+        error.message
+        == "import cycle: ${prelude_text} -> ${bool_text} -> ${order_text} -> ${prelude_text}"
+    )
+
+    assert error.help == IMPORT_CYCLE_HELP
+    assert error.span == { source = id.module_source(), start = order_length, end = order_length }
+    Ok(void)
+
+
+-- `option` is one of the modules `_library_prelude` imports, so it does not
+-- receive `_library_prelude`. When it imports `order`, which does, the three
+-- close a cycle.
+-- The edge that closes it is `order`'s implicit one, so the cycle is reported
+-- at the end of `order`, as a cycle through the prelude would be.
+test func a_member_importing_a_receiving_module_closes_a_cycle() -> Result[Void, TestFailure]:
+    fs = stdlib_fs()
+    option = LIBRARY_ROOT + "/option.brp"
+    contents = "import:\n    _base: Option()\n    order: max\n"
+
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            fs,
+            ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            [
+                { path = ROOT, contents = "func main() -> Int:\n    0\n" },
+                { path = option, contents = contents }
+            ],
+            None
+        )
+    )
+
+    error = failure.diagnostic
+    methods = fs.virtual_path(LIBRARY_ROOT + "/_library_prelude.brp")
+    order = fs.virtual_path(LIBRARY_ROOT + "/order.brp")
+    rows = failure.sources.modules
+    id ?= rows.module_of(order)
+
+    order_length = rows
+        .get(id.module_number())
+        .map(pure func(row: ModuleSource) -> Int:
+            row.contents.byte_length()
+        )
+        .get_or(0)
+
+    assert (
+        error.message
+        == "import cycle: ${methods} -> ${fs.virtual_path(option)} -> ${order} -> ${methods}"
+    )
+
+    assert error.help == IMPORT_CYCLE_HELP
+    assert error.span == { source = id.module_source(), start = order_length, end = order_length }
+    Ok(void)
+
+
+test "an explicit _library_prelude import is rejected":
+    assert an_explicit_library_prelude_import_is_rejected()
+
+
+test "the _library_prelude module is not an application root":
+    assert the_library_prelude_module_is_not_an_application_root()
+
+
+test "_library_prelude is loaded from disk":
+    assert verify_library_prelude_virtual_load()
+
+
+test "a _library_prelude source override wins over the file on disk":
+    assert library_prelude_override_wins_over_disk_file()
+
+
+test "a _library_prelude member importing a receiving module closes a cycle":
+    assert library_prelude_cycle_names_library_prelude()
+
+
+test "a member importing a receiving module closes a cycle":
+    assert a_member_importing_a_receiving_module_closes_a_cycle()

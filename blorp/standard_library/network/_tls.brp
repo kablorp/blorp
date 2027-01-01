@@ -1,0 +1,465 @@
+-- The client's side of TLS 1.3 (TLS_PLAN.md), for http_client and public `network/tls`: it moves
+-- a TLS session's bytes over a TCP connection, and has the server verified through
+-- `certificates.verify_server` (CERTIFICATES_PLAN.md). _tls_handshake.brp is the protocol.
+--
+-- Two records sealed with one key and number let anyone forge more, and a value can be
+-- copied. So `with_answer` keeps its sending keys internal, `network/tls` enforces
+-- monotonic sequence advancement through a C `TlsGuard` before every seal, and
+-- `shake_hands_over` draws its randomness itself and takes each step of a handshake once.
+import:
+    _base: Bool, Int, String, Void, Option(Some, None), Result(Ok, Err)
+    _bytes32: Bytes32, bytes32
+    _native_errors: fault
+    binary: append_uint8
+    bool: Bool methods
+    bytes: Bytes, from_list
+    certificates:
+        CertificateFault,
+        ServerProof,
+        SignatureScheme(EcdsaP256Sha256, EcdsaP384Sha384, RsaPssSha256, RsaPssSha384, RsaPssSha512),
+        SystemTrust,
+        VerifyError,
+        verify_server
+    network/ip_address: to_ip_address
+    network/tcp as tcp: Connection, ConnectionError, Received
+    option: Option methods
+    order: min
+    random: random_bytes
+    result: Result methods
+    string: String methods
+    time: Duration, elapsed, to_nanoseconds
+    ./_tls_handshake:
+        Arrival(Data, Ended, NeedsInput, Ruined),
+        Claim,
+        Entropy,
+        Failure(Alerted, Broke),
+        Incoming,
+        Progress(Agreed, Failed, Judging, Waiting),
+        Session,
+        abandoned,
+        arrived,
+        begin,
+        farewell,
+        given,
+        judged,
+        next_data
+    ./_tls_messages:
+        Alert(
+            BadCertificate,
+            CertificateExpired,
+            CertificateRevoked,
+            CertificateUnknown,
+            DecryptError,
+            InternalError,
+            UnknownCa
+        ),
+        number
+    ./_tls_records: ALERT, APPLICATION_DATA, Direction, record_count, sealed_records
+
+
+---
+Why a session could not open, or could not go on. Each is final.
+---
+fixed union TlsError:
+    -- Nothing in common, a server that broke the rules of a handshake or gave up, or one
+    -- that does not hold its certificate's key.
+    HandshakeFailed
+    -- The server's certificate was refused.
+    CertificateRefused(CertificateFault)
+    -- The server broke TLS after the handshake, and is owed this alert.
+    ServerBroke(Alert)
+    -- The server gave up, or the connection ended, without saying that nothing follows.
+    Closed
+    TimedOut
+    Cancelled
+    OutOfResources
+    OtherOs(Int)
+
+
+-- RFC 8446, section 4.2.3 signature scheme wire values accepted from `_tls_handshake`.
+private ECDSA_SECP256R1_SHA256: Int = 0x0403
+private ECDSA_SECP384R1_SHA384: Int = 0x0503
+private RSA_PSS_RSAE_SHA256: Int = 0x0804
+private RSA_PSS_RSAE_SHA384: Int = 0x0805
+private RSA_PSS_RSAE_SHA512: Int = 0x0806
+
+
+private pure func signature_scheme(code: Int) -> Option[SignatureScheme]:
+    if code == ECDSA_SECP256R1_SHA256:
+        Some(EcdsaP256Sha256)
+    else if code == ECDSA_SECP384R1_SHA384:
+        Some(EcdsaP384Sha384)
+    else if code == RSA_PSS_RSAE_SHA256:
+        Some(RsaPssSha256)
+    else if code == RSA_PSS_RSAE_SHA384:
+        Some(RsaPssSha384)
+    else if code == RSA_PSS_RSAE_SHA512:
+        Some(RsaPssSha512)
+    else:
+        None
+
+
+-- The alert that a refusal owes the server (RFC 8446, section 6.2).
+private pure func fault_alert(refusal: CertificateFault) -> Alert:
+    match refusal:
+        CertificateFault.Expired: CertificateExpired
+        CertificateFault.Revoked: CertificateRevoked
+        CertificateFault.Untrusted: UnknownCa
+        CertificateFault.Unusable: BadCertificate
+        CertificateFault.WrongName | CertificateFault.OtherCertificateFault(_): CertificateUnknown
+
+
+private pure func verify_failure(error: VerifyError) -> (TlsError, Alert):
+    match error:
+        VerifyError.CertificateRefused(refusal):
+            (TlsError.CertificateRefused(refusal), fault_alert(refusal))
+        VerifyError.Unproven:
+            (HandshakeFailed, DecryptError)
+        VerifyError.TimedOut:
+            (TlsError.TimedOut, InternalError)
+        VerifyError.Cancelled:
+            (TlsError.Cancelled, InternalError)
+        VerifyError.OutOfResources:
+            (TlsError.OutOfResources, InternalError)
+
+
+private pure func connection_failure(error: ConnectionError) -> TlsError:
+    match error:
+        ConnectionError.Reset: TlsError.Closed
+        ConnectionError.TimedOut: TlsError.TimedOut
+        ConnectionError.OutOfResources: TlsError.OutOfResources
+        ConnectionError.OtherOs(code): TlsError.OtherOs(code)
+
+
+---
+Shakes hands over `connection` with the server that claims to be `host`, verifies it
+against `trust`, sends the whole of `request`, all before the elapsed time reaches
+`deadline`, and runs `body` with what the server has sent so far. Then it sends the last
+message: the alert that `body` failed with, or the closing one that a client owes (RFC
+9112, section 9.8).
+
+`host` is the text whose addresses the connection goes to. A server may answer and close
+before it has read the request, so `body` runs even when the request was cut off.
+---
+func with_answer(
+    connection: Connection,
+    trust: SystemTrust,
+    host: String,
+    request: Bytes,
+    deadline: Duration,
+    body: scoped (Incoming) -> Result[t, TlsError]
+) -> Result[t, TlsError]:
+    send_fn = func(data: Bytes, left: Duration) -> Result[Void, ConnectionError]:
+        tcp.send(connection, data, left)
+
+    recv_fn = func(left: Duration) -> Result[Received, ConnectionError]:
+        tcp.receive(connection, left)
+
+    session ?= shake_hands_over(send_fn, recv_fn, trust, host, Some(HTTP_1_1), deadline)
+    (keys, sent) = send_slices_over(session.client, send_fn, request, deadline)
+
+    checked: Result[Void, TlsError] = match sent:
+        Ok(_) | Err(TlsError.Closed): Ok(void)
+        Err(error): Err(error)
+
+    _ ?= checked
+
+    outcome = body(session.incoming)
+
+    last = match outcome:
+        Err(ServerBroke(alert)): sealed_alert(keys, alert)
+        Err(TlsError.Closed): from_list([])
+        _: farewell(keys)
+
+    send_last_over(send_fn, last, deadline)
+    outcome
+
+
+-- The dot that may end a full name is neither sent nor checked.
+private pure func without_final_dot(host: String) -> String:
+    if host.ends_with("."):
+        host.slice(0, host.length() - 1)
+    else:
+        host
+
+
+private HTTP_1_1: String = "http/1.1"
+
+
+func shake_hands_over(
+    send_fn: scoped (Bytes, Duration) -> Result[Void, ConnectionError],
+    recv_fn: scoped (Duration) -> Result[Received, ConnectionError],
+    trust: SystemTrust,
+    raw_host: String,
+    alpn: Option[String],
+    deadline: Duration
+) -> Result[Session, TlsError]:
+    host = raw_host.without_final_dot()
+    entropy = drawn_entropy()
+
+    -- An address is not sent as a name (RFC 6066, section 3).
+    name = if (
+        host
+            .to_ip_address()
+            .is_none()
+    ):
+        Some(host)
+    else:
+        None
+
+    var progress = begin(name, alpn, entropy)
+    var outcome: Option[Result[Session, TlsError]] = None
+
+    while outcome.is_none():
+        match progress:
+            Waiting(handshake, output):
+                match send_output_over(send_fn, output, deadline):
+                    Err(error):
+                        outcome = Some(Err(handshake_failure(error)))
+                    Ok(_):
+                        match next_bytes_over(recv_fn, deadline):
+                            Ok(data): progress = given(handshake, data)
+                            Err(error): outcome = Some(Err(handshake_failure(error)))
+            Judging(unjudged, claim):
+                match verify_claim(trust, claim, host, deadline):
+                    Ok(_):
+                        progress = judged(unjudged)
+                    Err((error, alert)):
+                        send_last_over(send_fn, abandoned(unjudged, alert), deadline)
+                        outcome = Some(Err(error))
+            Agreed(session, output):
+                outcome = Some(
+                    send_output_over(send_fn, output, deadline)
+                        .map(pure func(_: Void) -> Session:
+                            session
+                        )
+                        .map_err(handshake_failure)
+                )
+            Failed(_, output):
+                send_last_over(send_fn, output, deadline)
+                outcome = Some(Err(HandshakeFailed))
+
+    match outcome:
+        Some(answer): answer
+        None: fault("shake_hands' loop ended without an outcome, which only one ends")
+
+
+-- A server that closes during the handshake has ended it. After a timeout or a cancel the
+-- client closes with no alert: it has sent nothing that being cut short could change.
+private pure func handshake_failure(error: TlsError) -> TlsError:
+    match error:
+        TlsError.Closed: HandshakeFailed
+        _: error
+
+
+private KEY_BYTES: Int = 32
+
+
+private func drawn_entropy() -> Entropy:
+    { x25519 = drawn_key(), random = drawn_key(), session_id = drawn_key(), p256 = drawn_key() }
+
+
+private func drawn_key() -> Bytes32:
+    match bytes32(random_bytes(KEY_BYTES)):
+        Some(key): key
+        None: fault("random_bytes gave another number of bytes than it was asked for")
+
+
+private func verify_claim(
+    trust: SystemTrust,
+    claim: Claim,
+    host: String,
+    deadline: Duration
+) -> Result[Void, (TlsError, Alert)]:
+    match signature_scheme(claim.proof.scheme):
+        None:
+            Err((HandshakeFailed, InternalError))
+        Some(scheme):
+            proof: ServerProof = {
+                scheme = scheme,
+                content = claim.proof.signed,
+                signature = claim.proof.signature
+            }
+
+            verify_server(trust, host, claim.chain, proof, deadline - elapsed()).map_err(
+                verify_failure
+            )
+
+
+private func send_output_over(
+    send_fn: scoped (Bytes, Duration) -> Result[Void, ConnectionError],
+    output: Bytes,
+    deadline: Duration
+) -> Result[Void, TlsError]:
+    if output.is_empty():
+        Ok(void)
+    else:
+        send_fn(output, deadline - elapsed()).map_err(connection_failure)
+
+
+-- The last bytes that a session sends, whose caller closes the connection next. A server
+-- that has gone needs no last word, so a failure is not told.
+private func send_last_over(
+    send_fn: scoped (Bytes, Duration) -> Result[Void, ConnectionError],
+    data: Bytes,
+    deadline: Duration
+) -> Void:
+    -- Bound because only a Void call can stand alone.
+    sent = send_output_over(send_fn, data, deadline)
+    void
+
+
+-- The server's next bytes. The deadline is read first: a receive gives bytes that are
+-- there even with no time left, so a server that keeps sending would otherwise never be
+-- left.
+private func next_bytes_over(
+    recv_fn: scoped (Duration) -> Result[Received, ConnectionError],
+    deadline: Duration
+) -> Result[Bytes, TlsError]:
+    left = deadline - elapsed()
+
+    if left.to_nanoseconds() == 0:
+        Err(TlsError.TimedOut)
+    else:
+        match recv_fn(left):
+            Ok(Received.Chunk(data)): Ok(data)
+            -- Only the server's closing message is an end: anyone on the path can close a
+            -- connection.
+            Ok(Received.EndOfInput): Err(TlsError.Closed)
+            Ok(Received.NothingYet): Err(TlsError.TimedOut)
+            Ok(Received.Cancelled): Err(TlsError.Cancelled)
+            Err(error): Err(connection_failure(error))
+
+
+-- A slice is sealed and sent before the next, so a large request is never held twice.
+private SLICE_BYTES: Int = 65_536
+
+
+func send_slices_over(
+    initial: Direction,
+    send_fn: scoped (Bytes, Duration) -> Result[Void, ConnectionError],
+    data: Bytes,
+    deadline: Duration
+) -> (Direction, Result[Void, TlsError]):
+    var keys = initial
+    var sent = 0
+    var outcome: Result[Void, TlsError] = Ok(void)
+
+    while (
+        outcome
+            .is_ok()
+            .and(sent < data.length())
+    ):
+        end = (sent + SLICE_BYTES).min(data.length())
+        (next, sealed) = sealed_records(keys, APPLICATION_DATA, data.slice(sent, end))
+
+        outcome = if elapsed() < deadline:
+            send_output_over(send_fn, sealed, deadline)
+        else:
+            Err(TlsError.TimedOut)
+
+        keys = next
+        sent = end
+
+    (keys, outcome)
+
+
+-- Guarded variant of `send_slices_over` for public `network/tls`: calls
+-- `claim_fn(keys.sequence, record_count)` BEFORE sealing every slice (and with
+-- count 0 when `data` is empty so stale/dead sessions cannot silently succeed).
+func send_slices_guarded(
+    initial: Direction,
+    claim_fn: scoped (Int, Int) -> Bool,
+    send_fn: scoped (Bytes, Duration) -> Result[Void, ConnectionError],
+    data: Bytes,
+    deadline: Duration
+) -> (Direction, Result[Void, TlsError]):
+    if data.is_empty():
+        if claim_fn(initial.sequence, 0):
+            (initial, Ok(void))
+        else:
+            (initial, Err(TlsError.Closed))
+    else:
+        var keys = initial
+        var sent = 0
+        var outcome: Result[Void, TlsError] = Ok(void)
+
+        while (
+            outcome
+                .is_ok()
+                .and(sent < data.length())
+        ):
+            end = (sent + SLICE_BYTES).min(data.length())
+            slice = data.slice(sent, end)
+
+            if claim_fn(keys.sequence, record_count(slice.length())).not():
+                outcome = Err(TlsError.Closed)
+            else if elapsed() < deadline:
+                (next, sealed) = sealed_records(keys, APPLICATION_DATA, slice)
+                outcome = send_output_over(send_fn, sealed, deadline)
+                keys = next
+                sent = end
+            else:
+                outcome = Err(TlsError.TimedOut)
+
+        (keys, outcome)
+
+
+private FATAL: Int = 2
+
+
+pure func sealed_alert(keys: Direction, alert: Alert) -> Bytes:
+    content = from_list([])
+        .append_uint8(FATAL)
+        .append_uint8(number(alert))
+
+    sealed_records(keys, ALERT, content)[1]
+
+
+---
+The server's next data after `incoming`, within `timeout` however many arrivals a record
+takes, and what is left after it. Unlike `tcp.receive`, it fails when the time runs out
+or the task is cancelled. It sends nothing: `with_answer` sends the alert of a
+`ServerBroke`.
+---
+func receive(
+    incoming: Incoming,
+    connection: Connection,
+    timeout: Duration
+) -> Result[(Incoming, Received), TlsError]:
+    receive_over(
+        incoming,
+        func(left: Duration) -> Result[Received, ConnectionError]:
+            tcp.receive(connection, left)
+        ,
+        timeout
+    )
+
+
+func receive_over(
+    incoming: Incoming,
+    recv_fn: scoped (Duration) -> Result[Received, ConnectionError],
+    timeout: Duration
+) -> Result[(Incoming, Received), TlsError]:
+    deadline = elapsed() + timeout
+    var state = incoming
+    var outcome: Option[Result[(Incoming, Received), TlsError]] = None
+
+    while outcome.is_none():
+        match next_data(state):
+            Data(next, content):
+                outcome = Some(Ok((next, Received.Chunk(content))))
+            Ended:
+                outcome = Some(Ok((state, Received.EndOfInput)))
+            Ruined(Broke(alert)):
+                outcome = Some(Err(ServerBroke(alert)))
+            Ruined(Alerted(_)):
+                outcome = Some(Err(TlsError.Closed))
+            NeedsInput(next):
+                match next_bytes_over(recv_fn, deadline):
+                    Ok(data): state = next.arrived(data)
+                    Err(error): outcome = Some(Err(error))
+
+    match outcome:
+        Some(answer): answer
+        None: fault("receive's loop ended without an outcome, which only one ends")

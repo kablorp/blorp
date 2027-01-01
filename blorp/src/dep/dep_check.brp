@@ -1,0 +1,662 @@
+---
+`blorp dep hash`, `blorp dep check`, and `blorp dep pack`, plus shared manifest,
+path, archive collection, and formatting helpers for `blorp/src/dep/`.
+---
+import:
+    bytes: Bytes
+    console/output: print, print_error
+    environment/current_directory: get_current_directory
+    files/create_directory: create_directories
+    files/entry: EntryKind(Directory, File, Other, Symlink), entry_kind
+    files/write: write_bytes
+    path as path_ops: Path, is_absolute, join, join_segment, normalize, to_path
+    ../common/analysis/check/check: check_dependency_package
+    ../common/analysis/check/render: render_failure
+    ../common/analysis/load/load: LibrarySource, load_dependency_package_for_check
+    ../common/analysis/load/manifest:
+        MANIFEST_FILENAME,
+        Manifest,
+        PackageSpec,
+        read_and_parse_manifest
+    ../common/analysis/load/package_archive:
+        ARCHIVE_SUFFIX,
+        MAX_PACKAGE_ARCHIVE_BYTES,
+        PackageArchive,
+        PackageCollectError(PackageIoError, PackagePolicyError),
+        PackageFile,
+        collect_local_package,
+        decode_package_archive,
+        package_has_entry,
+        read_bounded_file
+    ../common/cli/report: rendered_failure
+    ../common/cli/usage: EXIT_PATH, EXIT_REJECTED, EXIT_USAGE, error_message
+    ../common/syntax/source: SourceFile, SourceInputs
+    ../common/syntax/syntax: Diagnostics, singleton_diagnostic
+    ./dep_command: DepCheckRequest, DepHashRequest, DepPackRequest
+
+
+private LICENSE_MD_FILE: String = "LICENSE.md"
+private NON_MD_LICENSE_NAMES: List[String] = ["LICENSE", "LICENSE.txt", "COPYING"]
+
+
+---
+Structured CLI error carrying the exit status and rendered stderr text so
+command logic returns data and only top-level `run_dep_*` entrypoints print.
+---
+record DepFailure {
+    status: Int,
+    text: String
+}
+
+
+record CheckedPackage {
+    spec: PackageSpec,
+    archive: PackageArchive,
+    permissions: List[String]
+}
+
+
+---
+Builds a formatted `DepFailure` with `blorp: error: ...` and `help: ...`.
+---
+pure func dep_err(status: Int, message: String, help: String) -> DepFailure:
+    { status = status, text = error_message(message, help) }
+
+
+---
+Builds a `DepFailure` from compiler diagnostics and their source inputs.
+---
+pure func dep_diagnostic_err(inputs: SourceInputs, errors: Diagnostics) -> DepFailure:
+    (status, text) = inputs.rendered_failure(errors)
+    { status = status, text = text }
+
+
+private pure func file_count_label(count: Int) -> String:
+    if count == 1:
+        "1 file"
+    else:
+        "${count} files"
+
+
+---
+Prints stdout lines or the rendered stderr failure and returns the CLI exit
+status.
+---
+func finish_dep(outcome: Result[List[String], DepFailure]) -> Int:
+    match outcome:
+        Ok(lines):
+            for line in lines:
+                print(line)
+
+            0
+        Err(failure):
+            print_error(failure.text)
+            failure.status
+
+
+---
+Formats a list of string items as `["a", "b"]` or `[]` for TOML output.
+---
+pure func format_toml_string_array(items: List[String]) -> String:
+    if items.is_empty():
+        "[]"
+    else:
+        quoted = items.map(pure func(item: String) -> String:
+            "\"${item}\""
+        )
+
+        "[${quoted.join(", ")}]"
+
+
+---
+Resolves `raw` relative to `base_dir` unless `raw` is already absolute.
+---
+pure func resolve_under(base_dir: Path, raw: String) -> Result[Path, String]:
+    parsed ?= raw
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid path `${raw}`: ${err}"
+        )
+
+    if parsed.is_absolute():
+        Ok(path_ops.normalize(parsed))
+    else:
+        Ok(path_ops.normalize(path_ops.join(base_dir, parsed)))
+
+
+---
+Joins a single path segment onto `base`, mapping `PathError` to a `DepFailure`.
+---
+pure func join_dep_segment(base: Path, segment: String, status: Int) -> Result[Path, DepFailure]:
+    path_ops.join_segment(base, segment).map_err(pure func(err) -> DepFailure:
+        dep_err(
+            status,
+            "invalid path segment `${segment}`: ${err}",
+            "use a single valid path name without separators or NUL bytes"
+        )
+    )
+
+
+---
+Collects a local package directory with `PackageIoError` mapped to `EXIT_PATH`
+and `PackagePolicyError` mapped to `EXIT_REJECTED`.
+---
+func collect_package_or_fail(label: String, dir: Path) -> Result[PackageArchive, DepFailure]:
+    collect_local_package(dir).map_err(pure func(err: PackageCollectError) -> DepFailure:
+        match err:
+            PackageIoError(msg):
+                dep_err(EXIT_PATH, "${label}: ${msg}", "check that `${dir}` exists and is readable")
+            PackagePolicyError(msg):
+                dep_err(
+                    EXIT_REJECTED,
+                    "${label}: ${msg}",
+                    "ensure `${dir}` contains only valid `.brp`/`.md` files under `src/`"
+                )
+    )
+
+
+---
+Reads and parses `<base_dir>/blorp.toml`, returning structured diagnostics on
+error.
+---
+func load_manifest_in(base_dir: Path) -> Result[(SourceFile, Manifest), DepFailure]:
+    manifest_path ?= join_dep_segment(base_dir, MANIFEST_FILENAME, EXIT_PATH)
+
+    match read_and_parse_manifest(manifest_path, MANIFEST_FILENAME):
+        Ok(parsed):
+            Ok(parsed)
+        Err((manifest_file, diag)):
+            inputs: SourceInputs = { modules = [], manifest = manifest_file }
+            Err(dep_diagnostic_err(inputs, diag.singleton_diagnostic()))
+
+
+---
+Returns the current working directory or a `DepFailure` with `EXIT_PATH`.
+---
+func current_dir_or_fail() -> Result[Path, DepFailure]:
+    get_current_directory().map_err(pure func(err) -> DepFailure:
+        dep_err(
+            EXIT_PATH,
+            "could not determine current directory: ${err}",
+            "run blorp from an accessible working directory"
+        )
+    )
+
+
+private func hash_target_path(target: Path) -> Result[String, DepFailure]:
+    match target.entry_kind():
+        Ok(Some(File)):
+            match read_bounded_file(target, MAX_PACKAGE_ARCHIVE_BYTES):
+                Err(PackageIoError(msg)):
+                    Err(dep_err(EXIT_PATH, msg, "check that `${target}` is readable"))
+                Err(PackagePolicyError(msg)):
+                    Err(
+                        dep_err(
+                            EXIT_REJECTED,
+                            msg,
+                            "package archives must be regular files of at most 1 MiB"
+                        )
+                    )
+                Ok(raw):
+                    match decode_package_archive(raw):
+                        Err(msg):
+                            Err(
+                                dep_err(
+                                    EXIT_REJECTED,
+                                    "invalid `.blorpkg` archive `${target}`: ${msg}",
+                                    "re-pack the archive with `blorp dep pack`"
+                                )
+                            )
+                        Ok(archive):
+                            Ok(archive.sha256_hex)
+        Ok(Some(Directory)):
+            collect_package_or_fail("`${target}`", target).map(
+                pure func(archive: PackageArchive) -> String:
+                    archive.sha256_hex
+            )
+        Ok(Some(Symlink)):
+            Err(
+                dep_err(
+                    EXIT_REJECTED,
+                    "`${target}` is a symbolic link, which packages do not allow",
+                    "pass a real package directory or `.blorpkg` file"
+                )
+            )
+        Ok(Some(Other)):
+            Err(
+                dep_err(
+                    EXIT_REJECTED,
+                    "`${target}` is neither a regular file nor a directory",
+                    "pass a package directory or `.blorpkg` file"
+                )
+            )
+        Ok(None):
+            Err(
+                dep_err(
+                    EXIT_PATH,
+                    "`${target}` does not exist",
+                    "pass an existing package name from blorp.toml, directory, or `.blorpkg` file"
+                )
+            )
+        Err(err):
+            Err(
+                dep_err(
+                    EXIT_PATH,
+                    "could not inspect `${target}`: ${err}",
+                    "check filesystem permissions for `${target}`"
+                )
+            )
+
+
+private func optional_manifest_in(base_dir: Path) -> Result[Option[Manifest], DepFailure]:
+    manifest_path ?= join_dep_segment(base_dir, MANIFEST_FILENAME, EXIT_PATH)
+
+    match manifest_path.entry_kind():
+        Ok(None):
+            Ok(None)
+        Ok(Some(_)):
+            load_manifest_in(base_dir).map(
+                pure func(parsed: (SourceFile, Manifest)) -> Option[Manifest]:
+                    Some(parsed[1])
+            )
+        Err(err):
+            Err(
+                dep_err(
+                    EXIT_PATH,
+                    "could not inspect `${manifest_path}`: ${err}",
+                    "check filesystem permissions for `blorp.toml`"
+                )
+            )
+
+
+private func resolve_hash_bare_name(base_dir: Path, name: String) -> Result[Path, DepFailure]:
+    manifest_opt ?= optional_manifest_in(base_dir)
+
+    direct_path ?= resolve_under(base_dir, name).map_err(pure func(msg: String) -> DepFailure:
+        dep_err(EXIT_USAGE, msg, "pass a valid path or package name")
+    )
+
+    match manifest_opt:
+        None:
+            Ok(direct_path)
+        Some(manifest):
+            match manifest.packages.find(pure func(p: PackageSpec) -> Bool:
+                p.name == name
+            ):
+                None:
+                    Ok(direct_path)
+                Some(pkg):
+                    match resolve_under(base_dir, pkg.path):
+                        Err(msg):
+                            Err(
+                                dep_err(
+                                    EXIT_REJECTED,
+                                    msg,
+                                    "fix `[packages.${name}].path` in blorp.toml"
+                                )
+                            )
+                        Ok(pkg_path):
+                            if pkg_path != direct_path:
+                                pkg_hint = if (
+                                    pkg.path
+                                        .contains("/")
+                                        .or(pkg.path.starts_with("."))
+                                ):
+                                    pkg.path
+                                else:
+                                    "./${pkg.path}"
+
+                                match direct_path.entry_kind():
+                                    Ok(Some(_)):
+                                        Err(
+                                            dep_err(
+                                                EXIT_REJECTED,
+                                                "ambiguous target `${name}`: matches both `[packages.${name}]` (`${pkg.path}`) and `./${name}`",
+                                                "pass `./${name}` to hash the local path, or `${pkg_hint}` to hash the workspace package"
+                                            )
+                                        )
+                                    Ok(None):
+                                        Ok(pkg_path)
+                                    Err(err):
+                                        Err(
+                                            dep_err(
+                                                EXIT_PATH,
+                                                "could not inspect `${direct_path}`: ${err}",
+                                                "check filesystem permissions for `${direct_path}`"
+                                            )
+                                        )
+                            else:
+                                Ok(pkg_path)
+
+
+private func resolve_hash_default(base_dir: Path) -> Result[Path, DepFailure]:
+    manifest_opt ?= optional_manifest_in(base_dir)
+
+    match manifest_opt:
+        None:
+            Ok(base_dir)
+        Some(manifest):
+            match manifest.packages:
+                []:
+                    Ok(base_dir)
+                [sole]:
+                    resolve_under(base_dir, sole.path).map_err(pure func(msg: String) -> DepFailure:
+                        dep_err(
+                            EXIT_REJECTED,
+                            msg,
+                            "fix `[packages.${sole.name}].path` in blorp.toml"
+                        )
+                    )
+                [first, ..._]:
+                    names = manifest.packages
+                        .map(pure func(p: PackageSpec) -> String:
+                            p.name
+                        )
+                        .join(", ")
+
+                    Err(
+                        dep_err(
+                            EXIT_USAGE,
+                            "multiple packages declared in blorp.toml: ${names}",
+                            "specify one, for example `blorp dep hash ${first.name}` or `blorp dep hash <path>`"
+                        )
+                    )
+
+
+---
+Computes `blorp dep hash` relative to `base_dir` (requiring only `FileRead`).
+---
+func dep_hash_at(base_dir: Path, request: DepHashRequest) -> Result[List[String], DepFailure]:
+    target ?= match request.target:
+        None:
+            resolve_hash_default(base_dir)
+        Some(arg):
+            is_explicit_path = arg
+                .contains("/")
+                .or(arg.starts_with("."))
+                .or(arg.ends_with(ARCHIVE_SUFFIX))
+
+            if is_explicit_path:
+                resolve_under(base_dir, arg).map_err(pure func(msg: String) -> DepFailure:
+                    dep_err(EXIT_USAGE, msg, "pass a valid package directory or `.blorpkg` path")
+                )
+            else:
+                resolve_hash_bare_name(base_dir, arg)
+
+    hex ?= hash_target_path(target)
+    Ok(["sha256:${hex}"])
+
+
+---
+Executes `blorp dep hash` in the current working directory using only `Console`
+and `FileRead`.
+---
+func run_dep_hash(request: DepHashRequest) -> Int:
+    match ".".to_path():
+        Ok(dot):
+            finish_dep(dep_hash_at(dot, request))
+        Err(err):
+            finish_dep(Err(dep_err(EXIT_PATH, "invalid working directory path: ${err}", "retry")))
+
+
+private func check_missing_license_md(
+    pkg_dir: Path,
+    files: List[PackageFile]
+) -> Result[Void, DepFailure]:
+    has_license_md = files.any_match(pure func(file: PackageFile) -> Bool:
+        file.relpath == LICENSE_MD_FILE
+    )
+
+    if has_license_md:
+        Ok(void)
+    else:
+        var found_non_md: Option[String] = None
+
+        for candidate in NON_MD_LICENSE_NAMES:
+            match join_dep_segment(pkg_dir, candidate, EXIT_PATH):
+                Ok(candidate_path):
+                    match candidate_path.entry_kind():
+                        Ok(Some(File | Symlink)):
+                            found_non_md = Some(candidate)
+                            break
+                        _:
+                            void
+                Err(_):
+                    void
+
+        match found_non_md:
+            None:
+                Ok(void)
+            Some(found):
+                Err(
+                    dep_err(
+                        EXIT_REJECTED,
+                        "package at `${pkg_dir}` has `${found}` instead of `${LICENSE_MD_FILE}`",
+                        "rename `${found}` to `${LICENSE_MD_FILE}` so it is included in the `.blorpkg` archive"
+                    )
+                )
+
+
+private pure func select_packages(
+    manifest: Manifest,
+    target: Option[String]
+) -> Result[List[PackageSpec], DepFailure]:
+    match target:
+        None:
+            if manifest.packages.is_empty():
+                Err(
+                    dep_err(
+                        EXIT_REJECTED,
+                        "no `[packages.*]` declared in blorp.toml",
+                        "declare a package under `[packages.<name>]` in blorp.toml"
+                    )
+                )
+            else:
+                Ok(manifest.packages)
+        Some(name):
+            match manifest.packages.find(pure func(p: PackageSpec) -> Bool:
+                p.name == name
+            ):
+                Some(spec):
+                    Ok([spec])
+                None:
+                    declared = manifest.packages.map(pure func(p: PackageSpec) -> String:
+                        p.name
+                    )
+
+                    help = if declared.is_empty():
+                        "declare `[packages.${name}]` in blorp.toml"
+                    else:
+                        "declared packages are: ${declared.join(", ")}"
+
+                    Err(dep_err(EXIT_REJECTED, "unknown package `${name}` in blorp.toml", help))
+
+
+---
+Validates one `[packages.<name>]` entry against the archive policy, `LICENSE.md`
+check, `src/<name>.brp` entrypoint, and full whole-package `DependencyModule`
+type and permission checking.
+---
+func check_workspace_package(
+    base_dir: Path,
+    pkg: PackageSpec,
+    library: LibrarySource
+) -> Result[CheckedPackage, DepFailure]:
+    pkg_dir ?= resolve_under(base_dir, pkg.path).map_err(pure func(msg: String) -> DepFailure:
+        dep_err(EXIT_REJECTED, msg, "fix `[packages.${pkg.name}].path` in blorp.toml")
+    )
+
+    archive ?= collect_package_or_fail("package `${pkg.name}`", pkg_dir)
+    _ ?= check_missing_license_md(pkg_dir, archive.files)
+
+    _: Void ?= if package_has_entry(archive.files, pkg.name):
+        Ok(void)
+    else:
+        Err(
+            dep_err(
+                EXIT_REJECTED,
+                "package `${pkg.name}` is missing its entry module `src/${pkg.name}.brp`",
+                "add `src/${pkg.name}.brp` under `${pkg_dir}`"
+            )
+        )
+
+    loaded ?= load_dependency_package_for_check(pkg.name, archive, library).map_err(
+        pure func(err) -> DepFailure:
+            dep_diagnostic_err(err.sources, err.diagnostic.singleton_diagnostic())
+    )
+
+    permissions ?= check_dependency_package(loaded.program).map_err(pure func(err) -> DepFailure:
+        dep_diagnostic_err(loaded.sources, err.render_failure())
+    )
+
+    Ok({ spec = pkg, archive = archive, permissions = permissions })
+
+
+private func check_selected_packages(
+    base_dir: Path,
+    specs: List[PackageSpec],
+    library: LibrarySource
+) -> Result[List[CheckedPackage], DepFailure]:
+    var checked_list: List[CheckedPackage] = []
+    var failure: Option[DepFailure] = None
+
+    for spec in specs:
+        match check_workspace_package(base_dir, spec, library):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok(checked):
+                checked_list = checked_list.append(checked)
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(checked_list)
+
+
+---
+Runs `blorp dep check` in `base_dir`, returning formatted stdout lines or a
+structured failure.
+---
+func dep_check_at(base_dir: Path, request: DepCheckRequest) -> Result[List[String], DepFailure]:
+    parsed ?= load_manifest_in(base_dir)
+    (_, manifest) = parsed
+    specs ?= select_packages(manifest, request.package_name)
+    checked_list ?= check_selected_packages(base_dir, specs, request.library)
+    var lines: List[String] = []
+
+    for checked in checked_list:
+        files_label = file_count_label(checked.archive.files.length())
+        byte_len = checked.archive.encoded.length()
+        restrict_text = format_toml_string_array(checked.permissions)
+
+        lines = lines
+            .append(
+                "ok ${checked.spec.name} ${checked.spec.version} (${files_label}, ${byte_len} / ${MAX_PACKAGE_ARCHIVE_BYTES} bytes)"
+            )
+            .append("  hash: sha256:${checked.archive.sha256_hex}")
+            .append("  restrict_to = ${restrict_text}")
+
+    Ok(lines)
+
+
+---
+Executes `blorp dep check` in the current working directory.
+---
+func run_dep_check(request: DepCheckRequest) -> Int:
+    match current_dir_or_fail():
+        Err(err): finish_dep(Err(err))
+        Ok(cwd): finish_dep(dep_check_at(cwd, request))
+
+
+private func write_packed_archive(
+    out_dir: Path,
+    checked: CheckedPackage
+) -> Result[Path, DepFailure]:
+    _ ?= out_dir
+        .create_directories()
+        .map_err(pure func(err) -> DepFailure:
+            dep_err(
+                EXIT_PATH,
+                "could not create output directory `${out_dir}`: ${err}",
+                "check write permissions for `--out-dir`"
+            )
+        )
+
+    filename = "${checked.spec.name}-${checked.spec.version}${ARCHIVE_SUFFIX}"
+    out_path ?= join_dep_segment(out_dir, filename, EXIT_PATH)
+
+    _ ?= write_bytes(out_path, checked.archive.encoded).map_err(pure func(err) -> DepFailure:
+        dep_err(
+            EXIT_PATH,
+            "could not write `${out_path}`: ${err}",
+            "check write permissions for `--out-dir`"
+        )
+    )
+
+    Ok(out_path)
+
+
+private pure func format_pack_toml(checked: CheckedPackage) -> String:
+    filename = "${checked.spec.name}-${checked.spec.version}${ARCHIVE_SUFFIX}"
+
+    var parts: List[String] = [
+        "from = \"<URL>/${filename}\"",
+        "hash = \"sha256:${checked.archive.sha256_hex}\""
+    ]
+
+    if (
+        checked.permissions
+            .is_empty()
+            .not()
+    ):
+        parts = parts.append("restrict_to = ${format_toml_string_array(checked.permissions)}")
+
+    "${checked.spec.name} = { ${parts.join(", ")} }"
+
+
+---
+Runs `blorp dep pack` in `base_dir`, returning formatted stdout lines or a
+structured failure.
+---
+func dep_pack_at(base_dir: Path, request: DepPackRequest) -> Result[List[String], DepFailure]:
+    parsed ?= load_manifest_in(base_dir)
+    (_, manifest) = parsed
+    specs ?= select_packages(manifest, request.package_name)
+
+    out_dir ?= resolve_under(base_dir, request.out_dir).map_err(
+        pure func(msg: String) -> DepFailure:
+            dep_err(EXIT_USAGE, msg, "pass a valid directory for `--out-dir`")
+    )
+
+    checked_list ?= check_selected_packages(base_dir, specs, request.library)
+    var lines: List[String] = []
+    var failure: Option[DepFailure] = None
+
+    for checked in checked_list:
+        match write_packed_archive(out_dir, checked):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok(out_path):
+                files_label = file_count_label(checked.archive.files.length())
+                byte_len = checked.archive.encoded.length()
+                restrict_text = format_toml_string_array(checked.permissions)
+
+                lines = lines
+                    .append("packed ${out_path} (${files_label}, ${byte_len} bytes)")
+                    .append("  hash: sha256:${checked.archive.sha256_hex}")
+                    .append("  restrict_to = ${restrict_text}")
+                    .append("  ${format_pack_toml(checked)}")
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(lines)
+
+
+---
+Executes `blorp dep pack` in the current working directory.
+---
+func run_dep_pack(request: DepPackRequest) -> Int:
+    match current_dir_or_fail():
+        Err(err): finish_dep(Err(err))
+        Ok(cwd): finish_dep(dep_pack_at(cwd, request))

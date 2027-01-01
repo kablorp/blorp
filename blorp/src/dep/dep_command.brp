@@ -1,0 +1,327 @@
+---
+`blorp dep`: pure command-line parsing and help text for `hash`, `check`,
+`pack`, `vendor`, and `install`.
+---
+import:
+    ../common/analysis/load/load: LibrarySource, library_source
+    ../common/cli/usage: error_message, single_option_value, unknown_option
+
+
+record DepHashRequest {
+    target: Option[String]
+}
+
+
+record DepCheckRequest {
+    package_name: Option[String],
+    library: LibrarySource
+}
+
+
+record DepPackRequest {
+    package_name: Option[String],
+    out_dir: String,
+    library: LibrarySource
+}
+
+
+record DepVendorRequest {
+    dep_alias: Option[String]
+}
+
+
+record DepInstallRequest {
+    dep_alias: Option[String]
+}
+
+
+union DepCommand:
+    DepHashCmd(DepHashRequest)
+    DepCheckCmd(DepCheckRequest)
+    DepPackCmd(DepPackRequest)
+    DepVendorCmd(DepVendorRequest)
+    DepInstallCmd(DepInstallRequest)
+    ShowDepHelp(String)
+
+
+private HELP_FLAGS: List[String] = ["-h", "--help"]
+
+
+DEP_HELP: String =
+    |usage: blorp dep SUBCOMMAND [ARGUMENT ...]
+    |
+    |Manages third-party Blorp packages, archives (`.blorpkg`), and the shared
+    |package cache (`~/.cache/blorp/packages`, overridable via `BLORP_PACKAGE_CACHE`).
+    |
+    |subcommands:
+    |  hash     print the canonical `sha256:...` digest of a package or `.blorpkg`
+    |  check    validate `[packages.*]` and infer exact `restrict_to` permissions
+    |  pack     check and pack `[packages.*]` into `<name>-<version>.blorpkg`
+    |  vendor   copy verified cached dependencies into `vendor/<alias>/`
+    |  install  populate the shared package cache from `[dependencies]` in blorp.toml
+    |
+    |run blorp help dep SUBCOMMAND for the options of a subcommand
+
+
+DEP_HASH_HELP: String =
+    |usage: blorp dep hash [PACKAGE | PATH]
+    |
+    |Prints the canonical `sha256:<64-hex>` digest of a package directory or
+    |`.blorpkg` archive. Arguments containing `/`, starting with `.`, or ending
+    |with `.blorpkg` are always treated as paths; a bare name matches
+    |`[packages.<name>]` in blorp.toml first. With no argument, hashes the sole
+    |package in blorp.toml or `.` when none is declared.
+    |
+    |options:
+    |  -h, --help  show this help
+
+
+DEP_CHECK_HELP: String =
+    |usage: blorp dep check [PACKAGE] [--library-root DIRECTORY]
+    |
+    |Validates `[packages.PACKAGE]` (or every `[packages.*]` when omitted) against
+    |the `.brp`/`.md` content policy, 1 MiB archive limit, and full
+    |`DependencyModule` type and permission checking, printing its digest and
+    |exact `restrict_to = [...]` permissions.
+    |
+    |options:
+    |  --library-root DIRECTORY  use this standard library directory instead of the
+    |                            one built into blorp
+    |  -h, --help                show this help
+
+
+DEP_PACK_HELP: String =
+    |usage: blorp dep pack [PACKAGE] [--out-dir DIRECTORY] [--library-root DIRECTORY]
+    |
+    |Runs `blorp dep check`, writes deterministic `<name>-<version>.blorpkg`
+    |archives to `--out-dir` (default `.`), and prints the digest, inferred
+    |`restrict_to`, and a pasteable `blorp.toml` dependency entry.
+    |
+    |options:
+    |  --out-dir DIRECTORY       directory to write `<name>-<version>.blorpkg` into
+    |                            (default `.`)
+    |  --library-root DIRECTORY  use this standard library directory instead of the
+    |                            one built into blorp
+    |  -h, --help                show this help
+
+
+DEP_VENDOR_HELP: String =
+    |usage: blorp dep vendor [ALIAS]
+    |
+    |Copies verified cached dependencies into `vendor/<alias>/` without
+    |overwriting existing mismatched directories, printing a pasteable `blorp.toml`
+    |entry. With no argument, vendors all `from` archive dependencies.
+    |
+    |options:
+    |  -h, --help  show this help
+
+
+DEP_INSTALL_HELP: String =
+    |usage: blorp dep install [ALIAS]
+    |
+    |Verifies and installs `[dependencies]` (or `[dependencies.ALIAS]`) from
+    |blorp.toml into the shared package cache.
+    |
+    |options:
+    |  -h, --help  show this help
+
+
+private pure func has_help_flag(words: List[String]) -> Bool:
+    HELP_FLAGS.any_match(pure func(flag: String) -> Bool:
+        words.contains(flag)
+    )
+
+
+private pure func unknown_dep_subcommand(sub: String) -> String:
+    error_message(
+        "unknown `blorp dep` subcommand `${sub}`",
+        "run blorp help dep to list the subcommands"
+    )
+
+
+---
+Returns the help page for a `blorp dep` subcommand (`blorp help dep SUBCOMMAND`).
+---
+pure func parse_dep_help(sub: String) -> Result[String, String]:
+    match sub:
+        "hash": Ok(DEP_HASH_HELP)
+        "check": Ok(DEP_CHECK_HELP)
+        "pack": Ok(DEP_PACK_HELP)
+        "vendor": Ok(DEP_VENDOR_HELP)
+        "install": Ok(DEP_INSTALL_HELP)
+        _: Err(unknown_dep_subcommand(sub))
+
+
+private pure func parse_single_positional(
+    words: List[String],
+    command_label: String,
+    placeholder: String
+) -> Result[Option[String], String]:
+    match words:
+        []:
+            Ok(None)
+        [first]:
+            if first.starts_with("-"):
+                Err(unknown_option(first, command_label))
+            else:
+                Ok(Some(first))
+        [first, extra, ..._]:
+            if first.starts_with("-"):
+                Err(unknown_option(first, command_label))
+            else if extra.starts_with("-"):
+                Err(unknown_option(extra, command_label))
+            else:
+                Err(
+                    error_message(
+                        "blorp ${command_label} takes at most one ${placeholder}, but `${extra}` follows `${first}`",
+                        "run blorp help ${command_label} for usage"
+                    )
+                )
+
+
+private record CheckPackOptions {
+    package_name: Option[String],
+    out_dir: Option[String],
+    library_root: Option[String]
+}
+
+
+private pure func read_check_pack_options(
+    words: List[String],
+    allow_out_dir: Bool,
+    command_label: String,
+    options: CheckPackOptions
+) -> Result[CheckPackOptions, String]:
+    match words:
+        []:
+            Ok(options)
+        ["--out-dir", ...following]:
+            if allow_out_dir:
+                single_option_value("--out-dir", "DIRECTORY", options.out_dir, following).and_then(
+                    pure func(dir: String): following
+                        .drop(1)
+                        .read_check_pack_options(
+                            allow_out_dir,
+                            command_label,
+                            { options | out_dir = Some(dir) }
+                        )
+                )
+            else:
+                Err(unknown_option("--out-dir", command_label))
+        ["-o", ..._]:
+            if allow_out_dir:
+                Err(
+                    error_message(
+                        "unknown option `-o` for blorp dep pack",
+                        "use `--out-dir DIRECTORY` to choose where `<name>-<version>.blorpkg` is written"
+                    )
+                )
+            else:
+                Err(unknown_option("-o", command_label))
+        ["--library-root", ...following]:
+            single_option_value("--library-root", "DIRECTORY", options.library_root, following).and_then(
+                pure func(dir: String): following
+                    .drop(1)
+                    .read_check_pack_options(
+                        allow_out_dir,
+                        command_label,
+                        { options | library_root = Some(dir) }
+                    )
+            )
+        [word, ...rest]:
+            if word.starts_with("-"):
+                Err(unknown_option(word, command_label))
+            else:
+                match options.package_name:
+                    None:
+                        rest.read_check_pack_options(
+                            allow_out_dir,
+                            command_label,
+                            { options | package_name = Some(word) }
+                        )
+                    Some(previous):
+                        Err(
+                            error_message(
+                                "blorp ${command_label} takes at most one package name, but `${word}` follows `${previous}`",
+                                "run blorp help ${command_label} for usage"
+                            )
+                        )
+
+
+private EMPTY_CHECK_PACK_OPTIONS: CheckPackOptions = {
+    package_name = None,
+    out_dir = None,
+    library_root = None
+}
+
+
+---
+Parses arguments following `blorp dep`.
+---
+pure func parse_dep(words: List[String]) -> Result[DepCommand, String]:
+    match words:
+        []:
+            Err(DEP_HELP)
+        [sub, ...rest]:
+            if HELP_FLAGS.contains(sub):
+                Ok(ShowDepHelp(DEP_HELP))
+            else:
+                match sub:
+                    "hash":
+                        if has_help_flag(rest):
+                            Ok(ShowDepHelp(DEP_HASH_HELP))
+                        else:
+                            parse_single_positional(rest, "dep hash", "package or path").map(
+                                pure func(target: Option[String]) -> DepCommand:
+                                    DepHashCmd({ target = target })
+                            )
+                    "check":
+                        if has_help_flag(rest):
+                            Ok(ShowDepHelp(DEP_CHECK_HELP))
+                        else:
+                            rest
+                                .read_check_pack_options(
+                                    False,
+                                    "dep check",
+                                    EMPTY_CHECK_PACK_OPTIONS
+                                )
+                                .map(pure func(opts: CheckPackOptions) -> DepCommand:
+                                    DepCheckCmd({
+                                        package_name = opts.package_name,
+                                        library = library_source(opts.library_root)
+                                    })
+                                )
+                    "pack":
+                        if has_help_flag(rest):
+                            Ok(ShowDepHelp(DEP_PACK_HELP))
+                        else:
+                            rest
+                                .read_check_pack_options(True, "dep pack", EMPTY_CHECK_PACK_OPTIONS)
+                                .map(pure func(opts: CheckPackOptions) -> DepCommand:
+                                    DepPackCmd({
+                                        package_name = opts.package_name,
+                                        out_dir = opts.out_dir.get_or("."),
+                                        library = library_source(opts.library_root)
+                                    })
+                                )
+                    "vendor":
+                        if has_help_flag(rest):
+                            Ok(ShowDepHelp(DEP_VENDOR_HELP))
+                        else:
+                            parse_single_positional(rest, "dep vendor", "dependency alias").map(
+                                pure func(dep_alias: Option[String]) -> DepCommand:
+                                    DepVendorCmd({ dep_alias = dep_alias })
+                            )
+                    "install":
+                        if has_help_flag(rest):
+                            Ok(ShowDepHelp(DEP_INSTALL_HELP))
+                        else:
+                            parse_single_positional(rest, "dep install", "dependency alias").map(
+                                pure func(dep_alias: Option[String]) -> DepCommand:
+                                    DepInstallCmd({ dep_alias = dep_alias })
+                            )
+                    _:
+                        if sub.starts_with("-"):
+                            Err(unknown_option(sub, "dep"))
+                        else:
+                            Err(unknown_dep_subcommand(sub))

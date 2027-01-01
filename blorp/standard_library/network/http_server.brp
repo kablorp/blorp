@@ -1,0 +1,667 @@
+---
+The HTTP/1.1 connection server: `serve_http` and `serve_http_at` serve HTTP/1.1
+over a lent `Listener` or a bound address, calling the program's `answer` once
+per request on each connection's own fiber.
+
+Each connection reads requests whole with `network/http`'s reader, calls
+`answer`, writes the response with its writer, and keeps the connection for the
+next request when HTTP allows. Import it as
+`network/http_server: DEFAULT_SERVER_SETTINGS, Request, serve_http, serve_http_at`.
+
+`serve_http_streamed` and `serve_http_streamed_at` call `answer` once a request's head
+has arrived, before its content, and lend it the `HttpExchange`.
+---
+import:
+    _base: Int, UInt8, List, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    bytes: Bytes, from_list, to_list
+    first: cancelled
+    network/_http_exchange:
+        BodyStep(BodyRead, BodyRefused, Stop),
+        ExchangeConfig,
+        LINGER_TIMEOUT,
+        NextHead(HeadRead, NoMore),
+        exchange_over,
+        next_head,
+        read_whole_body,
+        refuse,
+        send_response
+    network/_reading: receive_plainly, unread_from
+    network/http:
+        BodyPosition(AfterBody),
+        DEFAULT_LIMITS,
+        Exchange,
+        Framing(Length),
+        INTERNAL_SERVER_ERROR,
+        Limits,
+        MessageFault(BodyTooLarge),
+        Rejection,
+        RequestHead,
+        Response,
+        body_start,
+        keeps_connection,
+        write_response
+    network/ip_address: IpAddress
+    network/tcp:
+        Connection,
+        ConnectionError,
+        ListenError,
+        Listener,
+        Received,
+        discard_input,
+        finish_sending,
+        peer_address,
+        send,
+        serve,
+        serve_at
+    time: Duration, Instant, elapsed, now, seconds
+
+
+---
+A request with all its content, and who sent it.
+---
+record Request {
+    head: RequestHead,
+    body: Bytes,
+    peer: IpAddress
+}
+
+
+---
+How long each wait of a connection may take, how large a request may be, and
+what to do with a request the server refuses.
+---
+record ServerSettings {
+    limits: Limits,
+    -- How long a kept connection may wait for its next request's first byte.
+    idle_timeout: Duration,
+    -- How long a request may take to arrive, from when the server starts reading
+    -- it to its last byte: for a connection's first request, from its accept; for a
+    -- later one, from its first byte, or from the end of the previous response when
+    -- it is already buffered. What is left when a streamed request's head has arrived is
+    -- counted again from `answer_whole`.
+    request_timeout: Duration,
+    -- How long one response's send may take.
+    send_timeout: Duration,
+    -- Called for each refused request, after its answer is sent.
+    on_rejection: (Rejection, IpAddress) -> Void
+}
+
+
+private pure func ignore_rejection(rejection: Rejection, peer: IpAddress) -> Void:
+    void
+
+
+DEFAULT_SERVER_SETTINGS: ServerSettings = {
+    limits = DEFAULT_LIMITS,
+    idle_timeout = seconds(60),
+    request_timeout = seconds(30),
+    send_timeout = seconds(30),
+    on_rejection = ignore_rejection
+}
+
+
+---
+How a handler of `serve_http_streamed` answers. An ordinary answer is
+`Whole(response)`; the other kind comes only from this module, which has already
+answered, or ended, the request.
+---
+union Answer:
+    Whole(Response)
+    private Sent
+
+
+---
+One request and its response, lent to a handler of `serve_http_streamed`.
+---
+resource union HttpExchange:
+    private Underlying(Connection, RequestProgress, ExchangeParts)
+
+
+private record ExchangeParts {
+    head: RequestHead,
+    peer: IpAddress,
+    settings: ServerSettings,
+    -- What was left of `request_timeout` when the head had been read.
+    time_left: Duration
+}
+
+
+---
+Serves HTTP/1.1 on `listener` as `serve` does, at most `limit` connections at
+once, calling `answer` once per request on the connection's own fiber. Returns
+only when this task is cancelled and every handler has returned, so call it as a
+`first:` branch or through `serve_http_at` in one. Since `answer` runs only while
+serving, it may capture services and worker groups.
+---
+func serve_http(
+    listener: Listener,
+    limit: Int,
+    settings: ServerSettings,
+    answer: (Request) -> Response
+) -> Void:
+    -- `answer` is designated as a `ServiceTask` in `check.brp` and `serve_http`
+    -- is designated as a race-safe resource call; both are sound only while
+    -- `serve_http` joins every connection fiber before returning and never keeps `answer`.
+    listener.serve(limit, func(connection: Connection) -> Void:
+        serve_connection(connection, settings, answer)
+    )
+
+
+---
+Listens on `port` of `address` and serves HTTP/1.1 there, as `serve_http` does;
+an `Err` says why it could not listen.
+---
+func serve_http_at(
+    address: IpAddress,
+    port: Int,
+    limit: Int,
+    settings: ServerSettings,
+    answer: (Request) -> Response
+) -> Result[Void, ListenError]:
+    -- `answer` is designated as a `ServiceTask` in `check.brp`; sound only while
+    -- `serve_http_at` joins every connection fiber before returning and never keeps `answer`.
+    serve_at(address, port, limit, func(connection: Connection) -> Void:
+        serve_connection(connection, settings, answer)
+    )
+
+
+---
+Serves as `serve_http` does, for a handler that is called once a request's head has
+arrived, before its content. The handler is lent the exchange, and must return an
+`Answer`: what `answer_whole` gives, or a `Whole` response. A response to a request whose
+content was not read closes the connection, so that content is never taken for the next
+request.
+---
+func serve_http_streamed(
+    listener: Listener,
+    limit: Int,
+    settings: ServerSettings,
+    answer: (RequestHead, IpAddress, HttpExchange) -> Answer
+) -> Void:
+    -- Designated in `check.brp` as `serve_http` is, and sound for the same reasons.
+    listener.serve(limit, func(connection: Connection) -> Void:
+        stream(connection, settings, answer)
+    )
+
+
+---
+Listens on `port` of `address` and serves HTTP/1.1 there, as `serve_http_streamed`
+does; an `Err` says why it could not listen.
+---
+func serve_http_streamed_at(
+    address: IpAddress,
+    port: Int,
+    limit: Int,
+    settings: ServerSettings,
+    answer: (RequestHead, IpAddress, HttpExchange) -> Answer
+) -> Result[Void, ListenError]:
+    -- Designated in `check.brp` as `serve_http_at` is, and sound for the same reasons.
+    serve_at(address, port, limit, func(connection: Connection) -> Void:
+        stream(connection, settings, answer)
+    )
+
+
+---
+Reads the request whole and answers with `answer`, exactly as `serve_http` does: the
+same limits, deadline and refusals. What `request_timeout` had left when the head had
+arrived is counted from this call, so a handler's own work before it is not the client's.
+The response is sent when the handler returns this `Answer`; one that is not returned is
+not sent.
+
+Content is read once: a second call for one request does not run its `answer`, and gives a
+500. Once a response has begun, a call does nothing but cut the connection.
+---
+func answer_whole(exchange: HttpExchange, answer: scoped (Request) -> Response) -> Answer:
+    match exchange:
+        HttpExchange.Underlying(connection, state, parts):
+            head = parts.head
+            peer = parts.peer
+
+            if state.response_stage() != Unanswered:
+                state.set_response_stage(Cut)
+                Sent
+            else if state.body_stage() != Unread:
+                Whole({ status = INTERNAL_SERVER_ERROR, fields = [], body = EMPTY_BYTES })
+            else if body_start(head.framing) == AfterBody:
+                state.set_body_stage(WhollyRead)
+                Whole(answer({ head = head, body = EMPTY_BYTES, peer = peer }))
+            else:
+                match read_content(connection, state, parts):
+                    Some(body): Whole(answer({ head = head, body = body, peer = peer }))
+                    None: Sent
+
+
+private func serve_connection(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response
+) -> Void:
+    -- Keep every callback inline so specialize emits StaticCallable / direct C calls
+    -- with zero closure-environment heap allocations on the TCP hot path.
+    exchange_over(
+        void,
+        exchange_config(settings, settings.limits),
+        connection.peer_address(),
+        func(head: RequestHead, body: Bytes, peer: IpAddress) -> Response:
+            answer({ head = head, body = body, peer = peer })
+        ,
+        func(_: Void, timeout: Duration) -> Result[(Void, Received), ConnectionError]:
+            receive_plainly(connection, timeout)
+        ,
+        func(_: Void, bytes: Bytes, timeout: Duration) -> (Void, Result[Void, ConnectionError]):
+            (void, send(connection, bytes, timeout))
+        ,
+        func(_: Void) -> Duration:
+            elapsed()
+        ,
+        func(_: Void) -> Option[Instant]:
+            Some(now())
+        ,
+        func(_: Void) -> Bool:
+            cancelled()
+        ,
+        pure func(_: Void) -> Bool:
+            Bool.False
+        ,
+        pure func(_: Void) -> Void:
+            void
+        ,
+        pure func(_: Void, _: Rejection, _: IpAddress) -> Void:
+            void
+        ,
+        pure func(_: Void, _: Bool) -> Void:
+            void
+        ,
+        func(_: Void, linger: Duration) -> Void:
+            connection.finish_sending()
+            connection.discard_input(linger)
+    )
+
+
+-- `limits` stand apart from the settings' own, since a streamed request's head is read
+-- with no limit on its content.
+private pure func exchange_config(settings: ServerSettings, limits: Limits) -> ExchangeConfig:
+    {
+        limits = limits,
+        idle_timeout = settings.idle_timeout,
+        request_timeout = settings.request_timeout,
+        send_timeout = settings.send_timeout,
+        on_rejection = settings.on_rejection
+    }
+
+
+private EMPTY_BYTES: Bytes = from_list([])
+
+-- The largest `Int`.
+private UNLIMITED: Int = 9_223_372_036_854_775_807
+
+
+-- What changes between calls on one exchange, in the runtime's table: the content that
+-- has arrived and not been read, and the two stages below. It holds a slot and its
+-- generation, lent, and every operation checks them: a handle that is not live finds
+-- nothing. One connection has one, which it uses for each of its requests in turn.
+private resource union RequestProgress:
+    State(Int)
+
+
+-- How far a request's content has been read. It is read once.
+private fixed union BodyStage:
+    Unread
+    BodyReading
+    WhollyRead
+
+
+-- How far the response to a request has gone.
+private fixed union ResponseStage:
+    Unanswered
+    Sending
+    -- No more may be sent: the connection closes, and the next request is not read.
+    Cut
+    SentKeeping
+    SentClosing
+
+
+private func native_open() -> Result[Int, Int]:
+    builtin("progress.open")
+
+
+private func native_close(state: Int) -> Result[Void, Int]:
+    builtin("progress.close")
+
+
+private func native_put_unread(state: Int, unread: List[UInt8]) -> Result[Void, Int]:
+    builtin("progress.put_unread")
+
+
+private func native_take_unread(state: Int) -> Result[List[UInt8], Int]:
+    builtin("progress.take_unread")
+
+
+private func native_count(state: Int, index: Int) -> Result[Int, Int]:
+    builtin("progress.count")
+
+
+private func native_set_count(state: Int, index: Int, value: Int) -> Result[Void, Int]:
+    builtin("progress.set_count")
+
+
+-- The counts of a state that hold its stages.
+private BODY_STAGE_COUNT: Int = 0
+private RESPONSE_STAGE_COUNT: Int = 1
+
+
+-- Only for a primitive's argument: once read, the number is a plain value.
+private func handle(state: RequestProgress) -> Int:
+    match state:
+        State(number): number
+
+
+-- Opens a state, runs `body`, and closes it: the only way to get one. When none can be
+-- opened `body` does not run.
+private func with_progress(body: scoped (RequestProgress) -> Void) -> Void:
+    match native_open():
+        Ok(number):
+            body(RequestProgress.State(number))
+            close_progress(RequestProgress.State(number))
+        Err(_):
+            void
+
+
+private func close_progress(state: RequestProgress) -> Void:
+    closed = native_close(state.handle())
+    void
+
+
+-- The stages of a state that is not live, or whose number no stage has, are those from
+-- which nothing is read or sent: `BodyReading` and `Cut`. So a failed operation needs no
+-- report of its own.
+private func body_stage(state: RequestProgress) -> BodyStage:
+    match native_count(state.handle(), BODY_STAGE_COUNT):
+        Ok(0): Unread
+        Ok(2): WhollyRead
+        _: BodyReading
+
+
+private func set_body_stage(state: RequestProgress, stage: BodyStage) -> Void:
+    number = match stage:
+        Unread: 0
+        BodyReading: 1
+        WhollyRead: 2
+
+    set = native_set_count(state.handle(), BODY_STAGE_COUNT, number)
+    void
+
+
+private func response_stage(state: RequestProgress) -> ResponseStage:
+    match native_count(state.handle(), RESPONSE_STAGE_COUNT):
+        Ok(0): Unanswered
+        Ok(1): Sending
+        Ok(3): SentKeeping
+        Ok(4): SentClosing
+        _: Cut
+
+
+private func set_response_stage(state: RequestProgress, stage: ResponseStage) -> Void:
+    number = match stage:
+        Unanswered: 0
+        Sending: 1
+        Cut: 2
+        SentKeeping: 3
+        SentClosing: 4
+
+    set = native_set_count(state.handle(), RESPONSE_STAGE_COUNT, number)
+    void
+
+
+private func put_unread(state: RequestProgress, unread: Bytes) -> Void:
+    kept = native_put_unread(state.handle(), unread.to_list())
+    void
+
+
+-- None when the state is not live, which is not the same as nothing unread: read as empty,
+-- content would be read from its middle.
+private func take_unread(state: RequestProgress) -> Option[Bytes]:
+    match native_take_unread(state.handle()):
+        Ok(unread): Some(from_list(unread))
+        Err(_): None
+
+
+-- Called once for each request, before its handler.
+private func begin_request(state: RequestProgress) -> Void:
+    state.set_body_stage(Unread)
+    state.set_response_stage(Unanswered)
+
+
+-- The only way to begin a response. True once per request; after that it sets `Cut`.
+private func start_response(state: RequestProgress) -> Bool:
+    if state.response_stage() == Unanswered:
+        state.set_response_stage(Sending)
+        True
+    else:
+        state.set_response_stage(Cut)
+        False
+
+
+-- Serves one connection. With no state to be had it sends nothing, and the connection
+-- closes: a 503 would answer a client that has not asked.
+private func stream(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (RequestHead, IpAddress, HttpExchange) -> Answer
+) -> Void:
+    with_progress(func(state: RequestProgress) -> Void:
+        stream_requests(connection, state, settings, answer)
+    )
+
+
+-- `exchange_over`'s loop, with the handler before the content. Its callbacks are inline, as
+-- `serve_connection`'s are and for the same reason.
+private func stream_requests(
+    connection: Connection,
+    state: RequestProgress,
+    settings: ServerSettings,
+    answer: (RequestHead, IpAddress, HttpExchange) -> Answer
+) -> Void:
+    -- `answer_whole` applies the limit on content, before it sends a 100.
+    head_config = exchange_config(settings, { settings.limits | body_bytes = UNLIMITED })
+    peer = connection.peer_address()
+    var opened = True
+    var buffered = EMPTY_BYTES
+    var start = 0
+
+    while True:
+        next = next_head(
+            void,
+            head_config,
+            peer,
+            opened,
+            buffered,
+            start,
+            func(_: Void, timeout: Duration) -> Result[(Void, Received), ConnectionError]:
+                receive_plainly(connection, timeout)
+            ,
+            func(_: Void, bytes: Bytes, timeout: Duration) -> (Void, Result[Void, ConnectionError]):
+                (void, send(connection, bytes, timeout))
+            ,
+            func(_: Void) -> Duration:
+                elapsed()
+            ,
+            func(_: Void) -> Option[Instant]:
+                Some(now())
+            ,
+            pure func(_: Void) -> Bool:
+                False
+            ,
+            pure func(_: Void, _: Rejection, _: IpAddress) -> Void:
+                void
+        )
+
+        opened = False
+        buffered = EMPTY_BYTES
+        start = 0
+
+        match next:
+            NoMore(_):
+                break
+            HeadRead(_, head, received, content_start, deadline):
+                state.begin_request()
+                has_content = body_start(head.framing) != AfterBody
+
+                -- Only content passes through the state: the bytes after a request without
+                -- any stay here, so a pipelined GET copies nothing.
+                if has_content:
+                    state.put_unread(received.slice(content_start, received.length()))
+                else:
+                    match unread_from(received, content_start):
+                        (kept, next_start):
+                            if next_start < kept.length():
+                                buffered = kept
+                                start = next_start
+
+                parts: ExchangeParts = {
+                    head = head,
+                    peer = peer,
+                    settings = settings,
+                    time_left = deadline - elapsed()
+                }
+
+                match answer(head, peer, HttpExchange.Underlying(connection, state, parts)):
+                    Whole(response): send_whole(connection, state, parts, response)
+                    Sent: void
+
+                -- The state alone says whether a response was sent: an `Answer` is a plain
+                -- value, which a handler can have kept from another request.
+                if state.response_stage() != SentKeeping:
+                    break
+
+                if has_content:
+                    match state.take_unread():
+                        Some(unread): buffered = unread
+                        None: break
+
+    connection.finish_sending()
+    connection.discard_input(LINGER_TIMEOUT)
+
+
+-- Sends a whole response, unless one has begun.
+private func send_whole(
+    connection: Connection,
+    state: RequestProgress,
+    parts: ExchangeParts,
+    response: Response
+) -> Void:
+    if state.start_response():
+        about: Exchange = {
+            head = parts.head,
+            body_read = state.body_stage() == WhollyRead,
+            closing = cancelled()
+        }
+
+        (_, outcome) = send_response(
+            void,
+            write_response(response, about, Some(now())),
+            parts.settings.send_timeout,
+            func(_: Void, bytes: Bytes, timeout: Duration) -> (Void, Result[Void, ConnectionError]):
+                (void, send(connection, bytes, timeout))
+            ,
+            func(_: Void) -> Duration:
+                elapsed()
+        )
+
+        stage: ResponseStage = match outcome:
+            Err(_):
+                Cut
+            Ok(_):
+                if keeps_connection(about):
+                    SentKeeping
+                else:
+                    SentClosing
+
+        state.set_response_stage(stage)
+
+
+-- The whole content of a request that has some, unread and unanswered. None when there is
+-- no response to give: the content was refused, and answered here, or it did not arrive.
+private func read_content(
+    connection: Connection,
+    state: RequestProgress,
+    parts: ExchangeParts
+) -> Option[Bytes]:
+    limits = parts.settings.limits
+
+    is_over_limit = match parts.head.framing:
+        Length(length): length > limits.body_bytes
+        _: False
+
+    if is_over_limit:
+        refuse_content(connection, state, parts, Rejection.InvalidMessage(BodyTooLarge))
+        None
+    else:
+        state.set_body_stage(BodyReading)
+
+        match state.take_unread():
+            None:
+                None
+            Some(received):
+                match read_whole_body(
+                    void,
+                    parts.head,
+                    received,
+                    0,
+                    elapsed() + parts.time_left,
+                    limits,
+                    parts.settings.send_timeout,
+                    func(_: Void, timeout: Duration) -> Result[(Void, Received), ConnectionError]:
+                        receive_plainly(connection, timeout)
+                    ,
+                    func(
+                        _: Void,
+                        bytes: Bytes,
+                        timeout: Duration
+                    ) -> (Void, Result[Void, ConnectionError]):
+                        (void, send(connection, bytes, timeout))
+                    ,
+                    func(_: Void) -> Duration:
+                        elapsed()
+                    ,
+                    pure func(_: Void) -> Void:
+                        void
+                ):
+                    BodyRead(_, body, buffer, after):
+                        state.put_unread(buffer.slice(after, buffer.length()))
+                        state.set_body_stage(WhollyRead)
+                        Some(body)
+                    BodyRefused(_, rejection):
+                        refuse_content(connection, state, parts, rejection)
+                        None
+                    Stop(_):
+                        state.set_response_stage(Cut)
+                        None
+
+
+-- Answers a request whose content is refused, unless a response has begun.
+private func refuse_content(
+    connection: Connection,
+    state: RequestProgress,
+    parts: ExchangeParts,
+    rejection: Rejection
+) -> Void:
+    if state.start_response():
+        settings = parts.settings
+
+        refuse(
+            void,
+            exchange_config(settings, settings.limits),
+            parts.peer,
+            rejection,
+            func(_: Void, bytes: Bytes, timeout: Duration) -> (Void, Result[Void, ConnectionError]):
+                (void, send(connection, bytes, timeout))
+            ,
+            func(_: Void) -> Option[Instant]:
+                Some(now())
+            ,
+            pure func(_: Void, _: Rejection, _: IpAddress) -> Void:
+                void
+        )
+
+        state.set_response_stage(SentClosing)

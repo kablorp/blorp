@@ -1,0 +1,93 @@
+-- The SIGPIPE guard, which process.capture_command, print, print_error and the
+-- console's stream helpers use; process.run and exit_interrupted flush through
+-- those helpers. Since every writer of the standard outputs selects it, it also
+-- fills a closed standard descriptor.
+
+
+-- Emitted once, however many operations use it. The leading blank line keeps
+-- each #include at the start of a line. Every function is static: every
+-- operation that lists the fragment calls blorp_guard_sigpipe, itself or through
+-- STDOUT_EXIT_RUNTIME or the console's stream helpers.
+SIGPIPE_GUARD_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <fcntl.h>
+        |#include <pthread.h>
+        |#include <signal.h>
+        |#include <string.h>
+        |#include <unistd.h>
+        |/* A closed standard input, output or error leaves its descriptor free for the next file the
+        | * program opens, which would then be read as input or written into by print. So before main,
+        | * /dev/null takes each closed one: reads of it end at once and writes to it are dropped. open
+        | * gives the lowest free descriptor, and going upwards leaves none free below the closed one it
+        | * has reached. A failed open is ignored, since a program does not stop for this: the
+        | * descriptor stays closed, as it was. */
+        |__attribute__((constructor)) static void blorp_fill_closed_standards(void) {
+        |    for (int standard = STDIN_FILENO; standard <= STDERR_FILENO; standard++) {
+        |        if (fcntl(standard, F_GETFD) == -1 && errno == EBADF) {
+        |            (void)open("/dev/null", O_RDWR);
+        |        }
+        |    }
+        |}
+        |/* A write to a reader that has gone (a child that closed its stdin, or our own stdout's
+        | * pipe) raises SIGPIPE, which by default ends the program. So before its first such write
+        | * a program catches SIGPIPE with a handler that does nothing, as Go's runtime does, and the
+        | * write fails with EPIPE. The handler serves every thread: Linux sends the signal to the
+        | * writer, macOS to any thread that leaves it unblocked. It is installed only over the
+        | * default disposition: an inherited SIG_IGN already keeps the program alive. exec resets a
+        | * caught signal to its default, so a launched program starts as before (SIG_IGN would
+        | * survive exec). sigaction fails only for a bad signal or pointer, so its result is unused. */
+        |static void blorp_sigpipe_on_signal(int number) {
+        |    (void)number;
+        |}
+        |static void blorp_sigpipe_catch(void) {
+        |    struct sigaction current;
+        |    if (sigaction(SIGPIPE, NULL, &current) != 0 || (current.sa_flags & SA_SIGINFO) != 0 ||
+        |        current.sa_handler != SIG_DFL) {
+        |        return;
+        |    }
+        |    struct sigaction action;
+        |    memset(&action, 0, sizeof action);
+        |    action.sa_handler = blorp_sigpipe_on_signal;
+        |    /* SA_RESTART: the console's no-retry-on-EINTR rule relies on it. */
+        |    action.sa_flags = SA_RESTART;
+        |    (void)sigfillset(&action.sa_mask);
+        |    (void)sigaction(SIGPIPE, &action, NULL);
+        |}
+        |static pthread_once_t blorp_sigpipe_once = PTHREAD_ONCE_INIT;
+        |/* Before each write a gone reader may refuse. */
+        |static void blorp_guard_sigpipe(void) {
+        |    (void)pthread_once(&blorp_sigpipe_once, blorp_sigpipe_catch);
+        |}
+        |
+
+
+-- Emitted once whenever a program calls print or a console operation (or
+-- process.run, exit_interrupted or terminal entry, which flush stdout). A failed
+-- fflush keeps the buffer, which stdio's own flush at exit would send again;
+-- fclose flushes once and removes the stream, leaving nothing for stdio. The
+-- SIGPIPE handler alone would let the program exit with its status: that second
+-- send would be refused with EPIPE too. The only
+-- other atexit handler, the terminal's (terminal/input.brp), is registered after this
+-- one, so it runs first: it flushes stdout through blorp_console_flush_stream,
+-- then may leave the alternate screen by write(2). Nothing that runs after this
+-- one writes stdout; keep it that way. It allocates nothing, and the leak
+-- check, which runs inside main, has finished.
+STDOUT_EXIT_RUNTIME: String =
+    raw
+        |
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |static pthread_once_t blorp_stdout_exit_once = PTHREAD_ONCE_INIT;
+        |static void blorp_stdout_close(void) {
+        |    blorp_guard_sigpipe();
+        |    (void)fclose(stdout);
+        |}
+        |static void blorp_stdout_register_exit(void) {
+        |    (void)atexit(blorp_stdout_close);
+        |}
+        |static void blorp_guard_stdout_exit(void) {
+        |    (void)pthread_once(&blorp_stdout_exit_once, blorp_stdout_register_exit);
+        |}
+        |

@@ -1,0 +1,180 @@
+---
+`forwarded_client`: which `x-forwarded-for` entry is believed for each number of trusted
+proxies, that nothing a client writes to the left of it is ever taken, how lines, spaces
+and empty entries count, and every case that gives the connection's own address.
+
+Each request head is read from bytes by `network/http`, as a server reads it.
+---
+import:
+    bytes: String methods
+    list: repeat
+    network/forwarded: forwarded_client
+    network/http: DEFAULT_LIMITS, ReadOutcome(Complete, Incomplete, Rejected), read_request_head
+    network/ip_address: to_ip_address
+
+
+-- The address of the connection, a proxy's. Not a constant of `network/ip_address`, so
+-- that a fallback to anything but the `peer` passed in is seen.
+private PEER: String = "10.0.0.1"
+
+
+-- The client's address in a request with these field lines, each ending in CRLF, that
+-- arrived from PEER; None when the request head itself is refused, which no expected
+-- answer equals.
+private pure func client(lines: String, trusted_proxies: Int) -> Option[String]:
+    peer ?= PEER.to_ip_address()
+    received = "GET / HTTP/1.1\r\nHost: h\r\n${lines}\r\n".to_bytes()
+
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _): Some("${head.forwarded_client(peer, trusted_proxies)}")
+        Incomplete: None
+        Rejected(_): None
+
+
+pure test "a request without the field gives the peer":
+    assert client("", 1) == Some(PEER)
+
+
+pure test "no trusted proxy gives the peer":
+    lines = "X-Forwarded-For: 203.0.113.7\r\n"
+
+    assert client(lines, 0) == Some(PEER)
+    assert client(lines, -1) == Some(PEER)
+
+
+pure test "one proxy gives the rightmost entry":
+    assert client("X-Forwarded-For: 203.0.113.7\r\n", 1) == Some("203.0.113.7")
+
+
+pure test "two and three proxies count from the right":
+    lines = "X-Forwarded-For: 203.0.113.7, 198.51.100.1, 198.51.100.2\r\n"
+
+    assert client(lines, 2) == Some("198.51.100.1")
+    assert client(lines, 3) == Some("203.0.113.7")
+
+
+pure test "an entry the client forged to the left is not returned":
+    assert client("X-Forwarded-For: 6.6.6.6, 203.0.113.7\r\n", 1) == Some("203.0.113.7")
+
+    assert (
+        client("X-Forwarded-For: 6.6.6.6, 203.0.113.7, 198.51.100.1\r\n", 2)
+        == Some("203.0.113.7")
+    )
+
+
+pure test "lines of the field are joined in order":
+    lines = "X-Forwarded-For: 6.6.6.6, 203.0.113.7\r\nAccept: */*\r\nX-Forwarded-For: 198.51.100.1\r\n"
+
+    assert client(lines, 1) == Some("198.51.100.1")
+    assert client(lines, 2) == Some("203.0.113.7")
+    assert client(lines, 3) == Some("6.6.6.6")
+
+
+pure test "spaces and tabs round commas are not part of an entry":
+    lines = "X-Forwarded-For: 6.6.6.6 ,\t203.0.113.7\t , \t198.51.100.1\r\n"
+
+    assert client(lines, 2) == Some("203.0.113.7")
+
+
+pure test "the field name is matched in any case":
+    assert client("X-FORWARDED-FOR: 203.0.113.7\r\n", 1) == Some("203.0.113.7")
+
+
+pure test "an empty entry holds its place":
+    lines = "X-Forwarded-For: 6.6.6.6, , 198.51.100.1\r\n"
+
+    assert client(lines, 2) == Some(PEER)
+    assert client(lines, 3) == Some("6.6.6.6")
+    assert client("X-Forwarded-For: 6.6.6.6,\r\n", 1) == Some(PEER)
+    assert client("X-Forwarded-For:\r\n", 1) == Some(PEER)
+
+
+pure test "an entry that is not an address gives the peer":
+    assert client("X-Forwarded-For: 6.6.6.6, client.example\r\n", 1) == Some(PEER)
+    assert client("X-Forwarded-For: 6.6.6.6, unknown\r\n", 1) == Some(PEER)
+    assert client("X-Forwarded-For: 6.6.6.6, _hidden\r\n", 1) == Some(PEER)
+
+
+-- What one trusted proxy's entry gives.
+private pure func read(entry: String) -> Option[String]:
+    client("X-Forwarded-For: 6.6.6.6, ${entry}\r\n", 1)
+
+
+pure test "a port is dropped from an IPv4 entry":
+    assert read("203.0.113.7:4711") == Some("203.0.113.7")
+    assert read("203.0.113.7:0") == Some("203.0.113.7")
+    assert read("203.0.113.7:65535") == Some("203.0.113.7")
+    assert read("203.0.113.7:00080") == Some("203.0.113.7")
+
+
+pure test "a bracketed IPv6 entry is read, with a port or without":
+    assert read("[2001:db8::1]:443") == Some("2001:db8::1")
+    assert read("[2001:db8::1]") == Some("2001:db8::1")
+    assert read("[::ffff:203.0.113.7]:443") == Some("::ffff:203.0.113.7")
+
+
+pure test "a bare IPv6 address is never split into address and port":
+    assert read("::1:80") == Some("::1:80")
+    assert read("2001:db8::1:4711") == Some("2001:db8::1:4711")
+    -- Nine groups: only brackets may set a port off from an IPv6 address.
+    assert read("1:2:3:4:5:6:7:8:80") == Some(PEER)
+
+
+pure test "a port that is not one to five digits up to 65535 gives the peer":
+    assert read("203.0.113.7:65536") == Some(PEER)
+    assert read("203.0.113.7:000080") == Some(PEER)
+    assert read("203.0.113.7:") == Some(PEER)
+    assert read("203.0.113.7:+80") == Some(PEER)
+    assert read("203.0.113.7:-0") == Some(PEER)
+    assert read("203.0.113.7: 80") == Some(PEER)
+    assert read("[2001:db8::1]:65536") == Some(PEER)
+    assert read("[2001:db8::1]:") == Some(PEER)
+
+
+pure test "anything else round a port or brackets gives the peer":
+    assert read("client.example:80") == Some(PEER)
+    assert read(":80") == Some(PEER)
+    assert read("203.0.113.7 :80") == Some(PEER)
+    assert read("203.0.113.7:80x") == Some(PEER)
+    assert read("203.0.113.7:80/") == Some(PEER)
+    assert read("203.0.113.7:80:80") == Some(PEER)
+    assert read("[::1]x") == Some(PEER)
+    assert read("[::1]80") == Some(PEER)
+    assert read("[::1]:80x") == Some(PEER)
+    assert read("[::1] :80") == Some(PEER)
+    assert read("[::1") == Some(PEER)
+    assert read("[]:80") == Some(PEER)
+    assert read("[203.0.113.7]:80") == Some(PEER)
+    assert read("[client.example]:80") == Some(PEER)
+
+
+pure test "entries with ports are counted from the right like any other":
+    lines = "X-Forwarded-For: 6.6.6.6:1, 203.0.113.7:2, [2001:db8::9]:3\r\n"
+
+    assert client(lines, 1) == Some("2001:db8::9")
+    assert client(lines, 2) == Some("203.0.113.7")
+    assert client(lines, 3) == Some("6.6.6.6")
+    assert client(lines, 4) == Some(PEER)
+
+
+pure test "an IPv6 entry is read":
+    assert client("X-Forwarded-For: 6.6.6.6, 2001:DB8::1\r\n", 1) == Some("2001:db8::1")
+
+
+pure test "fewer entries than trusted proxies gives the peer":
+    lines = "X-Forwarded-For: 203.0.113.7, 198.51.100.1\r\n"
+
+    assert client(lines, 3) == Some(PEER)
+    assert client(lines, 1_000_000) == Some(PEER)
+
+
+pure test "a field of a thousand entries is counted from the right":
+    entries = repeat("6.6.6.6", 998)
+        .concat(["203.0.113.7", "198.51.100.1"])
+        .join(",")
+
+    lines = "X-Forwarded-For: ${entries}\r\n"
+
+    assert client(lines, 2) == Some("203.0.113.7")
+    assert client(lines, 1000) == Some("6.6.6.6")
+    assert client(lines, 1001) == Some(PEER)

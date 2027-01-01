@@ -1,0 +1,337 @@
+---
+The shape `@with_compatible` promises, checked where the function is declared:
+the last parameter is a `scoped` or `held` body taking the resource; the
+function returns what the body returns, `t` or `Result[t, e]`, the latter with
+a `pure (E) -> e` mapper before the body; and nothing else in the signature
+uses `t` or `e`, and the parameters before the mapper and the body fix every
+type parameter those two take. The first broken condition is the one reported; a
+function that breaks none gets its contract.
+---
+import:
+    bool: and, not
+    ../../syntax/syntax:
+        ParsedBinder,
+        ParsedFunction,
+        ParsedParameter,
+        Purity(Impure),
+        binder_span,
+        is_promised
+    ../ids: UnionId
+    ./errors:
+        CheckError,
+        OpenerCallback,
+        MapperFault(ImpureMapper, PromisedMapper, MapperArity, MapperResult),
+        UnfitOpener(
+            OpenerHasNoParameters,
+            OpenerNotCallback,
+            OpenerBodyNotLast,
+            OpenerBodyUnpromised,
+            OpenerBodyArity,
+            OpenerBodyResultFixed,
+            OpenerMapperMissing,
+            OpenerMapperUnfit,
+            OpenerReturnMismatch,
+            OpenerResultReused,
+            OpenerErrorReused,
+            OpenerTypeUnfixed
+        ),
+        CheckerInvariant(InvalidFunctionContract),
+        or_checker_invariant,
+        unfit_opener
+    ./model:
+        AggregateId(UnionAggregate),
+        FunctionSignature,
+        OpenerContract,
+        TypeParameterId,
+        TypeRef(CallableType, NominalType, ParameterType),
+        TypeUse,
+        mentions_type_parameter
+
+
+-- The types a `with` block chooses: the body's result and, when the opener can
+-- fail, its error.
+private record ChosenTypes {
+    result: TypeParameterId,
+    error: Option[TypeParameterId]
+}
+
+
+pure func check_opener_mark(
+    function: ParsedFunction,
+    signature: FunctionSignature,
+    result_owner: UnionId
+) -> Result[OpenerContract, CheckError]:
+    body ?= function.lending_body(signature)
+    body_index = signature.parameters.length() - 1
+
+    lent_type: TypeRef ?= match body.takes:
+        [taken]: Ok(taken)
+        _: Err(unfit_opener(body.binder.binder_span(), OpenerBodyArity(body)))
+
+    chosen ?= body.chosen_types(result_owner)
+
+    mapper_takes: List[TypeRef] ?= match chosen.error:
+        Some(error):
+            function
+                .error_mapper(signature, body, error)
+                .map(pure func(taken): [taken])
+        None:
+            Ok([])
+
+    _: Void ?= if signature.return_type.value_type == body.returns:
+        Ok(void)
+    else:
+        Err(
+            unfit_opener(
+                signature.return_type.span,
+                OpenerReturnMismatch(body.returns, signature.return_type.value_type)
+            )
+        )
+
+    -- The types of the arguments a `with` item writes.
+    leading = signature.parameters
+        .slice(0, body_index - mapper_takes.length())
+        .map(pure func(parameter: TypeUse) -> TypeRef:
+            parameter.value_type
+        )
+
+    -- Every type the other parameters hold, in parameter order.
+    others = leading
+        .concat(mapper_takes)
+        .concat([lent_type])
+
+    _: Void ?= match function.first_user(others, chosen.result):
+        Some(binder):
+            Err(
+                unfit_opener(
+                    binder.binder_span(),
+                    OpenerResultReused(binder, ParameterType(chosen.result))
+                )
+            )
+        None:
+            Ok(void)
+
+    reused_error: Option[(ParsedBinder, TypeParameterId)] = match chosen.error:
+        Some(error):
+            function
+                .first_user(others, error)
+                .map(pure func(binder: ParsedBinder) -> (ParsedBinder, TypeParameterId):
+                    (binder, error)
+                )
+        None:
+            None
+
+    _: Void ?= match reused_error:
+        Some((binder, error)):
+            Err(unfit_opener(binder.binder_span(), OpenerErrorReused(binder, ParameterType(error))))
+        None:
+            Ok(void)
+
+    -- A call takes no type argument, so the arguments a `with` item writes
+    -- must fix every type parameter the mapper and the body take.
+    unwritten = signature.type_parameters.find(pure func(parameter: TypeParameterId) -> Bool:
+        function
+            .first_user(leading, parameter)
+            .is_none()
+            .and(
+                function
+                    .first_user(others, parameter)
+                    .is_some()
+            )
+    )
+
+    unfixed: Option[(ParsedBinder, TypeParameterId)] = unwritten.and_then(
+        pure func(parameter: TypeParameterId) -> Option[(ParsedBinder, TypeParameterId)]:
+            function
+                .first_user(others, parameter)
+                .map(pure func(binder: ParsedBinder) -> (ParsedBinder, TypeParameterId):
+                    (binder, parameter)
+                )
+    )
+
+    _: Void ?= match unfixed:
+        Some((binder, parameter)):
+            Err(
+                unfit_opener(
+                    binder.binder_span(),
+                    OpenerTypeUnfixed(binder, ParameterType(parameter))
+                )
+            )
+        None:
+            Ok(void)
+
+    position = pure func(chosen_type: TypeParameterId) -> Result[Int, CheckError]:
+        signature.type_parameters
+            .index_of(chosen_type)
+            .or_checker_invariant(body.binder.binder_span(), InvalidFunctionContract)
+
+    result_parameter ?= position(chosen.result)
+
+    error_parameter: Option[Int] ?= match chosen.error:
+        Some(error): position(error).map(Some)
+        None: Ok(None)
+
+    Ok({ result_parameter = result_parameter, error_parameter = error_parameter })
+
+
+-- The last parameter, as the callback the resource is lent to.
+private pure func lending_body(
+    function: ParsedFunction,
+    signature: FunctionSignature
+) -> Result[OpenerCallback, CheckError]:
+    last = signature.parameters.length() - 1
+
+    match (function.parameters.get(last), signature.parameters.get(last)):
+        (Some(declared), Some(typed)):
+            lent: Option[OpenerCallback] = match typed.value_type:
+                CallableType(purity, takes, returns):
+                    if declared.promise.is_promised():
+                        Some({
+                            binder = declared.binder,
+                            promise = declared.promise,
+                            purity = purity,
+                            takes = takes,
+                            returns = returns
+                        })
+                    else:
+                        None
+                _:
+                    None
+
+            -- A promise on an earlier parameter means the body was written there.
+            earlier = function.parameters
+                .slice(0, last)
+                .find(pure func(parameter: ParsedParameter) -> Bool:
+                    parameter.promise.is_promised()
+                )
+
+            match (lent, earlier, typed.value_type):
+                (Some(body), _, _):
+                    Ok(body)
+                (None, Some(body), _):
+                    Err(
+                        unfit_opener(
+                            body.binder.binder_span(),
+                            OpenerBodyNotLast(body.binder, declared.binder)
+                        )
+                    )
+                (None, None, CallableType(_, _, _)):
+                    Err(
+                        unfit_opener(
+                            declared.binder.binder_span(),
+                            OpenerBodyUnpromised(declared.binder, typed.value_type)
+                        )
+                    )
+                (None, None, _):
+                    Err(
+                        unfit_opener(
+                            declared.binder.binder_span(),
+                            OpenerNotCallback(declared.binder)
+                        )
+                    )
+        _:
+            Err(
+                unfit_opener(
+                    function.function_name.span,
+                    OpenerHasNoParameters(function.function_name.id)
+                )
+            )
+
+
+private pure func chosen_types(
+    body: OpenerCallback,
+    result_owner: UnionId
+) -> Result[ChosenTypes, CheckError]:
+    var chosen: Option[ChosenTypes] = None
+    var returns_result: Bool = False
+
+    match body.returns:
+        ParameterType(result):
+            chosen = Some({ result = result, error = None })
+        NominalType(UnionAggregate(owner), [success, failure]):
+            if owner == result_owner:
+                returns_result = True
+
+                match (success, failure):
+                    (ParameterType(result), ParameterType(error)):
+                        if result != error:
+                            chosen = Some({ result = result, error = Some(error) })
+                    _:
+                        void
+        _:
+            void
+
+    chosen.to_result(
+        unfit_opener(body.binder.binder_span(), OpenerBodyResultFixed(body, returns_result))
+    )
+
+
+-- The parameter before the body, as the mapper of the opener's own error to
+-- `error`; the result is the type it maps from.
+private pure func error_mapper(
+    function: ParsedFunction,
+    signature: FunctionSignature,
+    body: OpenerCallback,
+    error: TypeParameterId
+) -> Result[TypeRef, CheckError]:
+    position = signature.parameters.length() - 2
+
+    missing = unfit_opener(
+        body.binder.binder_span(),
+        OpenerMapperMissing(body.binder, ParameterType(error))
+    )
+
+    match (function.parameters.get(position), signature.parameters.get(position)):
+        (Some(declared), Some(typed)):
+            match typed.value_type:
+                CallableType(purity, takes, returns):
+                    mapper: OpenerCallback = {
+                        binder = declared.binder,
+                        promise = declared.promise,
+                        purity = purity,
+                        takes = takes,
+                        returns = returns
+                    }
+
+                    refused = pure func(fault: MapperFault) -> Result[TypeRef, CheckError]:
+                        Err(
+                            unfit_opener(
+                                mapper.binder.binder_span(),
+                                OpenerMapperUnfit(fault, mapper, ParameterType(error))
+                            )
+                        )
+
+                    if purity == Impure:
+                        refused(ImpureMapper)
+                    else if declared.promise.is_promised():
+                        refused(PromisedMapper)
+                    else:
+                        match takes:
+                            [taken]:
+                                if returns == ParameterType(error):
+                                    Ok(taken)
+                                else:
+                                    refused(MapperResult)
+                            _:
+                                refused(MapperArity)
+                _:
+                    Err(missing)
+        _:
+            Err(missing)
+
+
+-- The first parameter whose entry in `others`, what it holds besides the body's
+-- result, mentions `chosen`.
+private pure func first_user(
+    function: ParsedFunction,
+    others: List[TypeRef],
+    chosen: TypeParameterId
+) -> Option[ParsedBinder]:
+    function.parameters
+        .zip(others)
+        .find(pure func(entry: (ParsedParameter, TypeRef)) -> Bool:
+            entry[1].mentions_type_parameter(chosen)
+        )
+        .map(pure func(entry: (ParsedParameter, TypeRef)) -> ParsedBinder:
+            entry[0].binder
+        )

@@ -1,0 +1,516 @@
+---
+An insertion-ordered map from Hashable keys to values.
+
+A key is hashed to find its slot and compared with == to tell collisions apart.
+Like a List, a Dict is a value: updated in place when unique, copied on write
+when shared.
+---
+-- Entries live in parallel Lists in first-insertion order and never move; an
+-- open-addressing index of slots finds one. Removal marks an entry dead and its
+-- slot DELETED; a rebuild copies the live entries, in order, into fresh Lists
+-- and a fresh index at 1/2 load. With no dead entry the Lists are kept and only
+-- the index is rebuilt.
+import:
+    _base: Int, String, List, Bool(True, False), Option(Some, None), Equatable, Hashable
+    debug as debug
+    int64: Int methods
+    list: repeat, List methods
+    order: max, min
+
+
+-- The 64-bit FNV prime, which string.brp's byte hash also uses.
+private HASH_COMBINE_PRIME: Int = 0x100_0000_01B3
+
+
+---
+Mixes `value` into `seed` for composite `Hashable` implementations.
+
+Start from 0 and combine every part in order, the first included. Combining
+two parts directly would be symmetric, since `(a + b) * p` equals `(b + a) * p`.
+Arithmetic wraps on overflow.
+---
+pure func combine_hash(seed: Int, value: Int) -> Int:
+    (seed + value) * HASH_COMBINE_PRIME
+
+
+-- Combines the length, then each element in order, so order counts and a leading
+-- element whose hash is 0 still changes the hash (`[]`, `[0]` and `[0, 0]` differ).
+-- It lives here, beside `combine_hash`: list.brp is imported by this module.
+implements Hashable for [element: Hashable]List[element]:
+    pure func hash(value: Self) -> Int:
+        var combined = combine_hash(0, value.length())
+
+        for element in value:
+            combined = combine_hash(combined, element.hash())
+
+        combined
+
+
+-- Slots are plain Ints because an `Option[Int]` per slot boxes every position.
+private EMPTY_SLOT: Int = -1
+
+private DELETED_SLOT: Int = -2
+
+-- Slot counts are 2^k - 1, so power-of-two strides still spread.
+private MINIMUM_SLOTS: Int = 7
+
+-- `dict` reserves at most this many entries (2^20, a 16 MB index); a
+-- larger request is a hint and the Dict grows when it fills. The clamp also keeps
+-- `count * 3` and the slot doubling from wrapping, which would loop `slot_count`.
+private MAXIMUM_RESERVED_ENTRIES: Int = 1048576
+
+-- Multiplying the hash by an odd constant before taking the remainder spreads
+-- sequential hashes, such as Int ids. Without it linear probing turns the keys
+-- 0..n into one run of occupied slots, and a lookup that starts inside the run
+-- walks to its end. This is the 64-bit golden-ratio constant.
+private HASH_SPREAD: Int = 0x9E37_79B9_7F4A_7C15
+
+-- A new entry may not push the entries, dead ones included, past 2/3 of the slots.
+private GROWTH_LOAD_NUMERATOR: Int = 2
+
+private GROWTH_LOAD_DENOMINATOR: Int = 3
+
+-- A rebuild leaves the live entries at 1/2 of the slots, so a churn of remove
+-- and set cannot trip another rebuild within a few operations.
+private REBUILT_LOAD_NUMERATOR: Int = 1
+
+private REBUILT_LOAD_DENOMINATOR: Int = 2
+
+-- Removal compacts once the dead entries outnumber the live ones, but never for
+-- fewer than this many.
+private MINIMUM_COMPACTION: Int = 8
+
+
+-- `values[i]` and `live[i]` belong to `keys[i]`. `slots[s]` is EMPTY_SLOT,
+-- DELETED_SLOT, or the position of the entry whose probe passes s.
+private record DictContents[k: Hashable, v] {
+    keys: List[k],
+    values: List[v],
+    live: List[Bool],
+    slots: List[Int],
+    dead_count: Int
+}
+
+
+---
+An insertion-ordered hash map from `Hashable` keys to values.
+---
+union Dict[k: Hashable, v]:
+    private Underlying(DictContents[k, v])
+
+
+-- The fewest slots, from MINIMUM_SLOTS in steps of 2^k - 1, that hold `count`
+-- entries within the load.
+private pure func slot_count(count: Int, numerator: Int, denominator: Int) -> Int:
+    var slots = MINIMUM_SLOTS
+
+    while count * denominator > slots * numerator:
+        slots = slots * 2 + 1
+
+    slots
+
+
+---
+Returns an empty dictionary.
+---
+pure func empty[k: Hashable]() -> Dict[k, v]:
+    dict(0)
+
+
+---
+Returns an empty dictionary sized to hold `initial_capacity` entries before growing.
+
+Capacities above the internal reservation cap are clamped as a hint and the
+dictionary grows as entries are inserted.
+---
+pure func dict[k: Hashable](initial_capacity: Int) -> Dict[k, v]:
+    no_keys: List[k] = []
+    no_values: List[v] = []
+    no_live: List[Bool] = []
+
+    size = slot_count(
+        initial_capacity
+            .min(MAXIMUM_RESERVED_ENTRIES)
+            .max(0),
+        GROWTH_LOAD_NUMERATOR,
+        GROWTH_LOAD_DENOMINATOR
+    )
+
+    Dict.Underlying({
+        keys = no_keys,
+        values = no_values,
+        live = no_live,
+        slots = repeat(EMPTY_SLOT, size),
+        dead_count = 0
+    })
+
+
+-- The key's hash as a non-negative remainder; hashes may be any signed Int.
+private pure func home_slot[k: Hashable](key: k, size: Int) -> Int:
+    remainder = (key.hash() * HASH_SPREAD) % size
+
+    if remainder < 0:
+        remainder + size
+    else:
+        remainder
+
+
+-- Linear probing steps to the next slot, wrapping at the end of the index.
+private pure func next_slot(slot: Int, size: Int) -> Int:
+    if slot + 1 == size:
+        0
+    else:
+        slot + 1
+
+
+-- The first EMPTY slot on `key`'s probe path in an index with no DELETED slots.
+-- An EMPTY slot always exists: at most 2/3 of the slots are occupied.
+private pure func free_slot[k: Hashable](slots: List[Int], key: k) -> Int:
+    size = slots.length()
+    var slot = key.home_slot(size)
+
+    while slots.get_or(slot, EMPTY_SLOT) != EMPTY_SLOT:
+        slot = slot.next_slot(size)
+
+    slot
+
+
+-- The slot holding `key`, or the EMPTY slot that ends its probe path, probing
+-- past DELETED slots. A new key never takes a DELETED slot: every entry, live or
+-- dead, owns exactly one non-EMPTY slot until the next rebuild, so an EMPTY
+-- slot always exists. `List.get_or` and `get` take defaults even in range: a slot
+-- is a remainder by the slot count and an entry position is below keys.length(),
+-- so the defaults are never read.
+private pure func probe[k: Hashable](contents: DictContents[k, v], key: k) -> Int:
+    size = contents.slots.length()
+    var slot = key.home_slot(size)
+    var searching: Bool = True
+
+    while searching:
+        position = contents.slots.get_or(slot, EMPTY_SLOT)
+
+        searching = if position == EMPTY_SLOT:
+            False
+        else if position == DELETED_SLOT:
+            True
+        else:
+            match contents.keys.get(position):
+                Some(candidate): candidate != key
+                None: False
+
+        if searching:
+            slot = slot.next_slot(size)
+
+    slot
+
+
+-- A fresh index at 1/2 load for `entry_keys`, every one live, with room for one more
+-- entry: each key's slot holds its position. Probing with `free_slot` is sound
+-- because a fresh index has no DELETED slots.
+private pure func fresh_index[k: Hashable](entry_keys: List[k]) -> List[Int]:
+    var slots = repeat(
+        EMPTY_SLOT,
+        (entry_keys.length() + 1).slot_count(REBUILT_LOAD_NUMERATOR, REBUILT_LOAD_DENOMINATOR)
+    )
+
+    var position = 0
+
+    for key in entry_keys:
+        slots = slots.set(slots.free_slot(key), position)
+        position = position + 1
+
+    slots
+
+
+-- The live entries in order, with a fresh index that has room for one more
+-- entry. With no dead entry the Lists are already compact and are kept, so only
+-- the index is new; otherwise the live entries go to fresh Lists. Nothing here
+-- updates a record field inside a loop: that stays quadratic (a known ownership
+-- limit), so it fills locals and builds the record once. The None arm of the
+-- compacting branch is unreachable: `index` is below keys.length().
+private pure func rebuilt[k: Hashable](old: DictContents[k, v]) -> DictContents[k, v]:
+    if old.dead_count == 0:
+        { old | slots = old.keys.fresh_index() }
+    else:
+        var kept_keys: List[k] = []
+        var kept_values: List[v] = []
+        var index = 0
+
+        for key in old.keys:
+            if old.live.get_or(index, False):
+                match old.values.get(index):
+                    Some(value):
+                        kept_keys = kept_keys.append(key)
+                        kept_values = kept_values.append(value)
+                    None:
+                        void
+
+            index = index + 1
+
+        {
+            keys = kept_keys,
+            values = kept_values,
+            live = repeat(True, kept_keys.length()),
+            slots = kept_keys.fresh_index(),
+            dead_count = 0
+        }
+
+
+-- `contents` with a new entry in `slot`, the EMPTY slot probe ended at for an absent key.
+private pure func appended[k: Hashable](
+    contents: DictContents[k, v],
+    slot: Int,
+    key: k,
+    value: v
+) -> DictContents[k, v]:
+    position = contents.keys.length()
+
+    { contents |
+        keys = contents.keys.append(key),
+        values = contents.values.append(value),
+        live = contents.live.append(True),
+        slots = contents.slots.set(slot, position)
+    }
+
+
+---
+Returns the value stored for `key`, or None when `key` is absent.
+---
+pure func get[k: Hashable](self: Dict[k, v], key: k) -> Option[v]:
+    contents = match self:
+        Dict.Underlying(contents): contents
+
+    position = contents.slots.get_or(contents.probe(key), EMPTY_SLOT)
+
+    -- A negative position is EMPTY_SLOT: the probe ended without the key.
+    if position < 0:
+        None
+    else:
+        contents.values.get(position)
+
+
+---
+Returns the value stored for `key`, or `default` when `key` is absent.
+---
+pure func get_or[k: Hashable](self: Dict[k, v], key: k, default: v) -> v:
+    match self.get(key):
+        Some(value): value
+        None: default
+
+
+---
+Returns True when `self` has an entry for `key`.
+---
+pure func contains[k: Hashable](self: Dict[k, v], key: k) -> Bool:
+    match self:
+        Dict.Underlying(contents): contents.slots.get_or(contents.probe(key), EMPTY_SLOT) >= 0
+
+
+-- `contents` with `value` stored for `key`, whose probe ended at `slot`:
+-- replaced in place at `position`, or appended when `position` is EMPTY_SLOT.
+private pure func stored[k: Hashable](
+    contents: DictContents[k, v],
+    slot: Int,
+    position: Int,
+    key: k,
+    value: v
+) -> DictContents[k, v]:
+    count = contents.keys.length() + 1
+
+    if position >= 0:
+        { contents | values = contents.values.set(position, value) }
+    else if count * GROWTH_LOAD_DENOMINATOR > contents.slots.length() * GROWTH_LOAD_NUMERATOR:
+        compact = contents.rebuilt()
+        compact.appended(compact.slots.free_slot(key), key, value)
+    else:
+        contents.appended(slot, key, value)
+
+
+---
+Inserts `key` at the end of the insertion order, or replaces its value in place.
+---
+pure func set[k: Hashable](self: Dict[k, v], key: k, value: v) -> Dict[k, v]:
+    contents = match self:
+        Dict.Underlying(contents): contents
+
+    slot = contents.probe(key)
+    position = contents.slots.get_or(slot, EMPTY_SLOT)
+
+    Dict.Underlying(contents.stored(slot, position, key, value))
+
+
+---
+Replaces the value for `key` with `change` applied to it, or to `default` when
+`key` is absent, looking `key` up once. An absent `key` is inserted at the end
+of the insertion order; a present one keeps its position.
+---
+pure func update[k: Hashable](
+    self: Dict[k, v],
+    key: k,
+    default: v,
+    change: pure (v) -> v
+) -> Dict[k, v]:
+    contents = match self:
+        Dict.Underlying(contents): contents
+
+    slot = contents.probe(key)
+    position = contents.slots.get_or(slot, EMPTY_SLOT)
+    -- A negative position is EMPTY_SLOT, which no value has: `change` gets `default`.
+    changed = change(contents.values.get_or(position, default))
+
+    Dict.Underlying(contents.stored(slot, position, key, changed))
+
+
+---
+Returns `self` without `key`, or `self` unchanged when `key` is absent.
+---
+pure func remove[k: Hashable](self: Dict[k, v], key: k) -> Dict[k, v]:
+    contents = match self:
+        Dict.Underlying(contents): contents
+
+    slot = contents.probe(key)
+    position = contents.slots.get_or(slot, EMPTY_SLOT)
+    dead_count = contents.dead_count + 1
+    live_count = contents.keys.length() - dead_count
+
+    updated: DictContents[k, v] = if position < 0:
+        contents
+    else if (dead_count >= MINIMUM_COMPACTION).and(dead_count > live_count):
+        rebuilt(
+            { contents |
+                live = contents.live.set(position, False),
+                slots = contents.slots.set(slot, DELETED_SLOT),
+                dead_count = dead_count
+            }
+        )
+    else:
+        { contents |
+            live = contents.live.set(position, False),
+            slots = contents.slots.set(slot, DELETED_SLOT),
+            dead_count = dead_count
+        }
+
+    Dict.Underlying(updated)
+
+
+---
+Returns the number of entries in `self`.
+---
+pure func length[k: Hashable](self: Dict[k, v]) -> Int:
+    match self:
+        Dict.Underlying(contents): contents.keys.length() - contents.dead_count
+
+
+---
+Returns the live keys in insertion order.
+---
+pure func keys[k: Hashable](self: Dict[k, v]) -> List[k]:
+    match self:
+        Dict.Underlying(contents):
+            if contents.dead_count == 0:
+                contents.keys
+            else:
+                var listed: List[k] = []
+                var index = 0
+
+                for key in contents.keys:
+                    if contents.live.get_or(index, False):
+                        listed = listed.append(key)
+
+                    index = index + 1
+
+                listed
+
+
+---
+Returns the live values in insertion order.
+---
+pure func values[k: Hashable](self: Dict[k, v]) -> List[v]:
+    match self:
+        Dict.Underlying(contents):
+            if contents.dead_count == 0:
+                contents.values
+            else:
+                var listed: List[v] = []
+                var index = 0
+
+                for value in contents.values:
+                    if contents.live.get_or(index, False):
+                        listed = listed.append(value)
+
+                    index = index + 1
+
+                listed
+
+
+---
+Returns True when `self` contains no entries.
+---
+pure func is_empty[k: Hashable](self: Dict[k, v]) -> Bool:
+    self.length() == 0
+
+
+---
+Returns the `(key, value)` pairs in insertion order.
+---
+pure func entries[k: Hashable](self: Dict[k, v]) -> List[(k, v)]:
+    match self:
+        Dict.Underlying(contents):
+            var pairs: List[(k, v)] = []
+
+            for index in 0..contents.keys.length():
+                if contents.live.get_or(index, False):
+                    match contents.keys.get(index):
+                        Some(key):
+                            match contents.values.get(index):
+                                Some(value): pairs = pairs.append((key, value))
+                                None: void
+                        None:
+                            void
+
+            pairs
+
+
+-- `self` as a literal. The compiler finds this function by name and calls it for
+-- `debug.to_string` of a Dict, whose own fields are its hash table.
+private pure func debug_text[k: Hashable](self: Dict[k, v]) -> String:
+    var text = "{"
+    var separator = ""
+
+    for (key, value) in self.entries():
+        text = text + separator + debug.to_string(key) + " => " + debug.to_string(value)
+        separator = ", "
+
+    text + "}"
+
+
+-- Same keys with equal values; order is irrelevant. Lengths first, then each
+-- live key of one is looked up in the other, stopping at a difference: O(n) on
+-- average, without building temporary key or value Lists.
+implements Equatable for [k: Hashable, v: Equatable]Dict[k, v]:
+    pure func equals(left: Self, right: Self) -> Bool:
+        if left.length() != right.length():
+            False
+        else:
+            match left:
+                Dict.Underlying(contents):
+                    var same: Bool = True
+
+                    for index in 0..contents.keys.length():
+                        if contents.live.get_or(index, False):
+                            same = match contents.keys.get(index):
+                                None:
+                                    False
+                                Some(key):
+                                    match contents.values.get(index):
+                                        None:
+                                            False
+                                        Some(value):
+                                            match right.get(key):
+                                                None: False
+                                                Some(found): value == found
+
+                            if same.not():
+                                break
+
+                    same

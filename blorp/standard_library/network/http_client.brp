@@ -1,0 +1,773 @@
+---
+An HTTP/1.1 client: `send` makes one whole exchange, and `get` and
+`send_following` follow redirects by calling it again.
+
+`https` is TLS 1.3. Import it as `network/http_client as http`.
+---
+-- TLS_PLAN.md owns the TLS design.
+import:
+    _base:
+        Int,
+        String,
+        Void,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    _native_errors: fault
+    bytes: Bytes, from_list
+    certificates: CertificateFault, SystemTrust, system_trust
+    int64: Int methods
+    list: List methods
+    network/_reading: Reading(Read, DeadlinePassed, CutOff), read_body, receive_until_read
+    network/_tls as tls: TlsError
+    network/_tls_handshake: Incoming
+    network/dns: LookupError, lookup
+    network/http:
+        Field,
+        GET,
+        HEAD,
+        Limits,
+        MessageFault,
+        DEFAULT_LIMITS,
+        has_http_host,
+        Method,
+        POST,
+        ReadOutcome(Incomplete, Rejected),
+        ResponseFault,
+        ResponseFraming(Framed, UntilClose),
+        ResponseHead,
+        Status,
+        default_port,
+        read_response_head,
+        write_request
+    network/ip_address: IpAddress, to_ip_address
+    network/tcp as tcp: ConnectError, Connection, ConnectionError, Received
+    non_empty_list: NonEmptyList, to_list
+    option: Option methods
+    order: max, min
+    result: Result methods
+    string: String methods
+    time: Duration, elapsed, nanoseconds, seconds, to_nanoseconds
+    url: Url, resolve
+
+
+---
+A request to send. Build one with `http_request` and change it with a record update.
+---
+record HttpRequest {
+    method: Method,
+    url: Url,
+    -- Written in order after `host`.
+    fields: List[Field],
+    body: Bytes,
+    -- For the whole exchange: the name's lookup, connecting, sending and receiving.
+    timeout: Duration,
+    -- The most content the response may hold; more is `ResponseTooLarge`.
+    max_body_bytes: Int
+}
+
+
+---
+A whole response. A 404 is a response: `HttpError` is for when there is none.
+---
+record HttpResponse {
+    status: Status,
+    fields: List[Field],
+    body: Bytes,
+    -- The URL that answered: the request's, or the last redirect's.
+    url: Url
+}
+
+
+---
+Why `send` has no response. `TimedOut` and `Closed` do not say whether the server
+acted on the request, so a program that sends one that must not repeat checks before
+it sends again.
+---
+fixed union HttpError:
+    -- Not an `http` or `https` URL with a host and no user info, or its host is not
+    -- a name or an address.
+    InvalidUrl
+    -- An `https` URL on a machine with no list of root certificate authorities, or none
+    -- that can be read. That server was sent nothing.
+    NoRoots
+    -- A server's certificate was refused, and that server was sent no request. After a
+    -- redirect, the servers before it had theirs.
+    CertificateRefused(CertificateFault)
+    -- That server was sent no request: it has no TLS 1.3 with a cipher, a curve and a
+    -- signature that this client offers, or it gave up, or it could not prove that it
+    -- holds its certificate's key, or something on the network broke the handshake.
+    HandshakeFailed
+    HostNotFound
+    -- The name service did not answer, or failed.
+    LookupUnavailable
+    Refused
+    Unreachable
+    TimedOut
+    Cancelled
+    -- A permission predicate on `network/dns.lookup` or `network/tcp.connection` denied the request.
+    PermissionDenied
+    -- The connection ended before the response was whole, or what came over TLS was not
+    -- what the server sealed.
+    Closed
+    InvalidResponse(ResponseFault)
+    -- More than `max_body_bytes`.
+    ResponseTooLarge
+    -- Headers past what this client reads, which it cannot be told to raise: a head of
+    -- more than 64 KiB with its interim responses, more than 16 KiB of trailers after a
+    -- chunked body, or more than 100 fields in one section.
+    ResponseHeadersTooLarge
+    OutOfResources
+    OtherOs(Int)
+
+
+implements Stringable for HttpError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidUrl:
+                "the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/"
+            NoRoots:
+                "this machine has no list of certificate authorities to check an https server by, so that server was sent nothing; install the ca-certificates package, then try again"
+            HttpError.CertificateRefused(refusal):
+                "the server's certificate was refused, and that server was sent no request: ${refusal}"
+            HttpError.HandshakeFailed:
+                "the TLS handshake failed, and that server was sent no request: its port may speak plain http, it may lack TLS 1.3 with ChaCha20-Poly1305 or AES-128-GCM and with X25519 or P-256, which are all that this client speaks, or something on the network may interfere"
+            HostNotFound:
+                "no such host: check the name in the URL, and that the machine is online"
+            LookupUnavailable:
+                "the name service did not answer: check the network, then try again"
+            HttpError.Refused:
+                "nothing is listening on that port; start the server, or check the port"
+            HttpError.Unreachable:
+                "no route reaches that host; check the network"
+            HttpError.TimedOut:
+                "no whole response within the timeout; raise timeout, or check the server"
+            HttpError.Cancelled:
+                "the task was cancelled"
+            HttpError.PermissionDenied:
+                "permission denied"
+            HttpError.Closed:
+                "the connection ended before the response was whole"
+            InvalidResponse(refusal):
+                "the server's response is not valid HTTP/1.1: ${refusal}"
+            ResponseTooLarge:
+                "the response is larger than max_body_bytes; raise it if the server is trusted"
+            ResponseHeadersTooLarge:
+                "the response's headers are larger than this client reads (64 KiB, 16 KiB of trailers, 100 fields a section), which cannot be raised; the server must send less"
+            HttpError.OutOfResources:
+                "no descriptor, memory or thread is left; send fewer requests at once"
+            HttpError.OtherOs(number):
+                "operating system error ${number}"
+
+
+private DEFAULT_TIMEOUT: Duration = seconds(30)
+private DEFAULT_MAX_BODY_BYTES: Int = 16_777_216
+private MAX_REDIRECTS: Int = 10
+
+-- The most bytes of a response's head, with the interim responses before it: 64 KiB,
+-- since some sites send more than the 16 KiB of `DEFAULT_LIMITS`. No more than that: each
+-- interim response is read again at every later one, so what a flood of them costs grows
+-- with the square of this limit (HTTP_CLIENT_PLAN.md, "Evidence").
+private MOST_HEAD_BYTES: Int = 65_536
+
+
+---
+A request with no fields and no body, a 30-second timeout and a 16 MiB limit.
+---
+pure func http_request(method: Method, url: Url) -> HttpRequest:
+    {
+        method = method,
+        url = url,
+        fields = [],
+        body = from_list([]),
+        timeout = DEFAULT_TIMEOUT,
+        max_body_bytes = DEFAULT_MAX_BODY_BYTES
+    }
+
+
+---
+`GET url`, following up to 10 redirects. To change the timeout or the fields, update
+the request: `{ http_request(GET, url) | timeout = seconds(2) }.send_following(10)`.
+A response whose status is not 2xx is still `Ok`: read `status.is_success()`.
+---
+func get(url: Url) -> Result[HttpResponse, HttpError]:
+    http_request(GET, url).send_following(MAX_REDIRECTS)
+
+
+---
+Sends `request`, then each redirect, up to `limit` of them, all within the request's
+one timeout. 307 and 308 send the body to another origin too: a body can hold a
+password. A redirect to another origin carries only `accept`, `accept-encoding`,
+`accept-language`, `content-type` and `user-agent`. The response after the last
+redirect is returned as it came, even if it is a redirect.
+---
+func send_following(request: HttpRequest, limit: Int) -> Result[HttpResponse, HttpError]:
+    deadline = elapsed() + request.timeout
+    var current = request
+    var outcome = send(request)
+
+    for _ in 0..limit:
+        match outcome:
+            Ok(response):
+                match current.redirected(response):
+                    Some(following):
+                        current = { following | timeout = deadline - elapsed() }
+                        outcome = send(current)
+                    None:
+                        break
+            Err(_):
+                break
+
+    outcome
+
+
+-- What a redirect may carry to another origin. A field outside this list may hold
+-- a secret, such as `authorization`, `cookie` or a vendor's `x-api-key`.
+private SAFE_ELSEWHERE: List[String] = [
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "content-type",
+    "user-agent"
+]
+
+
+-- The fields that describe a request's content, which a request with none drops
+-- (RFC 9110, section 15.4).
+private DESCRIBES_CONTENT: List[String] = [
+    "content-type",
+    "content-encoding",
+    "content-language",
+    "content-location",
+    "digest",
+    "last-modified"
+]
+
+
+private REDIRECT_CODES: List[Int] = [301, 302, 303, 307, 308]
+private SEE_OTHER_CODE: Int = 303
+
+
+---
+The request that follows `response`'s redirect (RFC 9110, section 15.4), or None
+when there is nothing to follow: not a redirect, no usable `location`, a target that
+is not `http` or `https`, or a step from `https` to `http`. 303 becomes a `GET`, and
+so does a `POST` answered 301 or 302. 307 and 308 keep the method and the body, to
+another origin too: a body can hold a password, so follow redirects only where any
+server they lead to may see it. A redirect to another origin keeps only the fields
+that `send_following` names. A target with user info is kept as it is, for `send` to
+refuse.
+---
+pure func redirected(request: HttpRequest, response: HttpResponse) -> Option[HttpRequest]:
+    target ?= response.location()
+
+    if (target.scheme != "https").and((target.scheme != "http").or(request.url.scheme == "https")):
+        None
+    else:
+        fields = if request.url.same_origin(target):
+            request.fields
+        else:
+            request.fields.filter(pure func(field: Field) -> Bool:
+                SAFE_ELSEWHERE.contains(field.name)
+            )
+
+        moved = { request | url = target, fields = fields }
+
+        -- 301 and 302 turn a POST into a GET, as browsers made them (section 15.4.2).
+        drops_content = (response.status.code == SEE_OTHER_CODE).or(
+            (response.status.code < SEE_OTHER_CODE).and(request.method == POST)
+        )
+
+        if drops_content:
+            Some(moved.without_content())
+        else:
+            Some(moved)
+
+
+private pure func without_content(request: HttpRequest) -> HttpRequest:
+    method = if request.method == HEAD:
+        HEAD
+    else:
+        GET
+
+    fields = request.fields.filter(pure func(field: Field) -> Bool:
+        DESCRIBES_CONTENT
+            .contains(field.name)
+            .not()
+    )
+
+    { request | method = method, body = from_list([]), fields = fields }
+
+
+private pure func location(response: HttpResponse) -> Option[Url]:
+    if REDIRECT_CODES.contains(response.status.code):
+        response.fields
+            .filter(pure func(field: Field) -> Bool:
+                field.name == "location"
+            )
+            .get(0)
+            .and_then(pure func(field: Field) -> Option[Url]:
+                response.url
+                    .resolve(field.value)
+                    .to_option()
+            )
+    else:
+        None
+
+
+-- Whether two URLs name one origin: the same scheme, the same host without case
+-- (a `Url` holds it in lowercase), and the port that applies, written or not.
+private pure func same_origin(one: Url, other: Url) -> Bool:
+    match (one.to_origin(), other.to_origin()):
+        (Some(first), Some(second)): (one.scheme == other.scheme).and(first == second)
+        _: False
+
+
+private record Origin {
+    host: String,
+    port: Int
+}
+
+
+-- None for a URL `write_request` refuses: not `http` or `https`, no host, or user info.
+private pure func to_origin(url: Url) -> Option[Origin]:
+    authority ?= url.authority
+
+    if has_http_host(url):
+        port = authority.port.get_or(default_port(url.scheme).get_or(0))
+        Some({ host = authority.host, port = port })
+    else:
+        None
+
+
+---
+Sends `request` and returns the whole response. It never follows a redirect, so each
+call reaches exactly the host its URL names. Only a failure to connect moves on to the
+host's next address: once connected, the server may have acted on the request, so it
+is never sent twice.
+
+Permissions follow the underlying primitives:
+`Network(network/dns.lookup, network/tcp.connection)`,
+`Certificates(certificates.system_trust)`, `Clock(time.elapsed, time.now)`, and
+`Random(random.random_bytes)`. Because `send` handles both `http` and `https` URLs,
+static permission checking requires `Certificates` and `Random` even when `request.url`
+is `http://`. If a predicate on `network/tcp.connection` denies one resolved address,
+`send` tries any remaining addresses and returns `HttpError.PermissionDenied` if none
+are permitted.
+---
+func send(request: HttpRequest) -> Result[HttpResponse, HttpError]:
+    deadline = elapsed() + request.timeout
+
+    written ?= write_request(request.method, request.url, request.fields, request.body).to_result(
+        HttpError.InvalidUrl
+    )
+
+    origin ?= request.url
+        .to_origin()
+        .to_result(HttpError.InvalidUrl)
+
+    outgoing: Outgoing = {
+        method = request.method,
+        written = written,
+        limits = { DEFAULT_LIMITS | body_bytes = request.max_body_bytes }
+    }
+
+    name = origin.host.without_brackets()
+
+    -- Text in brackets is an IP literal or nothing: `[v1.localhost]` is no name.
+    if (
+        origin.host
+            .starts_with("[")
+            .and(
+                name
+                    .to_ip_address()
+                    .is_none()
+            )
+    ):
+        Err(HttpError.InvalidUrl)
+    else if request.url.scheme == "https":
+        reach_securely(name, origin.port, outgoing, request.url, deadline)
+    else:
+        reach(
+            name,
+            origin.port,
+            deadline,
+            func(connection: Connection) -> Result[HttpResponse, HttpError]:
+                exchange_plainly(connection, outgoing, request.url, deadline)
+        )
+
+
+-- Asks first for this machine's trust store, so that where none is readable, nothing is
+-- looked up. The lookup gets the very text that the certificate is checked for, but for
+-- a final dot, which the check drops.
+private func reach_securely(
+    host: String,
+    port: Int,
+    outgoing: Outgoing,
+    url: Url,
+    deadline: Duration
+) -> Result[HttpResponse, HttpError]:
+    trust ?= system_trust().to_result(HttpError.NoRoots)
+
+    reach(host, port, deadline, func(connection: Connection) -> Result[HttpResponse, HttpError]:
+        exchange_securely(connection, trust, host, outgoing, url, deadline)
+    )
+
+
+private pure func without_brackets(host: String) -> String:
+    if host.starts_with("["):
+        host.slice(1, host.length() - 1)
+    else:
+        host
+
+
+private pure func lookup_failure(error: LookupError) -> HttpError:
+    match error:
+        LookupError.InvalidName: InvalidUrl
+        LookupError.NotFound: HostNotFound
+        LookupError.Unavailable: LookupUnavailable
+        LookupError.TimedOut: HttpError.TimedOut
+        LookupError.Cancelled: HttpError.Cancelled
+        LookupError.PermissionDenied: HttpError.PermissionDenied
+        LookupError.OutOfResources: HttpError.OutOfResources
+        LookupError.OtherOs(number): HttpError.OtherOs(number)
+
+
+-- What an exchange sends and how it reads the answer: the request's bytes, its method
+-- (a response to `HEAD` has a length and no content), and the limits of the response.
+private record Outgoing {
+    method: Method,
+    written: Bytes,
+    limits: Limits
+}
+
+
+-- Whether an exchange failed before its connection opened, when the next address
+-- may still answer, or after, when the server may have acted on the request.
+private fixed union Attempt:
+    NotConnected(HttpError)
+    Failed(HttpError)
+
+
+-- Looks `name` up, connects to it, and runs `exchange` on the connection. It tries each
+-- address in turn: only a failure to connect moves on to the next.
+private func reach(
+    name: String,
+    port: Int,
+    deadline: Duration,
+    exchange: scoped (Connection) -> Result[HttpResponse, HttpError]
+) -> Result[HttpResponse, HttpError]:
+    addresses ?= lookup(name, deadline - elapsed()).map_err(lookup_failure)
+    var untried = addresses.length()
+    var outcome: Option[Result[HttpResponse, HttpError]] = None
+
+    for address in addresses.to_list():
+        -- Linux connects to its own addresses even with no time left, and the request
+        -- would then go out after its deadline.
+        if elapsed() >= deadline:
+            match outcome:
+                Some(Err(HttpError.PermissionDenied)): void
+                _: outcome = Some(Err(HttpError.TimedOut))
+
+            break
+
+        share = connect_share(deadline, untried)
+        untried = untried - 1
+
+        match exchange_at(address, port, share, exchange):
+            Ok(response):
+                outcome = Some(Ok(response))
+                break
+            Err(Failed(error)):
+                outcome = Some(Err(error))
+                break
+            Err(NotConnected(HttpError.Cancelled)):
+                outcome = Some(Err(HttpError.Cancelled))
+                break
+            Err(NotConnected(HttpError.PermissionDenied)):
+                if outcome.is_none():
+                    outcome = Some(Err(HttpError.PermissionDenied))
+            Err(NotConnected(error)):
+                outcome = Some(Err(error))
+
+    match outcome:
+        Some(answer): answer
+        None: fault("lookup gave no address, which a NonEmptyList cannot be")
+
+
+private LEAST_CONNECT_SHARE: Int = 2_000_000_000
+
+
+-- An equal share of what is left for each address not yet tried, but at least two
+-- seconds while that much is left, as Go's dialer shares its deadline.
+private func connect_share(deadline: Duration, addresses: Int) -> Duration:
+    left = (deadline - elapsed()).to_nanoseconds()
+    share = (left / addresses).max(LEAST_CONNECT_SHARE)
+    nanoseconds(share.min(left))
+
+
+-- Opens the connection and runs the exchange on it. The body's errors are `Failed`
+-- and the connect's are `NotConnected`, so nothing is guessed from an error's name.
+private func exchange_at(
+    address: IpAddress,
+    port: Int,
+    connect_timeout: Duration,
+    exchange: scoped (Connection) -> Result[HttpResponse, HttpError]
+) -> Result[HttpResponse, Attempt]:
+    tcp.connection(
+        address,
+        port,
+        connect_timeout,
+        pure func(error: ConnectError) -> Attempt:
+            NotConnected(connect_failure(error))
+        ,
+        func(connection: Connection) -> Result[HttpResponse, Attempt]:
+            exchange(connection).map_err(pure func(error: HttpError) -> Attempt:
+                Failed(error)
+            )
+    )
+
+
+private pure func connect_failure(error: ConnectError) -> HttpError:
+    match error:
+        ConnectError.InvalidPort: InvalidUrl
+        ConnectError.Refused: HttpError.Refused
+        ConnectError.Unreachable: HttpError.Unreachable
+        ConnectError.TimedOut: HttpError.TimedOut
+        ConnectError.Cancelled: HttpError.Cancelled
+        ConnectError.PermissionDenied: HttpError.PermissionDenied
+        ConnectError.OutOfResources: HttpError.OutOfResources
+        ConnectError.OtherOs(number): HttpError.OtherOs(number)
+
+
+private pure func connection_failure(error: ConnectionError) -> HttpError:
+    match error:
+        ConnectionError.Reset: Closed
+        ConnectionError.TimedOut: HttpError.TimedOut
+        ConnectionError.OutOfResources: HttpError.OutOfResources
+        ConnectionError.OtherOs(number): HttpError.OtherOs(number)
+
+
+private pure func tls_failure(error: TlsError) -> HttpError:
+    match error:
+        TlsError.HandshakeFailed: HttpError.HandshakeFailed
+        TlsError.CertificateRefused(refusal): HttpError.CertificateRefused(refusal)
+        TlsError.ServerBroke(_): HttpError.Closed
+        TlsError.Closed: HttpError.Closed
+        TlsError.TimedOut: HttpError.TimedOut
+        TlsError.Cancelled: HttpError.Cancelled
+        TlsError.OutOfResources: HttpError.OutOfResources
+        TlsError.OtherOs(number): HttpError.OtherOs(number)
+
+
+private func exchange_plainly(
+    connection: Connection,
+    outgoing: Outgoing,
+    url: Url,
+    deadline: Duration
+) -> Result[HttpResponse, HttpError]:
+    -- A server may answer and close before it has read the whole request, so a send the
+    -- peer reset still reads what the server said. The reset is told to the receive, since
+    -- reporting it consumed the socket's error, and a close that follows would read as a
+    -- clean end of content with no length.
+    match tcp.send(connection, outgoing.written, deadline - elapsed()):
+        Ok(_): receive_from(connection, outgoing, url, deadline, False)
+        Err(ConnectionError.Reset): receive_from(connection, outgoing, url, deadline, True)
+        Err(error): Err(connection_failure(error))
+
+
+private func receive_from(
+    connection: Connection,
+    outgoing: Outgoing,
+    url: Url,
+    deadline: Duration,
+    request_reset: Bool
+) -> Result[HttpResponse, HttpError]:
+    receive_response(
+        func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]:
+            tcp.receive(connection, left).map(pure func(received: Received) -> (Void, Received):
+                (void, received)
+            )
+        ,
+        void,
+        outgoing,
+        url,
+        deadline,
+        request_reset
+    ).answered(connection_failure)
+
+
+private func exchange_securely(
+    connection: Connection,
+    trust: SystemTrust,
+    host: String,
+    outgoing: Outgoing,
+    url: Url,
+    deadline: Duration
+) -> Result[HttpResponse, HttpError]:
+    tls.with_answer(
+        connection,
+        trust,
+        host,
+        outgoing.written,
+        deadline,
+        -- No reset need be told: over TLS only the server's closing message is an end.
+        func(incoming: Incoming) -> Result[Result[HttpResponse, HttpError], TlsError]:
+            receive_response(
+                func(state: Incoming, left: Duration) -> Result[(Incoming, Received), TlsError]:
+                    tls.receive(state, connection, left)
+                ,
+                incoming,
+                outgoing,
+                url,
+                deadline,
+                False
+            )
+    ).answered(tls_failure)
+
+
+-- The response or its error, or the connection's error as one of the client's.
+private pure func answered(
+    outcome: Result[Result[HttpResponse, HttpError], e],
+    failure: pure (e) -> HttpError
+) -> Result[HttpResponse, HttpError]:
+    match outcome:
+        Ok(answer): answer
+        Err(error): Err(failure(error))
+
+
+-- The receive step: the response's head, then its content as the head frames it. The
+-- outer error is the connection's, and the inner one the response's.
+private func receive_response(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
+    outgoing: Outgoing,
+    url: Url,
+    deadline: Duration,
+    request_reset: Bool
+) -> Result[Result[HttpResponse, HttpError], e]:
+    head_limits = { outgoing.limits | header_section_bytes = MOST_HEAD_BYTES }
+
+    reading ?= receive_until_read(
+        receive,
+        source,
+        from_list([]),
+        0,
+        deadline,
+        pure func(
+            bytes: Bytes,
+            start: Int,
+            previous: Int
+        ) -> ReadOutcome[ResponseHead, ResponseFault]:
+            read_response_head(bytes, start, previous, outgoing.method, head_limits)
+    )
+
+    match whole(reading[1]):
+        Ok((head, buffer, after)):
+            receive_content(
+                receive,
+                reading[0],
+                head.framing,
+                buffer,
+                after,
+                deadline,
+                outgoing.limits,
+                request_reset
+            ).map(pure func(content: Result[Bytes, HttpError]) -> Result[HttpResponse, HttpError]:
+                content.map(pure func(body: Bytes) -> HttpResponse:
+                    { status = head.status, fields = head.fields, body = body, url = url }
+                )
+            )
+        Err(error):
+            Ok(Err(error))
+
+
+private func receive_content(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
+    framing: ResponseFraming,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    limits: Limits,
+    request_reset: Bool
+) -> Result[Result[Bytes, HttpError], e]:
+    match framing:
+        Framed(sized):
+            read_body(
+                receive,
+                source,
+                sized,
+                received,
+                start,
+                deadline,
+                limits,
+                ResponseFault.InvalidMessage
+            ).map(content_of)
+        UntilClose:
+            receive_to_close(receive, source, received, start, deadline, limits, request_reset)
+
+
+-- A finished reading as its value, the bytes received and where the rest starts, or
+-- as the error that ended it.
+private pure func whole(reading: Reading[t, ResponseFault]) -> Result[(t, Bytes, Int), HttpError]:
+    match reading:
+        Read(value, buffer, after):
+            Ok((value, buffer, after))
+        Reading.Refused(ResponseFault.InvalidMessage(MessageFault.BodyTooLarge)):
+            Err(ResponseTooLarge)
+        -- The client offers no larger limits, so these are not the server's errors in HTTP.
+        Reading.Refused(ResponseFault.InvalidMessage(MessageFault.HeaderSectionTooLarge | MessageFault.TooManyFields)):
+            Err(ResponseHeadersTooLarge)
+        Reading.Refused(refusal):
+            Err(InvalidResponse(refusal))
+        DeadlinePassed:
+            Err(HttpError.TimedOut)
+        CutOff(_):
+            Err(HttpError.Closed)
+        Reading.Cancelled:
+            Err(HttpError.Cancelled)
+
+
+private pure func content_of(read: (s, Reading[Bytes, ResponseFault])) -> Result[Bytes, HttpError]:
+    whole(read[1]).map(pure func(content: (Bytes, Bytes, Int)) -> Bytes:
+        content[0]
+    )
+
+
+-- Content with no length: every byte until the server closes the connection, within
+-- `limits.body_bytes`. After a reset send, that close is not trusted as the end: the
+-- server may have reset the connection mid-content.
+private func receive_to_close(
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    limits: Limits,
+    request_reset: Bool
+) -> Result[Result[Bytes, HttpError], e]:
+    step = pure func(
+        bytes: Bytes,
+        content_start: Int,
+        previous: Int
+    ) -> ReadOutcome[Bytes, ResponseFault]:
+        if bytes.length() - content_start > limits.body_bytes.max(0):
+            Rejected(ResponseFault.InvalidMessage(MessageFault.BodyTooLarge))
+        else:
+            Incomplete
+
+    reading ?= receive_until_read(receive, source, received, start, deadline, step)
+
+    content: Result[Bytes, HttpError] = match reading[1]:
+        CutOff(arrived):
+            if request_reset:
+                Err(HttpError.Closed)
+            else:
+                Ok(arrived.slice(start, arrived.length()))
+        _:
+            content_of(reading)
+
+    Ok(content)

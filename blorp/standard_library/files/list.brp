@@ -1,0 +1,96 @@
+---
+Listing a directory: `list_directory` returns its entries.
+---
+-- A native reports a failure as an Int code, which the decoder below turns into
+-- the error union of list_directory.
+import:
+    _base: Int, UInt8, String, List, Option(Some, None), Result(Ok), Stringable
+    _native_errors: NativeErrorKind, native_error_kind, other_os_number
+    int64: Int methods
+    list: List methods
+    path: Path
+    string: String methods
+    uint8: UInt8 methods
+    ./entry: Entry, EntryKind(Other), decode_entry_kind
+
+
+---
+Why a directory could not be listed.
+---
+fixed union ListError:
+    NotFound
+    PermissionDenied
+    NotADirectory
+    -- An entry's name is not valid UTF-8, which a String cannot hold (D8).
+    InvalidUtf8
+    -- Any other errno, such as ELOOP, ENAMETOOLONG or EMFILE.
+    OtherOs(Int)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as _native_errors does.
+pure func decode_list_error(code: Int) -> ListError:
+    match native_error_kind(code):
+        Some(NativeErrorKind.NotFound): NotFound
+        Some(NativeErrorKind.PermissionDenied): PermissionDenied
+        Some(NativeErrorKind.NotADirectory): NotADirectory
+        Some(NativeErrorKind.InvalidUtf8): InvalidUtf8
+        _: OtherOs(other_os_number(code))
+
+
+implements Stringable for ListError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotFound: "no such file"
+            PermissionDenied: "permission denied"
+            NotADirectory: "not a directory"
+            InvalidUtf8: "an entry name is not valid UTF-8"
+            OtherOs(number): "operating system error ${number}"
+
+
+-- Each listing element is one entry code byte followed by the name (D17). A
+-- mismatch between the two sides stays visible: an unknown code is Other, and
+-- an element with no byte at all becomes an entry named by the whole element,
+-- of kind Other. The absent code is never sent for an entry, so it too reads
+-- as Other. Every code is below 0x80, so the name starts on a character
+-- boundary; the slice fallback only keeps a malformed element visible.
+private ENTRY_CODE_BYTES: Int = 1
+
+
+private pure func decoded_entry(element: String) -> Entry:
+    match element.byte_at(0):
+        Some(code):
+            {
+                name = element
+                    .byte_slice(ENTRY_CODE_BYTES, element.byte_length())
+                    .get_or(element),
+                kind = code
+                    .to_int()
+                    .decode_entry_kind()
+                    .get_or(Other)
+            }
+        None:
+            { name = element, kind = Other }
+
+
+private func native_list_directory(path: String) -> Result[List[String], Int]:
+    builtin("fs.list_directory")
+
+
+---
+Lists the entries of `path`, sorted by UTF-8 name bytes, omitting `.` and `..`.
+
+Follows `path` if it is a symlink, while reporting each child entry's own kind
+without following child symlinks. An entry removed while the directory is read
+is omitted. Fails with `InvalidUtf8` if any entry name is not valid UTF-8.
+---
+func list_directory(path: Path) -> Result[List[Entry], ListError]:
+    guarded by FileRead(path) else ListError.PermissionDenied
+
+    elements ?= path
+        .to_string()
+        .native_list_directory()
+        .map_err(decode_list_error)
+
+    Ok(elements.map(decoded_entry))

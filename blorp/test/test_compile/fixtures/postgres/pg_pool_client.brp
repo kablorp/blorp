@@ -1,0 +1,627 @@
+-- L7 loopback E2E client for `postgres/pool`:
+-- exercises settings validation, 16-caller / 4-worker concurrency, transaction
+-- commit, `?=` rollback, aborted-commit guard, cancelled-holder `on release`
+-- rollback (Bite 1), nested savepoint, mid-transaction disconnect `hold_epoch`
+-- poisoning (Bite 2), idle `on interval` keepalive + broken-connection recycle,
+-- `network/tcp.connection` under predicates, and pure-Blorp TLS 1.3 (`alpn = None`,
+-- Bite 3; `TlsRefused`; `NewSessionTicket` + `KeyUpdate`).
+import:
+    console/output: print
+    first: First(Finished)
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp: ConnectError
+    postgres:
+        Encryption(Tls, Unencrypted),
+        PostgresError(
+            CannotConnect,
+            ConnectionLost,
+            InvalidSettings,
+            LoginRefused,
+            ProtocolViolation,
+            Rejected,
+            Timeout,
+            TlsRefused,
+            TransactionOpen
+        ),
+        Session,
+        Settings,
+        pgsql,
+        session
+    postgres/pool: PoolSettings, PostgresPool, execute, postgres_pool, query, savepoint, transaction
+    postgres/values: DecodeError, Row, text
+    string: parse_int
+    time: milliseconds, nanoseconds, seconds, sleep
+    workers: WorkerGroup, map, workers
+
+
+private record Stats {
+    committed: Int,
+    rollbacks: Int,
+    unclean: Int,
+    keepalives: Int,
+    conns: Int,
+    sni: String
+}
+
+
+private pure func same_err(error: PostgresError) -> PostgresError:
+    error
+
+
+private pure func read_text_col(name: String) -> pure (Row) -> Result[String, DecodeError]:
+    pure func(row: Row) -> Result[String, DecodeError]:
+        row.text(name)
+
+
+private pure func read_int_text(row: Row, name: String) -> Result[Int, DecodeError]:
+    raw ?= row.text(name)
+
+    Ok(
+        raw
+            .parse_int()
+            .get_or(-1)
+    )
+
+
+private pure func read_stats(row: Row) -> Result[Stats, DecodeError]:
+    committed ?= read_int_text(row, "committed")
+    rollbacks ?= read_int_text(row, "rollbacks")
+    unclean ?= read_int_text(row, "unclean")
+    keepalives ?= read_int_text(row, "keepalives")
+    conns ?= read_int_text(row, "conns")
+    sni ?= row.text("sni")
+
+    Ok({
+        committed = committed,
+        rollbacks = rollbacks,
+        unclean = unclean,
+        keepalives = keepalives,
+        conns = conns,
+        sni = sni
+    })
+
+
+private func fetch_stats(pool: PostgresPool) -> Result[Stats, PostgresError]:
+    rows ?= pool.query(pgsql"SELECT stats", read_stats, seconds(5))
+
+    match rows:
+        [only]: Ok(only)
+        _: Err(ConnectionLost)
+
+
+private func fetch_conn_id(pool: PostgresPool) -> Result[Int, PostgresError]:
+    rows ?= pool.query(pgsql"SELECT conn_id", read_text_col("id"), seconds(5))
+
+    match rows:
+        [only]:
+            Ok(
+                only
+                    .parse_int()
+                    .get_or(-1)
+            )
+        _:
+            Err(ConnectionLost)
+
+
+private pure func base_settings(port: Int, enc: Encryption) -> Settings:
+    {
+        address = LOOPBACK_IPV4,
+        port = port,
+        user = "app",
+        password = None,
+        database = "shop",
+        encryption = enc,
+        timeout = seconds(5)
+    }
+
+
+private pure func err_tag(result: Result[t, PostgresError]) -> String:
+    match result:
+        Ok(_): "ok"
+        Err(InvalidSettings(_)): "invalid"
+        Err(LoginRefused(state, _)): "login_refused:${state}"
+        Err(ProtocolViolation(_)): "proto"
+        Err(Rejected(state, _)): "rejected:${state}"
+        Err(TransactionOpen): "tx_open"
+        Err(Timeout): "timeout"
+        Err(ConnectionLost): "lost"
+        Err(TlsRefused): "tls_refused"
+        Err(other): "other:${other}"
+
+
+private func noop_pool(_: PostgresPool) -> Result[Void, PostgresError]:
+    Ok(void)
+
+
+private func noop_session(_: Session) -> Result[Void, PostgresError]:
+    Ok(void)
+
+
+private func check_validation(plain_port: Int) -> Void:
+    s0: PoolSettings = {
+        connection = base_settings(plain_port, Unencrypted),
+        workers = 0,
+        keepalive = None
+    }
+
+    r_workers = err_tag(postgres_pool(s0, same_err, noop_pool))
+
+    s1: PoolSettings = {
+        connection = base_settings(plain_port, Unencrypted),
+        workers = 1,
+        keepalive = Some(nanoseconds(0))
+    }
+
+    r_ka = err_tag(postgres_pool(s1, same_err, noop_pool))
+
+    s2: PoolSettings = {
+        connection = base_settings(plain_port, Tls("   ")),
+        workers = 1,
+        keepalive = None
+    }
+
+    r_tls_host = err_tag(postgres_pool(s2, same_err, noop_pool))
+
+    s_port: PoolSettings = {
+        connection = { base_settings(plain_port, Unencrypted) | port = 0 },
+        workers = 1,
+        keepalive = None
+    }
+
+    r_port = err_tag(postgres_pool(s_port, same_err, noop_pool))
+
+    s_timeout: PoolSettings = {
+        connection = { base_settings(plain_port, Unencrypted) | timeout = nanoseconds(0) },
+        workers = 1,
+        keepalive = None
+    }
+
+    r_timeout = err_tag(postgres_pool(s_timeout, same_err, noop_pool))
+
+    s_nul_host: PoolSettings = {
+        connection = base_settings(plain_port, Tls("local\0host")),
+        workers = 1,
+        keepalive = None
+    }
+
+    r_nul_host = err_tag(postgres_pool(s_nul_host, same_err, noop_pool))
+
+    s_nul_user: PoolSettings = {
+        connection = { base_settings(plain_port, Unencrypted) | user = "a\0b" },
+        workers = 1,
+        keepalive = None
+    }
+
+    r_nul_user = err_tag(postgres_pool(s_nul_user, same_err, noop_pool))
+
+    r_session_tls = err_tag(
+        session(base_settings(plain_port, Tls("localhost")), same_err, noop_session)
+    )
+
+    bad_conn = base_settings(plain_port, Unencrypted)
+
+    s3: PoolSettings = {
+        connection = { bad_conn | user = "baduser" },
+        workers = 1,
+        keepalive = None
+    }
+
+    r_bad_login = err_tag(postgres_pool(s3, same_err, noop_pool))
+
+    print(
+        "validation: workers=${r_workers} ka=${r_ka} host=${r_tls_host}/${r_nul_host} port=${r_port} timeout=${r_timeout} nul_user=${r_nul_user} session_tls=${r_session_tls} login=${r_bad_login}"
+    )
+
+
+private func run_16_callers(pool: PostgresPool) -> Result[Int, PostgresError]:
+    items = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+    matched = workers(16, func(group: WorkerGroup) -> Int:
+        results = group.map(items, func(n: Int) -> Bool:
+            expected = "item-${n}"
+
+            match pool.query(pgsql"SELECT echo ${expected}", read_text_col("val"), seconds(5)):
+                Ok([got]): got == expected
+                _: False
+        )
+
+        results.fold(0, pure func(acc: Int, ok: Bool) -> Int:
+            if ok:
+                acc + 1
+            else:
+                acc
+        )
+    )
+
+    Ok(matched)
+
+
+private func check_pool_concurrency(plain_port: Int) -> Void:
+    settings: PoolSettings = {
+        connection = base_settings(plain_port, Unencrypted),
+        workers = 4,
+        keepalive = None
+    }
+
+    match postgres_pool(settings, same_err, run_16_callers):
+        Ok(matched): print("concurrency: ${matched}/16")
+        Err(e): print("concurrency: err=${e}")
+
+
+private func tx_commit_two(tx: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    Ok(void)
+
+
+private func tx_early_rollback(tx: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    _ ?= tx.execute(pgsql"FAIL_SQL", seconds(5))
+    Ok(void)
+
+
+private func tx_ignored_failure(tx: PostgresPool) -> Result[Void, PostgresError]:
+    ignored = tx.execute(pgsql"FAIL_SQL", seconds(5))
+    Ok(void)
+
+
+private func tx_insert_then_stall(tx: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    sleep(seconds(5))
+    Ok(void)
+
+
+private func sp_depth2_ok(sp2: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= sp2.execute(pgsql"INSERT work", seconds(5))
+    Ok(void)
+
+
+private func sp_depth2_fail(sp2: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= sp2.execute(pgsql"INSERT work", seconds(5))
+    _ ?= sp2.execute(pgsql"FAIL_SQL", seconds(5))
+    Ok(void)
+
+
+private union DomainError:
+    Db(PostgresError)
+    InsufficientFunds
+
+
+private func sp_domain_rollback(sp: PostgresPool) -> Result[Void, DomainError]:
+    _ ?= sp
+        .execute(pgsql"INSERT work", seconds(5))
+        .map_err(DomainError.Db)
+
+    Err(DomainError.InsufficientFunds)
+
+
+private func tx_domain_rollback(tx: PostgresPool) -> Result[Void, DomainError]:
+    _ ?= tx
+        .execute(pgsql"INSERT work", seconds(5))
+        .map_err(DomainError.Db)
+
+    match tx.savepoint(seconds(5), DomainError.Db, sp_domain_rollback):
+        Err(DomainError.InsufficientFunds): Err(DomainError.InsufficientFunds)
+        _: Err(DomainError.Db(ConnectionLost))
+
+
+private func sp_depth1_nested(sp1: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= sp1.execute(pgsql"INSERT work", seconds(5))
+    _ ?= sp1.savepoint(seconds(5), same_err, sp_depth2_ok)
+
+    match sp1.savepoint(seconds(5), same_err, sp_depth2_fail):
+        Err(Rejected("23505", _)): Ok(void)
+        _: Err(ConnectionLost)
+
+
+private func tx_nested_savepoints(tx: PostgresPool) -> Result[Void, PostgresError]:
+    -- Depth 0 (A) + depth 1 (B) + depth 2 ok (C) commit; depth 2 fail (D) rolls back.
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    tx.savepoint(seconds(5), same_err, sp_depth1_nested)
+
+
+private func tx_edge_errors(tx: PostgresPool) -> Result[String, PostgresError]:
+    r_nested_tx = err_tag(tx.transaction(seconds(5), same_err, noop_pool))
+    ignored = tx.execute(pgsql"FAIL_SQL", seconds(5))
+    r_sp_aborted = err_tag(tx.savepoint(seconds(5), same_err, noop_pool))
+    Err(Rejected("99000", "${r_nested_tx}/${r_sp_aborted}"))
+
+
+private func tx_raw_commit_inside(tx: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    raw_res = tx.execute(pgsql"COMMIT", seconds(5))
+    after_res = tx.execute(pgsql"INSERT work", seconds(5))
+
+    match (raw_res, after_res):
+        (Err(ProtocolViolation(_)), Err(ConnectionLost)):
+            -- Returning Ok forces COMMIT on the poisoned hold, which must return ConnectionLost.
+            Ok(void)
+        _:
+            Err(Rejected("99997", "expected ProtocolViolation then poisoned ConnectionLost"))
+
+
+private func tx_mid_disconnect(tx: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    drop_res = tx.execute(pgsql"DROP_NOW", seconds(5))
+    after_res = tx.execute(pgsql"INSERT work", seconds(5))
+
+    match (drop_res, after_res):
+        (Err(ConnectionLost), Err(ConnectionLost)):
+            -- Returning Ok forces COMMIT on the poisoned hold, which
+            -- must also fail ConnectionLost instead of committing.
+            Ok(void)
+        _:
+            Err(Rejected("99999", "expected ConnectionLost after mid-tx drop"))
+
+
+private func tx_mid_timeout(tx: PostgresPool) -> Result[Void, PostgresError]:
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    slow_res = tx.execute(pgsql"SLOW_OK", milliseconds(30))
+    after_res = tx.execute(pgsql"INSERT work", seconds(5))
+
+    match (slow_res, after_res):
+        (Err(Timeout), Err(ConnectionLost)):
+            -- Returning Ok forces COMMIT on the poisoned hold, which
+            -- must also fail ConnectionLost instead of reading the stale reply.
+            Ok(void)
+        _:
+            Err(Rejected("99998", "expected Timeout then poisoned ConnectionLost"))
+
+
+private func run_tx_suite(pool: PostgresPool) -> Result[String, PostgresError]:
+    -- 1. Commit adds 2 rows.
+    r_commit = err_tag(pool.transaction(seconds(5), same_err, tx_commit_two))
+    -- 2. ?= early return rolls back uncommitted insert.
+    r_early = err_tag(pool.transaction(seconds(5), same_err, tx_early_rollback))
+
+    -- 2b. Domain-error Err(...) rolls back savepoint + transaction, and non-identity
+    --     on_error maps SavepointCreate failure (25P01) outside a transaction.
+    r_domain = match (
+        pool.transaction(seconds(5), DomainError.Db, tx_domain_rollback),
+        pool.savepoint(seconds(5), DomainError.Db, sp_domain_rollback)
+    ):
+        (Err(DomainError.InsufficientFunds), Err(DomainError.Db(Rejected("25P01", _)))): "domain_rb"
+        _: "bad"
+
+    -- 3. Ignored SQL failure inside transaction refuses to report Ok on commit.
+    r_aborted = err_tag(pool.transaction(seconds(5), same_err, tx_ignored_failure))
+    -- 4. Cancelled holder triggers `on release` automatic ROLLBACK (Bite 1).
+    before_cancel ?= fetch_stats(pool)
+
+    cancel_race = first:
+        timeout(milliseconds(250))
+        pool.transaction(seconds(5), same_err, tx_insert_then_stall)
+
+    cancel_ok = match cancel_race:
+        First.Timeout: True
+        Finished(_): False
+
+    after_cancel ?= fetch_stats(pool)
+
+    cancel_rolled_back = cancel_ok
+        .and(after_cancel.committed == before_cancel.committed)
+        .and(after_cancel.rollbacks == before_cancel.rollbacks + 1)
+        .and(after_cancel.unclean == 0)
+
+    -- 5. Depth-2 nested savepoints: outer A + depth-1 B + depth-2 C commit, depth-2 D rolls back.
+    r_sp = err_tag(pool.transaction(seconds(5), same_err, tx_nested_savepoints))
+    -- 6. Savepoint outside tx (25P01), nested transaction (25001), savepoint in aborted tx (25P02),
+    --    and raw COMMIT inside managed transaction (ProtocolViolation + hold poisoning).
+    r_sp_outside = err_tag(pool.savepoint(seconds(5), same_err, noop_pool))
+
+    edges_res = pool.transaction(seconds(5), same_err, tx_edge_errors)
+
+    r_edges = match edges_res:
+        Err(Rejected("99000", tag)): tag
+        _: err_tag(edges_res)
+
+    c_before_raw_commit ?= fetch_conn_id(pool)
+    r_raw_commit = err_tag(pool.transaction(seconds(5), same_err, tx_raw_commit_inside))
+    c_after_raw_commit ?= fetch_conn_id(pool)
+    raw_commit_recycled = c_after_raw_commit > c_before_raw_commit
+    -- 7. Raw BEGIN outside transaction fails with TransactionOpen and recycles.
+    c_before_raw ?= fetch_conn_id(pool)
+    r_raw_begin = err_tag(pool.execute(pgsql"BEGIN", seconds(5)))
+    c_after_raw ?= fetch_conn_id(pool)
+    raw_recycled = c_after_raw > c_before_raw
+    -- 8. Non-tx disconnect immediately recycles worker, and mid-tx disconnect +
+    -- mid-tx timeout both poison hold_epoch (Bite 2).
+    r_plain_drop = err_tag(pool.execute(pgsql"DROP_NOW", seconds(5)))
+    c_after_plain_drop ?= fetch_conn_id(pool)
+    plain_drop_recycled = c_after_plain_drop > c_after_raw
+    stats_before_drop ?= fetch_stats(pool)
+    r_drop_tx = err_tag(pool.transaction(seconds(5), same_err, tx_mid_disconnect))
+    c_after_drop ?= fetch_conn_id(pool)
+    r_timeout_tx = err_tag(pool.transaction(seconds(5), same_err, tx_mid_timeout))
+    c_after_timeout ?= fetch_conn_id(pool)
+    stats_after_drop ?= fetch_stats(pool)
+
+    drop_recovered = plain_drop_recycled
+        .and(r_plain_drop == "lost")
+        .and(c_after_drop > c_after_plain_drop)
+        .and(c_after_timeout > c_after_drop)
+        .and(stats_after_drop.committed == stats_before_drop.committed)
+
+    Ok(
+        "commit=${r_commit} early=${r_early} domain=${r_domain} aborted=${r_aborted} cancel_rb=${cancel_rolled_back} sp=${r_sp} sp_out=${r_sp_outside} edges=${r_edges} raw_commit=${r_raw_commit}/${raw_commit_recycled} raw=${r_raw_begin}/${raw_recycled} drop=${r_drop_tx}/${r_timeout_tx}/${drop_recovered} committed=${stats_after_drop.committed} rollbacks=${stats_after_drop.rollbacks}"
+    )
+
+
+private func check_transactions(plain_port: Int) -> Void:
+    settings: PoolSettings = {
+        connection = base_settings(plain_port, Unencrypted),
+        workers = 1,
+        keepalive = None
+    }
+
+    match postgres_pool(settings, same_err, run_tx_suite):
+        Ok(line): print("tx: ${line}")
+        Err(e): print("tx: err=${e}")
+
+
+private func run_keepalive_suite(pool: PostgresPool) -> Result[String, PostgresError]:
+    c0 ?= fetch_conn_id(pool)
+    s0 ?= fetch_stats(pool)
+    sleep(milliseconds(280))
+    s1 ?= fetch_stats(pool)
+    pinged = s1.keepalives > s0.keepalives
+    _ ?= pool.execute(pgsql"ARM_PING_DROP", seconds(5))
+    sleep(milliseconds(280))
+    c1 ?= fetch_conn_id(pool)
+    recycled = c1 > c0
+    Ok("pinged=${pinged} recycled=${recycled}")
+
+
+private func check_keepalive(plain_port: Int) -> Void:
+    settings: PoolSettings = {
+        connection = base_settings(plain_port, Unencrypted),
+        workers = 1,
+        keepalive = Some(milliseconds(80))
+    }
+
+    match postgres_pool(settings, same_err, run_keepalive_suite):
+        Ok(line): print("keepalive: ${line}")
+        Err(e): print("keepalive: err=${e}")
+
+
+private func tx_tls_rotate(tx: PostgresPool) -> Result[Stats, PostgresError]:
+    _ ?= tx.execute(pgsql"TLS_ROTATE", seconds(5))
+    _ ?= tx.execute(pgsql"INSERT work", seconds(5))
+    fetch_stats(tx)
+
+
+private func run_tls_suite(r_refuse: String, pool: PostgresPool) -> Result[String, PostgresError]:
+    st ?= pool.transaction(seconds(5), same_err, tx_tls_rotate)
+    after ?= fetch_stats(pool)
+    Ok("refuse=${r_refuse} sni=${st.sni} committed=${after.committed}")
+
+
+-- The predicate of `check_guard`'s inner grant: only port 1, so the pool's
+-- loopback port is refused before any socket opens.
+private pure func only_port_1(_: IpAddress, port: Int) -> Bool:
+    port == 1
+
+
+private pure func refusal_tag(error: PostgresError) -> String:
+    match error:
+        CannotConnect(ConnectError.PermissionDenied): "on_error(CannotConnect(PermissionDenied))"
+        _: "on_error(${error})"
+
+
+-- Inside an admitted pool, a second pool whose target port is refused by a
+-- `network/tcp.connection` predicate returns through `on_error` before
+-- connecting: the peer's count of accepted plain connections reads the same on
+-- either side of the call.
+private func refuse_inside(
+    settings: PoolSettings,
+    pool: PostgresPool
+) -> Result[String, PostgresError]:
+    before ?= fetch_stats(pool)
+
+    allow (
+        Network(network/tcp.connection if only_port_1),
+        Certificates(certificates.system_trust),
+        Clock(time.elapsed, time.now, time.sleep),
+        Random(random.random_bytes)
+    ):
+        refused: Result[Void, String] = postgres_pool(
+            settings,
+            refusal_tag,
+            func(_: PostgresPool) -> Result[Void, String]:
+                Ok(void)
+        )
+
+    after ?= fetch_stats(pool)
+
+    refusal = match refused:
+        Ok(_): "ran"
+        Err(tag): tag
+
+    Ok("refused=${refusal} accepted=${after.conns - before.conns}")
+
+
+-- `network/tcp.connection` predicates flowing through `postgres_pool`: one
+-- admitting `plain_port` runs the pool, and a narrower one refusing it never
+-- connects.
+private func check_guard(plain_port: Int) -> Void:
+    settings: PoolSettings = {
+        connection = base_settings(plain_port, Unencrypted),
+        workers = 1,
+        keepalive = None
+    }
+
+    allow (
+        Network(
+            network/tcp.connection if pure func(_: IpAddress, port: Int) -> Bool:
+                port == plain_port
+        ),
+        Certificates(certificates.system_trust),
+        Clock(time.elapsed, time.now, time.sleep),
+        Random(random.random_bytes)
+    ):
+        outcome = postgres_pool(
+            settings,
+            same_err,
+            func(pool: PostgresPool) -> Result[String, PostgresError]:
+                refuse_inside(settings, pool)
+        )
+
+    match outcome:
+        Ok(line): print("guard: admitted ${line}")
+        Err(e): print("guard: err=${e}")
+
+
+private func check_tls(tls_port: Int, refuse_port: Int) -> Void:
+    refuse_settings: PoolSettings = {
+        connection = base_settings(refuse_port, Tls("localhost")),
+        workers = 1,
+        keepalive = None
+    }
+
+    r_refuse = err_tag(postgres_pool(refuse_settings, same_err, noop_pool))
+
+    tls_settings: PoolSettings = {
+        connection = base_settings(tls_port, Tls("localhost")),
+        workers = 2,
+        keepalive = None
+    }
+
+    match postgres_pool(
+        tls_settings,
+        same_err,
+        func(pool: PostgresPool) -> Result[String, PostgresError]:
+            run_tls_suite(r_refuse, pool)
+    ):
+        Ok(line): print("tls: ${line}")
+        Err(e): print("tls: err=${e}")
+
+
+-- Bottom-up primitive gateways: `network/tcp.connection` for both the pool and
+-- single-connection `session`, `certificates.system_trust` for TLS trust,
+-- `time.*` for TLS deadlines, certificate dates and keepalive, and
+-- `random.random_bytes` for TLS and SCRAM entropy.
+func main(arguments: List[String]) -> Int:
+    allow (
+        Network(network/tcp.connection),
+        Certificates(certificates.system_trust),
+        Clock(time.elapsed, time.now, time.sleep),
+        Random(random.random_bytes),
+        Console
+    ):
+        match arguments:
+            [_, _, plain_text, tls_text, refuse_text]:
+                match (parse_int(plain_text), parse_int(tls_text), parse_int(refuse_text)):
+                    (Some(plain_port), Some(tls_port), Some(refuse_port)):
+                        check_validation(plain_port)
+                        check_pool_concurrency(plain_port)
+                        check_transactions(plain_port)
+                        check_keepalive(plain_port)
+                        check_guard(plain_port)
+                        check_tls(tls_port, refuse_port)
+                        0
+                    _:
+                        print("bad port args")
+                        1
+            _:
+                print("usage: pg_pool_client MODE PLAIN TLS REFUSE")
+                1

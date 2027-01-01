@@ -1,0 +1,373 @@
+---
+Float32 constant evaluation: literals, arithmetic, comparisons, formatting,
+Float/Int conversions, the square root and the roundings compute natively in
+`evaluate`. The libm functions and `^` remain unhosted because their last bit
+differs between platforms (CTFE_PLAN.md, decision 11), and so do raw float-bit
+operations, so NaN sign bits stay unobservable (K5).
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: ParsedProgram
+    ../../../../src/common/analysis/check/check: check, checked_names
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../../../src/common/codegen/evaluate/evaluate:
+        ConstantValue(Float32Constant, FloatConstant, Int64Constant, StringConstant),
+        LANGUAGE_LIMITS,
+        constant_values,
+        evaluate,
+        render_evaluation_failure
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/specialize/specialize: specialize
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem)
+    ../../../support/mock_fs: empty_fs, add_standard_library_at, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private ROOT: String = "build/float32-constants/main.brp"
+
+
+private UNHOSTED_HELP: String = "compute this value in `main` and pass it where it is needed"
+
+
+private record UnhostedCase {
+    name: String,
+    source: String,
+    at: String,
+    label: String
+}
+
+
+private pure func operation_case(
+    name: String,
+    declaration: String,
+    at: String,
+    label: String
+) -> UnhostedCase:
+    {
+        name = name,
+        source = "ONE: Float32 = 1.0\n${declaration}\nfunc main() -> Int:\n    0\n",
+        at = at,
+        label = label
+    }
+
+
+-- `module` exports `function`, which need not share its name: `float64` exports
+-- `float_from_bits`.
+private pure func bits_case(
+    name: String,
+    module: String,
+    function: String,
+    declaration: String,
+    label: String
+) -> UnhostedCase:
+    {
+        name = name,
+        source = "import:\n    ${module}: ${function}\n${declaration}\nfunc main() -> Int:\n    0\n",
+        at = "${function}(",
+        label = label
+    }
+
+
+private pure func unhosted_bit_cases() -> List[UnhostedCase]:
+    [
+        operation_case("bits", "BITS: Int = ONE.to_bits()", "to_bits", "float32.to_bits"),
+        operation_case(
+            "float bits",
+            "HALF: Float = 0.5\nWIDE_BITS: Int = HALF.to_bits()",
+            "to_bits",
+            "float.to_bits"
+        ),
+        bits_case(
+            "from bits",
+            "float32",
+            "float32_from_bits",
+            "BACK: Float32 = float32_from_bits(0)",
+            "float32.from_bits"
+        ),
+        bits_case(
+            "float from bits",
+            "float64",
+            "float_from_bits",
+            "WIDE: Float = float_from_bits(0)",
+            "float.from_bits"
+        )
+    ]
+
+
+private test func loaded_program(source: String) -> Result[ParsedProgram, String]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(_): Err("the program does not load")
+        Ok(loaded): Ok(loaded.program)
+
+
+private test func evaluation_failure(source: String) -> Result[Diagnostic, String]:
+    program ?= loaded_program(source)
+
+    match check(program):
+        Err(failure):
+            Err("check: ${render_failure(failure).first.message}")
+        Ok(checked):
+            match specialize(checked):
+                Err(error):
+                    Err("specialize: ${error.message}")
+                Ok(specialized):
+                    match (
+                        lower(specialized)
+                            .and_then(own)
+                            .and_then(verify)
+                    ):
+                        Err(error):
+                            Err("lower to verify: ${error.message}")
+                        Ok(verified):
+                            match verified.evaluate(LANGUAGE_LIMITS):
+                                Ok(_):
+                                    Err("no failure")
+                                Err(failure):
+                                    Ok(
+                                        failure.render_evaluation_failure(
+                                            LANGUAGE_LIMITS,
+                                            checked.checked_names(),
+                                            specialized
+                                        )
+                                    )
+
+
+private test func computed_values(source: String) -> Result[List[ConstantValue], String]:
+    program ?= loaded_program(source)
+
+    match check(program):
+        Err(failure):
+            Err("check: ${render_failure(failure).first.message}")
+        Ok(checked):
+            match (
+                specialize(checked)
+                    .and_then(lower)
+                    .and_then(own)
+                    .and_then(verify)
+            ):
+                Err(error):
+                    Err("lower to verify: ${error.message}")
+                Ok(verified):
+                    match verified.evaluate(LANGUAGE_LIMITS):
+                        Ok(table): Ok(table.constant_values())
+                        Err(_): Err("evaluation failed")
+
+
+-- Why `found` is not reported as unhosted, or nothing when it is.
+private test func unhosted_problem(found: UnhostedCase) -> Option[String]:
+    match evaluation_failure(found.source):
+        Err(reason):
+            Some("${found.name}: no expected failure: ${reason}")
+        Ok(failure):
+            matched = (failure.message == "`${found.label}` is not yet available while compiling a constant")
+                .and(failure.help == UNHOSTED_HELP)
+                .and(Some(failure.span.start) == found.source.find_text(found.at, 20))
+                .and(failure.kind == ProgramProblem)
+
+            if matched:
+                None
+            else:
+                Some(
+                    "${found.name}: got ${failure.span.start} ${failure.message} / ${failure.help}"
+                )
+
+
+-- Passes when every case is unhosted; otherwise fails with every case's problem.
+private test func all_unhosted(cases: List[UnhostedCase]) -> Result[Void, TestFailure]:
+    var problems: List[String] = []
+
+    for found in cases:
+        match unhosted_problem(found):
+            Some(problem): problems = problems.append(problem)
+            None: void
+
+    if problems.is_empty():
+        Ok(void)
+    else:
+        testing.fail(problems.join("\n"))
+
+
+test func a_float32_literal_and_a_read_of_it_are_hosted() -> Result[Void, TestFailure]:
+    source: String =
+        |HALF: Float32 = 0.5
+        |TENTH: Float32 = -0.1
+        |SAME: Float32 = TENTH
+        |func main() -> Int:
+        |    0
+        |
+
+    values ?= computed_values(source)
+
+    match values:
+        [Float32Constant(half), Float32Constant(tenth), Float32Constant(same)]:
+            assert half == 0.5
+            assert tenth == -0.1
+            assert tenth.to_float() == -0.10000000149011612
+            assert same == tenth
+        _:
+            assert False, "expected three Float32 constants, not ${debug.to_string(values)}"
+
+    Ok(void)
+
+
+test func float32_operations_and_conversions_are_hosted() -> Result[Void, TestFailure]:
+    source: String =
+        raw
+            |FRAME: Float32 = 1.0 / 60.0
+            |BIG: Float32 = 16777216.0
+            |STUCK: Float32 = BIG + 1.0
+            |WIDENED: Float = FRAME.to_float()
+            |NARROWED: Float32 = (0.5).to_float32()
+            |FROM_INT: Float32 = (9007199791611905).to_float32()
+            |TEXT: String = "${FRAME} ${STUCK} ${NARROWED < BIG}"
+            |func main() -> Int:
+            |    0
+            |
+
+    values ?= computed_values(source)
+    expected_frame: Float32 = 0.016666668
+
+    assert values.contains(Float32Constant(0.016666668)), "FRAME rounds 1 / 60 to a Float32"
+
+    assert values.contains(Float32Constant(16777216.0)), "STUCK stays at 16777216"
+
+    assert values.contains(Float32Constant(0.5)), "NARROWED is 0.5"
+
+    assert values.contains(
+        Float32Constant(9007200328482816.0)
+    ), "FROM_INT rounds to the nearest Float32"
+
+    assert values.contains(FloatConstant(expected_frame.to_float())), "WIDENED is FRAME exactly"
+
+    assert values.contains(
+        StringConstant("0.016666668 16777216 True")
+    ), "TEXT shows the Float32 values"
+
+    Ok(void)
+
+
+test func float32_copy_sign_is_hosted_and_treats_nan_sign_as_positive() -> Result[Void, TestFailure]:
+    source: String =
+        raw
+            |INF: Float32 = (1.0e308 * 10.0).to_float32()
+            |NAN: Float32 = INF - INF
+            |NEG_NAN: Float32 = -NAN
+            |MINUS_ONE: Float32 = -1.0
+            |PLUS_ONE: Float32 = 1.0
+            |ZERO: Float32 = 0.0
+            |NEG: Float32 = POS_VAL.copysign(MINUS_ONE)
+            |POS: Float32 = NEG_VAL.copysign(PLUS_ONE)
+            |FROM_NAN: Float32 = NEG_VAL.copysign(NAN)
+            |FROM_NEG_NAN: Float32 = NEG_VAL.copysign(NEG_NAN)
+            |ZERO_NEG: Float32 = ZERO.copysign(MINUS_ONE)
+            |ZERO_POS: Float32 = NEG_ZERO.copysign(NAN)
+            |POS_VAL: Float32 = 3.5
+            |NEG_VAL: Float32 = -3.5
+            |NEG_ZERO: Float32 = -0.0
+            |STD_NEG: Float32 = POS_VAL.copysign(-1.0)
+            |STD_ABS: Float32 = NEG_VAL.abs()
+            |STD_ZERO_ABS: Float32 = NEG_ZERO.abs()
+            |TEXT: String = "${NEG} ${POS} ${FROM_NAN} ${FROM_NEG_NAN} ${ZERO_NEG} ${ZERO_POS} ${STD_NEG} ${STD_ABS} ${STD_ZERO_ABS}"
+            |func main() -> Int:
+            |    0
+            |
+
+    values ?= computed_values(source)
+
+    assert values.contains(
+        StringConstant("-3.5 3.5 3.5 3.5 -0 0 -3.5 3.5 0")
+    ), "TEXT shows each copied sign"
+
+    Ok(void)
+
+
+test "float bit operations remain unhosted in constants":
+    assert all_unhosted(unhosted_bit_cases())
+
+
+test "a Float32 literal and a read of it are hosted":
+    assert a_float32_literal_and_a_read_of_it_are_hosted()
+
+
+test "Float32 operations and conversions are hosted":
+    assert float32_operations_and_conversions_are_hosted()
+
+
+test "float32.copy_sign is hosted and treats NaN sign as positive":
+    assert float32_copy_sign_is_hosted_and_treats_nan_sign_as_positive()
+
+
+test func the_exact_float32_functions_compute_in_a_constant() -> Result[Void, TestFailure]:
+    source: String =
+        raw
+            |SQUARE: Float32 = 6.25
+            |FRACTION: Float32 = -4.5
+            |ROOT: Float32 = SQUARE.square_root()
+            |WHOLE: Int = FRACTION.truncate()
+            |TWO: Float32 = 2.0
+            |QUARTERS: Float32 = 7.75
+            |NEGATIVE: Float32 = -7.25
+            |STD_ROOT: Float32 = TWO.square_root()
+            |STD_TRUNCATED: Int = QUARTERS.truncate()
+            |STD_FLOOR: Int = NEGATIVE.floor()
+            |func main() -> Int:
+            |    0
+            |
+
+    values ?= computed_values(source)
+    expected_root: Float32 = 1.4142135
+
+    assert values.contains(Float32Constant(2.5)), "ROOT is the square root of 6.25"
+
+    assert values.contains(Int64Constant(-4)), "WHOLE truncates -4.5 toward zero"
+
+    assert values.contains(Float32Constant(expected_root)), "STD_ROOT is the square root of 2"
+
+    assert values.contains(Int64Constant(7)), "STD_TRUNCATED truncates 7.75"
+
+    assert values.contains(Int64Constant(-8)), "STD_FLOOR rounds -7.25 down"
+
+    Ok(void)
+
+
+test "the exact Float32 functions compute in a constant":
+    assert the_exact_float32_functions_compute_in_a_constant()
+
+
+test "the libm functions and a Float32 power report exact labels":
+    cases: List[UnhostedCase] = [
+        {
+            name = "float32.pow",
+            source = "ONE: Float32 = 1.0\nVAL: Float32 = ONE.power(3.0)\nfunc main() -> Int:\n    0\n",
+            at = "power(3.0",
+            label = "float32.pow"
+        },
+        operation_case("stdlib power", "VAL: Float32 = ONE ^ 3.0", "^ 3.0", "float32.pow"),
+        operation_case(
+            "float sin",
+            "HALF: Float = 0.5\nVAL: Float = HALF.sin()",
+            "sin",
+            "float.sin"
+        ),
+        operation_case("float32 log", "VAL: Float32 = ONE.log()", "log", "float32.log"),
+        operation_case(
+            "float atan2",
+            "HALF: Float = 0.5\nVAL: Float = HALF.atan2(1.0)",
+            "atan2",
+            "float.atan2"
+        )
+    ]
+
+    assert all_unhosted(cases)

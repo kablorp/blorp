@@ -1,0 +1,294 @@
+---
+Trait and equality checking stop at the first internal failure. No source
+program reaches these failures, so each test hands a phase malformed input in
+which two iterations of one loop fail, and pins the failure of the first.
+---
+import:
+    bool: and
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: ParsedContents, ParsedProgram, parsed_contents
+    ../../../../src/common/analysis/check/declarations: CheckedDeclarations, validate_declarations
+    ../../../../src/common/analysis/check/equality: equality_template
+    ../../../../src/common/analysis/check/errors as errors
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/render: render_check_error
+    ../../../../src/common/analysis/check/traits:
+        prepare_trait_availability,
+        validate_implementations
+    ../../../../src/common/analysis/ids: inventory_records, trait_number
+    ../../../../src/common/analysis/namespace/namespace: Namespace, build_namespace
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/source: equality_label, module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem, CompilerFault),
+        Span
+    ../../../support/input: PreparedSignatures, prepare_signatures
+    ../../../support/module_input:
+        FOUNDATION_TYPES,
+        TestFoundation,
+        parse_modules_with_base,
+        test_base
+
+
+-- Equality is the canonical trait only when the foundation declares it and the
+-- prelude selects it.
+private pure func equatable_foundation() -> TestFoundation:
+    {
+        types = (
+            FOUNDATION_TYPES
+            + ("trait Equatable:\n    pure func equals(left: Self, right: Self) -> Bool\n")
+        ),
+        prelude_selections = test_base().prelude_selections + ", Equatable"
+    }
+
+
+private SOURCE: String =
+    |trait Same:
+    |    pure func same(left: Self, right: Self) -> Bool
+    |implements Same for Int:
+    |    pure func same(left: Self, right: Self) -> Bool:
+    |        True
+    |record Alpha { flag: Bool }
+    |record Beta { flag: Bool }
+    |func main() -> Int:
+    |    0
+    |
+
+
+private record Staged {
+    program: ParsedProgram,
+    parsed: ParsedContents,
+    namespace: Namespace,
+    declarations: CheckedDeclarations,
+    prepared: PreparedSignatures
+}
+
+
+private pure func stage() -> Result[Staged, Diagnostic]:
+    program ?= parse_modules_with_base([{ source = SOURCE, targets = [] }], equatable_foundation())
+    parsed = parsed_contents(program)
+
+    namespace ?= build_namespace(program).map_err(pure func(_) -> Diagnostic:
+        internal_setup_failure()
+    )
+
+    declared ?= validate_declarations(parsed, namespace).map_err(pure func(error) -> Diagnostic:
+        render_check_error(program, error)
+    )
+
+    declarations = declared.declarations
+
+    prepared ?= prepare_signatures(program, namespace).map_err(pure func(error) -> Diagnostic:
+        render_check_error(program, error)
+    )
+
+    Ok({
+        program = program,
+        parsed = parsed,
+        namespace = namespace,
+        declarations = declarations,
+        prepared = prepared
+    })
+
+
+private pure func internal_setup_failure() -> Diagnostic:
+    {
+        span = at(0, 0),
+        kind = ProgramProblem,
+        note = None,
+        message = "namespace setup failed",
+        help = "fix the fixture"
+    }
+
+
+private pure func at(start: Int, end: Int) -> Span:
+    { source = module_source(ROOT_MODULE_ID), start = start, end = end }
+
+
+-- A parameter no trait owns, so substituting a trait's `Self` cannot replace
+-- it. Each position gets its own span, so the failure names which parameter
+-- was reported.
+private pure func foreign_parameter(staged: Staged, position: Int) -> Option[model.TypeUse]:
+    staged.declarations.unions
+        .get(0)
+        .map(pure func(owner) -> model.TypeUse:
+            {
+                value_type = model.ParameterType(
+                    model.type_parameter_id(model.UnionDeclaration(owner.id), position)
+                ),
+                span = at(position + 1, position + 2)
+            }
+        )
+
+
+-- Every method of the contract takes two foreign parameters.
+private pure func malformed_contracts(staged: Staged) -> Option[List[model.AcceptedTrait]]:
+    match (foreign_parameter(staged, 0), foreign_parameter(staged, 1)):
+        (Some(first), Some(second)):
+            Some(
+                staged.prepared.contracts.declarations.map(
+                    pure func(contract) -> model.AcceptedTrait:
+                        { contract |
+                            methods = contract.methods.map(
+                                pure func(method) -> model.AcceptedTraitMethod:
+                                    { method |
+                                        signature = { method.signature |
+                                            parameters = [first, second]
+                                        }
+                                    }
+                            )
+                        }
+                )
+            )
+        _:
+            None
+
+
+-- The first foreign parameter is reported, not the second.
+private pure func is_first_parameter_failure(
+    program: ParsedProgram,
+    error: errors.CheckError
+) -> Bool:
+    rendered = render_check_error(program, error)
+
+    position_is_first = match error.kind:
+        errors.InternalInvariant(errors.InvalidParameterDeclaration(parameter)):
+            model.parameter_position(parameter) == 0
+        _:
+            False
+
+    position_is_first
+        .and(error.span.source == module_source(ROOT_MODULE_ID))
+        .and(error.span.start == 1)
+        .and(error.span.end == 2)
+        .and(rendered.message == "invalid parameter declaration")
+        .and(rendered.kind == CompilerFault)
+        .and(rendered.help == "report this compiler error with the input program")
+
+
+pure test func equality_template_reports_the_first_unsubstitutable_parameter() -> Result[Void, TestFailure]:
+    staged ?= stage()
+    canonical ?= staged.prepared.contracts.canonical.equality
+    alpha ?= staged.declarations.records.get(0)
+    contracts ?= malformed_contracts(staged)
+    contract ?= contracts.get(trait_number(model.canonical_owner(canonical)))
+    method ?= contract.methods.get(0)
+
+    error ?= testing.expect_err(
+        equality_template(
+            model.RecordAggregate(alpha.id),
+            equality_label("Alpha"),
+            [],
+            [],
+            staged.declarations.records,
+            staged.declarations.unions,
+            method,
+            staged.prepared.designated.boolean,
+            at(0, 0)
+        ).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert is_first_parameter_failure(staged.program, error)
+    Ok(void)
+
+
+-- The user trait's method is the one the implementation must match.
+pure test func member_contract_reports_the_first_unsubstitutable_parameter() -> Result[Void, TestFailure]:
+    staged ?= stage()
+    declarations ?= malformed_contracts(staged)
+    malformed = { staged.prepared.contracts | declarations = declarations }
+
+    error ?= testing.expect_err(
+        validate_implementations(
+            staged.parsed,
+            staged.namespace,
+            staged.prepared.signatures.implementation_headers,
+            staged.prepared.signatures.functions,
+            malformed
+        ).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert is_first_parameter_failure(staged.program, error)
+    Ok(void)
+
+
+-- Interning the record names in another table leaves each candidate without a
+-- spelling, so every candidate fails; the first record's failure is reported.
+pure test func equality_availability_reports_the_first_failed_candidate() -> Result[Void, TestFailure]:
+    staged ?= stage()
+
+    traits ?= validate_implementations(
+        staged.parsed,
+        staged.namespace,
+        staged.prepared.signatures.implementation_headers,
+        staged.prepared.signatures.functions,
+        staged.prepared.contracts
+    ).map_err(pure func(error) -> Diagnostic:
+        render_check_error(staged.program, error)
+    )
+
+    alpha ?= inventory_records(staged.parsed.declarations).get(0)
+    unnamed = { staged.parsed | names = PROGRAM_NAMES.names }
+
+    error ?= testing.expect_err(
+        prepare_trait_availability(
+            unnamed,
+            traits,
+            staged.declarations,
+            staged.prepared.designated.boolean
+        ).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    rendered = render_check_error(staged.program, error)
+
+    match error.kind:
+        errors.InternalInvariant(errors.InvalidFunctionContract):
+            assert error.span.source == alpha.declaration.type_name.span.source
+            assert error.span.start == alpha.declaration.type_name.span.start
+            assert error.span.end == alpha.declaration.type_name.span.end
+            assert rendered.message == "invalid function contract"
+            assert rendered.kind == CompilerFault
+            assert rendered.help == "report this compiler error with the input program"
+        _:
+            assert False, "expected an internal invariant failure of an invalid function contract"
+
+    Ok(void)
+
+
+pure test "an equality template reports its first unsubstitutable parameter":
+    assert equality_template_reports_the_first_unsubstitutable_parameter()
+
+
+pure test "an implementation member reports its first unsubstitutable parameter":
+    assert member_contract_reports_the_first_unsubstitutable_parameter()
+
+
+pure test "equality availability reports its first failed candidate":
+    assert equality_availability_reports_the_first_failed_candidate()
+
+
+pure test "a present fact is returned and a missing one is a checker invariant":
+    span: Span = { source = module_source(ROOT_MODULE_ID), start = 3, end = 5 }
+    present: Option[Int] = Some(7)
+    missing: Option[Int] = None
+
+    found: Bool = match errors.or_checker_invariant(present, span, errors.InvalidFunctionContract):
+        Ok(value): value == 7
+        Err(_): False
+
+    absent: Bool = match errors.or_checker_invariant(missing, span, errors.InvalidFunctionContract):
+        Ok(_):
+            False
+        Err(error):
+            match error.kind:
+                errors.InternalInvariant(errors.InvalidFunctionContract): error.span == span
+                _: False
+
+    assert and(found, absent)

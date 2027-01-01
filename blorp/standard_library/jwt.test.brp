@@ -1,0 +1,382 @@
+---
+JSON Web Tokens: RFC 7515's HS256 example, a token signed by `openssl`, round trips, and
+every refusal with its error.
+
+Expected tokens come from RFC 7515, Appendix A.1, and from `openssl dgst -sha256 -hmac` with
+base64url, never from this module. The refusals need headers and payloads the module never
+writes, so `signed` makes those with `sha256`'s HMAC.
+---
+import:
+    base64: to_base64_url, from_base64_url
+    bytes: Bytes, String methods, from_list
+    json: Json(Boolean, Number, Text), integer, render
+    jwt:
+        JwtError(
+            Malformed,
+            UnsupportedAlgorithm,
+            BadSignature,
+            MissingExpiry,
+            Expired,
+            NotYetValid
+        ),
+        JwtKey,
+        to_jwt,
+        to_jwt_key,
+        to_verified_claims
+    list: List methods, repeat
+    sha256: hmac_sha256, to_bytes
+    string: String methods
+    time: Instant, from_unix_seconds, nanoseconds, plus
+
+
+-- 32 bytes, the shortest secret that is a key.
+private SECRET: Bytes = "0123456789abcdef0123456789abcdef".to_bytes()
+private OTHER_SECRET: Bytes = "0123456789abcdef0123456789abcdeF".to_bytes()
+
+private HS256_HEADER: String = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+private NOW: Int = 1_000_000
+private LATER: String = "{\"exp\":2000000}"
+
+
+-- RFC 7515, Appendix A.1: its header and payload hold line breaks and spaces, and its
+-- header names `typ` first.
+private RFC_TOKEN: String = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+
+private RFC_SECRET: String = "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow"
+
+
+private RFC_EXPIRY: Int = 1_300_819_380
+
+
+-- `{"sub":"user-42","admin":false,"exp":2000000000}` under SECRET, signed by openssl.
+private OPENSSL_TOKEN: String = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQyIiwiYWRtaW4iOmZhbHNlLCJleHAiOjIwMDAwMDAwMDB9.X7iD2Ea9WzCwHFelcSIwxJsfLpUsTRmv7gn4r0sDnVE"
+
+
+private pure func encoded(text: String) -> String:
+    text
+        .to_bytes()
+        .to_base64_url()
+
+
+private pure func tag_of(signing_input: String) -> String:
+    SECRET
+        .hmac_sha256(signing_input.to_bytes())
+        .to_bytes()
+        .to_base64_url()
+
+
+-- A token of these two segments as they stand, with a good tag over them.
+private pure func signed_segments(header: String, payload: String) -> String:
+    signing_input = "${header}.${payload}"
+
+    "${signing_input}.${tag_of(signing_input)}"
+
+
+private pure func signed(header: String, payload: String) -> String:
+    signed_segments(encoded(header), encoded(payload))
+
+
+-- The claims as JSON text, or the refusal.
+private pure func read(token: String, secret: Bytes, now: Instant) -> Result[String, JwtError]:
+    match secret.to_jwt_key():
+        None:
+            Err(Malformed)
+        Some(key):
+            match token.to_verified_claims(key, now):
+                Ok(claims): Ok(claims.render())
+                Err(error): Err(error)
+
+
+private pure func verdict(token: String) -> Result[String, JwtError]:
+    read(token, SECRET, from_unix_seconds(NOW))
+
+
+-- `segment` with the lowest bit of its first byte flipped, still canonical base64url.
+private pure func flipped(segment: String) -> String:
+    match from_base64_url(segment):
+        Err(_):
+            segment
+        Ok(data):
+            var changed = data.to_list()
+
+            match changed.get(0):
+                Some(first):
+                    other = if first % 2 == 0:
+                        first + 1
+                    else:
+                        first - 1
+
+                    changed = changed.set(0, other)
+                None:
+                    void
+
+            changed
+                .from_list()
+                .to_base64_url()
+
+
+-- The signed token with one of its three segments changed.
+private pure func with_segment(index: Int, change: pure (String) -> String) -> String:
+    segments = signed(HS256_HEADER, LATER).split(".")
+
+    match segments.get(index):
+        Some(segment):
+            segments
+                .set(index, change(segment))
+                .join(".")
+        None:
+            ""
+
+
+pure test "RFC 7515's token verifies before it expires":
+    match from_base64_url(RFC_SECRET):
+        Err(_):
+            assert False, "the RFC's key is base64url"
+        Ok(secret):
+            assert (
+                read(RFC_TOKEN, secret, from_unix_seconds(RFC_EXPIRY - 1))
+                == Ok("{\"iss\":\"joe\",\"exp\":1300819380,\"http://example.com/is_root\":true}")
+            )
+
+
+pure test "RFC 7515's token is expired at its exp and after":
+    match from_base64_url(RFC_SECRET):
+        Err(_):
+            assert False, "the RFC's key is base64url"
+        Ok(secret):
+            assert read(RFC_TOKEN, secret, from_unix_seconds(RFC_EXPIRY)) == Err(Expired)
+            assert read(RFC_TOKEN, secret, from_unix_seconds(RFC_EXPIRY + 1)) == Err(Expired)
+
+
+pure test "a token signed by openssl verifies":
+    assert verdict(OPENSSL_TOKEN) == Ok("{\"sub\":\"user-42\",\"admin\":false,\"exp\":2000000000}")
+
+
+pure test "a token is its header, its claims with exp, and their HMAC":
+    match SECRET.to_jwt_key():
+        None:
+            assert False, "32 bytes are a key"
+        Some(key):
+            token = { "sub" => Text("user-42"), "admin" => Boolean(False) }.to_jwt(
+                from_unix_seconds(2_000_000_000),
+                key
+            )
+
+            assert token == OPENSSL_TOKEN
+
+
+pure test "the expiry given replaces a caller's exp, without its fraction of a second":
+    match SECRET.to_jwt_key():
+        None:
+            assert False, "32 bytes are a key"
+        Some(key):
+            expires = from_unix_seconds(NOW + 10).plus(nanoseconds(999_999_999))
+            token = { "exp" => integer(9_000_000_000), "n" => integer(1) }.to_jwt(expires, key)
+
+            assert verdict(token) == Ok("{\"exp\":1000010,\"n\":1}")
+
+
+pure test "a key is at least 32 bytes":
+    assert "0123456789abcdef0123456789abcde"
+        .to_bytes()
+        .to_jwt_key()
+        .is_none()
+
+    assert SECRET
+        .to_jwt_key()
+        .is_some()
+
+
+pure test "a token under another key has a bad signature":
+    assert (
+        read(signed(HS256_HEADER, LATER), OTHER_SECRET, from_unix_seconds(NOW))
+        == Err(BadSignature)
+    )
+
+
+pure test "only the algorithm HS256, spelled exactly so, is accepted":
+    for header in [
+        "{\"alg\":\"none\"}",
+        "{\"alg\":\"HS384\"}",
+        "{\"alg\":\"hs256\"}",
+        "{\"alg\":\"HS256 \"}",
+        "{\"alg\":256}",
+        "{\"alg\":null}",
+        "{\"typ\":\"JWT\"}"
+    ]:
+        assert verdict(signed(header, LATER)) == Err(UnsupportedAlgorithm), header
+
+
+pure test "an unsigned token is refused for its signature":
+    header = encoded("{\"alg\":\"none\"}")
+    token = "${header}.${encoded(LATER)}."
+
+    assert verdict(token) == Err(BadSignature)
+
+
+pure test "a header without typ and one with other parameters are accepted":
+    for header in ["{\"alg\":\"HS256\"}", "{\"kid\":\"2027-01\",\"alg\":\"HS256\",\"cty\":null}"]:
+        assert verdict(signed(header, LATER)) == Ok(LATER), header
+
+
+pure test "a header with crit is refused":
+    assert (
+        verdict(signed("{\"alg\":\"HS256\",\"crit\":[\"exp\"]}", LATER))
+        == Err(UnsupportedAlgorithm)
+    )
+
+    assert verdict(signed("{\"alg\":\"HS256\",\"crit\":null}", LATER)) == Err(UnsupportedAlgorithm)
+
+
+pure test "a name written twice is refused, in the header and in the payload":
+    for header in [
+        "{\"alg\":\"HS256\",\"alg\":\"none\"}",
+        "{\"alg\":\"none\",\"alg\":\"HS256\"}",
+        "{\"alg\":\"HS256\",\"\\u0061lg\":\"HS256\"}"
+    ]:
+        assert verdict(signed(header, LATER)) == Err(Malformed), header
+
+    assert verdict(signed(HS256_HEADER, "{\"exp\":1,\"exp\":2000000}")) == Err(Malformed)
+
+
+pure test "a token has exactly three segments":
+    token = signed(HS256_HEADER, LATER)
+    two = "${encoded(HS256_HEADER)}.${encoded(LATER)}"
+
+    for text in ["", two, "${token}.", "${token}.e30"]:
+        assert verdict(text) == Err(Malformed), text
+
+
+pure test "an empty tag and a tag one byte short or long have a bad signature":
+    assert (
+        verdict(
+            with_segment(2, pure func(_: String) -> String:
+                ""
+            )
+        )
+        == Err(BadSignature)
+    )
+
+    shortened = with_segment(2, pure func(tag: String) -> String:
+        match from_base64_url(tag):
+            Ok(data):
+                data
+                    .to_list()
+                    .take(31)
+                    .from_list()
+                    .to_base64_url()
+            Err(_):
+                tag
+    )
+
+    assert verdict(shortened) == Err(BadSignature)
+
+    lengthened = with_segment(2, pure func(tag: String) -> String:
+        match from_base64_url(tag):
+            Ok(data):
+                data
+                    .to_list()
+                    .append(0)
+                    .from_list()
+                    .to_base64_url()
+            Err(_):
+                tag
+    )
+
+    assert verdict(lengthened) == Err(BadSignature)
+
+
+pure test "one flipped bit in any segment is refused":
+    assert verdict(signed(HS256_HEADER, LATER)).is_ok()
+    assert verdict(with_segment(0, flipped)) == Err(BadSignature)
+    assert verdict(with_segment(1, flipped)) == Err(BadSignature)
+    assert verdict(with_segment(2, flipped)) == Err(BadSignature)
+
+
+pure test "the tag is checked before the header or the payload is parsed":
+    wrong_tag = tag_of("another text")
+    good_header = encoded(HS256_HEADER)
+    good_payload = encoded(LATER)
+
+    for header in ["[]", "{", "{\"alg\":\"none\"}", "{\"alg\":\"HS256\",\"crit\":[]}"]:
+        token = "${encoded(header)}.${good_payload}.${wrong_tag}"
+
+        assert verdict(token) == Err(BadSignature), header
+
+    for payload in ["[]", "{", "{\"exp\":1}"]:
+        token = "${good_header}.${encoded(payload)}.${wrong_tag}"
+
+        assert verdict(token) == Err(BadSignature), payload
+
+
+pure test "a padded segment is malformed, even under a good tag":
+    padded_header = encoded(HS256_HEADER) + "="
+    padded_payload = encoded("{\"exp\":20000000}") + "="
+
+    assert verdict(signed_segments(padded_header, encoded(LATER))) == Err(Malformed)
+    assert verdict(signed_segments(encoded(HS256_HEADER), padded_payload)) == Err(Malformed)
+    assert verdict(signed(HS256_HEADER, LATER) + "=") == Err(Malformed)
+
+
+pure test "a header or payload that is not a JSON object is malformed":
+    for text in ["[]", "\"HS256\"", "null", "{", ""]:
+        assert verdict(signed(text, LATER)) == Err(Malformed), "header ${text}"
+        assert verdict(signed(HS256_HEADER, text)) == Err(Malformed), "payload ${text}"
+
+
+pure test "an exp that is absent or not a whole number is missing":
+    for payload in [
+        "{}",
+        "{\"exp\":\"2000000\"}",
+        "{\"exp\":2000000.5}",
+        "{\"exp\":2e6}",
+        "{\"exp\":null}",
+        "{\"exp\":99999999999999999999}"
+    ]:
+        assert verdict(signed(HS256_HEADER, payload)) == Err(MissingExpiry), payload
+
+
+pure test "a token is not valid before its nbf":
+    at_now = "{\"nbf\":1000000,\"exp\":2000000}"
+
+    assert verdict(signed(HS256_HEADER, at_now)) == Ok(at_now)
+    assert verdict(signed(HS256_HEADER, "{\"nbf\":1000001,\"exp\":2000000}")) == Err(NotYetValid)
+
+
+pure test "an nbf that is not a whole number is malformed":
+    for payload in [
+        "{\"nbf\":\"1\",\"exp\":2000000}",
+        "{\"nbf\":1.5,\"exp\":2000000}",
+        "{\"nbf\":null,\"exp\":2000000}"
+    ]:
+        assert verdict(signed(HS256_HEADER, payload)) == Err(Malformed), payload
+
+
+pure test "each refusal says what is wrong":
+    assert (
+        "${JwtError.Malformed}"
+        == "the token is not a well-formed JWT: send three base64url parts with no = and a dot between each, without Bearer; the first two are JSON objects that write each name once and do not nest too deeply, and nbf, if present, is a whole number written in digits only"
+    )
+
+    assert (
+        "${JwtError.UnsupportedAlgorithm}"
+        == "the token's header does not ask for plain HS256: sign with alg HS256 and no crit"
+    )
+
+    assert (
+        "${JwtError.BadSignature}"
+        == "the token's signature does not match: it was signed with another key or with another algorithm, or changed since"
+    )
+
+    assert (
+        "${JwtError.MissingExpiry}"
+        == "the token has no expiry: exp must be a whole number of seconds since 1970, written in digits only"
+    )
+
+    assert "${JwtError.Expired}" == "the token has expired: issue a new one"
+
+    assert (
+        "${JwtError.NotYetValid}"
+        == "the token is not valid yet: its nbf is in the future; check both machines' clocks"
+    )

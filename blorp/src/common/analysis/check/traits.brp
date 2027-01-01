@@ -1,0 +1,2447 @@
+---
+Accepts abstract requirements and concrete authored implementations once, before
+any body can use them. Inventory owns member identities; this phase publishes
+the resolved requirement-to-body mapping consumed by checking and specialization.
+---
+import:
+    dict: Dict methods
+    list: repeat
+    ../../syntax/names: NameTable, NameId
+    ../../syntax/source: ModuleId, equality_label, is_library_module
+    ../../syntax/syntax:
+        FunctionHeader,
+        ParsedBinder(NamedBinder, DiscardBinder),
+        promise_span,
+        WrittenName,
+        TypeSyntax(CallableTypeSyntax),
+        Purity(Pure),
+        Visibility(Public, Private),
+        Span,
+        COMPILER_SPAN,
+        TUPLE_MINIMUM_ELEMENTS,
+        TUPLE_MAXIMUM_ELEMENTS,
+        ParsedBuiltinType(
+            IntegerBuiltin,
+            FloatBuiltin,
+            StringBuiltin,
+            VoidBuiltin,
+            ListBuiltin,
+            ChannelEndBuiltin,
+            ChannelBuiltin
+        ),
+        TraitBody(DeclaredTraitBody, BuiltinTraitBody),
+        trait_methods,
+        trait_supertraits
+    ../../utils/results: translated_list
+    ../assemble: ParsedContents
+    ../ids:
+        DeclarationInventory,
+        RecordRow,
+        UnionRow,
+        FunctionId,
+        VariantId,
+        TraitMethodId,
+        TraitMethodDeclaration(RequiredMethod, DefaultMethod),
+        TraitRow,
+        TraitMethodRow,
+        ImplId,
+        ImplRow,
+        TraitId,
+        RecordId,
+        UnionId
+    ../namespace/builtins: DesignatedBoolean
+    ../namespace/namespace:
+        Namespace,
+        FunctionSource(DeclaredHere),
+        NamedValue(NamedFunction),
+        TraitReference,
+        TypeHead(PrimitiveHead, ListHead, ChannelEndHead, ChannelHead, RecordHead, UnionHead),
+        builtin_head
+    ./declarations:
+        CheckedDeclarations,
+        ResolvedType(ResolvedTypeTerm),
+        TypeParameterContext(OrdinaryTypePosition, TraitMethodSignature),
+        TypeScope,
+        type_access,
+        previous_declaration,
+        Substitution,
+        substitute_type,
+        substituted_fields
+    ./equality: equality_template
+    ./errors as errors:
+        CheckError,
+        CheckErrorKind(TraitRejection),
+        checker_invariant,
+        or_checker_invariant,
+        type_term_error,
+        TypeTermError(PrivateTypeInPublicDeclaration),
+        CheckerInvariant(InvalidFunctionContract),
+        TraitError(
+            SupertraitUnknown,
+            SupertraitCycle,
+            SupertraitMethodInImplementation,
+            CanonicalEquatableSupertraits,
+            EqualityMemberUnsupported,
+            DuplicateRequirementParameter,
+            GenericRequirement,
+            FirstParameterMustBeSelf,
+            CallableFormalDeferred,
+            OrphanImplementation,
+            DuplicateImplementation,
+            MissingImplementationMethod,
+            MissingTraitBound,
+            UnknownImplementationMethod,
+            DuplicateImplementationMethod,
+            ImplementationSignatureMismatch,
+            MalformedCanonicalTrait,
+            MalformedCanonicalMember,
+            NotSendable,
+            FunctionNotSendable,
+            SendableBoundMissing,
+            SendableImplemented,
+            UnhomedBuiltinTrait
+        ),
+        SendableRequirer(CalledRequirer),
+        ArithmeticTrait(
+            AddableTrait,
+            SubtractableTrait,
+            MultipliableTrait,
+            DivisibleTrait,
+            ModulableTrait,
+            NegatableTrait,
+            ExponentiableTrait
+        ),
+        ComparisonTrait(EquatableTrait, OrderableTrait),
+        CanonicalFamily(ComparisonFamily, ArithmeticFamily, StringableFamily),
+        trait_error
+    ./model:
+        AggregateId(RecordAggregate, UnionAggregate),
+        EqualityMember(EqualityField, EqualityPayload),
+        ImplementationHead(NamedHead, TupleHead),
+        CheckedRecord,
+        CheckedUnion,
+        AcceptedTraits,
+        AcceptedTraitContracts,
+        CanonicalContracts,
+        DesignatedDict,
+        ImplementationTable,
+        implementation_table,
+        patterns_overlap,
+        has_family_for,
+        ImplementationMatch(NoImplementationMatch, MatchedImplementation),
+        match_implementation,
+        CanonicalEquality,
+        canonical_equality,
+        CanonicalOrdering,
+        canonical_ordering,
+        CanonicalOperation,
+        canonical_operation,
+        AcceptedTrait,
+        AcceptedTraitMethod,
+        AcceptedImplementation,
+        ImplementedMethod,
+        ImplementedBody(AuthoredMethod, TraitDefault, StructuralEquality, TupleEquality),
+        TypeParameterId,
+        LocatedTrait,
+        TraitRequirement,
+        ImplementationHeader,
+        FunctionSignature,
+        TypeUse,
+        TypeRef(
+            ParameterType,
+            NominalType,
+            StringType,
+            TupleType,
+            ListType,
+            IntegerType,
+            FloatType,
+            VoidType,
+            CallableType
+        ),
+        TypeParameterOwner(
+            TraitDeclaration,
+            TupleDeclaration,
+            BuiltinDeclaration,
+            FunctionDeclaration
+        ),
+        type_parameter_id,
+        direct_supertraits,
+        entails
+    ./name_uses: NameUse, Referent(TraitReferent), trait_uses
+    ./resource_types: TypeRef methods, declared_resource
+    ./signatures: AcceptedFunction
+
+
+-- One accepted trait method, and the uses so far with its signature's names.
+private record AcceptedRequirement {
+    method: AcceptedTraitMethod,
+    uses: List[NameUse]
+}
+
+
+-- One accepted trait, and the uses so far with the names its supertraits and
+-- method signatures use.
+private record AcceptedTraitNames {
+    accepted: AcceptedTrait,
+    uses: List[NameUse]
+}
+
+
+private pure func requirement(
+    row: TraitMethodRow,
+    scope: TypeScope,
+    owner: TraitId,
+    parsed: ParsedContents
+) -> Result[AcceptedRequirement, CheckError]:
+    header ?= row
+        .trait_method_header(parsed.declarations)
+        .or_checker_invariant(row.span, InvalidFunctionContract)
+
+    _: Void ?= if header.type_parameters.is_empty():
+        Ok(void)
+    else:
+        Err(trait_error(header.function_name.span, GenericRequirement(row.id)))
+
+    method_scope = { scope | parameter_context = TraitMethodSignature(row.id) }
+    var parameters: List[TypeUse] = []
+    var uses: List[NameUse] = []
+    var failure: Option[CheckError] = None
+
+    for parameter in header.parameters:
+        match parameter.promise.promise_span():
+            Some(span):
+                failure = Some(errors.resource_error(span, errors.ScopedTraitParameter))
+                break
+            None:
+                void
+
+        resolved: Result[ResolvedType, CheckError] = match parameter.type_name:
+            CallableTypeSyntax(_, _, _, _):
+                Err(trait_error(parameter.type_name.type_span(), CallableFormalDeferred(row.id)))
+            _:
+                method_scope.resolve_type(parameter.type_name, [])
+
+        match resolved:
+            Ok(ResolvedTypeTerm(value_type, parameter_uses)):
+                span = parameter.type_name.type_span()
+
+                -- D35: only a pure method keeps resources out of its parameters.
+                admitted = if header.purity == Pure:
+                    value_type.refuse_resource(scope.inventory, span, errors.ResourcePureParameter)
+                else:
+                    Ok(void)
+
+                match admitted:
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(_):
+                        parameters = parameters.append({ value_type = value_type, span = span })
+                        uses = uses.concat(parameter_uses)
+            Err(error):
+                failure = Some(error)
+                break
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    self = type_parameter_id(TraitDeclaration(owner), 0)
+
+    _: Void ?= match parameters:
+        [value, ..._]:
+            if value.value_type == ParameterType(self):
+                Ok(void)
+            else:
+                Err(trait_error(value.span, FirstParameterMustBeSelf(row.id)))
+        []:
+            Err(trait_error(header.function_name.span, FirstParameterMustBeSelf(row.id)))
+
+    resolved_result: ResolvedType ?= method_scope.resolve_type(header.return_type, uses)
+    result = resolved_result.resolved_value_type()
+    result_span = header.return_type.type_span()
+
+    _: Void ?= result.refuse_resource(scope.inventory, result_span, errors.ResourceResult)
+
+    unique ?= row.id.unique_requirement_parameters(header)
+
+    default_body: Option[FunctionId] = match row.declaration:
+        RequiredMethod(_): None
+        DefaultMethod(function): Some(function)
+
+    Ok({
+        method = {
+            id = row.id,
+            default_body = default_body,
+            signature = {
+                type_parameters = [self],
+                requirements = [],
+                purity = header.purity,
+                parameters = parameters,
+                return_type = { value_type = result, span = result_span }
+            }
+        },
+        uses = resolved_result.resolved_uses()
+    })
+
+
+private pure func accept_trait(
+    row: TraitRow,
+    parsed: ParsedContents,
+    namespace: Namespace
+) -> Result[AcceptedTraitNames, CheckError]:
+    self = type_parameter_id(TraitDeclaration(row.id), 0)
+
+    scope: TypeScope = {
+        inventory = parsed.declarations,
+        namespace = namespace,
+        module = row.module,
+        access = type_access(row.visibility, row.type_name.id),
+        parameters = [],
+        parameter_context = OrdinaryTypePosition,
+        self_binding = Some({
+            name = parsed.names.contextual_words().self_word,
+            value_type = ParameterType(self),
+            referent = TraitReferent(row.id)
+        })
+    }
+
+    var supertraits: List[LocatedTrait] = []
+    var uses: List[NameUse] = []
+    var failure: Option[CheckError] = None
+
+    for written in row.body.trait_supertraits():
+        span = written.type_span()
+
+        match namespace.resolve_trait(row.module, written):
+            None:
+                failure = Some(trait_error(span, SupertraitUnknown))
+            Some(reference):
+                id = reference.referenced_trait()
+                uses = uses.concat(reference.trait_uses())
+
+                -- A public trait may not name a private supertrait, which code
+                -- outside its module could bound by but never implement.
+                hidden: Option[NameId] = match (
+                    row.visibility,
+                    parsed.declarations
+                        .inventory_traits()
+                        .get(id.trait_number())
+                ):
+                    (Public, Some(named)):
+                        match named.visibility:
+                            Private(_): Some(named.type_name.id)
+                            Public: None
+                    _:
+                        None
+
+                match hidden:
+                    Some(name):
+                        failure = Some(
+                            type_term_error(
+                                span,
+                                PrivateTypeInPublicDeclaration(name, row.type_name.id)
+                            )
+                        )
+                    None:
+                        supertraits = supertraits.append({ required_trait = id, span = span })
+
+        if failure.is_some():
+            break
+
+    var methods: List[AcceptedTraitMethod] = []
+
+    if failure.is_none():
+        for method in row.body.trait_methods():
+            match method.requirement(scope, row.id, parsed):
+                Ok(accepted):
+                    methods = methods.append(accepted.method)
+                    uses = uses.concat(accepted.uses)
+                Err(error):
+                    failure = Some(error)
+                    break
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    Ok({ accepted = { id = row.id, supertraits = supertraits, methods = methods }, uses = uses })
+
+
+-- Walks up from `root`; `walked` ends at `current`. An edge back to the root
+-- closes a cycle, reported at that edge with the walk. `explored`, indexed by
+-- trait number, marks every trait this root's walk has entered, and the walk
+-- returns it with the traits it entered added. An explored trait is not
+-- entered again. If it is on the walk, its cycle is reported from its own
+-- traits' walks. If the walk has left it, every trait it reaches is on the walk
+-- or has had all its edges checked, so no edge back to the root lies beyond
+-- it. A diamond therefore costs one visit, not one per route, and the first
+-- closing edge is the one a walk of every route would find.
+private pure func supertrait_cycle(
+    traits: List[AcceptedTrait],
+    root: TraitId,
+    current: TraitId,
+    walked: List[TraitId],
+    explored: List[Bool]
+) -> Result[List[Bool], CheckError]:
+    var entered = explored.set(current.trait_number(), True)
+    var failure: Option[CheckError] = None
+
+    for supertrait in traits.direct_supertraits(current):
+        next = supertrait.required_trait
+
+        if failure.is_none():
+            if next == root:
+                failure = Some(trait_error(supertrait.span, SupertraitCycle(walked.append(next))))
+            else:
+                match entered.get(next.trait_number()):
+                    Some(False):
+                        match traits.supertrait_cycle(root, next, walked.append(next), entered):
+                            Ok(after): entered = after
+                            Err(error): failure = Some(error)
+                    _:
+                        void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(entered)
+
+
+private pure func canonical_header(
+    row: TraitRow,
+    method: TraitMethodId,
+    parsed: ParsedContents
+) -> Result[FunctionHeader, CheckError]:
+    written ?= row.body
+        .trait_methods()
+        .get(method.trait_method_number())
+        .or_checker_invariant(row.type_name.span, InvalidFunctionContract)
+
+    written
+        .trait_method_header(parsed.declarations)
+        .or_checker_invariant(row.type_name.span, InvalidFunctionContract)
+
+
+-- The parameter and result types a canonical member must have. Each canonical
+-- trait builds its shapes from its own Self, so admission compares types and
+-- never a member's spelling.
+record MemberShape {
+    parameters: List[TypeRef],
+    result: TypeRef
+}
+
+
+-- The shape of a member that compares two Self values and answers Bool.
+private pure func binary_predicate(
+    self: TypeRef,
+    boolean: DesignatedBoolean[VariantId]
+) -> MemberShape:
+    {
+        parameters = [self, self],
+        result = NominalType(UnionAggregate(boolean.true_variant.variant_owner()), [])
+    }
+
+
+-- The shape of an arithmetic member: `(Self, Self) -> Self`, or
+-- `(Self) -> Self` for negation.
+private pure func binary_operation(self: TypeRef) -> MemberShape:
+    { parameters = [self, self], result = self }
+
+
+private pure func unary_operation(self: TypeRef) -> MemberShape:
+    { parameters = [self], result = self }
+
+
+-- Operators, interpolation holes and template literals call the members
+-- they name from pure code without a purity check, so such a member must be
+-- pure.
+pure func has_shape(signature: FunctionSignature, shape: MemberShape) -> Bool:
+    (signature.purity == Pure).and(
+        (signature.parameters.map(pure func(parameter): parameter.value_type) == shape.parameters).and(
+            signature.return_type.value_type == shape.result
+        )
+    )
+
+
+-- A reserved member found by its spelling, with the name span diagnostics cite.
+private record CanonicalMember {
+    method: AcceptedTraitMethod,
+    span: Span
+}
+
+
+-- The namespace rejects two methods with one name in a trait, so the first
+-- match is the only one.
+private pure func named_member(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    word: NameId
+) -> Result[Option[CanonicalMember], CheckError]:
+    var found: Option[CanonicalMember] = None
+    var failure: Option[CheckError] = None
+
+    for method in accepted.methods:
+        match row.canonical_header(method.id, parsed):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(header):
+                if header.function_name.id == word:
+                    found = Some({ method = method, span = header.function_name.span })
+                    break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(found)
+
+
+-- Ordinary method signatures have already succeeded. A canonical trait's sole
+-- abstract method is its one required member.
+private pure func sole_abstract(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    family: CanonicalFamily,
+    word: NameId,
+    shape: MemberShape
+) -> Result[TraitMethodId, CheckError]:
+    match accepted.methods.filter(pure func(method): method.default_body.is_none()):
+        [method]:
+            match row.canonical_header(method.id, parsed):
+                Ok(header):
+                    if (header.function_name.id == word).and(method.signature.has_shape(shape)):
+                        Ok(method.id)
+                    else:
+                        Err(
+                            trait_error(
+                                row.type_name.span,
+                                MalformedCanonicalTrait(family, row.id)
+                            )
+                        )
+                Err(error):
+                    Err(error)
+        _:
+            Err(trait_error(row.type_name.span, MalformedCanonicalTrait(family, row.id)))
+
+
+-- A reserved member other than the abstract one is either absent or a default.
+private pure func default_member(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    family: ComparisonTrait,
+    word: NameId,
+    shape: MemberShape
+) -> Result[Option[TraitMethodId], CheckError]:
+    found ?= row.named_member(accepted, parsed, word)
+
+    match found:
+        None:
+            Ok(None)
+        Some(member):
+            if (
+                member.method.default_body
+                    .is_some()
+                    .and(member.method.signature.has_shape(shape))
+            ):
+                Ok(Some(member.method.id))
+            else:
+                Err(trait_error(member.span, MalformedCanonicalMember(family, word)))
+
+
+-- The sole abstract equals contract precedes validation of an optional
+-- reserved inequality default.
+private pure func accept_equality(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[CanonicalEquality, CheckError]:
+    -- Automatic implementations require no other trait, so a supertrait would
+    -- make every derived equality fail its obligation.
+    _: Void ?= match accepted.supertraits:
+        [first, ..._]: Err(trait_error(first.span, CanonicalEquatableSupertraits))
+        []: Ok(void)
+
+    self: TypeRef = ParameterType(type_parameter_id(TraitDeclaration(row.id), 0))
+    shape = self.binary_predicate(boolean)
+    words = parsed.names.foundation_words()
+
+    equals ?= row.sole_abstract(
+        accepted,
+        parsed,
+        ComparisonFamily(EquatableTrait),
+        words.equals_word,
+        shape
+    )
+
+    not_equals ?= row.default_member(accepted, parsed, EquatableTrait, words.not_equals_word, shape)
+    Ok(canonical_equality(equals, not_equals))
+
+
+-- Every ordering operator calls its own member, so all three defaults are
+-- required; a missing one is reported at the trait's name.
+private pure func required_default(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    word: NameId,
+    shape: MemberShape
+) -> Result[TraitMethodId, CheckError]:
+    found ?= row.default_member(accepted, parsed, OrderableTrait, word, shape)
+
+    match found:
+        Some(present): Ok(present)
+        None: Err(trait_error(row.type_name.span, MalformedCanonicalMember(OrderableTrait, word)))
+
+
+private pure func accept_ordering(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[CanonicalOrdering, CheckError]:
+    self: TypeRef = ParameterType(type_parameter_id(TraitDeclaration(row.id), 0))
+    shape = self.binary_predicate(boolean)
+    words = parsed.names.foundation_words()
+
+    less_than ?= row.sole_abstract(
+        accepted,
+        parsed,
+        ComparisonFamily(OrderableTrait),
+        words.less_than_word,
+        shape
+    )
+
+    greater_than ?= row.required_default(accepted, parsed, words.greater_than_word, shape)
+
+    less_than_or_equal ?= row.required_default(
+        accepted,
+        parsed,
+        words.less_than_or_equal_word,
+        shape
+    )
+
+    greater_than_or_equal ?= row.required_default(
+        accepted,
+        parsed,
+        words.greater_than_or_equal_word,
+        shape
+    )
+
+    Ok(canonical_ordering(less_than, greater_than, less_than_or_equal, greater_than_or_equal))
+
+
+-- An arithmetic trait, the trait the prelude selects for it, and its member's word.
+private record ArithmeticDesignation {
+    arithmetic: ArithmeticTrait,
+    designated: Option[TraitId],
+    member: NameId
+}
+
+
+-- An arithmetic trait's one member is its sole abstract method. As for
+-- Equatable and Orderable, defaults and supertraits beside it are admitted.
+private pure func accept_arithmetic(
+    row: TraitRow,
+    accepted: AcceptedTrait,
+    parsed: ParsedContents,
+    designation: ArithmeticDesignation
+) -> Result[CanonicalOperation, CheckError]:
+    self: TypeRef = ParameterType(type_parameter_id(TraitDeclaration(row.id), 0))
+
+    shape = match designation.arithmetic:
+        NegatableTrait:
+            self.unary_operation()
+        AddableTrait | SubtractableTrait | MultipliableTrait | DivisibleTrait | ModulableTrait | ExponentiableTrait:
+            self.binary_operation()
+
+    member ?= row.sole_abstract(
+        accepted,
+        parsed,
+        ArithmeticFamily(designation.arithmetic),
+        designation.member,
+        shape
+    )
+
+    Ok(canonical_operation(member))
+
+
+private pure func receiver_module(receiver: TypeHead, parsed: ParsedContents) -> Option[ModuleId]:
+    match receiver:
+        PrimitiveHead(_) | ListHead:
+            Some(parsed.foundation.types)
+        ChannelEndHead(_) | ChannelHead:
+            parsed.channel_home
+        RecordHead(id):
+            parsed.declarations
+                .inventory_records()
+                .get(id.record_number())
+                .map(pure func(owner): owner.declaration.module)
+        UnionHead(id):
+            parsed.declarations
+                .inventory_unions()
+                .get(id.union_number())
+                .map(pure func(owner): owner.module)
+
+
+private pure func accept_implementation(
+    row: ImplRow,
+    header: ImplementationHeader,
+    parsed: ParsedContents,
+    namespace: Namespace,
+    traits: List[AcceptedTrait],
+    functions: List[AcceptedFunction],
+    previous: List[AcceptedImplementation],
+    canonical: Option[TraitId],
+    sendable: Option[TraitId]
+) -> Result[AcceptedImplementation, CheckError]:
+    owner ?= namespace
+        .implementation_trait(row.header.module, row.id)
+        .or_checker_invariant(row.header.span, InvalidFunctionContract)
+
+    _: Void ?= if sendable == Some(owner):
+        Err(trait_error(row.header.span, SendableImplemented))
+    else:
+        Ok(void)
+
+    written ?= parsed.declarations
+        .inventory_traits()
+        .get(owner.trait_number())
+        .or_checker_invariant(row.header.span, InvalidFunctionContract)
+
+    declaration ?= traits
+        .get(owner.trait_number())
+        .or_checker_invariant(row.header.span, InvalidFunctionContract)
+
+    receiver_owner = header.receiver_head.receiver_module(parsed)
+
+    own_receiver = match receiver_owner:
+        Some(module): module == row.header.module
+        None: False
+
+    foundation_receiver = match receiver_owner:
+        Some(module): module == parsed.foundation.types
+        None: False
+
+    canonical_library: Bool = match canonical:
+        Some(selected):
+            if selected == owner:
+                match parsed.modules.get(written.module.module_number()):
+                    Some(module): module.role.is_library_module()
+                    None: False
+            else:
+                False
+        None:
+            False
+
+    library = match parsed.modules.get(row.header.module.module_number()):
+        Some(module):
+            if module.role.is_library_module():
+                foundation_receiver.and(
+                    (written.module == parsed.foundation.types).or(canonical_library)
+                )
+            else:
+                False
+        None:
+            False
+
+    _: Void ?= if (written.module == row.header.module).or(own_receiver.or(library)):
+        Ok(void)
+    else:
+        Err(trait_error(row.header.span, OrphanImplementation(owner, header.receiver_head)))
+
+    var failure: Option[CheckError] = None
+
+    for existing in previous:
+        if (existing.trait_id == owner).and(
+            existing.receiver_head == NamedHead(header.receiver_head)
+        ):
+            if patterns_overlap(
+                existing.pattern_owner,
+                existing.receiver_pattern,
+                header.pattern_owner,
+                header.receiver_pattern
+            ):
+                failure = Some(
+                    trait_error(
+                        row.header.span,
+                        DuplicateImplementation(owner, header.receiver_head, existing.span)
+                    )
+                )
+
+                break
+
+    var members: List[ImplementedMethod] = []
+    var seen: List[AcceptedFunction] = []
+
+    for body in row.methods:
+        if failure.is_some():
+            break
+
+        match functions.get(body.function_number()):
+            Some(function):
+                var method: Option[AcceptedTraitMethod] = None
+
+                for required in declaration.methods:
+                    match (
+                        written.body
+                            .trait_methods()
+                            .get(required.id.trait_method_number())
+                    ):
+                        Some(source):
+                            match source.trait_method_header(parsed.declarations):
+                                Some(source_header):
+                                    if (
+                                        source_header.function_name.id
+                                        == function.declaration.function_name.id
+                                    ):
+                                        method = Some(required)
+                                None:
+                                    failure = Some(
+                                        checker_invariant(source.span, InvalidFunctionContract)
+                                    )
+                        None:
+                            failure = Some(
+                                checker_invariant(row.header.span, InvalidFunctionContract)
+                            )
+
+                for earlier in seen:
+                    if (
+                        earlier.declaration.function_name.id
+                        == function.declaration.function_name.id
+                    ):
+                        failure = Some(
+                            trait_error(
+                                function.declaration.function_name.span,
+                                DuplicateImplementationMethod(
+                                    function.declaration.function_name.id,
+                                    earlier.declaration.function_name.span
+                                )
+                            )
+                        )
+
+                if failure.is_none():
+                    match method:
+                        None:
+                            name = function.declaration.function_name
+
+                            failure = match traits.supertrait_declaring(
+                                parsed.declarations,
+                                owner,
+                                name.id
+                            ):
+                                Some(supertrait):
+                                    Some(
+                                        trait_error(
+                                            name.span,
+                                            SupertraitMethodInImplementation(
+                                                name.id,
+                                                supertrait,
+                                                row.header.receiver
+                                            )
+                                        )
+                                    )
+                                None:
+                                    Some(
+                                        trait_error(
+                                            name.span,
+                                            UnknownImplementationMethod(name.id)
+                                        )
+                                    )
+                        Some(required):
+                            match required.member_contract(header, function):
+                                Err(error):
+                                    failure = Some(error)
+                                Ok(_):
+                                    member: ImplementedMethod = {
+                                        method = required.id,
+                                        body = AuthoredMethod(body)
+                                    }
+
+                                    members = members.append(member)
+
+                seen = seen.append(function)
+            None:
+                failure = Some(checker_invariant(row.header.span, InvalidFunctionContract))
+
+        if failure.is_some():
+            break
+
+    for required in declaration.methods:
+        implemented = members.any_match(pure func(member): member.method == required.id)
+
+        if (
+            implemented
+                .not()
+                .and(failure.is_none())
+        ):
+            match required.default_body:
+                Some(function):
+                    members = members.append({
+                        method = required.id,
+                        body = TraitDefault(function)
+                    })
+                None:
+                    failure = Some(
+                        trait_error(row.header.span, MissingImplementationMethod(required.id))
+                    )
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                trait_id = owner,
+                receiver_head = NamedHead(header.receiver_head),
+                pattern_owner = header.pattern_owner,
+                receiver_pattern = header.receiver_pattern,
+                parameter_bounds = header.parameter_bounds,
+                methods = members,
+                method_provider = Some(row.header.module),
+                span = row.header.span
+            })
+
+
+-- The supertrait, direct or further up, that declares a method named `name`.
+-- The implemented trait itself does not, or the method would have matched.
+private pure func supertrait_declaring(
+    traits: List[AcceptedTrait],
+    inventory: DeclarationInventory,
+    owner: TraitId,
+    name: NameId
+) -> Option[TraitId]:
+    inventory
+        .inventory_traits()
+        .find(pure func(row) -> Bool:
+            declares = row.body
+                .trait_methods()
+                .any_match(pure func(method) -> Bool:
+                    match method.trait_method_header(inventory):
+                        Some(header): header.function_name.id == name
+                        None: False
+                )
+
+            declares.and(traits.entails(owner, row.id))
+        )
+        .map(pure func(row): row.id)
+
+
+private pure func member_contract(
+    required: AcceptedTraitMethod,
+    header: ImplementationHeader,
+    function: AcceptedFunction
+) -> Result[Void, CheckError]:
+    receiver_substitution: Substitution = {
+        owner = header.pattern_owner,
+        values = function.signature.type_parameters.map(
+            pure func(parameter): ParameterType(parameter)
+        )
+    }
+
+    receiver ?= header.receiver_pattern.substitute_type(
+        receiver_substitution,
+        function.declaration.function_name.span
+    )
+
+    substitution: Substitution = {
+        owner = TraitDeclaration(required.id.trait_method_owner()),
+        values = [receiver]
+    }
+
+    parameters ?= required.signature.parameters.substituted_fields(substitution)
+
+    result ?= required.signature.return_type.value_type.substitute_type(
+        substitution,
+        required.signature.return_type.span
+    )
+
+    parameter_types: List[TypeRef] = parameters.map(pure func(parameter): parameter.value_type)
+
+    actual_types: List[TypeRef] = function.signature.parameters.map(
+        pure func(parameter): parameter.value_type
+    )
+
+    valid = (function.signature.type_parameters.length() == header.parameter_bounds.length()).and(
+        (required.signature.purity == function.signature.purity).and(
+            (parameter_types == actual_types).and(
+                result == function.signature.return_type.value_type
+            )
+        )
+    )
+
+    if valid:
+        Ok(void)
+    else:
+        Err(trait_error(function.declaration.function_name.span, ImplementationSignatureMismatch))
+
+
+-- The configured prelude selects each canonical trait, named by a foundation
+-- word, through its ordinary binding. Later shape checking and dispatch compare
+-- the accepted TraitId.
+pure func designated_trait(
+    parsed: ParsedContents,
+    namespace: Namespace,
+    word: NameId
+) -> Option[TraitId]:
+    namespace.named_trait(parsed.foundation.prelude, word)
+
+
+-- A pure function `module` itself declares, public or not; an import never
+-- counts. A literal is pure, so pure code may write one.
+private pure func declared_function(
+    parsed: ParsedContents,
+    namespace: Namespace,
+    module: ModuleId,
+    word: NameId
+) -> Option[FunctionId]:
+    match namespace.named_value(module, word):
+        Some(NamedFunction(id, DeclaredHere)):
+            match (
+                parsed.declarations
+                    .inventory_functions()
+                    .get(id.function_number())
+            ):
+                Some(row):
+                    if row.declaration.purity == Pure:
+                        Some(id)
+                    else:
+                        None
+                None:
+                    None
+        _:
+            None
+
+
+-- The prelude selects Dict through its ordinary binding, and the compiler calls
+-- the functions Dict's own module declares, so no name in a literal's scope can
+-- stand in. A prelude whose Dict is not a union offers no literals.
+private pure func designated_dict(
+    parsed: ParsedContents,
+    namespace: Namespace
+) -> Option[DesignatedDict]:
+    words = parsed.names.foundation_words()
+
+    declaring: Option[UnionRow] = match namespace.named_type(
+        parsed.foundation.prelude,
+        words.dict_word
+    ):
+        Some(named):
+            match named.head:
+                UnionHead(id):
+                    parsed.declarations
+                        .inventory_unions()
+                        .get(id.union_number())
+                _:
+                    None
+        None:
+            None
+
+    match declaring:
+        None:
+            None
+        Some(row):
+            match (
+                parsed.declared_function(namespace, row.module, words.empty_word),
+                parsed.declared_function(namespace, row.module, words.dict_function_word),
+                parsed.declared_function(namespace, row.module, words.set_word),
+                parsed.declared_function(namespace, row.module, words.debug_text_word)
+            ):
+                (Some(empty), Some(dict), Some(set), Some(debug_text)):
+                    Some({
+                        union_id = row.id,
+                        empty = empty,
+                        dict = dict,
+                        set = set,
+                        debug_text = debug_text
+                    })
+                _:
+                    None
+
+
+private pure func designates(designated: Option[TraitId], row: TraitRow) -> Bool:
+    match designated:
+        Some(owner): owner == row.id
+        None: False
+
+
+-- The accepted trait contracts, and the names their supertraits and method
+-- signatures use.
+record AcceptedContractNames {
+    contracts: AcceptedTraitContracts,
+    uses: List[NameUse]
+}
+
+
+-- Each designated trait is admitted by its own contract, and the channel
+-- module's builtin trait is Sendable. Once every trait is accepted, supertrait
+-- cycles are rejected, before any proof walks them.
+pure func accept_trait_contracts(
+    parsed: ParsedContents,
+    namespace: Namespace,
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[AcceptedContractNames, CheckError]:
+    words = parsed.names.foundation_words()
+    equality = parsed.designated_trait(namespace, words.equatable_word)
+    ordering = parsed.designated_trait(namespace, words.orderable_word)
+    stringable = parsed.designated_trait(namespace, words.stringable_word)
+
+    arithmetic: List[ArithmeticDesignation] = [
+        {
+            arithmetic = AddableTrait,
+            designated = parsed.designated_trait(namespace, words.addable_word),
+            member = words.add_word
+        },
+        {
+            arithmetic = SubtractableTrait,
+            designated = parsed.designated_trait(namespace, words.subtractable_word),
+            member = words.subtract_word
+        },
+        {
+            arithmetic = MultipliableTrait,
+            designated = parsed.designated_trait(namespace, words.multipliable_word),
+            member = words.multiply_word
+        },
+        {
+            arithmetic = DivisibleTrait,
+            designated = parsed.designated_trait(namespace, words.divisible_word),
+            member = words.divide_word
+        },
+        {
+            arithmetic = ModulableTrait,
+            designated = parsed.designated_trait(namespace, words.modulable_word),
+            member = words.remainder_word
+        },
+        {
+            arithmetic = NegatableTrait,
+            designated = parsed.designated_trait(namespace, words.negatable_word),
+            member = words.negate_word
+        },
+        {
+            arithmetic = ExponentiableTrait,
+            designated = parsed.designated_trait(namespace, words.exponentiable_word),
+            member = words.power_word
+        }
+    ]
+
+    var canonical: CanonicalContracts = {
+        equality = None,
+        ordering = None,
+        addition = None,
+        subtraction = None,
+        multiplication = None,
+        division = None,
+        remainder = None,
+        negation = None,
+        exponentiation = None,
+        stringable = None,
+        dict = parsed.designated_dict(namespace),
+        sendable = None
+    }
+
+    var declarations: List[AcceptedTrait] = []
+    var uses: List[NameUse] = []
+    var failure: Option[CheckError] = None
+
+    for row in parsed.declarations.inventory_traits():
+        match row.accept_trait(parsed, namespace):
+            Ok(named):
+                accepted = named.accepted
+                uses = uses.concat(named.uses)
+                declarations = declarations.append(accepted)
+
+                if designates(equality, row):
+                    match row.accept_equality(accepted, parsed, boolean):
+                        Ok(contract): canonical = { canonical | equality = Some(contract) }
+                        Err(error): failure = Some(error)
+
+                if (
+                    failure
+                        .is_none()
+                        .and(designates(ordering, row))
+                ):
+                    match row.accept_ordering(accepted, parsed, boolean):
+                        Ok(contract): canonical = { canonical | ordering = Some(contract) }
+                        Err(error): failure = Some(error)
+
+                for designation in arithmetic:
+                    if (
+                        failure
+                            .is_none()
+                            .and(designates(designation.designated, row))
+                    ):
+                        match row.accept_arithmetic(accepted, parsed, designation):
+                            Err(error):
+                                failure = Some(error)
+                            Ok(operation):
+                                match designation.arithmetic:
+                                    AddableTrait:
+                                        canonical = { canonical | addition = Some(operation) }
+                                    SubtractableTrait:
+                                        canonical = { canonical | subtraction = Some(operation) }
+                                    MultipliableTrait:
+                                        canonical = { canonical | multiplication = Some(operation) }
+                                    DivisibleTrait:
+                                        canonical = { canonical | division = Some(operation) }
+                                    ModulableTrait:
+                                        canonical = { canonical | remainder = Some(operation) }
+                                    NegatableTrait:
+                                        canonical = { canonical | negation = Some(operation) }
+                                    ExponentiableTrait:
+                                        canonical = { canonical | exponentiation = Some(operation) }
+
+                if (
+                    failure
+                        .is_none()
+                        .and(designates(stringable, row))
+                ):
+                    self: TypeRef = ParameterType(type_parameter_id(TraitDeclaration(row.id), 0))
+
+                    match row.sole_abstract(
+                        accepted,
+                        parsed,
+                        StringableFamily,
+                        words.to_string_word,
+                        { parameters = [self], result = StringType }
+                    ):
+                        Ok(member):
+                            canonical = { canonical |
+                                stringable = Some(canonical_operation(member))
+                            }
+                        Err(error):
+                            failure = Some(error)
+
+                -- The channel home may declare one builtin trait, and no other
+                -- module may declare any, so by structure that trait is Sendable:
+                -- which is why Sendable's messages may name it without looking
+                -- up its spelling.
+                if failure.is_none():
+                    match row.body:
+                        DeclaredTraitBody(_, _):
+                            void
+                        BuiltinTraitBody:
+                            if (parsed.channel_home == Some(row.module)).and(
+                                canonical.sendable.is_none()
+                            ):
+                                canonical = { canonical | sendable = Some(row.id) }
+                            else:
+                                failure = Some(
+                                    trait_error(row.type_name.span, UnhomedBuiltinTrait(row.id))
+                                )
+            Err(error):
+                failure = Some(error)
+
+        if failure.is_some():
+            break
+
+    for accepted in declarations:
+        if failure.is_none():
+            match declarations.supertrait_cycle(
+                accepted.id,
+                accepted.id,
+                [accepted.id],
+                repeat(False, declarations.length())
+            ):
+                Ok(_): void
+                Err(error): failure = Some(error)
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok({ contracts = { declarations = declarations, canonical = canonical }, uses = uses })
+
+
+-- Accepted rows always satisfy the table's invariants; a rejection is a
+-- checker fault.
+pure func checked_implementation_table(
+    rows: List[AcceptedImplementation]
+) -> Result[ImplementationTable, CheckError]:
+    implementation_table(rows).or_checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+
+
+-- Method contracts are already accepted. Authored implementation signatures
+-- and default identities now complete this same authority without reacceptance.
+pure func validate_implementations(
+    parsed: ParsedContents,
+    namespace: Namespace,
+    headers: List[ImplementationHeader],
+    functions: List[AcceptedFunction],
+    contracts: AcceptedTraitContracts
+) -> Result[AcceptedTraits, CheckError]:
+    canonical: Option[TraitId] = match contracts.canonical.equality:
+        Some(contract): Some(contract.canonical_owner())
+        None: None
+
+    var implementations: List[AcceptedImplementation] = []
+    var failure: Option[CheckError] = None
+
+    for row in parsed.declarations.inventory_implementations():
+        match headers.get(row.id.impl_number()):
+            Some(header):
+                match row.accept_implementation(
+                    header,
+                    parsed,
+                    namespace,
+                    contracts.declarations,
+                    functions,
+                    implementations,
+                    canonical,
+                    contracts.canonical.sendable
+                ):
+                    Ok(accepted): implementations = implementations.append(accepted)
+                    Err(error): failure = Some(error)
+            None:
+                failure = Some(checker_invariant(row.header.span, InvalidFunctionContract))
+
+        if failure.is_some():
+            break
+
+    table: ImplementationTable ?= match failure:
+        Some(error): Err(error)
+        None: implementations.checked_implementation_table()
+
+    Ok({
+        declarations = contracts.declarations,
+        implementations = table,
+        canonical = contracts.canonical
+    })
+
+
+-- Abstract signatures have no body owner. Check their formal names only after
+-- all annotations resolve, without manufacturing local binding identities.
+private pure func unique_requirement_parameters(
+    method: TraitMethodId,
+    header: FunctionHeader
+) -> Result[Void, CheckError]:
+    var names: List[WrittenName] = []
+    var failure: Option[CheckError] = None
+
+    for parameter in header.parameters:
+        -- A `_` parameter has no name to repeat.
+        match parameter.binder:
+            DiscardBinder(_):
+                void
+            NamedBinder(name):
+                match names.previous_declaration(name.id):
+                    Some(previous):
+                        failure = Some(
+                            trait_error(name.span, DuplicateRequirementParameter(method, previous))
+                        )
+
+                        break
+                    None:
+                        names = names.append(name)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
+-- A rigid parameter is justified only by its declaration. A family checks each
+-- bound on a strict child of the actual receiver, so proof always terminates.
+pure func prove_trait(
+    availability: TraitAvailability,
+    required: TraitId,
+    receiver: TypeRef,
+    assumptions: List[TraitRequirement],
+    span: Span
+) -> Result[Void, CheckError]:
+    match receiver:
+        ParameterType(parameter):
+            if availability.has_assumed_bound(required, parameter, assumptions):
+                Ok(void)
+            else:
+                Err(trait_error(span, MissingTraitBound(required, receiver)))
+        _:
+            availability.prove_family(required, receiver, assumptions, span)
+
+
+-- Whether a bound in `assumptions`, which are what a body's declaration
+-- states, gives `parameter` the trait `required`.
+pure func has_assumed_bound(
+    availability: TraitAvailability,
+    required: TraitId,
+    parameter: TypeParameterId,
+    assumptions: List[TraitRequirement]
+) -> Bool:
+    traits = availability.accepted_traits().declarations
+
+    assumptions.any_match(
+        pure func(assumption): (assumption.parameter == parameter).and(
+            traits.entails(assumption.required_trait, required)
+        )
+    )
+
+
+private pure func prove_family(
+    availability: TraitAvailability,
+    required: TraitId,
+    receiver: TypeRef,
+    assumptions: List[TraitRequirement],
+    span: Span
+) -> Result[Void, CheckError]:
+    traits = availability.accepted_traits()
+
+    match traits.match_implementation(required, receiver):
+        NoImplementationMatch:
+            match availability.equality_error(required, receiver, span):
+                Some(error):
+                    Err(error)
+                None:
+                    match availability.sendable_error(required, receiver, span):
+                        Some(error): Err(error)
+                        None: Err(trait_error(span, MissingTraitBound(required, receiver)))
+        MatchedImplementation(accepted, arguments):
+            var position = 0
+            var failure: Option[CheckError] = None
+
+            for bounds in accepted.parameter_bounds:
+                match arguments.get(position):
+                    None:
+                        failure = Some(checker_invariant(span, InvalidFunctionContract))
+                    Some(argument):
+                        for bound in bounds:
+                            match availability.prove_trait(
+                                bound.required_trait,
+                                argument,
+                                assumptions,
+                                span
+                            ):
+                                Ok(_):
+                                    void
+                                Err(error):
+                                    failure = Some(error)
+                                    break
+
+                position = position + 1
+
+                if failure.is_some():
+                    break
+
+            match failure:
+                Some(error): Err(error)
+                None: Ok(void)
+
+
+-- Source construction seals a callable's obligations. Invoking a stored or
+-- forwarded callable later consumes that sealed callable type without reproving.
+pure func prove_requirements(
+    availability: TraitAvailability,
+    signature: FunctionSignature,
+    arguments: List[TypeRef],
+    assumptions: List[TraitRequirement],
+    span: Span
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for required in signature.requirements:
+        substitution: Substitution = {
+            owner = required.parameter.parameter_owner(),
+            values = arguments
+        }
+
+        match substitute_type(ParameterType(required.parameter), substitution, span):
+            Err(error):
+                failure = Some(error)
+            Ok(receiver):
+                match availability.prove_trait(
+                    required.required_trait,
+                    receiver,
+                    assumptions,
+                    span
+                ):
+                    Ok(_):
+                        void
+                    Err(error):
+                        -- Name the called function when its own parameter's Sendable bound fails.
+                        failure = match required.parameter.parameter_owner():
+                            FunctionDeclaration(function):
+                                Some(
+                                    availability.with_sendable_requirer(
+                                        error,
+                                        CalledRequirer(function)
+                                    )
+                                )
+                            _:
+                                Some(error)
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
+-- A type parameter's missing Sendable bound, named with what requires it; any
+-- other rejection as it is.
+pure func with_sendable_requirer(
+    availability: TraitAvailability,
+    error: CheckError,
+    requirer: SendableRequirer
+) -> CheckError:
+    match error.kind:
+        TraitRejection(MissingTraitBound(required, ParameterType(parameter))):
+            if availability.accepted_traits().canonical.sendable == Some(required):
+                trait_error(error.span, SendableBoundMissing(requirer, parameter))
+            else:
+                error
+        _:
+            error
+
+
+-- Why `receiver` is not Sendable, when `required` is: it is a function, or a
+-- record or union whose failures lead to one. Each failure's member reaches a
+-- function, or a record or union that lost its row in an earlier round, so the
+-- walk meets each failure at most once.
+pure func sendable_error(
+    availability: TraitAvailability,
+    required: TraitId,
+    receiver: TypeRef,
+    span: Span
+) -> Option[CheckError]:
+    contents = match availability:
+        TraitAvailability.Underlying(contents): contents
+
+    sendable = contents.accepted.canonical.sendable == Some(required)
+    failures = contents.sendable_failures
+    var path: List[DerivationFailure] = []
+    var reached = receiver
+    var walking = sendable
+
+    while walking.and(path.length() <= failures.length()):
+        head = reached.type_head()
+
+        match failures.find(pure func(failure) -> Bool:
+            head == Some(failure.owner.aggregate_head())
+        ):
+            Some(failure):
+                path = path.append(failure)
+                reached = failure.receiver
+            None:
+                walking = False
+
+    -- A walk that has not ended, or ends anywhere but at a function, broke the
+    -- invariant above.
+    match (sendable, walking, reached, path):
+        (False, _, _, _):
+            None
+        (True, False, CallableType(_, _, _), []):
+            Some(trait_error(span, FunctionNotSendable(receiver)))
+        (True, False, CallableType(_, _, _), [first, ..._]):
+            members = path.map(pure func(failure) -> EqualityMember:
+                failure.member
+            )
+
+            Some(trait_error(span, NotSendable({ owner = first.owner, path = members })))
+        (True, False, _, []):
+            None
+        _:
+            Some(checker_invariant(span, InvalidFunctionContract))
+
+
+-- Why a candidate lost its derived row: the member whose requirement failed.
+-- Negative causes are checker-local. Successful publication keeps only the
+-- same accepted view; no partially supported body or proof cache escapes.
+private record DerivationFailure {
+    owner: AggregateId,
+    member: EqualityMember,
+    required_trait: TraitId,
+    receiver: TypeRef
+}
+
+
+-- `declarations` carries the written bounds that every application of a
+-- record or union proves. It is borrowed, not copied, and lives
+-- here because proving those bounds is trait proof.
+private record AvailabilityContents {
+    accepted: AcceptedTraits,
+    unavailable: List[DerivationFailure],
+    -- Why each record and union that is not Sendable lost its row, in a
+    -- program that loads Sendable.
+    sendable_failures: List[DerivationFailure],
+    declarations: CheckedDeclarations
+}
+
+
+union TraitAvailability:
+    private Underlying(AvailabilityContents)
+
+
+pure func accepted_traits(availability: TraitAvailability) -> AcceptedTraits:
+    match availability:
+        TraitAvailability.Underlying(contents): contents.accepted
+
+
+-- The written bounds of the declaration a nominal type names.
+pure func declared_requirements(
+    availability: TraitAvailability,
+    owner: AggregateId
+) -> Option[List[TraitRequirement]]:
+    contents = match availability:
+        TraitAvailability.Underlying(contents): contents
+
+    declarations = contents.declarations
+
+    match owner:
+        RecordAggregate(id):
+            declarations.records
+                .get(id.record_number())
+                .map(pure func(row): row.requirements)
+        UnionAggregate(id):
+            declarations.unions
+                .get(id.union_number())
+                .map(pure func(row): row.requirements)
+
+
+-- The member whose requirement made a head's automatic equality unavailable.
+pure func unavailable_equality_member(
+    availability: TraitAvailability,
+    head: TypeHead
+) -> Option[EqualityMember]:
+    match availability:
+        TraitAvailability.Underlying(contents):
+            contents.unavailable
+                .find(pure func(failure): failure.owner.aggregate_head() == head)
+                .map(pure func(failure): failure.member)
+
+
+-- Each candidate owns only its actual member requirements. Recursive goals
+-- read the preceding round's summary, substituting real ordered arguments;
+-- they never recursively reopen another declaration's fields.
+private record DerivationCandidate {
+    owner: AggregateId,
+    requirements: List[TraitRequirement]
+}
+
+
+-- One round of deriving `derived`: the candidates that still hold it, by head.
+private record DerivationRound {
+    derived: TraitId,
+    by_head: Dict[TypeHead, DerivationCandidate]
+}
+
+
+private record DerivationSummary {
+    requirements: List[TraitRequirement],
+    failure: Option[DerivationFailure]
+}
+
+
+private pure func summarize_goal(
+    traits: AcceptedTraits,
+    required: TraitId,
+    receiver: TypeRef,
+    round: DerivationRound,
+    owner: AggregateId,
+    member: EqualityMember,
+    summary: DerivationSummary,
+    span: Span
+) -> Result[DerivationSummary, CheckError]:
+    match receiver:
+        ParameterType(parameter):
+            if parameter.parameter_owner() == owner.aggregate_owner():
+                var requirements = summary.requirements
+                var known: Bool = False
+                var position = 0
+
+                for bound in requirements:
+                    if (bound.parameter == parameter).and(bound.required_trait == required):
+                        known = True
+
+                        -- Both spans are this aggregate's own member annotations.
+                        -- Preserve atom order; refine only its outer provenance.
+                        if span.start < bound.span.start:
+                            requirements = requirements.set(position, { bound | span = span })
+
+                        break
+
+                    position = position + 1
+
+                if known:
+                    Ok({ summary | requirements = requirements })
+                else:
+                    inferred: TraitRequirement = {
+                        parameter = parameter,
+                        required_trait = required,
+                        span = span
+                    }
+
+                    Ok({ summary | requirements = requirements.append(inferred) })
+            else:
+                Err(checker_invariant(span, InvalidFunctionContract))
+        _:
+            traits.summarize_family(required, receiver, round, owner, member, summary, span)
+
+
+private pure func summarize_family(
+    traits: AcceptedTraits,
+    required: TraitId,
+    receiver: TypeRef,
+    round: DerivationRound,
+    owner: AggregateId,
+    member: EqualityMember,
+    summary: DerivationSummary,
+    span: Span
+) -> Result[DerivationSummary, CheckError]:
+    var result = summary
+    var invalid: Option[CheckError] = None
+    arguments = receiver.receiver_arguments()
+    canonical = required == round.derived
+
+    -- A tuple's row is added with the derived ones, after this round, so its
+    -- condition is read from the same bounds that row will carry.
+    declared: Option[(List[List[LocatedTrait]], List[TypeRef])] = match traits.match_implementation(
+        required,
+        receiver
+    ):
+        MatchedImplementation(implementation, bindings):
+            Some((implementation.parameter_bounds, bindings))
+        NoImplementationMatch:
+            match receiver:
+                TupleType(elements):
+                    if canonical:
+                        Some((element_bounds(elements.length(), required), elements))
+                    else:
+                        None
+                _:
+                    None
+
+    match declared:
+        Some((declared_bounds, bound_arguments)):
+            var position = 0
+
+            for bounds in declared_bounds:
+                match bound_arguments.get(position):
+                    Some(argument):
+                        for bound in bounds:
+                            match traits.summarize_goal(
+                                bound.required_trait,
+                                argument,
+                                round,
+                                owner,
+                                member,
+                                result,
+                                span
+                            ):
+                                Ok(updated): result = updated
+                                Err(error): invalid = Some(error)
+
+                            if (
+                                result.failure
+                                    .is_some()
+                                    .or(invalid.is_some())
+                            ):
+                                break
+                    None:
+                        invalid = Some(checker_invariant(span, InvalidFunctionContract))
+
+                if (
+                    result.failure
+                        .is_some()
+                        .or(invalid.is_some())
+                ):
+                    break
+
+                position = position + 1
+        None:
+            match receiver.type_head():
+                None:
+                    result = { result |
+                        failure = Some({
+                            owner = owner,
+                            member = member,
+                            required_trait = required,
+                            receiver = receiver
+                        })
+                    }
+                Some(head):
+                    provisional: Option[DerivationCandidate] = if canonical:
+                        round.by_head.get(head)
+                    else:
+                        None
+
+                    match provisional:
+                        None:
+                            result = { result |
+                                failure = Some({
+                                    owner = owner,
+                                    member = member,
+                                    required_trait = required,
+                                    receiver = receiver
+                                })
+                            }
+                        Some(candidate):
+                            substitution: Substitution = {
+                                owner = candidate.owner.aggregate_owner(),
+                                values = arguments
+                            }
+
+                            for bound in candidate.requirements:
+                                match substitute_type(
+                                    ParameterType(bound.parameter),
+                                    substitution,
+                                    span
+                                ):
+                                    Err(error):
+                                        invalid = Some(error)
+                                    Ok(argument):
+                                        match traits.summarize_goal(
+                                            bound.required_trait,
+                                            argument,
+                                            round,
+                                            owner,
+                                            member,
+                                            result,
+                                            span
+                                        ):
+                                            Ok(updated): result = updated
+                                            Err(error): invalid = Some(error)
+
+                                if (
+                                    result.failure
+                                        .is_some()
+                                        .or(invalid.is_some())
+                                ):
+                                    break
+
+    match invalid:
+        Some(error): Err(error)
+        None: Ok(result)
+
+
+private pure func derivation_candidate(
+    owner: AggregateId,
+    requirements: List[TraitRequirement]
+) -> DerivationCandidate:
+    { owner = owner, requirements = requirements }
+
+
+private pure func summarize_members(
+    traits: AcceptedTraits,
+    round: DerivationRound,
+    candidate: DerivationCandidate,
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion]
+) -> Result[DerivationSummary, CheckError]:
+    -- Atom order is first-established and never oscillates through recursive
+    -- summaries. The written member walk can refine an atom's earlier span.
+    var summary: DerivationSummary = { requirements = candidate.requirements, failure = None }
+    var invalid: Option[CheckError] = None
+
+    match candidate.owner:
+        RecordAggregate(record_row):
+            match records.get(record_row.record_number()):
+                Some(row):
+                    for field in row.fields:
+                        match traits.summarize_goal(
+                            round.derived,
+                            field.value_type.value_type,
+                            round,
+                            candidate.owner,
+                            EqualityField(field.id),
+                            summary,
+                            field.value_type.span
+                        ):
+                            Ok(updated): summary = updated
+                            Err(error): invalid = Some(error)
+
+                        if (
+                            summary.failure
+                                .is_some()
+                                .or(invalid.is_some())
+                        ):
+                            break
+                None:
+                    invalid = Some(checker_invariant(COMPILER_SPAN, InvalidFunctionContract))
+        UnionAggregate(union_row):
+            match unions.get(union_row.union_number()):
+                Some(row):
+                    for variant in row.variants:
+                        var position = 0
+
+                        for field in variant.fields:
+                            match traits.summarize_goal(
+                                round.derived,
+                                field.value_type,
+                                round,
+                                candidate.owner,
+                                EqualityPayload(variant.id, position),
+                                summary,
+                                field.span
+                            ):
+                                Ok(updated): summary = updated
+                                Err(error): invalid = Some(error)
+
+                            if (
+                                summary.failure
+                                    .is_some()
+                                    .or(invalid.is_some())
+                            ):
+                                break
+
+                            position = position + 1
+
+                        if (
+                            summary.failure
+                                .is_some()
+                                .or(invalid.is_some())
+                        ):
+                            break
+                None:
+                    invalid = Some(checker_invariant(COMPILER_SPAN, InvalidFunctionContract))
+
+    match invalid:
+        Some(error): Err(error)
+        None: Ok(summary)
+
+
+-- A derivation's implementation table, and why each record or union it gives no
+-- row lacks one.
+private record Derivation {
+    traits: AcceptedTraits,
+    failures: List[DerivationFailure]
+}
+
+
+-- Sendable is derived before equality, so that an authored implementation whose
+-- bound is Sendable, and equality derived through one, read Sendable's rows.
+pure func prepare_trait_availability(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    declarations: CheckedDeclarations,
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[TraitAvailability, CheckError]:
+    sendable: Derivation ?= match traits.canonical.sendable:
+        None: Ok({ traits = traits, failures = [] })
+        Some(trait_id): parsed.derive_sendable(traits, declarations, trait_id)
+
+    equality: Derivation ?= match traits.canonical.equality:
+        None:
+            Ok({ traits = sendable.traits, failures = [] })
+        Some(canonical):
+            parsed.derive_equality(
+                sendable.traits,
+                declarations,
+                boolean,
+                canonical.canonical_owner()
+            )
+
+    Ok(
+        TraitAvailability.Underlying({
+            accepted = equality.traits,
+            unavailable = equality.failures,
+            sendable_failures = sendable.failures,
+            declarations = declarations
+        })
+    )
+
+
+-- Every record, and every union but a resource, that has no implementation of
+-- `derived` yet, each starting from its declaration's written bounds. A
+-- resource is never copied, so it has no value equality, and is lent, so it is
+-- never sent.
+private pure func derivation_candidates(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    derived: TraitId,
+    declarations: CheckedDeclarations
+) -> Result[List[DerivationCandidate], CheckError]:
+    var possible: List[DerivationCandidate] = []
+
+    for record_row in declarations.records:
+        if (
+            traits
+                .has_family_for(derived, RecordHead(record_row.id))
+                .not()
+        ):
+            possible = possible.append(
+                derivation_candidate(RecordAggregate(record_row.id), record_row.requirements)
+            )
+
+    var derivation_fault: Option[CheckError] = None
+
+    for union_row in declarations.unions:
+        lent = UnionAggregate(union_row.id).declared_resource(parsed.declarations, COMPILER_SPAN)
+
+        match lent:
+            Ok(None):
+                if (
+                    traits
+                        .has_family_for(derived, UnionHead(union_row.id))
+                        .not()
+                ):
+                    possible = possible.append(
+                        derivation_candidate(UnionAggregate(union_row.id), union_row.requirements)
+                    )
+            Ok(Some(_)):
+                void
+            Err(error):
+                derivation_fault = Some(error)
+
+    match derivation_fault:
+        Some(error): Err(error)
+        None: Ok(possible)
+
+
+-- The candidates that keep their row, each with the bounds its members need,
+-- and why each other lost it.
+private record DerivedCandidates {
+    supported: List[DerivationCandidate],
+    failures: List[DerivationFailure]
+}
+
+
+-- Each round summarizes every remaining candidate against the previous round's
+-- candidates, until a round removes none and adds no bound.
+private pure func derive_rounds(
+    traits: AcceptedTraits,
+    derived: TraitId,
+    candidates: List[DerivationCandidate],
+    declarations: CheckedDeclarations
+) -> Result[DerivedCandidates, CheckError]:
+    var possible = candidates
+    var unavailable: List[DerivationFailure] = []
+    var invalid: Option[CheckError] = None
+    var changed: Bool = True
+
+    while changed.and(invalid.is_none()):
+        changed = False
+        var retained: List[DerivationCandidate] = []
+
+        -- `possible` holds one candidate per aggregate: it gets one per record and union
+        -- row above, and each round only filters it, so every head is unique. Goals look
+        -- candidates up by head: a scan of `possible` per goal made this loop quadratic.
+        var by_head: Dict[TypeHead, DerivationCandidate] = {}
+
+        for candidate in possible:
+            by_head = by_head.set(candidate.owner.aggregate_head(), candidate)
+
+        round: DerivationRound = { derived = derived, by_head = by_head }
+
+        for candidate in possible:
+            match traits.summarize_members(
+                round,
+                candidate,
+                declarations.records,
+                declarations.unions
+            ):
+                Ok(summary):
+                    match summary.failure:
+                        Some(failure):
+                            unavailable = unavailable.append(failure)
+                            changed = True
+                        None:
+                            if summary.requirements.length() != candidate.requirements.length():
+                                changed = True
+
+                            retained = retained.append(
+                                { candidate | requirements = summary.requirements }
+                            )
+                Err(error):
+                    invalid = Some(error)
+                    break
+
+        possible = retained
+
+    match invalid:
+        Some(error): Err(error)
+        None: Ok({ supported = possible, failures = unavailable })
+
+
+-- Check derives Sendable as it derives equality, from every record's and
+-- union's members, over rows for the builtin types: a primitive holds no
+-- function, and a List or tuple is Sendable when its elements are. A function
+-- gets no row, nor does a channel end, which is lent and never sent. Every row
+-- is memberless, so every later proof of Sendable is the ordinary bound proof.
+private pure func derive_sendable(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    declarations: CheckedDeclarations,
+    sendable: TraitId
+) -> Result[Derivation, CheckError]:
+    element: TypeRef = ParameterType(type_parameter_id(BuiltinDeclaration, 0))
+    no_bounds: List[List[LocatedTrait]] = []
+    var rows = traits.implementations.implementation_rows()
+
+    for declared in parsed.builtin_types:
+        shape: Option[(TypeRef, List[List[LocatedTrait]])] = match declared.declaration:
+            IntegerBuiltin(_, format): Some((IntegerType(format), no_bounds))
+            FloatBuiltin(_, format): Some((FloatType(format), no_bounds))
+            StringBuiltin(_): Some((StringType, no_bounds))
+            VoidBuiltin(_): Some((VoidType, no_bounds))
+            ListBuiltin(_, _): Some((ListType(element), element_bounds(1, sendable)))
+            ChannelEndBuiltin(_, _, _) | ChannelBuiltin(_, _): None
+
+        match shape:
+            Some((pattern, bounds)):
+                head: ImplementationHead = NamedHead(declared.declaration.builtin_head())
+
+                rows = rows.append(
+                    sendable.memberless_row(head, BuiltinDeclaration, pattern, bounds)
+                )
+            None:
+                void
+
+    for arity in TUPLE_MINIMUM_ELEMENTS..(TUPLE_MAXIMUM_ELEMENTS + 1):
+        rows = rows.append(
+            sendable.memberless_row(
+                TupleHead(arity),
+                TupleDeclaration(arity),
+                TupleType(tuple_elements(arity)),
+                element_bounds(arity, sendable)
+            )
+        )
+
+    builtins ?= rows.checked_implementation_table()
+    with_builtins = { traits | implementations = builtins }
+    written ?= parsed.derivation_candidates(with_builtins, sendable, declarations)
+
+    -- A Sendable row requires only what its members need, never the bounds the
+    -- declaration writes for other reasons.
+    candidates = written.map(pure func(candidate) -> DerivationCandidate:
+        { candidate | requirements = [] }
+    )
+
+    rounds ?= with_builtins.derive_rounds(sendable, candidates, declarations)
+
+    derived ?= rounds.supported.translated_list(
+        pure func(candidate) -> Result[AcceptedImplementation, CheckError]:
+            declarations
+                .aggregate_parameters(candidate.owner)
+                .map(pure func(parameters) -> AcceptedImplementation:
+                    sendable.memberless_row(
+                        NamedHead(candidate.owner.aggregate_head()),
+                        candidate.owner.aggregate_owner(),
+                        candidate.owner.aggregate_pattern(parameters),
+                        inferred_bounds(parameters, candidate.requirements)
+                    )
+                )
+    )
+
+    table ?= rows
+        .concat(derived)
+        .checked_implementation_table()
+
+    Ok({ traits = { traits | implementations = table }, failures = rounds.failures })
+
+
+private pure func memberless_row(
+    trait_id: TraitId,
+    head: ImplementationHead,
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    bounds: List[List[LocatedTrait]]
+) -> AcceptedImplementation:
+    {
+        span = COMPILER_SPAN,
+        trait_id = trait_id,
+        receiver_head = head,
+        pattern_owner = owner,
+        receiver_pattern = pattern,
+        parameter_bounds = bounds,
+        methods = [],
+        method_provider = None
+    }
+
+
+-- A candidate starts from its declaration's written bounds, which its derived
+-- equality keeps, and adds what its members require.
+private pure func derive_equality(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    declarations: CheckedDeclarations,
+    boolean: DesignatedBoolean[VariantId],
+    canonical: TraitId
+) -> Result[Derivation, CheckError]:
+    candidates ?= parsed.derivation_candidates(traits, canonical, declarations)
+    rounds ?= traits.derive_rounds(canonical, candidates, declarations)
+
+    contract ?= traits.declarations
+        .get(canonical.trait_number())
+        .or_checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+
+    written_records = parsed.declarations.inventory_records()
+    written_unions = parsed.declarations.inventory_unions()
+
+    derived ?= rounds.supported.translated_list(
+        pure func(candidate) -> Result[AcceptedImplementation, CheckError]:
+            supported_implementation(
+                parsed.names,
+                written_records,
+                written_unions,
+                candidate.owner,
+                candidate.requirements,
+                declarations,
+                contract,
+                boolean,
+                canonical
+            )
+    )
+
+    var implementations = traits.implementations
+        .implementation_rows()
+        .concat(derived)
+
+    for arity in TUPLE_MINIMUM_ELEMENTS..(TUPLE_MAXIMUM_ELEMENTS + 1):
+        implementations = implementations.append(
+            tuple_implementation(arity, contract, boolean, canonical)
+        )
+
+    table ?= implementations.checked_implementation_table()
+    Ok({ traits = { traits | implementations = table }, failures = rounds.failures })
+
+
+-- The type parameters a record or union declares, in order.
+private pure func aggregate_parameters(
+    declarations: CheckedDeclarations,
+    aggregate: AggregateId
+) -> Result[List[TypeParameterId], CheckError]:
+    declared: Option[List[TypeParameterId]] = match aggregate:
+        RecordAggregate(record_row):
+            declarations.records
+                .get(record_row.record_number())
+                .map(pure func(row): row.type_parameters)
+        UnionAggregate(union_row):
+            declarations.unions
+                .get(union_row.union_number())
+                .map(pure func(row): row.type_parameters)
+
+    declared.or_checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+
+
+-- A derived row's receiver: the record or union applied to its own parameters.
+private pure func aggregate_pattern(
+    aggregate: AggregateId,
+    parameters: List[TypeParameterId]
+) -> TypeRef:
+    NominalType(
+        aggregate,
+        parameters.map(pure func(parameter) -> TypeRef:
+            ParameterType(parameter)
+        )
+    )
+
+
+private pure func supported_implementation(
+    names: NameTable,
+    written_records: List[RecordRow],
+    written_unions: List[UnionRow],
+    aggregate: AggregateId,
+    requirements: List[TraitRequirement],
+    declarations: CheckedDeclarations,
+    contract: AcceptedTrait,
+    boolean: DesignatedBoolean[VariantId],
+    canonical: TraitId
+) -> Result[AcceptedImplementation, CheckError]:
+    name ?= aggregate_name(written_records, written_unions, aggregate)
+    span = name.span
+
+    spelling ?= names
+        .name_spelling(name.id)
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    parameters ?= declarations.aggregate_parameters(aggregate)
+    var methods: List[ImplementedMethod] = []
+    var error: Option[CheckError] = None
+
+    for method in contract.methods:
+        match method.default_body:
+            Some(function):
+                methods = methods.append({ method = method.id, body = TraitDefault(function) })
+            None:
+                match aggregate.equality_template(
+                    equality_label(spelling),
+                    parameters,
+                    requirements,
+                    declarations.records,
+                    declarations.unions,
+                    method,
+                    boolean,
+                    span
+                ):
+                    Ok(template):
+                        methods = methods.append({
+                            method = method.id,
+                            body = StructuralEquality(aggregate, template)
+                        })
+                    Err(failure):
+                        error = Some(failure)
+
+    _: Void ?= match error:
+        Some(failure): Err(failure)
+        None: Ok(void)
+
+    Ok({
+        trait_id = canonical,
+        receiver_head = NamedHead(aggregate.aggregate_head()),
+        pattern_owner = aggregate.aggregate_owner(),
+        receiver_pattern = aggregate.aggregate_pattern(parameters),
+        parameter_bounds = inferred_bounds(parameters, requirements),
+        methods = methods,
+        method_provider = None,
+        span = span
+    })
+
+
+-- Every element of a tuple or List must implement the trait.
+private pure func element_bounds(arity: Int, required: TraitId) -> List[List[LocatedTrait]]:
+    var bounds: List[List[LocatedTrait]] = []
+
+    for position in 0..arity:
+        bounds = bounds.append([{ required_trait = required, span = COMPILER_SPAN }])
+
+    bounds
+
+
+-- The elements of a tuple of `arity`, each its own parameter.
+private pure func tuple_elements(arity: Int) -> List[TypeRef]:
+    var elements: List[TypeRef] = []
+
+    for position in 0..arity:
+        elements = elements.append(
+            ParameterType(type_parameter_id(TupleDeclaration(arity), position))
+        )
+
+    elements
+
+
+-- A tuple has no declaration to derive from: its implementation of the
+-- canonical trait is fixed per arity, and holds when every element does.
+private pure func tuple_implementation(
+    arity: Int,
+    contract: AcceptedTrait,
+    boolean: DesignatedBoolean[VariantId],
+    canonical: TraitId
+) -> AcceptedImplementation:
+    span = COMPILER_SPAN
+    var methods: List[ImplementedMethod] = []
+
+    for method in contract.methods:
+        match method.default_body:
+            Some(function):
+                methods = methods.append({ method = method.id, body = TraitDefault(function) })
+            None:
+                methods = methods.append({
+                    method = method.id,
+                    body = TupleEquality(arity, { method = method, boolean = boolean })
+                })
+
+    {
+        trait_id = canonical,
+        receiver_head = TupleHead(arity),
+        pattern_owner = TupleDeclaration(arity),
+        receiver_pattern = TupleType(tuple_elements(arity)),
+        parameter_bounds = element_bounds(arity, canonical),
+        methods = methods,
+        method_provider = None,
+        span = span
+    }
+
+
+-- Each declared parameter's bounds: its written ones, then what members need.
+private pure func inferred_bounds(
+    parameters: List[TypeParameterId],
+    requirements: List[TraitRequirement]
+) -> List[List[LocatedTrait]]:
+    var parameter_bounds: List[List[LocatedTrait]] = []
+
+    for parameter in parameters:
+        var bounds: List[LocatedTrait] = []
+
+        for inferred_bound in requirements:
+            if inferred_bound.parameter == parameter:
+                bounds = bounds.append({
+                    required_trait = inferred_bound.required_trait,
+                    span = inferred_bound.span
+                })
+
+        parameter_bounds = parameter_bounds.append(bounds)
+
+    parameter_bounds
+
+
+private pure func aggregate_name(
+    written_records: List[RecordRow],
+    written_unions: List[UnionRow],
+    aggregate: AggregateId
+) -> Result[WrittenName, CheckError]:
+    match aggregate:
+        RecordAggregate(record_row):
+            match written_records.get(record_row.record_number()):
+                Some(row): Ok(row.declaration.type_name)
+                None: Err(checker_invariant(COMPILER_SPAN, InvalidFunctionContract))
+        UnionAggregate(union_row):
+            match written_unions.get(union_row.union_number()):
+                Some(row): Ok(row.type_name)
+                None: Err(checker_invariant(COMPILER_SPAN, InvalidFunctionContract))
+
+
+-- Canonical identity is checked before following checker-local negative
+-- causes. Each cause points into an earlier removal round; substitute its
+-- aggregate-owned parameters under the actual receiver before following it.
+pure func equality_error(
+    availability: TraitAvailability,
+    required: TraitId,
+    receiver: TypeRef,
+    span: Span
+) -> Option[CheckError]:
+    contents = match availability:
+        TraitAvailability.Underlying(contents): contents
+
+    canonical: Bool = match contents.accepted.canonical.equality:
+        Some(owner): owner.canonical_owner() == required
+        None: False
+
+    var terminal: Option[DerivationFailure] = None
+    var current = receiver
+    var current_trait = required
+    var searching = canonical
+    var invalid: Option[CheckError] = None
+
+    while searching:
+        searching = False
+
+        match current.type_head():
+            None:
+                void
+            Some(head):
+                if current_trait == required:
+                    for failure in contents.unavailable:
+                        if failure.owner.aggregate_head() == head:
+                            substitution: Substitution = {
+                                owner = failure.owner.aggregate_owner(),
+                                values = current.receiver_arguments()
+                            }
+
+                            match failure.receiver.substitute_type(substitution, span):
+                                Err(error):
+                                    invalid = Some(error)
+                                Ok(actual):
+                                    terminal = Some({ failure | receiver = actual })
+                                    current = actual
+                                    current_trait = failure.required_trait
+                                    searching = True
+
+                            break
+
+    match invalid:
+        Some(error):
+            Some(error)
+        None:
+            match terminal:
+                None:
+                    None
+                Some(failure):
+                    Some(
+                        trait_error(
+                            span,
+                            EqualityMemberUnsupported(
+                                failure.required_trait,
+                                failure.receiver,
+                                failure.member
+                            )
+                        )
+                    )

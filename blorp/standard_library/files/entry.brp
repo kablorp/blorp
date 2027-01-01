@@ -1,0 +1,100 @@
+---
+What a path names: `entry_kind` says whether a path is a file, a directory, a
+symlink or something else, or that nothing is there.
+
+`Entry` pairs a name with its kind, as `list_directory` returns it.
+---
+-- A native reports a failure as an Int code, which the decoder below turns into
+-- the error union of entry_kind.
+import:
+    _base: Int, String, Option(Some, None), Result(Ok), Stringable
+    _native_errors: NativeErrorKind, native_error_kind, other_os_number
+    int64: Int methods
+    path: Path
+
+
+---
+The kind of filesystem entry at a path without following symlinks.
+---
+fixed union EntryKind:
+    File
+    Directory
+    Symlink
+    Other
+
+
+---
+One directory entry: its UTF-8 `name` and its own `kind` (a symlink reports
+`Symlink` regardless of its target).
+---
+record Entry {
+    name: String,
+    kind: EntryKind
+}
+
+
+---
+Why a path could not be examined. A missing path is `Ok(None)`, not an error.
+---
+fixed union EntryError:
+    PermissionDenied
+    -- Any other errno, such as ELOOP or ENAMETOOLONG.
+    OtherOs(Int)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as _native_errors does.
+pure func decode_entry_error(code: Int) -> EntryError:
+    match native_error_kind(code):
+        Some(NativeErrorKind.PermissionDenied): PermissionDenied
+        _: OtherOs(other_os_number(code))
+
+
+implements Stringable for EntryError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            PermissionDenied: "permission denied"
+            OtherOs(number): "operating system error ${number}"
+
+
+-- The entry codes of FS_HELPERS_RUNTIME's second enum.
+private ABSENT_ENTRY_CODE: Int = 0
+private FILE_ENTRY_CODE: Int = 1
+private DIRECTORY_ENTRY_CODE: Int = 2
+private SYMLINK_ENTRY_CODE: Int = 3
+
+
+-- Every code that is not a named kind is Other, because the C side sends
+-- Other for each remaining st_mode type. Public for files/list, which reads a
+-- listing's kind bytes with it; it is not API for programs.
+pure func decode_entry_kind(code: Int) -> Option[EntryKind]:
+    if code == ABSENT_ENTRY_CODE:
+        None
+    else if code == FILE_ENTRY_CODE:
+        Some(File)
+    else if code == DIRECTORY_ENTRY_CODE:
+        Some(Directory)
+    else if code == SYMLINK_ENTRY_CODE:
+        Some(Symlink)
+    else:
+        Some(Other)
+
+
+private func native_entry_kind(path: String) -> Result[Int, Int]:
+    builtin("fs.entry_kind")
+
+
+---
+Inspects `path` via `lstat` without following symlinks, returning `Ok(None)`
+when `path` does not exist or traverses a non-directory component.
+---
+func entry_kind(path: Path) -> Result[Option[EntryKind], EntryError]:
+    guarded by FileRead(path) else EntryError.PermissionDenied
+
+    code ?= path
+        .to_string()
+        .native_entry_kind()
+        .map_err(decode_entry_error)
+
+    Ok(code.decode_entry_kind())

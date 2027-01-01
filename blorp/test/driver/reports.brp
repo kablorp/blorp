@@ -1,0 +1,172 @@
+-- External diagnostic formats emitted by the target runtime: a strict run ends
+-- with one leak check line, then one peak heap line, "blorp: peak heap: N bytes".
+private ACCOUNTING_PREFIX: String = "blorp: leak check: "
+private PEAK_PREFIX: String = "blorp: peak heap: "
+private PEAK_SUFFIX: String = " bytes\n"
+private ASCII_ZERO: UInt8 = 48
+private ASCII_AFTER_NINE: UInt8 = 58
+private ASCII_NEWLINE: UInt8 = 10
+
+
+private pure func is_digit(byte: UInt8) -> Bool:
+    (byte < ASCII_ZERO)
+        .not()
+        .and(byte < ASCII_AFTER_NINE)
+
+
+private MISSING_PEAK: String = "expected the strict report to end with one peak heap line"
+
+
+-- What a strict run wrote before its last line, which must be one peak heap
+-- line with a count of bytes.
+private pure func split_peak_heap(report: String) -> Result[(String, Int), String]:
+    start = start_of_run(
+        report,
+        report.byte_length() - 1,
+        pure func(byte: UInt8): byte
+            .equals(ASCII_NEWLINE)
+            .not()
+    )
+
+    before: String ?= report
+        .byte_slice(0, start)
+        .to_result(MISSING_PEAK)
+
+    digits: String ?= report
+        .byte_slice(
+            start + PEAK_PREFIX.byte_length(),
+            report.byte_length() - PEAK_SUFFIX.byte_length()
+        )
+        .to_result(MISSING_PEAK)
+
+    peak: Int ?= digits
+        .parse_int()
+        .to_result(MISSING_PEAK)
+
+    well_formed = (peak < 0)
+        .not()
+        .and(report.equals((before + PEAK_PREFIX) + peak.to_string() + PEAK_SUFFIX))
+
+    if well_formed:
+        Ok((before, peak))
+    else:
+        Err(MISSING_PEAK)
+
+
+-- Keep the established projection used by exact-stderr checks.
+pure func without_peak_heap(report: String) -> Result[String, String]:
+    parsed ?= split_peak_heap(report)
+    (before, _) = parsed
+    Ok(before)
+
+
+-- The allocation count of one balanced leak check line, with nothing after it.
+private pure func leak_check_allocations(report: String) -> Result[Int, String]:
+    prefix: Void ?= if report.starts_with(ACCOUNTING_PREFIX):
+        Ok(void)
+    else:
+        Err("missing strict allocation report")
+
+    var end = ACCOUNTING_PREFIX.byte_length()
+    var reading: Bool = True
+
+    while reading:
+        match report.byte_at(end):
+            Some(byte):
+                if is_digit(byte):
+                    end = end + 1
+                else:
+                    reading = False
+            None:
+                reading = False
+
+    digits: String ?= report
+        .byte_slice(ACCOUNTING_PREFIX.byte_length(), end)
+        .to_result("invalid allocation counter")
+
+    count: Int ?= digits
+        .parse_int()
+        .to_result("invalid allocation counter")
+
+    expected = (
+        (ACCOUNTING_PREFIX + count.to_string() + " allocs, ")
+        + count.to_string()
+        + " releases, 0 leaked, 0 bytes\n"
+    )
+
+    if report.equals(expected):
+        Ok(count)
+    else:
+        Err("expected one complete balanced allocation report with no leaks or extra stderr")
+
+
+-- Facts from one complete balanced strict report: every allocation released,
+-- nothing leaked, the peak heap, and nothing else on stderr.
+record MemoryReport {
+    allocations: Int,
+    peak_heap: Int
+}
+
+
+-- Parse and validate a complete strict report once, retaining both counters.
+pure func report_memory(report: String) -> Result[MemoryReport, String]:
+    parsed ?= split_peak_heap(report)
+    (accounting, peak) = parsed
+    allocations ?= leak_check_allocations(accounting)
+    Ok({ allocations = allocations, peak_heap = peak })
+
+
+pure func report_allocations(report: String) -> Result[Int, String]:
+    report_memory(report).map(pure func(memory: MemoryReport) -> Int:
+        memory.allocations
+    )
+
+
+private NOT_POSITIVE: String = "expected positive allocation accounting"
+
+
+private pure func positive(count: Int) -> Result[Int, String]:
+    if count.equals(0):
+        Err(NOT_POSITIVE)
+    else:
+        Ok(count)
+
+
+-- The count of a report from a program that always allocates.
+pure func positive_allocations(report: String) -> Result[Int, String]:
+    count: Int ?= report_allocations(report)
+    positive(count)
+
+
+pure func verify_accounting(report: String, require_positive: Bool) -> Result[Void, String]:
+    _ ?= if require_positive:
+        positive_allocations(report)
+    else:
+        report_allocations(report)
+
+    Ok(void)
+
+
+-- Where the run of bytes that `keeps` accepts, ending just before `end`, begins.
+private pure func start_of_run(text: String, end: Int, keeps: pure (UInt8) -> Bool) -> Int:
+    var start = end
+
+    while start > 0:
+        match text.byte_at(start - 1):
+            Some(byte):
+                if keeps(byte):
+                    start = start - 1
+                else:
+                    break
+            None:
+                break
+
+    start
+
+
+-- A measured compile cost within its ceiling; a failure names both numbers.
+pure func within_ceiling(label: String, measured: Int, ceiling: Int) -> Result[Void, String]:
+    if measured > ceiling:
+        Err(label + " " + measured.to_string() + " exceed the ceiling " + ceiling.to_string())
+    else:
+        Ok(void)

@@ -1,0 +1,3454 @@
+import:
+    testing: TestFailure
+    ../../src/common/analysis/assemble: ParsedProgram, ParsedContents, parsed_contents
+    ../../src/common/analysis/ids:
+        RecordRow,
+        UnionRow,
+        inventory_functions,
+        inventory_records,
+        inventory_unions
+    ../../src/common/syntax/lex: lex
+    ../../src/common/syntax/names: NameTable, PROGRAM_NAMES, name_spelling
+    ../../src/common/syntax/parse: module_contents, parse_module
+    ../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../src/common/syntax/syntax:
+        PlainOperation(IntegerAdd, IntegerToString, StringByteLength),
+        IntegerFormat(Int64Format),
+        FloatFormat(Float64Format),
+        Diagnostic,
+        ParsedBinder(NamedBinder, DiscardBinder),
+        ParsedParameter,
+        ExpressionBase(
+            IntegerExpression,
+            NameExpression,
+            DirectApplication,
+            RangeExpression,
+            TupleExpression,
+            ComparisonExpression
+        ),
+        ComparisonOperator(NotEqualOperator),
+        ParsedBody(ParsedBuiltinBody, ParsedValueBody, ParsedMatchBody),
+        ParsedBuiltinType(
+            IntegerBuiltin,
+            FloatBuiltin,
+            StringBuiltin,
+            VoidBuiltin,
+            ListBuiltin,
+            ChannelEndBuiltin
+        ),
+        ChannelDirection(Sending, Receiving),
+        ParsedFunction,
+        ParsedVariant,
+        ParsedMatch,
+        ParsedMatchArm,
+        ParsedLiteralPattern(ParsedExactInt),
+        IntegerLiteral(SignedLiteral),
+        ParsedPattern(
+            PatternName,
+            PatternVariantName,
+            PatternWildcard,
+            PatternConstructor,
+            PatternLiteral,
+            PatternOr,
+            PatternList,
+            PatternTuple
+        ),
+        PatternHead(BareHead, UnionVariantHead),
+        ParsedRuntimeOperation(
+            PlainBuiltin,
+            ListRepeatBuiltin,
+            ListLengthBuiltin,
+            ListGetBuiltin,
+            SystemBuiltin
+        ),
+        SystemOperation(FsReadText, FsWriteText),
+        ParsedStatement(BindingStatement, ConcurrentBlock, PipelineBlock),
+        PostfixOperation(ReceiverInvocation, FieldAccess, TupleIndex, CompletionMemberHole),
+        Purity(Pure, Impure),
+        TypeSyntax(
+            TypeParameterSyntax,
+            AtomicType,
+            AppliedType,
+            QualifiedType,
+            CallableTypeSyntax,
+            TupleTypeSyntax
+        ),
+        ValueExpression,
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
+        RecordVisibility(PublicRecord, PrivateCreateRecord, PrivateRecord),
+        UnionKind(ResourceUnion),
+        WrittenName
+    ../support/input: parse
+    ../support/parse_function_inputs: free_functions
+
+
+private HEADER: String = "func main() -> Int:\n"
+
+private MATCH_HEADER: String = "func f(value: V) -> Int:\n\tmatch value:\n"
+
+
+private IDENTIFIER_HELP: String = "use an ASCII identifier starting with a letter; keywords and lone '_' are reserved"
+
+
+-- The parser cannot tell user code from library code, so the help is the same for both.
+private UNKNOWN_BUILTIN_HELP: String = "only the standard library declares builtin operations; call the standard library function that provides it"
+
+
+private CONCRETE_LABEL_HELP: String = "write one concrete quoted operation label such as \"string.add\""
+
+
+private BLOCK_HEADER_HELP: String = "a block header ends with `:` before its indented body, as in `if condition:` or `func name() -> Type:`"
+
+
+private INDENT_HELP: String = "use tabs only, or spaces in groups of four; do not mix tabs and spaces"
+
+
+private CHARACTER_HELP: String = "use ASCII function declarations and numeric literals, parameter names, or calls; keep -> adjacent"
+
+
+private TRAILING_HELP: String = "start each declaration at column 1"
+
+
+private EXPRESSION_HELP: String = "use a literal, a parameter or variant name, or a call as the entire body"
+
+
+private PATTERN_CLOSE_HELP: String = "write one pattern per field, such as Pair(left, _)"
+
+
+private ARM_INDENT_HELP: String = "indent the lines of the block under its header"
+
+
+private ARM_RESULT_INDENT_HELP: String = "put the arm's statements and final value on lines indented deeper than its pattern"
+
+
+-- Observe root syntax without republishing a partial program inventory.
+private pure func root_functions(contents: ParsedContents) -> List[ParsedFunction]:
+    inventory_functions(contents.declarations)
+        .filter(pure func(row): row.declaration.module == ROOT_MODULE_ID)
+        .map(pure func(row): row.declaration)
+
+
+private pure func root_unions(contents: ParsedContents) -> List[UnionRow]:
+    inventory_unions(contents.declarations).filter(pure func(row): row.module == ROOT_MODULE_ID)
+
+
+private pure func root_records(contents: ParsedContents) -> List[RecordRow]:
+    inventory_records(contents.declarations).filter(
+        pure func(row): row.declaration.module == ROOT_MODULE_ID
+    )
+
+
+private pure func parse_source(source: String) -> Result[ParsedProgram, Diagnostic]:
+    parse(source)
+
+
+private record ModuleSyntax {
+    names: NameTable,
+    types: List[ParsedBuiltinType],
+    functions: List[ParsedFunction]
+}
+
+
+private pure func module_syntax(source: String) -> Result[ModuleSyntax, Diagnostic]:
+    input ?= lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names).map_err(
+        pure func(failure) -> Diagnostic:
+            failure.error
+    )
+
+    parsed ?= parse_module(input, ROOT_MODULE_ID)
+    contents = module_contents(parsed)
+
+    Ok({
+        names = contents.names,
+        types = contents.builtin_types.map(pure func(declaration): declaration.kind),
+        functions = free_functions(contents.functions)
+    })
+
+
+private pure func module_rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match module_syntax(source):
+        Err(error):
+            (error.span.start == start)
+                .and(error.span.end == end)
+                .and(error.message == message)
+                .and(error.help == help)
+        Ok(_):
+            False
+
+
+pure test func builtin_module_builtin_type_alternatives_and_spaces() -> Result[Void, TestFailure]:
+    source: String =
+        |type Int=builtin
+        |type String = builtin
+        |type Float = builtin
+        |type Void = builtin
+        |type List [ element ] = builtin
+
+    contents ?= module_syntax(source)
+
+    match contents.types:
+        [IntegerBuiltin(integer, Int64Format), StringBuiltin(string), FloatBuiltin(float, Float64Format), VoidBuiltin(unit), ListBuiltin(list, _)]:
+            assert name_spelling(contents.names, integer.id) == Some("Int")
+            assert name_spelling(contents.names, string.id) == Some("String")
+            assert name_spelling(contents.names, float.id) == Some("Float")
+            assert name_spelling(contents.names, unit.id) == Some("Void")
+            assert name_spelling(contents.names, list.id) == Some("List")
+            assert contents.functions.length() == 0
+        _:
+            assert False, "expected the five builtin types, not ${debug.to_string(contents.types)}"
+
+    Ok(void)
+
+
+pure test func list_runtime_labels_are_single_quoted_labels() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func repeat(value: t, count: Int) -> List[t]:
+        |    builtin("list.repeat")
+        |pure func length(values: List[t]) -> Int:
+        |    builtin("list.length")
+        |pure func get(values: List[t], index: Int) -> Option[t]:
+        |    builtin("list.get")
+        |
+
+    parsed ?= module_syntax(source)
+
+    functions = parsed.functions
+
+    match functions:
+        [repeat, length, get]:
+            match (repeat.body, length.body, get.body):
+                (ParsedBuiltinBody(first), ParsedBuiltinBody(second), ParsedBuiltinBody(third)):
+                    assert first.operation == ListRepeatBuiltin
+                    assert second.operation == ListLengthBuiltin
+                    assert third.operation == ListGetBuiltin
+                _:
+                    assert False, "expected three builtin bodies, not ${debug.to_string((repeat.body, length.body, get.body))}"
+        _:
+            assert False, "expected three functions, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func builtin_module_runtime_labels_and_shared_header_syntax() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func convert(value: Int) -> String:
+        |    builtin ( "int.to_string" )
+        |func size ( value : String ) -> Int :
+        |	builtin("string.byte_length")
+        |func read(path: String) -> Result[String, Int]:
+        |    builtin("fs.read_text")
+        |func write(path: String, contents: String) -> Result[Void, Int]:
+        |    builtin("fs.write_text")
+        |
+
+    parsed ?= module_syntax(source)
+
+    functions = parsed.functions
+
+    match functions:
+        [first, second, third, fourth]:
+            match (first.body, second.body, third.body, fourth.body):
+                (ParsedBuiltinBody(one), ParsedBuiltinBody(two), ParsedBuiltinBody(three), ParsedBuiltinBody(four)):
+                    assert one.operation == PlainBuiltin(IntegerToString(Int64Format))
+                    assert two.operation == PlainBuiltin(StringByteLength)
+                    assert three.operation == SystemBuiltin(FsReadText)
+                    assert four.operation == SystemBuiltin(FsWriteText)
+                _:
+                    assert False, "expected four builtin bodies, not ${debug.to_string((first.body, second.body, third.body, fourth.body))}"
+
+            assert first.purity == Pure
+            assert second.purity == Impure
+            assert third.purity == Impure
+            assert fourth.purity == Impure
+        _:
+            assert False, "expected four functions, not ${functions.length()}"
+
+    Ok(void)
+
+
+-- Expected names and byte spans are written independently of the lexer/parser.
+private pure func accepts(
+    source: String,
+    name: String,
+    name_start: Int,
+    name_end: Int,
+    type_name: String,
+    type_start: Int,
+    type_end: Int
+) -> Bool:
+    match parse_source(source):
+        Err(_):
+            False
+        Ok(parsed):
+            program = parsed_contents(parsed)
+
+            match root_functions(program):
+                [function]:
+                    match function.body:
+                        ParsedValueBody(body):
+                            match first_base(body):
+                                IntegerExpression(SignedLiteral(value)):
+                                    (value == 0)
+                                        .and(function.purity == Impure)
+                                        .and(call_occurrences(body).length() == 0)
+                                        .and(
+                                            (
+                                                name_spelling(
+                                                    program.names,
+                                                    function.function_name.id
+                                                )
+                                                == Some(name)
+                                            )
+                                        )
+                                        .and(function.function_name.span.start == name_start)
+                                        .and(function.function_name.span.end == name_end)
+                                        .and(
+                                            return_type_is(
+                                                program.names,
+                                                function.return_type,
+                                                type_name,
+                                                type_start,
+                                                type_end
+                                            )
+                                        )
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match parse_source(source):
+        Ok(_):
+            False
+        Err(diagnostic):
+            (diagnostic.span.start == start)
+                .and(diagnostic.span.end == end)
+                .and(diagnostic.message == message)
+                .and(diagnostic.help == help)
+
+
+private pure func written_type_is(
+    names: NameTable,
+    value: TypeSyntax,
+    spelling: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    match value:
+        TypeParameterSyntax(name) | AtomicType(name):
+            written_name_is(names, name, spelling, start, end)
+        AppliedType(_, _, _) | QualifiedType(_, _, _) | CallableTypeSyntax(_, _, _, _) | TupleTypeSyntax(_, _):
+            False
+
+
+private pure func written_name_is(
+    names: NameTable,
+    name: WrittenName,
+    spelling: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    (name_spelling(names, name.id) == Some(spelling))
+        .and(name.span.start == start)
+        .and(name.span.end == end)
+
+
+-- A parameter that binds a name, spelled and placed as given; a discard binds none.
+private pure func parameter_name_is(
+    names: NameTable,
+    parameter: ParsedParameter,
+    spelling: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    match parameter.binder:
+        NamedBinder(name): written_name_is(names, name, spelling, start, end)
+        DiscardBinder(_): False
+
+
+private pure func rejects_identifier(source: String, start: Int, end: Int, message: String) -> Bool:
+    rejects(source, start, end, message, IDENTIFIER_HELP)
+
+
+private pure func expression_name_is(
+    names: NameTable,
+    expression: ValueExpression,
+    spelling: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    match first_base(expression):
+        NameExpression(name):
+            written_name_is(names, name, spelling, start, end)
+                .and(call_occurrences(expression).length() == 0)
+                .and(expression.span.start == start)
+                .and(expression.span.end == end)
+        _:
+            False
+
+
+private pure func expression_integer_is(
+    expression: ValueExpression,
+    value: Int,
+    start: Int,
+    end: Int
+) -> Bool:
+    match first_base(expression):
+        IntegerExpression(SignedLiteral(actual)):
+            (actual == value)
+                .and(call_occurrences(expression).length() == 0)
+                .and(expression.span.start == start)
+                .and(expression.span.end == end)
+        _:
+            False
+
+
+pure test func declaration_repetition_and_call_syntax() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |	one ( )
+        |func one() -> Int:
+        |    1
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [first, second]:
+            match second.body:
+                ParsedValueBody(body):
+                    match first_base(body):
+                        IntegerExpression(SignedLiteral(literal)):
+                            assert literal == 1
+                            assert call_occurrences(body).length() == 0
+                        _:
+                            assert False, "expected the integer 1, not ${debug.to_string(first_base(body))}"
+                _:
+                    assert False, "expected a value body, not ${debug.to_string(second.body)}"
+
+            match first.body:
+                ParsedValueBody(body):
+                    match first_base(body):
+                        DirectApplication(name, []):
+                            assert name_spelling(program.names, name.id) == Some("one")
+                            assert call_occurrences(body).length() == 0
+                            assert name.span.start == 21
+                            assert name.span.end == 24
+
+                            assert (
+                                name_spelling(program.names, first.function_name.id)
+                                == Some("main")
+                            )
+
+                            assert first.function_name.span.start == 5
+                            assert first.function_name.span.end == 9
+                            assert return_type_is(program.names, first.return_type, "Int", 15, 18)
+
+                            assert (
+                                name_spelling(program.names, second.function_name.id)
+                                == Some("one")
+                            )
+
+                            assert second.function_name.span.start == 34
+                            assert second.function_name.span.end == 37
+                            assert return_type_is(program.names, second.return_type, "Int", 43, 46)
+                            assert program.end.start == 53
+                            assert program.end.end == 53
+                        _:
+                            assert False, "expected a call of one, not ${debug.to_string(first_base(body))}"
+                _:
+                    assert False, "expected a value body, not ${debug.to_string(first.body)}"
+        _:
+            assert False, "expected two functions, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func pure_qualifier_preserves_names_and_spans() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func main() -> Int:
+        |	0
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [function]:
+            match function.body:
+                ParsedValueBody(body):
+                    match first_base(body):
+                        IntegerExpression(SignedLiteral(literal)):
+                            assert literal == 0
+                            assert function.purity == Pure
+                            assert call_occurrences(body).length() == 0
+
+                            assert (
+                                name_spelling(program.names, function.function_name.id)
+                                == Some("main")
+                            )
+
+                            assert function.function_name.span.start == 10
+                            assert function.function_name.span.end == 14
+
+                            assert return_type_is(
+                                program.names,
+                                function.return_type,
+                                "Int",
+                                20,
+                                23
+                            )
+
+                            assert program.end.start == 27
+                            assert program.end.end == 27
+                        _:
+                            assert False, "expected the integer 0, not ${debug.to_string(first_base(body))}"
+                _:
+                    assert False, "expected a value body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func parameter_and_nested_call_are_valid_syntax() -> Result[Void, TestFailure]:
+    source: String =
+        |func f(value: Foo) -> Bar:
+        |	outer(inner(value))
+        |
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [function]:
+            parameters = function.parameters
+
+            match parameters:
+                [parameter]:
+                    match function.body:
+                        ParsedValueBody(body):
+                            match first_base(body):
+                                NameExpression(value):
+                                    calls = call_occurrences(body)
+
+                                    match calls:
+                                        [inner, outer]:
+                                            assert function.purity == Impure
+
+                                            assert (
+                                                name_spelling(
+                                                    program.names,
+                                                    function.function_name.id
+                                                )
+                                                == Some("f")
+                                            )
+
+                                            assert function.function_name.span.start == 5
+                                            assert function.function_name.span.end == 6
+
+                                            assert parameter_name_is(
+                                                program.names,
+                                                parameter,
+                                                "value",
+                                                7,
+                                                12
+                                            )
+
+                                            assert written_type_is(
+                                                program.names,
+                                                parameter.type_name,
+                                                "Foo",
+                                                14,
+                                                17
+                                            )
+
+                                            assert return_type_is(
+                                                program.names,
+                                                function.return_type,
+                                                "Bar",
+                                                22,
+                                                25
+                                            )
+
+                                            assert (
+                                                name_spelling(program.names, value.id)
+                                                == Some("value")
+                                            )
+
+                                            assert value.span.start == 40
+                                            assert value.span.end == 45
+
+                                            assert (
+                                                name_spelling(program.names, inner.callee.id)
+                                                == Some("inner")
+                                            )
+
+                                            assert inner.callee.span.start == 34
+                                            assert inner.callee.span.end == 39
+                                            assert inner.receiver_call == False
+
+                                            assert (
+                                                name_spelling(program.names, outer.callee.id)
+                                                == Some("outer")
+                                            )
+
+                                            assert outer.callee.span.start == 28
+                                            assert outer.callee.span.end == 33
+                                            assert outer.receiver_call == False
+                                            assert program.end.start == 48
+                                            assert program.end.end == 48
+                                        _:
+                                            assert False, "expected two calls, not ${calls.length()}"
+                                _:
+                                    assert False, "expected a name, not ${debug.to_string(first_base(body))}"
+                        _:
+                            assert False, "expected a value body, not ${debug.to_string(function.body)}"
+                _:
+                    assert False, "expected one parameter, not ${parameters.length()}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func ufcs_interleaves_with_pending_direct_calls() -> Result[Void, TestFailure]:
+    source: String =
+        |func f(value: Foo) -> Bar:
+        |	zero(identity(value).one()).identity()
+        |
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [function]:
+            match function.body:
+                ParsedValueBody(body):
+                    match first_base(body):
+                        NameExpression(value):
+                            calls = call_occurrences(body)
+
+                            match calls:
+                                [first, second, third, fourth]:
+                                    assert name_spelling(program.names, value.id) == Some("value")
+                                    assert value.span.start == 42
+                                    assert value.span.end == 47
+
+                                    assert (
+                                        name_spelling(program.names, first.callee.id)
+                                        == Some("identity")
+                                    )
+
+                                    assert first.callee.span.start == 33
+                                    assert first.callee.span.end == 41
+                                    assert first.receiver_call == False
+
+                                    assert (
+                                        name_spelling(program.names, second.callee.id)
+                                        == Some("one")
+                                    )
+
+                                    assert second.callee.span.start == 49
+                                    assert second.callee.span.end == 52
+                                    assert second.receiver_call == True
+
+                                    assert (
+                                        name_spelling(program.names, third.callee.id)
+                                        == Some("zero")
+                                    )
+
+                                    assert third.callee.span.start == 28
+                                    assert third.callee.span.end == 32
+                                    assert third.receiver_call == False
+
+                                    assert (
+                                        name_spelling(program.names, fourth.callee.id)
+                                        == Some("identity")
+                                    )
+
+                                    assert fourth.callee.span.start == 56
+                                    assert fourth.callee.span.end == 64
+                                    assert fourth.receiver_call == True
+                                    assert program.end.start == 67
+                                    assert program.end.end == 67
+                                _:
+                                    assert False, "expected four calls, not ${calls.length()}"
+                        _:
+                            assert False, "expected a name, not ${debug.to_string(first_base(body))}"
+                _:
+                    assert False, "expected a value body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func union_names_variants_and_expression_spans() -> Result[Void, TestFailure]:
+    parsed ?= parse_source(
+        "union Choice:\n\tFirst\n\tSecond\nfunc value() -> Choice:\n\tFirst   \n"
+    )
+
+    program = parsed_contents(parsed)
+    unions = root_unions(program)
+    functions = root_functions(program)
+
+    match (unions, functions):
+        ([declaration], [function]):
+            variants = declaration.variants.map(pure func(row) -> ParsedVariant:
+                row.declaration
+            )
+
+            match (variants, function.body):
+                ([first, second], ParsedValueBody(body)):
+                    match first_base(body):
+                        NameExpression(name):
+                            assert (
+                                name_spelling(program.names, declaration.type_name.id)
+                                == Some("Choice")
+                            )
+
+                            assert declaration.type_name.span.start == 6
+                            assert declaration.type_name.span.end == 12
+                            assert name_spelling(program.names, first.name.id) == Some("First")
+                            assert first.name.span.start == 15
+                            assert first.name.span.end == 20
+                            assert name_spelling(program.names, second.name.id) == Some("Second")
+                            assert second.name.span.start == 22
+                            assert second.name.span.end == 28
+
+                            assert (
+                                name_spelling(program.names, function.function_name.id)
+                                == Some("value")
+                            )
+
+                            assert function.function_name.span.start == 34
+                            assert function.function_name.span.end == 39
+
+                            assert return_type_is(
+                                program.names,
+                                function.return_type,
+                                "Choice",
+                                45,
+                                51
+                            )
+
+                            assert name_spelling(program.names, name.id) == Some("First")
+                            assert name.span.start == 54
+                            assert name.span.end == 59
+                            assert body.span.start == 54
+                            assert body.span.end == 59
+                            assert call_occurrences(body).length() == 0
+                            assert program.end.start == 63
+                            assert program.end.end == 63
+                        _:
+                            assert False, "expected a name, not ${debug.to_string(first_base(body))}"
+                (_, _):
+                    assert False, "expected two variants and a value body, not ${variants.length()} variants and ${debug.to_string(function.body)}"
+        (root_unions_found, root_functions_found):
+            assert False, "expected one union and one function, not ${root_unions_found.length()} and ${root_functions_found.length()}"
+
+    Ok(void)
+
+
+pure test func union_layout_variants_and_optional_lf() -> Result[Void, TestFailure]:
+    parsed ?= parse_source("func main() -> Int:\n\t0\nunion Choice : \n    First \n    Second")
+
+    program = parsed_contents(parsed)
+
+    assert root_functions(program).length() == 1
+    assert root_unions(program).length() == 1
+
+    assert (
+        root_unions(program)
+            .get(0)
+            .map(pure func(declaration): declaration.variants.length())
+        == Some(2)
+    )
+
+    Ok(void)
+
+
+pure test func fixed_union_declares_a_union() -> Result[Void, TestFailure]:
+    parsed ?= parse_source(
+        "fixed union Choice:\n\tFirst\n\tSecond\nprivate fixed union Hidden:\n\tOnly"
+    )
+
+    assert root_unions(parsed_contents(parsed)).length() == 2
+    Ok(void)
+
+
+-- concurrent_block: `concurrent` heads a block only before ":" and a line end;
+-- otherwise it is a name, as in a binding.
+pure test func concurrent_block_is_a_statement_and_concurrent_a_name() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |	concurrent:
+        |		a = 1
+        |		b = 2
+        |	concurrent: Int = a
+        |	concurrent
+        |
+
+    parsed ?= parse_source(source)
+    functions = root_functions(parsed_contents(parsed))
+
+    match functions:
+        [function]:
+            statements = function.statements
+
+            match statements:
+                [ConcurrentBlock(block), BindingStatement(_)]:
+                    assert block.tasks.length() == 2
+                _:
+                    assert False, "expected a concurrent block and a binding, not ${statements.length()} statements"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+-- pipeline_block: `pipeline` heads a block before a channel_header; otherwise it
+-- is a name, as in a binding.
+pure test func pipeline_block_is_a_statement_and_pipeline_a_name() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |	pipeline (
+        |		paths: Channel[Int](0),
+        |		lines: Channel[Int](4),
+        |	):
+        |		walk(paths.sender)
+        |		total = count(paths, lines)
+        |	pipeline: Int = 5
+        |	pipeline
+        |
+
+    parsed ?= parse_source(source)
+    functions = root_functions(parsed_contents(parsed))
+
+    match functions:
+        [function]:
+            match function.statements:
+                [PipelineBlock(block), BindingStatement(_)]:
+                    assert (block.header.channels.length() == 2).and(block.lines.length() == 2)
+                _:
+                    assert False, "expected a pipeline block and a binding, not ${function.statements.length()} statements"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+-- union_decl: `resource` before `union`, spaced like `fixed`, in a public or
+-- private declaration.
+pure test func resource_union_declares_a_union() -> Result[Void, TestFailure]:
+    source: String =
+        |resource   union Reader:
+        |	private Underlying(Int)
+        |private resource union Writer:
+        |	Underlying(Int)
+        |
+
+    parsed ?= parse_source(source)
+    unions = root_unions(parsed_contents(parsed))
+
+    match unions:
+        [reader, writer]:
+            assert reader.kind == ResourceUnion
+            assert writer.kind == ResourceUnion
+        _:
+            assert False, "expected two unions, not ${unions.length()}"
+
+    Ok(void)
+
+
+-- Whether `visibility` is private through the `private` written at `start`.
+private pure func private_at(visibility: VariantVisibility, start: Int) -> Bool:
+    match visibility:
+        HiddenVariant(mark): mark.start == start
+        PublicVariant | PrivateCreateVariant(_): False
+
+
+private pure func private_create_at(visibility: VariantVisibility, start: Int) -> Bool:
+    match visibility:
+        PrivateCreateVariant(mark): mark.start == start
+        PublicVariant | HiddenVariant(_): False
+
+
+-- `private` and `private_create` before a variant are its written mark, with
+-- the modifier's span; an unmarked variant is written public, even in a private
+-- union.
+pure test func a_variant_may_be_marked_private() -> Result[Void, TestFailure]:
+    parsed ?= parse_source(
+        "union Email:\n\tprivate Checked(String)\n\tprivate_create Verified(String)\n\tUnchecked(String)\nprivate union Step:\n\tStay\n"
+    )
+
+    unions = root_unions(parsed_contents(parsed))
+
+    match unions:
+        [email, step]:
+            match (email.variants, step.variants):
+                ([checked, verified, unchecked], [stay]):
+                    assert checked.declaration.visibility.private_at(14)
+                    assert verified.declaration.visibility.private_create_at(39)
+                    assert unchecked.declaration.visibility == PublicVariant
+                    assert stay.declaration.visibility == PublicVariant
+                (email_variants, step_variants):
+                    assert False, "expected 3 and 1 variants, not ${email_variants.length()} and ${step_variants.length()}"
+        _:
+            assert False, "expected two unions, not ${unions.length()}"
+
+    Ok(void)
+
+
+-- `private` and `private_create` before a record are its written mark, with
+-- the mark's span; an unmarked record is public.
+pure test func a_record_may_be_marked_private_or_private_create() -> Result[Void, TestFailure]:
+    parsed ?= parse_source(
+        "private_create record Audio { rate: Int }\nprivate_create fixed record Offset { dx: Int }\nprivate record Secret { code: Int }\nrecord Plain { value: Int }\n"
+    )
+
+    records = root_records(parsed_contents(parsed))
+
+    match records:
+        [audio, offset, secret, plain]:
+            match (audio.declaration.visibility, offset.declaration.visibility):
+                (PrivateCreateRecord(first), PrivateCreateRecord(second)):
+                    assert first.start == 0
+                    assert second.start == 42
+                (audio_visibility, offset_visibility):
+                    assert False, "expected two private_create marks, not ${debug.to_string(audio_visibility)} and ${debug.to_string(offset_visibility)}"
+
+            assert offset.declaration.fixed
+            assert secret.declaration.visibility == PrivateRecord(secret.declaration.start)
+            assert plain.declaration.visibility == PublicRecord
+        _:
+            assert False, "expected four records, not ${records.length()}"
+
+    Ok(void)
+
+
+private pure func value_union_shape(names: NameTable, declaration: UnionRow) -> Bool:
+    match declaration.variants.map(pure func(row) -> ParsedVariant:
+        row.declaration
+    ):
+        [empty, number]:
+            match empty.fields:
+                []:
+                    match number.fields:
+                        [AtomicType(type_name)]:
+                            written_name_is(names, declaration.type_name, "Value", 6, 11)
+                                .and(written_name_is(names, empty.name, "Empty", 14, 19))
+                                .and(written_name_is(names, number.name, "Number", 21, 27))
+                                .and(written_name_is(names, type_name, "Int", 28, 31))
+                        _:
+                            False
+                _:
+                    False
+        _:
+            False
+
+
+private pure func unwrap_match_shape(names: NameTable, body: ParsedMatch) -> Bool:
+    match body.arms:
+        [empty, number]:
+            match empty.pattern:
+                PatternVariantName(empty_name):
+                    match number.pattern:
+                        PatternConstructor(BareHead(number_name), [PatternName(field)], span):
+                            match arm_base(empty):
+                                Some(IntegerExpression(SignedLiteral(literal))):
+                                    if literal == 0:
+                                        expression_name_is(names, body.scrutinee, "value", 79, 84)
+                                            .and(body.span.start == 73)
+                                            .and(body.span.end == 121)
+                                            .and(body.keyword_span.start == 73)
+                                            .and(body.keyword_span.end == 78)
+                                            .and(
+                                                written_name_is(names, empty_name, "Empty", 88, 93)
+                                            )
+                                            .and(empty.span.start == 88)
+                                            .and(empty.span.end == 96)
+                                            .and(arm_value_start(empty) == Some(95))
+                                            .and(arm_value_end(empty) == Some(96))
+                                            .and(arm_calls(empty).length() == 0)
+                                            .and(
+                                                written_name_is(
+                                                    names,
+                                                    number_name,
+                                                    "Number",
+                                                    99,
+                                                    105
+                                                )
+                                            )
+                                            .and(written_name_is(names, field, "number", 106, 112))
+                                            .and(span.start == 99)
+                                            .and(span.end == 113)
+                                            .and(number.span.start == 99)
+                                            .and(number.span.end == 121)
+                                            .and(arm_name_is(names, number, "number", 115, 121))
+                                    else:
+                                        False
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+        _:
+            False
+
+
+private pure func unwrap_function_shape(names: NameTable, function: ParsedFunction) -> Bool:
+    match function.parameters:
+        [parameter]:
+            match function.body:
+                ParsedMatchBody(body):
+                    unwrap_match_shape(names, body)
+                        .and(function.purity == Pure)
+                        .and(written_name_is(names, function.function_name, "unwrap", 43, 49))
+                        .and(parameter_name_is(names, parameter, "value", 50, 55))
+                        .and(written_type_is(names, parameter.type_name, "Value", 57, 62))
+                        .and(return_type_is(names, function.return_type, "Int", 67, 70))
+                _:
+                    False
+        _:
+            False
+
+
+private pure func constructed_main_shape(names: NameTable, function: ParsedFunction) -> Bool:
+    no_parameters: Bool = match function.parameters:
+        []: True
+        _: False
+
+    match function.body:
+        ParsedValueBody(body):
+            match first_base(body):
+                IntegerExpression(SignedLiteral(literal)):
+                    if literal == 42:
+                        match call_occurrences(body):
+                            [number, call]:
+                                (function.purity == Impure)
+                                    .and(no_parameters)
+                                    .and(
+                                        written_name_is(
+                                            names,
+                                            function.function_name,
+                                            "main",
+                                            127,
+                                            131
+                                        )
+                                    )
+                                    .and(
+                                        return_type_is(
+                                            names,
+                                            function.return_type,
+                                            "Int",
+                                            137,
+                                            140
+                                        )
+                                    )
+                                    .and(body.span.start == 143)
+                                    .and(body.span.end == 161)
+                                    .and(written_name_is(names, number.callee, "Number", 150, 156))
+                                    .and(number.receiver_call == False)
+                                    .and(written_name_is(names, call.callee, "unwrap", 143, 149))
+                                    .and(call.receiver_call == False)
+                            _:
+                                False
+                    else:
+                        False
+                _:
+                    False
+        _:
+            False
+
+
+pure test func payload_and_match_syntax() -> Result[Void, TestFailure]:
+    source: String =
+        |union Value:
+        |	Empty
+        |	Number(Int)
+        |pure func unwrap(value: Value) -> Int:
+        |	match value:
+        |		Empty: 0
+        |		Number(number): number
+        |func main() -> Int:
+        |	unwrap(Number(42))
+        |
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    unions = root_unions(program)
+    functions = root_functions(program)
+
+    match (unions, functions):
+        ([declaration], [unwrap, main_function]):
+            assert value_union_shape(program.names, declaration)
+            assert unwrap_function_shape(program.names, unwrap)
+            assert constructed_main_shape(program.names, main_function)
+            assert program.end.start == 162
+            assert program.end.end == 162
+        _:
+            assert False, "expected one union and two functions, not ${unions.length()} and ${functions.length()}"
+
+    Ok(void)
+
+
+private pure func spaced_union_shape(names: NameTable, declaration: UnionRow) -> Bool:
+    match declaration.variants.map(pure func(row) -> ParsedVariant:
+        row.declaration
+    ):
+        [empty, number]:
+            match empty.fields:
+                []:
+                    match number.fields:
+                        [AtomicType(type_name)]:
+                            written_name_is(names, declaration.type_name, "V", 142, 143)
+                                .and(written_name_is(names, empty.name, "Empty", 149, 154))
+                                .and(written_name_is(names, number.name, "Number", 159, 165))
+                                .and(written_name_is(names, type_name, "Float", 168, 173))
+                        _:
+                            False
+                _:
+                    False
+        _:
+            False
+
+
+pure test func pattern_alternatives_space_layout_and_following_union() -> Result[Void, TestFailure]:
+    -- The trailing-space holes preserve the exact layout bytes and spans.
+    source: String =
+        |func f(value:V)->Int:
+        |    match value :${" "}
+        |        Empty ( ) : zero(1).identity()${" "}
+        |        Number ( _ ) : 2
+        |        whole: 3
+        |        _: 4
+        |union V:
+        |    Empty
+        |    Number ( Float )${" "}
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    unions = root_unions(program)
+    functions = root_functions(program)
+
+    match unions:
+        [declaration]: assert spaced_union_shape(program.names, declaration)
+        _: assert False, "expected one union, not ${unions.length()}"
+
+    match functions:
+        [function]:
+            parameters = function.parameters
+
+            match parameters:
+                [parameter]:
+                    assert function.purity == Impure
+                    assert written_name_is(program.names, function.function_name, "f", 5, 6)
+                    assert parameter_name_is(program.names, parameter, "value", 7, 12)
+                    assert written_type_is(program.names, parameter.type_name, "V", 13, 14)
+                    assert return_type_is(program.names, function.return_type, "Int", 17, 20)
+                _:
+                    assert False, "expected one parameter, not ${parameters.length()}"
+
+            match function.body:
+                ParsedMatchBody(body):
+                    arms = body.arms
+
+                    match arms:
+                        [empty, number, whole, wildcard]:
+                            empty_base = arm_base(empty)
+
+                            match empty_base:
+                                Some(IntegerExpression(SignedLiteral(literal))):
+                                    assert literal == 1
+
+                                    calls = arm_calls(empty)
+
+                                    match calls:
+                                        [zero, identity]:
+                                            assert written_name_is(
+                                                program.names,
+                                                zero.callee,
+                                                "zero",
+                                                61,
+                                                65
+                                            )
+
+                                            assert zero.receiver_call == False
+
+                                            assert written_name_is(
+                                                program.names,
+                                                identity.callee,
+                                                "identity",
+                                                69,
+                                                77
+                                            )
+
+                                            assert identity.receiver_call == True
+                                            assert arm_value_start(empty) == Some(61)
+                                            assert arm_value_end(empty) == Some(79)
+                                        _:
+                                            assert False, "expected two calls, not ${calls.length()}"
+                                _:
+                                    assert False, "expected the integer 1, not ${debug.to_string(empty_base)}"
+
+                            match empty.pattern:
+                                PatternConstructor(BareHead(name), [], span):
+                                    assert written_name_is(program.names, name, "Empty", 49, 54)
+                                    assert span.start == 49
+                                    assert span.end == 58
+                                _:
+                                    assert False, "expected the constructor Empty, not ${debug.to_string(empty.pattern)}"
+
+                            match number.pattern:
+                                PatternConstructor(BareHead(name), [PatternWildcard(field)], span):
+                                    assert written_name_is(program.names, name, "Number", 89, 95)
+                                    assert field.start == 98
+                                    assert field.end == 99
+                                    assert span.start == 89
+                                    assert span.end == 101
+                                _:
+                                    assert False, "expected the constructor Number, not ${debug.to_string(number.pattern)}"
+
+                            match whole.pattern:
+                                PatternName(name):
+                                    assert written_name_is(program.names, name, "whole", 114, 119)
+                                _:
+                                    assert False, "expected a name pattern, not ${debug.to_string(whole.pattern)}"
+
+                            match wildcard.pattern:
+                                PatternWildcard(span):
+                                    assert span.start == 131
+                                    assert span.end == 132
+                                _:
+                                    assert False, "expected a wildcard, not ${debug.to_string(wildcard.pattern)}"
+
+                            assert arm_integer_is(number, 2, 104, 105)
+                            assert arm_integer_is(whole, 3, 121, 122)
+                            assert arm_integer_is(wildcard, 4, 134, 135)
+
+                            assert expression_name_is(
+                                program.names,
+                                body.scrutinee,
+                                "value",
+                                32,
+                                37
+                            )
+
+                            assert body.span.start == 26
+                            assert body.span.end == 135
+                            assert body.keyword_span.start == 26
+                            assert body.keyword_span.end == 31
+                            assert empty.span.start == 49
+                            assert empty.span.end == 79
+                            assert number.span.start == 89
+                            assert number.span.end == 105
+                            assert whole.span.start == 114
+                            assert whole.span.end == 122
+                            assert wildcard.span.start == 131
+                            assert wildcard.span.end == 135
+                            assert program.end.start == 176
+                            assert program.end.end == 176
+                        _:
+                            assert False, "expected four arms, not ${arms.length()}"
+                _:
+                    assert False, "expected a match body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+private pure func single_wildcard_match_is(source: String, eof: Int) -> Bool:
+    match parse_source(source):
+        Err(_):
+            False
+        Ok(parsed):
+            program = parsed_contents(parsed)
+
+            match root_functions(program):
+                [function]:
+                    match function.parameters:
+                        [parameter]:
+                            match function.body:
+                                ParsedMatchBody(body):
+                                    match body.arms:
+                                        [arm]:
+                                            match arm.pattern:
+                                                PatternWildcard(span):
+                                                    (function.purity == Impure)
+                                                        .and(
+                                                            written_name_is(
+                                                                program.names,
+                                                                function.function_name,
+                                                                "f",
+                                                                5,
+                                                                6
+                                                            )
+                                                        )
+                                                        .and(
+                                                            parameter_name_is(
+                                                                program.names,
+                                                                parameter,
+                                                                "value",
+                                                                7,
+                                                                12
+                                                            )
+                                                        )
+                                                        .and(
+                                                            written_type_is(
+                                                                program.names,
+                                                                parameter.type_name,
+                                                                "V",
+                                                                14,
+                                                                15
+                                                            )
+                                                        )
+                                                        .and(
+                                                            return_type_is(
+                                                                program.names,
+                                                                function.return_type,
+                                                                "Int",
+                                                                20,
+                                                                23
+                                                            )
+                                                        )
+                                                        .and(
+                                                            expression_name_is(
+                                                                program.names,
+                                                                body.scrutinee,
+                                                                "value",
+                                                                32,
+                                                                37
+                                                            )
+                                                        )
+                                                        .and(body.span.start == 26)
+                                                        .and(body.span.end == 45)
+                                                        .and(body.keyword_span.start == 26)
+                                                        .and(body.keyword_span.end == 31)
+                                                        .and(span.start == 41)
+                                                        .and(span.end == 42)
+                                                        .and(arm.span.start == 41)
+                                                        .and(arm.span.end == 45)
+                                                        .and(arm_integer_is(arm, 1, 44, 45))
+                                                        .and(root_unions(program).length() == 0)
+                                                        .and(program.end.start == eof)
+                                                        .and(program.end.end == eof)
+                                                _:
+                                                    False
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+
+
+-- A reserved word where a name is declared is named in the host's words.
+private pure func rejects_keyword(source: String, start: Int, end: Int, spelling: String) -> Bool:
+    rejects(
+        source,
+        start,
+        end,
+        "`" + spelling + "` is a reserved keyword and cannot be used as a name",
+        "choose another identifier such as `" + spelling + "_name`"
+    )
+
+
+-- The first arm's pattern of a one-function program whose body is a match.
+private pure func first_pattern(source: String) -> Option[ParsedPattern]:
+    match parse_source(source):
+        Err(_):
+            None
+        Ok(parsed):
+            match root_functions(parsed_contents(parsed)):
+                [function]:
+                    match function.body:
+                        ParsedMatchBody(body):
+                            body.arms
+                                .get(0)
+                                .map(pure func(arm): arm.pattern)
+                        _:
+                            None
+                _:
+                    None
+
+
+private pure func int_pattern_is(
+    pattern: ParsedPattern,
+    expected: Int,
+    start: Int,
+    end: Int
+) -> Bool:
+    match pattern:
+        PatternLiteral(ParsedExactInt(SignedLiteral(value)), span):
+            (value == expected)
+                .and(span.start == start)
+                .and(span.end == end)
+        _:
+            False
+
+
+private pure func root_int_pattern_is(source: String, expected: Int, start: Int, end: Int) -> Bool:
+    match first_pattern(MATCH_HEADER + source):
+        Some(pattern): pattern.int_pattern_is(expected, start, end)
+        None: False
+
+
+pure test func binding_prefix_and_final_value_shape() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |	first=1
+        |	var current = first
+        |	current=42
+        |	first
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [function]:
+            statements = function.statements
+
+            match statements:
+                [BindingStatement(first), BindingStatement(current), BindingStatement(update)]:
+                    assert first.mutable == False
+                    assert current.mutable == True
+                    assert update.mutable == False
+                    assert written_name_is(program.names, first.name, "first", 21, 26)
+                    assert expression_integer_is(first.initializer, 1, 27, 28)
+                    assert current.name.span.start == 34
+                    assert current.initializer.span.start == 44
+                    assert value_body_name_is(program.names, function.body, "first", 63, 68)
+                _:
+                    assert False, "expected three bindings, not ${statements.length()} statements"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+private pure func value_body_name_is(
+    names: NameTable,
+    body: ParsedBody,
+    name: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    match body:
+        ParsedValueBody(value): expression_name_is(names, value, name, start, end)
+        _: False
+
+
+pure test func binding_spaces_and_tail_match() -> Result[Void, TestFailure]:
+    parsed ?= parse_source(
+        "func f(value: V) -> Int:\n    local = value  \n    match local:\n        _: 0\n"
+    )
+
+    functions = root_functions(parsed_contents(parsed))
+
+    match functions:
+        [function]:
+            match function.body:
+                ParsedMatchBody(_): assert function.statements.length() == 1
+                _: assert False, "expected a match body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func arm_block_bindings_and_inline_sibling_spans() -> Result[Void, TestFailure]:
+    source: String =
+        |func f(value: V) -> Int:
+        |	match value:
+        |		A:
+        |			var current = value
+        |			original = current
+        |			current = 42
+        |			original
+        |		B: 0
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [function]:
+            match function.body:
+                ParsedMatchBody(body):
+                    arms = body.arms
+
+                    match arms:
+                        [first, second]:
+                            statements = first.block.statements
+
+                            match statements:
+                                [BindingStatement(current), BindingStatement(original), BindingStatement(reassigned)]:
+                                    assert current.mutable == True
+
+                                    assert written_name_is(
+                                        program.names,
+                                        current.name,
+                                        "current",
+                                        51,
+                                        58
+                                    )
+
+                                    assert expression_name_is(
+                                        program.names,
+                                        current.initializer,
+                                        "value",
+                                        61,
+                                        66
+                                    )
+
+                                    assert original.mutable == False
+
+                                    assert written_name_is(
+                                        program.names,
+                                        original.name,
+                                        "original",
+                                        70,
+                                        78
+                                    )
+
+                                    assert expression_name_is(
+                                        program.names,
+                                        original.initializer,
+                                        "current",
+                                        81,
+                                        88
+                                    )
+
+                                    assert reassigned.mutable == False
+
+                                    assert written_name_is(
+                                        program.names,
+                                        reassigned.name,
+                                        "current",
+                                        92,
+                                        99
+                                    )
+
+                                    assert expression_integer_is(
+                                        reassigned.initializer,
+                                        42,
+                                        102,
+                                        104
+                                    )
+
+                                    assert arm_name_is(program.names, first, "original", 108, 116)
+                                    assert first.span.start == 41
+                                    assert first.span.end == 116
+                                    assert second.block.statements.length() == 0
+                                    assert second.span.start == 119
+                                    assert second.span.end == 123
+                                    assert arm_integer_is(second, 0, 122, 123)
+                                    assert body.span.end == 123
+                                    assert program.end.start == 123
+                                _:
+                                    assert False, "expected three bindings, not ${statements.length()} statements"
+                        _:
+                            assert False, "expected two arms, not ${arms.length()}"
+                _:
+                    assert False, "expected a match body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func arm_block_spaces_and_following_declaration() -> Result[Void, TestFailure]:
+    source: String =
+        |func f(value: V) -> Int:
+        |    match value:
+        |        A:
+        |            x = 7
+        |            x
+        |        B: 0
+        |func main() -> Int:
+        |    0
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [first, second]:
+            match first.body:
+                ParsedMatchBody(body):
+                    arms = body.arms
+
+                    match arms:
+                        [block, inline]:
+                            statements = block.block.statements
+
+                            match statements:
+                                [BindingStatement(binding)]:
+                                    assert written_name_is(program.names, binding.name, "x", 65, 66)
+                                    assert expression_integer_is(binding.initializer, 7, 69, 70)
+                                    assert arm_name_is(program.names, block, "x", 83, 84)
+                                    assert inline.block.statements.length() == 0
+                                    assert arm_integer_is(inline, 0, 96, 97)
+
+                                    assert written_name_is(
+                                        program.names,
+                                        second.function_name,
+                                        "main",
+                                        103,
+                                        107
+                                    )
+
+                                    assert program.end.start == 123
+                                _:
+                                    assert False, "expected one binding, not ${statements.length()} statements"
+                        _:
+                            assert False, "expected two arms, not ${arms.length()}"
+                _:
+                    assert False, "expected a match body, not ${debug.to_string(first.body)}"
+        _:
+            assert False, "expected two functions, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func function_type_parameter_list_preserves_order_and_spans() -> Result[Void, TestFailure]:
+    prefix = "pure func choose["
+
+    parsed ?= parse_source(prefix + "a, b, c](x:a,y:b,z:c)->c:\n\tz\n")
+    program = parsed_contents(parsed)
+    functions = root_functions(program)
+
+    match functions:
+        [function]:
+            type_parameters = function.type_parameters
+
+            match type_parameters:
+                [first, second, third]:
+                    assert written_name_is(
+                        program.names,
+                        first.name,
+                        "a",
+                        prefix.byte_length(),
+                        prefix.byte_length() + 1
+                    )
+
+                    assert written_name_is(
+                        program.names,
+                        second.name,
+                        "b",
+                        prefix.byte_length() + 3,
+                        prefix.byte_length() + 4
+                    )
+
+                    assert written_name_is(
+                        program.names,
+                        third.name,
+                        "c",
+                        prefix.byte_length() + 6,
+                        prefix.byte_length() + 7
+                    )
+                _:
+                    assert False, "expected three type parameters, not ${type_parameters.length()}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test func generic_parameter_name_and_annotation_spans() -> Result[Void, TestFailure]:
+    prefix = "pure func identity["
+
+    program ?= parse_source(prefix + "element2](value: element2) -> element2:\n\tvalue\n")
+    contents = parsed_contents(program)
+    functions = root_functions(contents)
+
+    match functions:
+        [function]:
+            type_parameters = function.type_parameters
+
+            match type_parameters:
+                [name]:
+                    assert written_name_is(
+                        contents.names,
+                        name.name,
+                        "element2",
+                        prefix.byte_length(),
+                        prefix.byte_length() + 8
+                    )
+                _:
+                    assert False, "expected one type parameter, not ${type_parameters.length()}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+private pure func rejects_marked(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    message: String,
+    help: String
+) -> Bool:
+    rejects(
+        prefix + marked + suffix,
+        prefix.byte_length(),
+        prefix.byte_length() + marked.byte_length(),
+        message,
+        help
+    )
+
+
+private pure func applied_type_is(
+    names: NameTable,
+    value: TypeSyntax,
+    argument_spelling: String,
+    start: Int,
+    end: Int,
+    argument_start: Int,
+    argument_end: Int
+) -> Bool:
+    match value:
+        AppliedType(owner, [AtomicType(argument) | TypeParameterSyntax(argument)], span):
+            written_name_is(names, owner, "Box", start, start + 3)
+                .and(
+                    written_name_is(
+                        names,
+                        argument,
+                        argument_spelling,
+                        argument_start,
+                        argument_end
+                    )
+                )
+                .and(span.start == start)
+                .and(span.end == end)
+        TypeParameterSyntax(_) | AtomicType(_) | AppliedType(_, _, _) | QualifiedType(_, _, _) | CallableTypeSyntax(_, _, _, _) | TupleTypeSyntax(_, _):
+            False
+
+
+pure test func generic_union_and_atomic_application_spans() -> Result[Void, TestFailure]:
+    source: String =
+        |union Box [ t ]:
+        |	Boxed(t)
+        |pure func keep[t](value: Box [ t ]) -> Box[Int]:
+        |	value
+        |
+
+    parsed ?= parse_source(source)
+    program = parsed_contents(parsed)
+    unions = root_unions(program)
+    functions = root_functions(program)
+
+    match (unions, functions):
+        ([declaration], [function]):
+            variants = declaration.variants.map(pure func(row) -> ParsedVariant:
+                row.declaration
+            )
+
+            match (declaration.type_parameters, variants, function.parameters):
+                ([parameter], [variant], [value]):
+                    match variant.fields:
+                        [TypeParameterSyntax(payload)]:
+                            assert written_name_is(
+                                program.names,
+                                declaration.type_name,
+                                "Box",
+                                6,
+                                9
+                            )
+
+                            assert written_name_is(program.names, parameter.name, "t", 12, 13)
+                            assert written_name_is(program.names, payload, "t", 24, 25)
+
+                            assert applied_type_is(
+                                program.names,
+                                value.type_name,
+                                "t",
+                                52,
+                                61,
+                                58,
+                                59
+                            )
+
+                            assert applied_return_type_is(
+                                program.names,
+                                function.return_type,
+                                "Int",
+                                66,
+                                74,
+                                70,
+                                73
+                            )
+                        _:
+                            assert False, "expected one type parameter payload, not ${debug.to_string(variant.fields)}"
+                (type_parameters, found_variants, parameters):
+                    assert False, "expected one type parameter, one variant and one parameter, not ${type_parameters.length()}, ${found_variants.length()} and ${parameters.length()}"
+        (found_unions, found_functions):
+            assert False, "expected one union and one function, not ${found_unions.length()} and ${found_functions.length()}"
+
+    Ok(void)
+
+
+pure test func multiple_union_parameters_and_arguments_preserve_order_and_spans() -> Result[Void, TestFailure]:
+    declarations: String =
+        |union Result[t, e]:
+        |	Ok(t)
+        |	Err(e)
+        |
+
+    prefix = declarations + "func read(value:"
+
+    parsed ?= parse_source(prefix + "Result[Int, String])->Int:\n\t0")
+    program = parsed_contents(parsed)
+    unions = root_unions(program)
+    functions = root_functions(program)
+
+    match (unions, functions):
+        ([declaration], [function]):
+            match (declaration.type_parameters, function.parameters):
+                ([t, e], [parameter]):
+                    match parameter.type_name:
+                        AppliedType(head, [AtomicType(integer), AtomicType(text)], whole):
+                            assert written_name_is(program.names, t.name, "t", 13, 14)
+                            assert written_name_is(program.names, e.name, "e", 16, 17)
+
+                            assert written_name_is(
+                                program.names,
+                                head,
+                                "Result",
+                                prefix.byte_length(),
+                                prefix.byte_length() + 6
+                            )
+
+                            assert written_name_is(
+                                program.names,
+                                integer,
+                                "Int",
+                                prefix.byte_length() + 7,
+                                prefix.byte_length() + 10
+                            )
+
+                            assert written_name_is(
+                                program.names,
+                                text,
+                                "String",
+                                prefix.byte_length() + 12,
+                                prefix.byte_length() + 18
+                            )
+
+                            assert whole.start == prefix.byte_length()
+                            assert whole.end == prefix.byte_length() + 19
+                        _:
+                            assert False, "expected Result applied to two names, not ${debug.to_string(parameter.type_name)}"
+                (type_parameters, parameters):
+                    assert False, "expected two type parameters and one parameter, not ${type_parameters.length()} and ${parameters.length()}"
+        (found_unions, found_functions):
+            assert False, "expected one union and one function, not ${found_unions.length()} and ${found_functions.length()}"
+
+    Ok(void)
+
+
+pure test func equality_symbols_follow_the_comparison_production() -> Result[Void, TestFailure]:
+    parsed ?= parse_source(HEADER + "\t7!=9\n")
+    functions = root_functions(parsed_contents(parsed))
+
+    match functions:
+        [function]:
+            match function.body:
+                ParsedValueBody(value):
+                    match value.base:
+                        ComparisonExpression(NotEqualOperator, operator, left, right):
+                            assert operator.start == 22
+                            assert operator.end == 24
+                            assert expression_integer_is(left, 7, 21, 22)
+                            assert expression_integer_is(right, 9, 24, 25)
+                        _:
+                            assert False, "expected a != comparison, not ${debug.to_string(value.base)}"
+                _:
+                    assert False, "expected a value body, not ${debug.to_string(function.body)}"
+        _:
+            assert False, "expected one function, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test "equality symbols follow the comparison production":
+    assert equality_symbols_follow_the_comparison_production()
+
+
+pure test "comparison production rejects a second symbol":
+    assert rejects(
+        HEADER + "\t7==7!=9\n",
+        25,
+        27,
+        "comparisons cannot be chained",
+        "compare each pair separately, or parenthesize an intended nested comparison"
+    )
+
+
+-- A match before further lines is a statement; a line at the match's own
+-- indentation is never one of its arms.
+pure test "match before further lines is a statement":
+    assert parse_source(MATCH_HEADER + "\t\t_: 0\n\t1")
+        .is_ok()
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\tEmpty: 0\n\tNumber(n): n",
+                60,
+                61,
+                "expected a newline after the return expression",
+                "put each declaration on a new line"
+            )
+        )
+
+
+pure test "lines that open no block cannot be indented":
+    help = "indent a line only to open the block of a header ending in ':'; otherwise align it with the line above"
+
+    assert rejects(HEADER + "\tvalue = 1\n\t\tvalue", 31, 33, "unexpected indentation", help).and(
+        rejects("union V:\n\tA\n\t\tB", 12, 14, "unexpected indentation", help)
+    )
+
+
+pure test "binding line ends after its initializer":
+    assert rejects(
+        HEADER + "\tvalue = 1 2\n\tvalue",
+        31,
+        32,
+        "expected a newline after the binding",
+        "put each statement on its own line"
+    )
+
+
+pure test "builtin is reserved and is the entire body":
+    source: String =
+        |pure func add(first: Int, second: Int) -> Int:
+        |    builtin("int.add")
+        |func main() -> Int:
+        |    add(20, 22)
+        |
+
+    accepted: Bool = match parse_source(source):
+        Err(_):
+            False
+        Ok(parsed):
+            match root_functions(parsed_contents(parsed)):
+                [added, main]:
+                    match (added.body, main.body):
+                        (ParsedBuiltinBody(parsed_builtin), ParsedValueBody(_)):
+                            parsed_builtin.operation == PlainBuiltin(IntegerAdd(Int64Format))
+                        _:
+                            False
+                _:
+                    False
+
+    reserved = rejects_keyword(
+        "pure func builtin(first: Int) -> Int:\n    first\n",
+        10,
+        17,
+        "builtin"
+    ).and(
+        rejects(
+            "func main() -> Int:\n    builtin(20, 22)\n",
+            32,
+            34,
+            "expected a quoted builtin label",
+            CONCRETE_LABEL_HELP
+        )
+    )
+
+    with_binding: String =
+        |pure func add(first: Int, second: Int) -> Int:
+        |    local = first
+        |    builtin("int.add")
+        |
+
+    start = "pure func add(first: Int, second: Int) -> Int:\n    local = first\n    ".byte_length()
+
+    assert accepted
+        .and(reserved)
+        .and(
+            rejects(
+                with_binding,
+                start,
+                start + "builtin".byte_length(),
+                "builtin must be the entire function body",
+                (
+                    "use builtin as the entire function body; put other work in an ordinary wrapper "
+                    + "function"
+                )
+            )
+        )
+
+
+pure test "recursive calls use ordinary syntax":
+    source: String =
+        |pure func first(value: t) -> t:
+        |	value.second()
+        |pure func second(value: u) -> u:
+        |	first(value)
+        |func main() -> Int:
+        |	first(7)
+        |
+
+    assert parse_source(source).is_ok()
+
+
+pure test "multiple union parameters and application order spans":
+    assert multiple_union_parameters_and_arguments_preserve_order_and_spans()
+
+
+pure test "function type parameter order and spans":
+    assert function_type_parameter_list_preserves_order_and_spans()
+
+
+pure test "generic union and application spans":
+    assert generic_union_and_atomic_application_spans()
+
+
+pure test "written nested applications parse":
+    assert parse_source("func f(value: Box[Box[Int]]) -> Int:\n\t0").is_ok()
+
+
+pure test "nested application requires inner closing bracket":
+    assert rejects_marked(
+        "func f(value: Box[Box[Int",
+        ")",
+        " -> Int:\n\t0",
+        "expected ']' after the type arguments",
+        "write comma-separated type arguments, such as Result[Box[Int], Int]"
+    )
+
+
+pure test "application requires nonempty comma separated arguments":
+    assert rejects_marked(
+        "func f(value: Box[",
+        "]",
+        ") -> Int:\n\t0",
+        "expected a type argument",
+        IDENTIFIER_HELP
+    )
+        .and(
+            rejects_marked(
+                "func f(value: Box[Int ",
+                "String",
+                "]) -> Int:\n\t0",
+                "expected ']' after the type arguments",
+                "write comma-separated type arguments, such as Result[Box[Int], Int]"
+            )
+        )
+        .and(
+            rejects_marked(
+                "union Box[",
+                "T",
+                "]:\n\tValue",
+                "a type parameter is written in lower_snake_case",
+                "write `t`"
+            )
+        )
+
+
+pure test "generic parameter preserves name and span":
+    assert generic_parameter_name_and_annotation_spans()
+
+
+pure test "parser validates generic parameter names":
+    help = "write `t`"
+
+    assert rejects_marked(
+        "func f[",
+        "T",
+        "](value: T) -> T:\n\tvalue",
+        "a type parameter is written in lower_snake_case",
+        help
+    )
+
+
+pure test "generic parameter requires one name and closing bracket":
+    assert rejects_marked(
+        "func f[",
+        "]",
+        "() -> Int:\n\t0",
+        "expected a type parameter name",
+        "declare type parameters separated by commas, such as [a, b]"
+    )
+        .and(
+            rejects_marked(
+                "func f[t",
+                "(",
+                "value: t) -> t:\n\tvalue",
+                "expected ',' or ']' after a type parameter",
+                "separate type parameters with commas and close the list with ']'"
+            )
+        )
+        .and(
+            rejects_marked(
+                "func f[t ",
+                "u",
+                "](value: t) -> t:\n\tvalue",
+                "expected ',' or ']' after a type parameter",
+                "separate type parameters with commas and close the list with ']'"
+            )
+        )
+
+
+pure test "explicit function type arguments reject":
+    assert rejects_marked(
+        HEADER + "\tidentity",
+        "[",
+        "Int](7)",
+        "explicit function type arguments are unsupported",
+        "omit the brackets at calls; argument types determine the type parameters"
+    ).and(
+        rejects_marked(
+            HEADER + "\t7.identity",
+            "[",
+            "Int]()",
+            "explicit function type arguments are unsupported",
+            "omit the brackets at calls; argument types determine the type parameters"
+        )
+    )
+
+
+pure test "builtin module type alternatives and spaces":
+    assert builtin_module_builtin_type_alternatives_and_spaces()
+
+
+pure test "List builtin type requires one parameter":
+    assert module_rejects(
+        "type List = builtin",
+        10,
+        11,
+        "List requires one type parameter",
+        "write type List[t] = builtin"
+    )
+        .and(
+            module_rejects(
+                "type List[] = builtin",
+                10,
+                11,
+                "expected the List type parameter",
+                IDENTIFIER_HELP
+            )
+        )
+        .and(
+            module_rejects(
+                "type List[t, u] = builtin",
+                11,
+                12,
+                "List requires exactly one type parameter",
+                "write type List[t] = builtin"
+            )
+        )
+
+
+pure test "a channel end's builtin parameter is bounded by Sendable":
+    source: String =
+        |type ChannelSender[ t : Sendable ] = builtin
+        |type ChannelReceiver[t: Sendable] = builtin
+
+    match module_syntax(source):
+        Ok(contents):
+            match contents.types:
+                [ChannelEndBuiltin(Sending, sender, sent), ChannelEndBuiltin(Receiving, receiver, _)]:
+                    assert name_spelling(contents.names, sender.id) == Some("ChannelSender")
+                    assert name_spelling(contents.names, sent.id) == Some("t")
+                    assert name_spelling(contents.names, receiver.id) == Some("ChannelReceiver")
+                _:
+                    assert False, "expected the two ends, not ${debug.to_string(contents.types)}"
+        Err(error):
+            assert False, "the ends did not parse: ${error.message}"
+
+    assert module_rejects(
+        "type ChannelSender[t] = builtin",
+        20,
+        21,
+        "ChannelSender's type parameter must be bounded by Sendable",
+        "write type ChannelSender[t: Sendable] = builtin"
+    ).and(
+        module_rejects(
+            "type ChannelReceiver[t: Orderable] = builtin",
+            24,
+            33,
+            "ChannelReceiver's type parameter must be bounded by Sendable",
+            "write type ChannelReceiver[t: Sendable] = builtin"
+        )
+    )
+
+
+-- A builtin type is public wherever it is declared.
+pure test "a builtin type cannot be private":
+    assert module_rejects(
+        "private type List[t] = builtin",
+        0,
+        7,
+        "builtin type declarations cannot be private",
+        "remove private; a builtin type is public in the module that declares it"
+    )
+
+
+pure test "List runtime labels are single quoted labels":
+    assert list_runtime_labels_are_single_quoted_labels()
+
+
+pure test "builtin module runtime labels and shared header syntax":
+    assert builtin_module_runtime_labels_and_shared_header_syntax()
+
+
+pure test "builtin module unknown type and operation are closed syntax":
+    assert module_rejects(
+        "type Bool = builtin",
+        5,
+        9,
+        "unknown builtin type",
+        "declare type Int = builtin, type UInt8 = builtin, type Int32 = builtin, type UInt32 = builtin, type Float = builtin, type Float32 = builtin, type String = builtin, type Void = builtin or type List[t] = builtin"
+    ).and(
+        module_rejects(
+            "pure func f(value: Int) -> String:\n\tbuiltin(\"unknown\")",
+            44,
+            53,
+            "unknown builtin operation",
+            UNKNOWN_BUILTIN_HELP
+        )
+    )
+
+
+pure test "builtin labels are quoted and closed":
+    assert module_rejects(
+        "pure func f(value: Int) -> String:\n\tbuiltin(int.to_string)",
+        44,
+        47,
+        "expected a quoted builtin label",
+        CONCRETE_LABEL_HELP
+    ).and(
+        module_rejects(
+            "pure func f(value: Int) -> String:\n\tbuiltin(\"int.to_string\"",
+            59,
+            59,
+            "expected ')' after the builtin label",
+            "give the builtin one quoted label; Bool and Option results use the foundation's unions"
+        )
+    )
+
+
+pure test "foundation and operations share the module parser":
+    assert module_syntax("pure func f(value: Int) -> Int:\n\tvalue")
+        .is_ok()
+        .and(module_syntax("type Int = builtin\n\n").is_ok())
+        .and(module_syntax("").is_ok())
+        .and(module_syntax("-- no operations yet\n").is_ok())
+
+
+pure test "arm block binding and sibling spans":
+    assert arm_block_bindings_and_inline_sibling_spans()
+
+
+pure test "arm block without bindings and optional LF":
+    var accepted: Bool = True
+
+    for suffix in ["", "\n"]:
+        match parse_source(MATCH_HEADER + "\t\t_: \n\t\t\t7" + suffix):
+            Err(_):
+                accepted = False
+            Ok(parsed):
+                match root_functions(parsed_contents(parsed)):
+                    [function]:
+                        match function.body:
+                            ParsedMatchBody(body):
+                                match body.arms:
+                                    [arm]:
+                                        accepted = accepted
+                                            .and(arm.block.statements.length() == 0)
+                                            .and(arm_integer_is(arm, 7, 48, 49))
+                                    _:
+                                        accepted = False
+                            _:
+                                accepted = False
+                    _:
+                        accepted = False
+
+    assert accepted
+
+
+pure test "arm block spaces and following declaration":
+    assert arm_block_spaces_and_following_declaration()
+
+
+-- A block may end after a statement; it then has no value, which the
+-- checker rejects for a tail-match arm. The parser accepts both shapes.
+pure test "arm block may end after a statement":
+    assert parse_source(MATCH_HEADER + "\t\tA:\n\t\t\tx = 1\n\t\tB: 0")
+        .is_ok()
+        .and(parse_source(MATCH_HEADER + "\t\t_:\n\t\t\tx = 1").is_ok())
+
+
+pure test "arm block is a deeper level":
+    assert rejects(
+        MATCH_HEADER + "\t\t_:\n\t\t7",
+        46,
+        47,
+        "expected an indented match arm result",
+        ARM_RESULT_INDENT_HELP
+    ).and(parse_source(MATCH_HEADER + "\t\t_:\n\t\t\t\t7").is_ok())
+
+
+pure test "arm block may nest a match":
+    assert parse_source(MATCH_HEADER + "\t\t_:\n\t\t\tmatch value:\n\t\t\t\t_: 0").is_ok()
+
+
+pure test "arm value on the next line must be indented":
+    assert rejects(
+        MATCH_HEADER + "\t\t_:\n\t\t\tx =\n\t\t\t0",
+        54,
+        55,
+        "expected an indented value after '='",
+        "put the value on the same line as '=', or alone on the next line indented one level"
+    )
+
+
+pure test "binding prefix and final value shape":
+    assert binding_prefix_and_final_value_shape()
+
+
+pure test "binding spaces and tail match":
+    assert binding_spaces_and_tail_match()
+
+
+-- After '=' the value is on the same line or alone on an indented line; a
+-- next line at the same level is missing its indentation.
+pure test "binding value on the next line must be indented":
+    assert rejects(
+        HEADER + "\tvalue =\n\t0\n",
+        30,
+        31,
+        "expected an indented value after '='",
+        "put the value on the same line as '=', or alone on the next line indented one level"
+    )
+
+
+pure test "binding requires final expression":
+    assert rejects(
+        HEADER + "\tvalue = 1",
+        30,
+        30,
+        "expected a final expression after the bindings",
+        "finish the function with a value expression or tail match"
+    ).and(
+        rejects(
+            HEADER + "\tvalue = 1\n",
+            31,
+            31,
+            "expected a final expression after the bindings",
+            "finish the function with a value expression or tail match"
+        )
+    )
+
+
+pure test "var reserved and word boundaries":
+    assert rejects_keyword("func var() -> Int:\n\t0\n", 5, 8, "var")
+        .and(accepts("func variable()->Int:\n\t0", "variable", 5, 13, "Int", 17, 20))
+        .and(
+            rejects(
+                HEADER + "\tvar = 1\n\t0\n",
+                25,
+                26,
+                "expected a binding name",
+                IDENTIFIER_HELP
+            )
+        )
+
+
+-- A reserved word where a binding or parameter is declared names the keyword.
+pure test "reserved words named at binding and parameter sites":
+    assert rejects_keyword(HEADER + "\tin = 1\n\t0\n", 21, 23, "in")
+        .and(rejects_keyword(HEADER + "\tvar in = 1\n\t0\n", 25, 27, "in"))
+        .and(rejects_keyword("func main(for: Int) -> Int:\n\t0\n", 10, 13, "for"))
+        .and(rejects_keyword(HEADER + "\ttry = 1\n\t0\n", 21, 24, "try"))
+        .and(parse_source(HEADER + "\twhere = 1\n\twhere\n").is_ok())
+        .and(parse_source("func where(where: Int) -> Int:\n\twhere\n").is_ok())
+        .and(rejects_keyword(HEADER + "\tallow = 1\n\t0\n", 21, 26, "allow"))
+        .and(rejects_keyword(HEADER + "\tvar disallow = 1\n\t0\n", 25, 33, "disallow"))
+        .and(rejects_keyword(HEADER + "\tmock = 1\n\t0\n", 21, 25, "mock"))
+        .and(rejects_keyword("func main(allow: Int) -> Int:\n\t0\n", 10, 15, "allow"))
+        .and(rejects_keyword("func main(mock: Int) -> Int:\n\t0\n", 10, 14, "mock"))
+        .and(
+            rejects(
+                HEADER + "\telse:\n\t\t2\n",
+                21,
+                25,
+                "`else` has no matching `if`",
+                "write else on its own line at the indentation of its if, directly after the if branch; else is not a value"
+            )
+        )
+
+
+-- An annotated binding parses; a discard does not.
+pure test "binding annotations parse and discards unsupported":
+    assert parse_source(HEADER + "\tvar value: Int = 1\n\tvalue\n")
+        .is_ok()
+        .and(
+            rejects(
+                HEADER + "\t_ = 1\n\t0\n",
+                21,
+                22,
+                "expected a return expression",
+                EXPRESSION_HELP
+            )
+        )
+
+
+pure test "payload and tail-match syntax":
+    assert payload_and_match_syntax()
+
+
+pure test "pattern alternatives, space layout and following union":
+    assert pattern_alternatives_space_layout_and_following_union()
+
+
+pure test "one match arm and optional final LF":
+    assert single_wildcard_match_is(MATCH_HEADER + "\t\t_: 1", 45).and(
+        single_wildcard_match_is(MATCH_HEADER + "\t\t_: 1\n", 46)
+    )
+
+
+pure test "match and wildcard reserved in name contexts":
+    assert rejects_identifier("func _() -> Int:\n\t0", 5, 6, "expected a function name")
+        .and(rejects_keyword("func match() -> Int:\n\t0", 5, 10, "match"))
+        .and(rejects_identifier("func main() -> _:\n\t0", 15, 16, "expected a return type"))
+        .and(rejects_keyword("func main() -> match:\n\t0", 15, 20, "match"))
+        .and(rejects_identifier("record R {\n\t_: Int,\n}", 12, 13, "expected a record field name"))
+        .and(rejects_keyword("func f(match: Int) -> Int:\n\t0", 7, 12, "match"))
+        .and(rejects_identifier("func f(x: _) -> Int:\n\t0", 10, 11, "expected a parameter type"))
+        .and(rejects_keyword("func f(x: match) -> Int:\n\t0", 10, 15, "match"))
+        .and(rejects_identifier("union _:\n\tA", 6, 7, "expected a union type name"))
+        .and(rejects_keyword("union match:\n\tA", 6, 11, "match"))
+        .and(rejects_identifier("union V:\n\t_", 10, 11, "expected a union variant name"))
+        .and(rejects_keyword("union V:\n\tmatch", 10, 15, "match"))
+        .and(rejects_identifier("union V:\n\tNumber(_)", 17, 18, "expected a payload type"))
+        .and(rejects_keyword("union V:\n\tNumber(match)", 17, 22, "match"))
+        .and(
+            rejects_identifier(
+                HEADER + "\t1._()",
+                23,
+                24,
+                "expected a field or function name after '.'"
+            )
+        )
+        .and(rejects_keyword(HEADER + "\t1.match()", 23, 28, "match"))
+        .and(rejects_keyword(MATCH_HEADER + "\t\tmatch: 1", 41, 46, "match"))
+        .and(rejects_keyword(MATCH_HEADER + "\t\tNumber(match): 1", 48, 53, "match"))
+        .and(accepts("func matchx()->_t:\n\t0", "matchx", 5, 11, "_t", 15, 17))
+
+
+pure test "match header requires scrutinee, colon and LF":
+    invalid_match_source: String =
+        |union Value:
+        |	Empty
+        |pure func make(value: Int) -> Value:
+        |	Empty
+        |func main() -> Int:
+        |	match-1.make():
+        |		_: 0
+        |
+
+    assert rejects(
+        invalid_match_source,
+        90,
+        91,
+        "expected a space after 'match'",
+        "put a space between 'match' and the matched expression"
+    )
+        .and(
+            rejects(
+                "func f(value: V) -> Int:\n\tmatch :\n\t\t_: 0",
+                32,
+                33,
+                "expected a return expression",
+                EXPRESSION_HELP
+            )
+        )
+        .and(
+            rejects(
+                "func f(value: V) -> Int:\n\tmatch value\n\t\t_: 0",
+                37,
+                38,
+                "expected `:` after match expression",
+                BLOCK_HEADER_HELP
+            )
+        )
+        .and(
+            rejects(
+                "func f(value: V) -> Int:\n\tmatch value: 0",
+                39,
+                40,
+                "expected newline before match cases",
+                "start the next statement or item on its own line"
+            )
+        )
+
+
+pure test "match requires nonempty indented arms":
+    assert rejects(MATCH_HEADER, 39, 39, "expected an indented block", ARM_INDENT_HELP)
+        .and(rejects(MATCH_HEADER + "_: 0", 39, 39, "expected an indented block", ARM_INDENT_HELP))
+        .and(
+            rejects(MATCH_HEADER + "\t_: 0", 40, 41, "expected an indented block", ARM_INDENT_HELP)
+        )
+        .and(parse_source(MATCH_HEADER + "\t\t\t_: 0").is_ok())
+        .and(rejects(MATCH_HEADER + "       _: 0", 39, 46, "invalid indentation", INDENT_HELP))
+        .and(rejects(MATCH_HEADER + "\t\t _: 0", 39, 42, "invalid indentation", INDENT_HELP))
+        .and(parse_source(MATCH_HEADER + "\n\t\t_: 0").is_ok())
+        .and(
+            rejects(
+                MATCH_HEADER + HEADER + "\t0",
+                39,
+                39,
+                "expected an indented block",
+                ARM_INDENT_HELP
+            )
+        )
+        .and(
+            rejects(
+                MATCH_HEADER + "union V:\n\tA",
+                39,
+                39,
+                "expected an indented block",
+                ARM_INDENT_HELP
+            )
+        )
+
+
+pure test "match patterns require supported field shape":
+    assert rejects_identifier(MATCH_HEADER + "\t\t+: 1", 41, 42, "expected a match pattern")
+        .and(
+            rejects_identifier(
+                MATCH_HEADER + "\t\tNumber(+): 1",
+                48,
+                49,
+                "expected a match pattern"
+            )
+        )
+        -- A '-' that does not begin a numeric literal is not a pattern.
+        .and(rejects_identifier(MATCH_HEADER + "\t\t-x: 1", 41, 42, "expected a match pattern"))
+        -- Fields are patterns, so a constructor nests; checking rejects it.
+        .and(parse_source(MATCH_HEADER + "\t\tNumber(Inner(x)): 1").is_ok())
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\tNumber(x: 1",
+                49,
+                50,
+                "expected ')' after the constructor pattern",
+                PATTERN_CLOSE_HELP
+            )
+        )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\tNumber(x y): 1",
+                50,
+                51,
+                "expected ')' after the constructor pattern",
+                PATTERN_CLOSE_HELP
+            )
+        )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\t_(): 1",
+                42,
+                43,
+                "expected ':' after the match pattern",
+                "write Pattern: expression, or put the arm body on the next indented line"
+            )
+        )
+        -- A dotted pattern is a qualified constructor; checking rejects it.
+        .and(parse_source(MATCH_HEADER + "\t\tValue.Empty: 1").is_ok())
+
+
+-- An Int literal is decoded as in an expression: the range check sees a
+-- folded '-', whatever the spacing, so both Int64 extremes are patterns.
+pure test "Int literal patterns fold their sign":
+    assert root_int_pattern_is("\t\t0: 1", 0, 41, 42)
+        .and(root_int_pattern_is("\t\t-1: 1", -1, 41, 43))
+        .and(root_int_pattern_is("\t\t- 1: 1", -1, 41, 44))
+        .and(root_int_pattern_is("\t\t9223372036854775807: 1", 9223372036854775807, 41, 60))
+        .and(root_int_pattern_is("\t\t-9223372036854775808: 1", -9223372036854775808, 41, 61))
+
+
+-- Constructor fields, tuple and List elements and alternatives are patterns,
+-- so an Int literal stands in each.
+pure test "Int literal patterns nest and alternate":
+    field = match first_pattern(MATCH_HEADER + "\t\tExited(-1): 1"):
+        Some(PatternConstructor(_, [status], _)): status.int_pattern_is(-1, 48, 50)
+        _: False
+
+    element = match first_pattern(MATCH_HEADER + "\t\t(_, 0): 1"):
+        Some(PatternTuple([PatternWildcard(_), second], _)): second.int_pattern_is(0, 45, 46)
+        _: False
+
+    head = match first_pattern(MATCH_HEADER + "\t\t[0, ...rest]: 1"):
+        Some(PatternList([first], Some(_), _)): first.int_pattern_is(0, 42, 43)
+        _: False
+
+    alternatives = match first_pattern(MATCH_HEADER + "\t\t0 | 1: 1"):
+        Some(PatternOr([zero, one], span)):
+            zero
+                .int_pattern_is(0, 41, 42)
+                .and(one.int_pattern_is(1, 45, 46))
+                .and(span.start == 41)
+                .and(span.end == 46)
+        _:
+            False
+
+    assert field
+        .and(element)
+        .and(head)
+        .and(alternatives)
+
+
+pure test "Int literal patterns reject as expressions do":
+    range_help = "use a value from -9223372036854775808 to 9223372036854775807"
+
+    assert rejects(
+        MATCH_HEADER + "\t\t9223372036854775808: 1",
+        41,
+        60,
+        "integer literal is outside the Int64 range",
+        range_help
+    )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\t-9223372036854775809: 1",
+                41,
+                61,
+                "integer literal is outside the Int64 range",
+                range_help
+            )
+        )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\t00: 1",
+                41,
+                43,
+                "integer literals cannot have leading zeros",
+                "remove the leading zeros; Blorp has no octal, and only 0x and 0b literals keep leading zeros"
+            )
+        )
+
+
+pure test "Float literals are not patterns":
+    help = "bind the value and compare it in the arm; NaN never equals itself"
+
+    assert rejects(MATCH_HEADER + "\t\t0.0: 1", 41, 44, "Float literals are not patterns", help)
+        .and(rejects(MATCH_HEADER + "\t\t-1.5: 1", 41, 45, "Float literals are not patterns", help))
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\tValue(0.0): 1",
+                47,
+                50,
+                "Float literals are not patterns",
+                help
+            )
+        )
+
+
+pure test "match arms require colon and result":
+    assert rejects(
+        MATCH_HEADER + "\t\t_ 0",
+        43,
+        44,
+        "expected ':' after the match pattern",
+        "write Pattern: expression, or put the arm body on the next indented line"
+    )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\t_:",
+                43,
+                43,
+                "expected an indented match arm result",
+                ARM_RESULT_INDENT_HELP
+            )
+        )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\t_: match value:",
+                56,
+                56,
+                "expected an indented block",
+                ARM_INDENT_HELP
+            )
+        )
+        .and(
+            rejects(
+                HEADER + "\tone(match value)",
+                36,
+                37,
+                "expected `:` after match expression",
+                BLOCK_HEADER_HELP
+            )
+        )
+        .and(
+            rejects(
+                MATCH_HEADER + "\t\t_: 1 2",
+                46,
+                47,
+                "expected a newline after the return expression",
+                "put each declaration on a new line"
+            )
+        )
+
+
+pure test "union names, variants and expression byte spans":
+    assert union_names_variants_and_expression_spans()
+
+
+pure test "union layout, repeated variants and optional LF":
+    assert union_layout_variants_and_optional_lf()
+
+
+pure test "fixed union declares a union":
+    assert fixed_union_declares_a_union()
+
+
+pure test "resource union declares a union":
+    assert resource_union_declares_a_union()
+
+
+pure test "concurrent block is a statement and concurrent a name":
+    assert concurrent_block_is_a_statement_and_concurrent_a_name()
+
+
+pure test "pipeline block is a statement and pipeline a name":
+    assert pipeline_block_is_a_statement_and_pipeline_a_name()
+
+
+pure test "a variant may be marked private":
+    assert a_variant_may_be_marked_private()
+
+
+pure test "a record may be marked private or private_create":
+    assert a_record_may_be_marked_private_or_private_create()
+
+
+pure test "union header and nonempty body":
+    assert rejects(
+        "fixed Choice:\n\tFirst",
+        6,
+        12,
+        "expected 'record' or 'union' after 'fixed'",
+        "write fixed record Name { field: Int } or fixed union Choice:"
+    )
+        .and(
+            rejects(
+                "union Choice\n\tFirst",
+                12,
+                13,
+                "expected ':' after the union type name",
+                "write union Choice: or union Box[t]:"
+            )
+        )
+        .and(
+            rejects(
+                "union Choice:\n",
+                14,
+                14,
+                "expected an indented union variant",
+                "declare at least one variant on an indented line"
+            )
+        )
+        .and(
+            rejects(
+                "union Choice:\nfunc main() -> Int:\n\t0",
+                14,
+                18,
+                "expected an indented union variant",
+                "declare at least one variant on an indented line"
+            )
+        )
+        .and(
+            rejects(
+                "union Choice:\n\t",
+                15,
+                15,
+                "expected an indented union variant",
+                "declare at least one variant on an indented line"
+            )
+        )
+
+
+pure test "union payload and trailing syntax rejection":
+    assert rejects(
+        "union Choice:\n\tFirst()",
+        21,
+        22,
+        "expected a payload type",
+        "write bare Variant for no fields, or Variant(String, Int) for fields"
+    )
+        .and(
+            rejects(
+                "union Choice:\n\tFirst(Int",
+                24,
+                24,
+                "expected ')' after the variant fields",
+                "write comma-separated field types, such as Pair(String, String)"
+            )
+        )
+        .and(
+            rejects(
+                "union Choice:\n\tFirst(Int Int)",
+                25,
+                28,
+                "expected ')' after the variant fields",
+                "write comma-separated field types, such as Pair(String, String)"
+            )
+        )
+        .and(
+            rejects(
+                "union Choice:\n\tFirst Second",
+                21,
+                27,
+                "expected a newline after the variant name",
+                "put each variant on its own indented line"
+            )
+        )
+        .and(parse_source("union Choice:\n\tFirst\n\n").is_ok())
+
+
+pure test "UFCS interleaves with pending direct calls":
+    assert ufcs_interleaves_with_pending_direct_calls()
+
+
+pure test "postfix requires a name and distinguishes parentheses":
+    assert rejects(
+        HEADER + "\t1.",
+        21,
+        23,
+        "Float literals need digits after the decimal point",
+        "write 1.0; otherwise use a UFCS function call after '.'"
+    )
+        -- Two adjacent dots are the range symbol, so these are ranges.
+        .and(main_is_range(HEADER + "\t1..one()"))
+        .and(main_is_range(HEADER + "\t1.5..one()"))
+        .and(parse_source(HEADER + "\t1.one").is_ok())
+        .and(
+            rejects(
+                HEADER + "\t1.one(",
+                27,
+                27,
+                "expected a return expression",
+                "use a literal, a parameter or variant name, or a call as the entire body"
+            )
+        )
+        .and(parse_source(HEADER + "\t1.one(0)").is_ok())
+
+
+pure test "UFCS tail requires full consumption":
+    assert rejects(
+        HEADER + "\t1.one() 0",
+        29,
+        30,
+        "expected a newline after the return expression",
+        "put each declaration on a new line"
+    )
+
+
+pure test "call requires a complete argument and closing paren":
+    assert rejects(
+        HEADER + "\tone(1",
+        26,
+        26,
+        "expected ')' after the call arguments",
+        "separate complete expressions with commas, then close the call with ')'"
+    )
+        .and(
+            rejects(
+                HEADER + "\tone(1))",
+                27,
+                28,
+                "expected a newline after the return expression",
+                "put each declaration on a new line"
+            )
+        )
+        .and(
+            rejects(
+                HEADER + "\t()",
+                22,
+                23,
+                "expected a return expression",
+                "use a literal, a parameter or variant name, or a call as the entire body"
+            )
+        )
+
+
+pure test "multiple parameters and arguments are accepted":
+    source: String =
+        |func f(x: Int, y: Int) -> Int:
+        |	f(x, y)
+        |
+
+    assert parse_source(source)
+        .is_ok()
+        .and(parse_source(HEADER + "\tone(0, 1)").is_ok())
+
+
+pure test "parameter and nested call are valid syntax":
+    assert parameter_and_nested_call_are_valid_syntax()
+
+
+pure test "parameter annotation requires colon":
+    assert rejects(
+        "func f(value) -> Int:\n\t0\n",
+        12,
+        13,
+        "expected ':' after the parameter name",
+        "write each parameter as name: Type"
+    )
+
+
+pure test "indent alternatives and optional final LF":
+    assert accepts(HEADER + "\t0\n", "main", 5, 9, "Int", 15, 18).and(
+        accepts(HEADER + "    0", "main", 5, 9, "Int", 15, 18)
+    )
+
+
+pure test "identifier start alternatives":
+    assert accepts("func a()->Z:\n\t0", "a", 5, 6, "Z", 10, 11)
+        .and(accepts("func n()->_t:\n\t0", "n", 5, 6, "_t", 10, 12))
+        .and(accepts("func b()->z:\n\t0", "b", 5, 6, "z", 10, 11))
+
+
+pure test "identifier continuation repetition":
+    assert accepts("func a0()->Z_:\n\t0", "a0", 5, 7, "Z_", 11, 13)
+        .and(accepts("func a0_b9()->a9_Zb0:\n\t0", "a0_b9", 5, 10, "a9_Zb0", 14, 20))
+        .and(accepts("func funcx()->func0:\n\t0", "funcx", 5, 10, "func0", 14, 19))
+
+
+pure test "space repetition and token adjacency":
+    assert accepts("func main()->Int:\n\t0", "main", 5, 9, "Int", 13, 16)
+        .and(accepts("func main ( ) -> Int : \n\t0 \n", "main", 5, 9, "Int", 17, 20))
+        .and(accepts("func  main  (  )  ->  Int  :  \n    0  ", "main", 6, 10, "Int", 22, 25))
+
+
+pure test "reserved keyword and word boundaries":
+    assert rejects(
+        "funcmain() -> Int:\n\t0",
+        0,
+        8,
+        "expected a function declaration at column 1",
+        "start with func main() -> Int:"
+    )
+        .and(
+            rejects(
+                "Func main() -> Int:\n\t0",
+                0,
+                4,
+                "expected a function declaration at column 1",
+                "start with func main() -> Int:"
+            )
+        )
+        .and(rejects_keyword("func func() -> Int:\n\t0", 5, 9, "func"))
+        .and(rejects_keyword("func main() -> func:\n\t0", 15, 19, "func"))
+
+
+-- A line broken after `:` inside brackets opens a bracketed block, so the
+-- parameter's type is missing at the line end. The host rejects it too,
+-- as "expected type" at the next line's first token.
+pure test "line broken after a colon inside brackets is rejected":
+    assert rejects(
+        "func f(x:\n\tInt) -> Int:\n\t0",
+        9,
+        10,
+        "expected a parameter type",
+        IDENTIFIER_HELP
+    )
+
+
+pure test "invalid identifier start and non-ASCII":
+    assert rejects("func 0() -> Int:\n\t0", 5, 6, "expected a function name", IDENTIFIER_HELP).and(
+        rejects("func é() -> Int:\n\t0", 5, 6, "unsupported character", CHARACTER_HELP)
+    )
+
+
+pure test "header requires every term in order":
+    assert rejects("func () -> Int:\n\t0", 5, 6, "expected a function name", IDENTIFIER_HELP)
+        .and(
+            rejects(
+                "func main) -> Int:\n\t0",
+                9,
+                10,
+                "expected '(' after the function name",
+                "write main() or helper(value: Int)"
+            )
+        )
+        .and(
+            rejects(
+                "func main( -> Int:\n\t0",
+                11,
+                13,
+                "expected a parameter name or ')'",
+                IDENTIFIER_HELP
+            )
+        )
+        .and(
+            rejects(
+                "func main() Int:\n\t0",
+                12,
+                15,
+                "expected '->' before the return type",
+                "write '->' before the return type, such as func main() -> Int or func main() -> Void"
+            )
+        )
+        .and(rejects("func main() -> :\n\t0", 15, 16, "expected a return type", IDENTIFIER_HELP))
+        .and(
+            rejects(
+                "func main() -> Int\n\t0",
+                18,
+                19,
+                "expected ':' after the function header",
+                "end the header with ':' and put the return expression on the next line"
+            )
+        )
+        .and(
+            rejects(
+                "func main() -> Int: 0",
+                20,
+                21,
+                "expected a newline after the function header",
+                "put the return expression on the next line"
+            )
+        )
+
+
+pure test "untyped parameter and separated arrow are rejected":
+    assert rejects(
+        "func main(x) -> Int:\n\t0",
+        11,
+        12,
+        "expected ':' after the parameter name",
+        "write each parameter as name: Type"
+    ).and(
+        rejects(
+            "func main() - > Int:\n\t0",
+            12,
+            13,
+            "expected '->' before the return type",
+            "keep '-' and '>' adjacent: write func main() -> Int or func main() -> Void"
+        )
+    )
+
+
+pure test "named declarations require an explicit return type":
+    missing_message = "expected '->' and a return type"
+    missing_help = "write -> Type, or -> Void when it returns nothing"
+
+    assert rejects("func main():\n\t0", 11, 12, missing_message, missing_help)
+        .and(rejects("pure func helper():\n\tvoid\n", 18, 19, missing_message, missing_help))
+        .and(
+            rejects(
+                "trait Actor:\n\tfunc act(self: Self)\n",
+                34,
+                35,
+                missing_message,
+                missing_help
+            )
+        )
+        .and(rejects("trait Actor:\n\tfunc act(self: Self)", 34, 34, missing_message, missing_help))
+        .and(
+            rejects(
+                "trait Actor:\n\tfunc act(self: Self):\n\t\tvoid\n",
+                34,
+                35,
+                missing_message,
+                missing_help
+            )
+        )
+        .and(
+            rejects(
+                "implements Actor for Int:\n\tfunc act(self: Int):\n\t\tvoid\n",
+                46,
+                47,
+                missing_message,
+                missing_help
+            )
+        )
+        .and(
+            rejects(
+                "func main() => Int:\n\t0",
+                12,
+                14,
+                "expected '->' before the return type",
+                "write '->', not '=>', before the return type (e.g. func main() -> Int or func main() -> Void)"
+            )
+        )
+        .and(
+            rejects(
+                "func main() -> void:\n\tvoid\n",
+                15,
+                19,
+                "`void` is a value; the type is spelled `Void`",
+                "write `Void` with a capital V"
+            )
+        )
+        .and(
+            rejects(
+                "func helper(x: void) -> Void:\n\tvoid\n",
+                15,
+                19,
+                "`void` is a value; the type is spelled `Void`",
+                "write `Void` with a capital V"
+            )
+        )
+        .and(parse_source("func main() -> Void:\n\tvoid\n").is_ok())
+        .and(parse_source("trait Actor:\n\tfunc act(self: Self) -> Void\n").is_ok())
+
+
+pure test "indentation is exact":
+    assert rejects(
+        HEADER + "0",
+        20,
+        21,
+        "expected an indented block",
+        "indent the lines of the block under its header"
+    )
+        .and(rejects(HEADER + "   0", 20, 23, "invalid indentation", INDENT_HELP))
+        .and(rejects(HEADER + "     0", 20, 25, "invalid indentation", INDENT_HELP))
+        .and(rejects(HEADER + "\t 0", 20, 22, "invalid indentation", INDENT_HELP))
+        .and(rejects(HEADER + "    \t0", 20, 25, "invalid indentation", INDENT_HELP))
+        .and(parse_source(HEADER + "\t\t0").is_ok())
+
+
+pure test "header starts at column one":
+    assert rejects(
+        "    " + HEADER + "\t0",
+        0,
+        4,
+        "expected a function declaration at column 1",
+        "start with func main() -> Int:"
+    ).and(parse_source("\n" + HEADER + "\t0").is_ok())
+
+
+pure test "only ASCII spaces and LF separate terms":
+    assert rejects(
+        "func\tmain() -> Int:\n\t0",
+        4,
+        5,
+        "tabs are allowed only in the body indentation",
+        "separate tokens with spaces and indent the body deeper than its header"
+    )
+        .and(
+            rejects(
+                "func main() -> Int:\r\n\t0",
+                19,
+                20,
+                "only LF line endings are supported",
+                "replace CRLF or CR line endings with LF"
+            )
+        )
+        .and(
+            rejects(
+                HEADER + "\t0\r",
+                22,
+                23,
+                "only LF line endings are supported",
+                "replace CRLF or CR line endings with LF"
+            )
+        )
+
+
+pure test "body requires indent and expression":
+    assert rejects(
+        HEADER,
+        20,
+        20,
+        "expected an indented block",
+        "indent the lines of the block under its header"
+    )
+        .and(
+            rejects(
+                HEADER + "\t",
+                21,
+                21,
+                "expected an indented block",
+                "indent the lines of the block under its header"
+            )
+        )
+        .and(
+            rejects(
+                HEADER + "\tx(",
+                23,
+                23,
+                "expected a return expression",
+                "use a literal, a parameter or variant name, or a call as the entire body"
+            )
+        )
+        .and(parse_source(HEADER + "\n\t0").is_ok())
+
+
+pure test "numeric spelling is restricted":
+    assert rejects(
+        HEADER + "\t00",
+        21,
+        23,
+        "integer literals cannot have leading zeros",
+        "remove the leading zeros; Blorp has no octal, and only 0x and 0b literals keep leading zeros"
+    )
+        .and(
+            rejects(
+                HEADER + "\t-00",
+                21,
+                24,
+                "integer literals cannot have leading zeros",
+                "remove the leading zeros; Blorp has no octal, and only 0x and 0b literals keep leading zeros"
+            )
+        )
+        .and(
+            rejects(
+                HEADER + "\t+1",
+                21,
+                22,
+                "Blorp has no prefix '+'",
+                "remove the '+'; values are positive unless negated"
+            )
+        )
+        .and(accepts(HEADER + "\t-0", "main", 5, 9, "Int", 15, 18))
+        .and(parse_source(HEADER + "\t0.0").is_ok())
+
+
+pure test "final blank lines and whitespace are allowed":
+    assert parse_source(HEADER + "\t0\n\n")
+        .is_ok()
+        .and(parse_source(HEADER + "\t0\n    ").is_ok())
+
+
+pure test "pure qualifier preserves names and spans":
+    assert pure_qualifier_preserves_names_and_spans()
+
+
+pure test "malformed and reserved pure rejected":
+    assert rejects(
+        "pure pure func main() -> Int:\n\t0",
+        5,
+        9,
+        "expected 'func' after 'pure'",
+        "write pure func name() -> Int:"
+    )
+        .and(
+            rejects("pure", 4, 4, "expected 'func' after 'pure'", "write pure func name() -> Int:")
+        )
+        .and(rejects_keyword("func pure() -> Int:\n\t0", 5, 9, "pure"))
+        .and(
+            rejects(
+                "func main() -> pure:\n\t0",
+                19,
+                20,
+                "expected '(' at the start of a callable type",
+                "write a callback type as pure (Int, String) -> Int"
+            )
+        )
+        .and(accepts("func purex() -> Int:\n\t0", "purex", 5, 10, "Int", 16, 19))
+
+
+pure test "EOF requires full consumption":
+    assert rejects(
+        HEADER + "\t0 0",
+        23,
+        24,
+        "expected a newline after the return expression",
+        "put each declaration on a new line"
+    ).and(
+        rejects(
+            HEADER + "\t0\n0",
+            23,
+            24,
+            "expected a function declaration at column 1",
+            "start with func main() -> Int:"
+        )
+    )
+
+
+pure test "declaration repetition and call syntax":
+    assert declaration_repetition_and_call_syntax()
+
+
+pure test "call argument syntax and blank separators":
+    argument_accepted: Bool = match parse_source(HEADER + "\tone(0)"):
+        Ok(parsed):
+            program = parsed_contents(parsed)
+
+            match root_functions(program):
+                [function]:
+                    match function.body:
+                        ParsedValueBody(body):
+                            match first_base(body):
+                                IntegerExpression(SignedLiteral(literal)):
+                                    if literal == 0:
+                                        match call_occurrences(body):
+                                            [call]:
+                                                (name_spelling(program.names, call.callee.id) == Some(
+                                                    "one"
+                                                ))
+                                                    .and(call.callee.span.start == 21)
+                                                    .and(call.callee.span.end == 24)
+                                                    .and(call.receiver_call == False)
+                                            _:
+                                                False
+                                    else:
+                                        False
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+        Err(_):
+            False
+
+    assert argument_accepted.and(parse_source(HEADER + "\t0\n\nfunc one() -> Int:\n\t1").is_ok())
+
+
+-- Trace lexical call occurrences in evaluation order. The recursive tree is
+-- checked directly by the multiple-argument phase tests; these older unary
+-- examples pin names, receiver-call status and exact written spans independently of shape.
+private record CallOccurrence {
+    callee: WrittenName,
+    receiver_call: Bool
+}
+
+
+-- Whether the root function's body is a range expression.
+private pure func main_is_range(source: String) -> Bool:
+    match parse_source(source):
+        Err(_):
+            False
+        Ok(parsed):
+            match (
+                root_functions(parsed_contents(parsed))
+                    .get(0)
+                    .map(pure func(function) -> ParsedBody:
+                        function.body
+                    )
+            ):
+                Some(ParsedValueBody(value)):
+                    match value.base:
+                        RangeExpression(_, _): True
+                        _: False
+                _:
+                    False
+
+
+-- Arm readers: an arm's value when its block ends with one.
+private pure func arm_base(arm: ParsedMatchArm) -> Option[ExpressionBase]:
+    arm.block.value.map(pure func(value): first_base(value))
+
+
+private pure func arm_calls(arm: ParsedMatchArm) -> List[CallOccurrence]:
+    match arm.block.value:
+        Some(value): call_occurrences(value)
+        None: []
+
+
+private pure func arm_value_start(arm: ParsedMatchArm) -> Option[Int]:
+    arm.block.value.map(pure func(value): value.span.start)
+
+
+private pure func arm_value_end(arm: ParsedMatchArm) -> Option[Int]:
+    arm.block.value.map(pure func(value): value.span.end)
+
+
+private pure func arm_name_is(
+    names: NameTable,
+    arm: ParsedMatchArm,
+    spelling: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    match arm.block.value:
+        Some(value): expression_name_is(names, value, spelling, start, end)
+        None: False
+
+
+private pure func arm_integer_is(arm: ParsedMatchArm, expected: Int, start: Int, end: Int) -> Bool:
+    match arm.block.value:
+        Some(value): expression_integer_is(value, expected, start, end)
+        None: False
+
+
+private pure func first_base(value: ValueExpression) -> ExpressionBase:
+    match value.base:
+        DirectApplication(_, [argument]): first_base(argument)
+        _: value.base
+
+
+private pure func call_occurrences(value: ValueExpression) -> List[CallOccurrence]:
+    var calls: List[CallOccurrence] = []
+
+    match value.base:
+        TupleExpression(elements):
+            for element in elements:
+                calls = calls.concat(call_occurrences(element))
+        DirectApplication(name, arguments):
+            for argument in arguments:
+                calls = calls.concat(call_occurrences(argument))
+
+            if arguments.length() > 0:
+                calls = calls.append({ callee = name, receiver_call = False })
+        _:
+            void
+
+    for postfix in value.applications:
+        match postfix:
+            ReceiverInvocation(application):
+                for argument in application.arguments:
+                    calls = calls.concat(call_occurrences(argument))
+
+                calls = calls.append({ callee = application.callee, receiver_call = True })
+            TupleIndex(index, _):
+                calls = calls.concat(call_occurrences(index))
+            FieldAccess(_) | CompletionMemberHole(_):
+                void
+
+    calls
+
+
+private pure func return_type_is(
+    names: NameTable,
+    value: TypeSyntax,
+    spelling: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    written_type_is(names, value, spelling, start, end)
+
+
+private pure func applied_return_type_is(
+    names: NameTable,
+    value: TypeSyntax,
+    argument_spelling: String,
+    start: Int,
+    end: Int,
+    argument_start: Int,
+    argument_end: Int
+) -> Bool:
+    applied_type_is(names, value, argument_spelling, start, end, argument_start, argument_end)

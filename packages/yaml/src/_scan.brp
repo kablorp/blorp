@@ -1,0 +1,2285 @@
+-- Pull-based YAML 1.2.2 scanner (Presentation -> Token stream).
+-- Internal module of the `yaml` package; offsets are byte offsets converted to
+-- Unicode code points once at the public error boundary in `yaml.brp`.
+import:
+    bytes: from_list, to_text
+    string: from_codepoint
+
+
+fixed union ScanErrorKind:
+    InvalidCharacter
+    InvalidTabIndentation
+    InvalidIndentation
+    InvalidDirective
+    InvalidTag
+    InvalidAnchor
+    UnclosedString
+    ExpectedEscape
+    ExpectedHexDigits
+    InvalidUnicodeScalar
+    InvalidBlockScalarHeader
+    InvalidBlockScalarIndentation
+    InvalidSimpleKey
+    ExpectedFlowDelimiter
+    ExpectedValue
+    TrailingData
+
+
+fixed record ScanError {
+    offset: Int,
+    kind: ScanErrorKind
+}
+
+
+fixed union ScalarStyle:
+    Plain
+    SingleQuoted
+    DoubleQuoted
+    Literal
+    Folded
+
+
+union TagToken:
+    NonSpecific
+    Verbatim(String)
+    Shorthand(String, String)
+
+
+union TokenKind:
+    StreamStart
+    StreamEnd
+    YamlDirective(Int, Int)
+    TagDirective(String, String)
+    ReservedDirective(String)
+    DocumentStart
+    DocumentEnd
+    BlockSequenceStart
+    BlockMappingStart
+    BlockEnd
+    FlowSequenceStart
+    FlowSequenceEnd
+    FlowMappingStart
+    FlowMappingEnd
+    BlockEntry
+    FlowEntry
+    Key
+    Value
+    Anchor(String)
+    Alias(String)
+    Tag(TagToken)
+    Scalar(ScalarStyle, String)
+
+
+record Token {
+    offset: Int,
+    kind: TokenKind
+}
+
+
+fixed record SimpleKey {
+    possible: Bool,
+    required: Bool,
+    json_like: Bool,
+    tab_before_key: Bool,
+    token_number: Int,
+    line: Int,
+    column: Int,
+    offset: Int,
+    cp_offset: Int
+}
+
+
+private NO_SIMPLE_KEY: SimpleKey = {
+    possible = False,
+    required = False,
+    json_like = False,
+    tab_before_key = False,
+    token_number = 0,
+    line = 0,
+    column = 0,
+    offset = 0,
+    cp_offset = 0
+}
+
+
+record Scanner {
+    source: String,
+    size: Int,
+    pos: Int,
+    line: Int,
+    column: Int,
+    cp_index: Int,
+    flow_level: Int,
+    indents: List[Int],
+    simple_keys: List[SimpleKey],
+    flow_explicit_keys: List[Bool],
+    stale_key_offsets: List[Option[Int]],
+    allow_simple_key: Bool,
+    tokens: List[Token],
+    token_head: Int,
+    tokens_parsed: Int,
+    stream_end_produced: Bool,
+    in_doc_prefix: Bool,
+    -- Set when a tab was skipped after `-`, `?`, `:`, or line indent; forbids
+    -- rolling a nested block collection indent on that same line.
+    tab_after_indicator: Bool,
+    -- Line of the last block `:` or `---`; block collections cannot start on it.
+    no_block_collection_line: Int
+}
+
+
+private TAB: UInt8 = 9
+private LF: UInt8 = 10
+private CR: UInt8 = 13
+private SPACE: UInt8 = 32
+private BANG: UInt8 = 33
+private DQUOTE: UInt8 = 34
+private HASH: UInt8 = 35
+private PERCENT: UInt8 = 37
+private AMP: UInt8 = 38
+private SQUOTE: UInt8 = 39
+private STAR: UInt8 = 42
+private PLUS: UInt8 = 43
+private COMMA: UInt8 = 44
+private DASH: UInt8 = 45
+private DOT: UInt8 = 46
+private SLASH: UInt8 = 47
+private DIGIT_0: UInt8 = 48
+private DIGIT_9: UInt8 = 57
+private COLON: UInt8 = 58
+private LT: UInt8 = 60
+private GT: UInt8 = 62
+private QUESTION: UInt8 = 63
+private AT: UInt8 = 64
+private UPPER_A: UInt8 = 65
+private UPPER_F: UInt8 = 70
+private UPPER_U: UInt8 = 85
+private UPPER_Z: UInt8 = 90
+private LBRACKET: UInt8 = 91
+private BACKSLASH: UInt8 = 92
+private RBRACKET: UInt8 = 93
+private BACKTICK: UInt8 = 96
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+private LOWER_U: UInt8 = 117
+private LOWER_X: UInt8 = 120
+private LOWER_Z: UInt8 = 122
+private LBRACE: UInt8 = 123
+private PIPE: UInt8 = 124
+private RBRACE: UInt8 = 125
+
+private MAX_SIMPLE_KEY_CHARS: Int = 1024
+private COMPACT_HEAD_THRESHOLD: Int = 64
+private BOM_CP: Int = 65279
+private BOM_B0: UInt8 = 239
+private BOM_B1: UInt8 = 187
+private BOM_B2: UInt8 = 191
+private SURROGATE_HIGH_MIN: Int = 55296 -- 0xD800
+private SURROGATE_HIGH_MAX: Int = 56319 -- 0xDBFF
+private SURROGATE_LOW_MIN: Int = 56320 -- 0xDC00
+private SURROGATE_LOW_MAX: Int = 57343 -- 0xDFFF
+private SUPPLEMENTARY_BASE: Int = 65536 -- 0x10000
+
+
+private pure func fail(offset: Int, kind: ScanErrorKind) -> Result[t, ScanError]:
+    Err({ offset = offset, kind = kind })
+
+
+private pure func byte_at_or(s: String, pos: Int) -> UInt8:
+    s
+        .byte_at(pos)
+        .get_or(0)
+
+
+private pure func is_break_byte(b: UInt8) -> Bool:
+    (b == LF).or(b == CR)
+
+
+private pure func is_blank_byte(b: UInt8) -> Bool:
+    (b == SPACE).or(b == TAB)
+
+
+private pure func is_blank_or_break(s: String, size: Int, pos: Int) -> Bool:
+    if pos >= size:
+        True
+    else:
+        b = byte_at_or(s, pos)
+        is_blank_byte(b).or(is_break_byte(b))
+
+
+private pure func is_flow_indicator(b: UInt8) -> Bool:
+    match b.to_int():
+        44 | 91 | 93 | 123 | 125: True
+        _: False
+
+
+private pure func is_digit(b: UInt8) -> Bool:
+    (b >= DIGIT_0).and(b <= DIGIT_9)
+
+
+private pure func is_ascii_alpha(b: UInt8) -> Bool:
+    ((b >= UPPER_A).and(b <= UPPER_Z)).or((b >= LOWER_A).and(b <= LOWER_Z))
+
+
+private pure func hex_digit(b: UInt8) -> Option[Int]:
+    if is_digit(b):
+        Some((b - DIGIT_0).to_int())
+    else if (b >= UPPER_A).and(b <= UPPER_F):
+        Some((b - UPPER_A).to_int() + 10)
+    else if (b >= LOWER_A).and(b <= LOWER_F):
+        Some((b - LOWER_A).to_int() + 10)
+    else:
+        None
+
+
+-- YAML 1.2.2 [39] ns-uri-char excluding `%` (which requires `%XX` hex digits).
+private pure func is_uri_non_percent_byte(b: UInt8) -> Bool:
+    if is_ascii_alpha(b).or(is_digit(b)):
+        True
+    else:
+        match b.to_int():
+            33 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 58 | 59 | 61 | 63 | 64 | 91 | 93 | 95 | 126:
+                True
+            _:
+                False
+
+
+-- YAML 1.2.2 [39] ns-uri-char (raw byte test; `%` escapes validated separately).
+private pure func is_uri_byte(b: UInt8) -> Bool:
+    (b == PERCENT).or(is_uri_non_percent_byte(b))
+
+
+-- YAML 1.2.2 [40] ns-tag-char: ns-uri-char - '!' - c-flow-indicator.
+private pure func is_tag_byte(b: UInt8) -> Bool:
+    is_uri_byte(b)
+        .and(b != BANG)
+        .and(is_flow_indicator(b).not())
+
+
+-- Scans a sequence of YAML 1.2.2 [39] `ns-uri-char`, requiring `%` to be
+-- followed by two hexadecimal digits.
+private pure func scan_uri_chars(
+    scanner: Scanner,
+    err_kind: ScanErrorKind
+) -> Result[(Scanner, String), ScanError]:
+    var s = scanner
+    start = s.pos
+    var failure: Option[ScanError] = None
+
+    while s.pos < s.size:
+        b = byte_at_or(s.source, s.pos)
+
+        if b == PERCENT:
+            if (
+                (s.pos + 2 < s.size)
+                    .and(hex_digit(byte_at_or(s.source, s.pos + 1)).is_some())
+                    .and(hex_digit(byte_at_or(s.source, s.pos + 2)).is_some())
+            ):
+                s = advance_ascii(s, 3)
+            else:
+                failure = Some({ offset = s.pos, kind = err_kind })
+                break
+        else if is_uri_non_percent_byte(b):
+            s = advance_ascii(s, 1)
+        else:
+            break
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            Ok(
+                (
+                    s,
+                    s.source
+                        .byte_slice(start, s.pos)
+                        .get_or("")
+                )
+            )
+
+
+private pure func is_word_byte(b: UInt8) -> Bool:
+    is_ascii_alpha(b)
+        .or(is_digit(b))
+        .or(b == DASH)
+
+
+-- Decodes one UTF-8 scalar from a valid Blorp `String` at `pos`, returning `(cp, byte_len)`.
+private pure func decode_utf8(s: String, pos: Int) -> (Int, Int):
+    b0 = byte_at_or(s, pos).to_int()
+
+    if b0 < 128:
+        (b0, 1)
+    else if b0 < 224:
+        b1 = byte_at_or(s, pos + 1).to_int()
+        (((b0 - 192) * 64) + (b1 - 128), 2)
+    else if b0 < 240:
+        b1 = byte_at_or(s, pos + 1).to_int()
+        b2 = byte_at_or(s, pos + 2).to_int()
+        (((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128), 3)
+    else:
+        b1 = byte_at_or(s, pos + 1).to_int()
+        b2 = byte_at_or(s, pos + 2).to_int()
+        b3 = byte_at_or(s, pos + 3).to_int()
+        (((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128), 4)
+
+
+-- YAML 1.2.2 [1] c-printable excluding U+FEFF (matching [27] nb-char).
+private pure func is_printable_nb(cp: Int) -> Bool:
+    if cp == BOM_CP:
+        False
+    else if (cp == 9).or((cp >= 32).and(cp <= 126)):
+        True
+    else if (cp == 133).or((cp >= 160).and(cp <= 55295)):
+        True
+    else:
+        ((cp >= 57344).and(cp <= 65533)).or((cp >= 65536).and(cp <= 1114111))
+
+
+-- YAML 1.2.2 [2] nb-json: 0x09 | 0x20..0x10FFFF.
+private pure func is_nb_json(cp: Int) -> Bool:
+    (cp == 9).or((cp >= 32).and(cp <= 1114111))
+
+
+private pure func is_bom_at(s: String, size: Int, pos: Int) -> Bool:
+    (pos + 3 <= size)
+        .and(byte_at_or(s, pos) == BOM_B0)
+        .and(byte_at_or(s, pos + 1) == BOM_B1)
+        .and(byte_at_or(s, pos + 2) == BOM_B2)
+
+
+private pure func is_marker_at(s: String, size: Int, pos: Int, ch: UInt8) -> Bool:
+    (pos + 3 <= size)
+        .and(byte_at_or(s, pos) == ch)
+        .and(byte_at_or(s, pos + 1) == ch)
+        .and(byte_at_or(s, pos + 2) == ch)
+        .and(is_blank_or_break(s, size, pos + 3))
+
+
+private pure func is_doc_start_at(s: String, size: Int, pos: Int) -> Bool:
+    is_marker_at(s, size, pos, DASH)
+
+
+private pure func is_doc_end_at(s: String, size: Int, pos: Int) -> Bool:
+    is_marker_at(s, size, pos, DOT)
+
+
+private pure func is_doc_marker_at(s: String, size: Int, pos: Int) -> Bool:
+    is_doc_start_at(s, size, pos).or(is_doc_end_at(s, size, pos))
+
+
+private pure func append_newlines(out: String, count: Int) -> String:
+    var acc = out
+
+    for _ in 0..count:
+        acc = acc + "\n"
+
+    acc
+
+
+private pure func current_indent(scanner: Scanner) -> Int:
+    scanner.indents
+        .last()
+        .get_or(-1)
+
+
+private pure func total_tokens_emitted(scanner: Scanner) -> Int:
+    scanner.tokens_parsed + scanner.tokens.length() - scanner.token_head
+
+
+private pure func push_token(scanner: Scanner, token: Token) -> Scanner:
+    { scanner | tokens = scanner.tokens.append(token) }
+
+
+private pure func insert_token_at(scanner: Scanner, index: Int, token: Token) -> Scanner:
+    before = scanner.tokens.slice(0, index)
+    after = scanner.tokens.slice(index, scanner.tokens.length())
+
+    { scanner |
+        tokens = before
+            .append(token)
+            .concat(after)
+    }
+
+
+private pure func advance_ascii(scanner: Scanner, count: Int) -> Scanner:
+    { scanner |
+        pos = scanner.pos + count,
+        column = scanner.column + count,
+        cp_index = scanner.cp_index + count
+    }
+
+
+private pure func advance_break(scanner: Scanner) -> Scanner:
+    is_crlf = (byte_at_or(scanner.source, scanner.pos) == CR)
+        .and(scanner.pos + 1 < scanner.size)
+        .and(byte_at_or(scanner.source, scanner.pos + 1) == LF)
+
+    step = if is_crlf:
+        2
+    else:
+        1
+
+    { scanner |
+        pos = scanner.pos + step,
+        line = scanner.line + 1,
+        column = 0,
+        cp_index = scanner.cp_index + step,
+        tab_after_indicator = False
+    }
+
+
+private pure func advance_char(scanner: Scanner) -> (Scanner, Int):
+    (cp, width) = decode_utf8(scanner.source, scanner.pos)
+
+    next = { scanner |
+        pos = scanner.pos + width,
+        column = scanner.column + 1,
+        cp_index = scanner.cp_index + 1
+    }
+
+    (next, cp)
+
+
+private pure func set_top_simple_key(scanner: Scanner, key: SimpleKey) -> Scanner:
+    { scanner | simple_keys = scanner.simple_keys.set(scanner.simple_keys.length() - 1, key) }
+
+
+private pure func top_simple_key(scanner: Scanner) -> SimpleKey:
+    scanner.simple_keys
+        .last()
+        .get_or(NO_SIMPLE_KEY)
+
+
+private pure func set_top_flow_explicit(scanner: Scanner, active: Bool) -> Scanner:
+    idx = scanner.flow_explicit_keys.length() - 1
+    { scanner | flow_explicit_keys = scanner.flow_explicit_keys.set(idx, active) }
+
+
+private pure func top_flow_explicit(scanner: Scanner) -> Bool:
+    scanner.flow_explicit_keys
+        .last()
+        .get_or(False)
+
+
+private pure func set_top_stale_key(scanner: Scanner, offset: Option[Int]) -> Scanner:
+    idx = scanner.stale_key_offsets.length() - 1
+    { scanner | stale_key_offsets = scanner.stale_key_offsets.set(idx, offset) }
+
+
+private pure func top_stale_key(scanner: Scanner) -> Option[Int]:
+    scanner.stale_key_offsets
+        .last()
+        .get_or(None)
+
+
+private pure func mark_simple_key_json_like(scanner: Scanner) -> Scanner:
+    sk = top_simple_key(scanner)
+
+    if sk.possible.and(sk.json_like.not()):
+        set_top_simple_key(scanner, { sk | json_like = True })
+    else:
+        scanner
+
+
+private pure func is_simple_key_stale(scanner: Scanner, sk: SimpleKey) -> Bool:
+    (sk.line < scanner.line).or((scanner.cp_index - sk.cp_offset) > MAX_SIMPLE_KEY_CHARS)
+
+
+private pure func stale_simple_keys(scanner: Scanner) -> Result[Scanner, ScanError]:
+    var s = scanner
+    var failure: Option[ScanError] = None
+    var i = 0
+
+    while i < s.simple_keys.length():
+        sk = s.simple_keys.get_or(i, NO_SIMPLE_KEY)
+
+        if sk.possible.and(is_simple_key_stale(s, sk)):
+            if sk.required:
+                failure = Some({ offset = sk.offset, kind = InvalidSimpleKey })
+                break
+            else:
+                s = { s |
+                    simple_keys = s.simple_keys.set(i, NO_SIMPLE_KEY),
+                    stale_key_offsets = s.stale_key_offsets.set(i, Some(sk.offset))
+                }
+
+        i = i + 1
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(s)
+
+
+private pure func save_simple_key(scanner: Scanner, json_like: Bool) -> Result[Scanner, ScanError]:
+    required = (scanner.flow_level == 0).and(current_indent(scanner) == scanner.column)
+    s ?= stale_simple_keys(scanner)
+
+    if s.allow_simple_key:
+        sk: SimpleKey = {
+            possible = True,
+            required = required,
+            json_like = json_like,
+            tab_before_key = s.tab_after_indicator,
+            token_number = total_tokens_emitted(s),
+            line = s.line,
+            column = s.column,
+            offset = s.pos,
+            cp_offset = s.cp_index
+        }
+
+        s1 = set_top_simple_key(s, sk)
+        Ok(set_top_stale_key({ s1 | tab_after_indicator = False }, None))
+    else:
+        Ok({ s | tab_after_indicator = False })
+
+
+private pure func remove_simple_key(scanner: Scanner) -> Result[Scanner, ScanError]:
+    sk = top_simple_key(scanner)
+
+    if sk.possible.and(sk.required):
+        fail(sk.offset, InvalidSimpleKey)
+    else if sk.possible:
+        Ok(set_top_simple_key(scanner, NO_SIMPLE_KEY))
+    else:
+        Ok(scanner)
+
+
+private pure func unwind_indent(scanner: Scanner, target_col: Int) -> Scanner:
+    if scanner.flow_level > 0:
+        scanner
+    else:
+        var s = scanner
+
+        while current_indent(s) > target_col:
+            popped = s.indents.slice(0, s.indents.length() - 1)
+            s = push_token({ s | indents = popped }, { offset = s.pos, kind = BlockEnd })
+
+        s
+
+
+private pure func roll_indent(
+    scanner: Scanner,
+    col: Int,
+    insert_at: Int,
+    kind: TokenKind,
+    token_offset: Int,
+    forbid_tab: Bool
+) -> Result[Scanner, ScanError]:
+    if scanner.flow_level > 0:
+        Ok(scanner)
+    else if current_indent(scanner) < col:
+        if forbid_tab:
+            fail(token_offset, InvalidTabIndentation)
+        else:
+            next = { scanner | indents = scanner.indents.append(col) }
+            tok: Token = { offset = token_offset, kind = kind }
+
+            if insert_at < 0:
+                Ok(push_token(next, tok))
+            else:
+                Ok(insert_token_at(next, insert_at, tok))
+    else:
+        Ok(scanner)
+
+
+-- Scans printable `nb-char` characters to the next line break or EOF.
+private pure func scan_printable_to_eol(scanner: Scanner) -> Result[(Scanner, String), ScanError]:
+    var s = scanner
+    start = s.pos
+    var failure: Option[ScanError] = None
+
+    while (s.pos < s.size).and(is_break_byte(byte_at_or(s.source, s.pos)).not()):
+        cp_start = s.pos
+        (next, cp) = advance_char(s)
+
+        if is_printable_nb(cp).not():
+            failure = Some({ offset = cp_start, kind = InvalidCharacter })
+            break
+
+        s = next
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            Ok(
+                (
+                    s,
+                    s.source
+                        .byte_slice(start, s.pos)
+                        .get_or("")
+                )
+            )
+
+
+private pure func skip_blanks(scanner: Scanner) -> (Scanner, String):
+    var s = scanner
+    start = s.pos
+
+    while (s.pos < s.size).and(is_blank_byte(byte_at_or(s.source, s.pos))):
+        s = advance_ascii(s, 1)
+
+    (
+        s,
+        s.source
+            .byte_slice(start, s.pos)
+            .get_or("")
+    )
+
+
+private pure func rest_of_line_blank_or_comment(s: String, size: Int, start: Int) -> Bool:
+    var p = start
+
+    while (p < size).and(is_blank_byte(byte_at_or(s, p))):
+        p = p + 1
+
+    (p >= size)
+        .or(is_break_byte(byte_at_or(s, p)))
+        .or(byte_at_or(s, p) == HASH)
+
+
+-- Advances past whitespace, comments, line breaks, and document-prefix BOMs.
+private pure func scan_to_next_token(scanner: Scanner) -> Result[Scanner, ScanError]:
+    var s = scanner
+    var failure: Option[ScanError] = None
+
+    while True:
+        if (
+            (s.flow_level == 0)
+                .and(s.column == 0)
+                .and(is_bom_at(s.source, s.size, s.pos))
+        ):
+            if s.in_doc_prefix.or(is_doc_start_at(s.source, s.size, s.pos + 3)):
+                s = { s | pos = s.pos + 3, cp_index = s.cp_index + 1 }
+                continue
+            else:
+                failure = Some({ offset = s.pos, kind = InvalidCharacter })
+                break
+
+        on_line_start = s.column == 0
+
+        while (s.pos < s.size).and(byte_at_or(s.source, s.pos) == SPACE):
+            s = advance_ascii(s, 1)
+
+        if (s.pos < s.size).and(byte_at_or(s.source, s.pos) == TAB):
+            if on_line_start:
+                if rest_of_line_blank_or_comment(s.source, s.size, s.pos):
+                    (after_tab, _) = skip_blanks(s)
+                    s = after_tab
+                else if s.column <= current_indent(s):
+                    failure = Some({ offset = s.pos, kind = InvalidTabIndentation })
+                    break
+                else:
+                    (after_tab, _) = skip_blanks(s)
+
+                    s = if s.flow_level == 0:
+                        { after_tab | tab_after_indicator = True }
+                    else:
+                        after_tab
+            else:
+                (after_tab, _) = skip_blanks(s)
+
+                s = if s.flow_level == 0:
+                    { after_tab | tab_after_indicator = True }
+                else:
+                    after_tab
+
+        preceded_by_blank = (s.column == 0).or(
+            (s.pos > 0).and(is_blank_byte(byte_at_or(s.source, s.pos - 1)))
+        )
+
+        if (
+            (s.pos < s.size)
+                .and(byte_at_or(s.source, s.pos) == HASH)
+                .and(preceded_by_blank)
+        ):
+            match scan_printable_to_eol(s):
+                Ok((after, _)):
+                    s = after
+                Err(err):
+                    failure = Some(err)
+                    break
+
+        if (s.pos < s.size).and(is_break_byte(byte_at_or(s.source, s.pos))):
+            s = advance_break(s)
+
+            if s.flow_level == 0:
+                s = { s | allow_simple_key = True }
+        else:
+            if (
+                (s.flow_level > 0)
+                    .and(s.column == 0)
+                    .and(is_doc_marker_at(s.source, s.size, s.pos))
+            ):
+                failure = Some({ offset = s.pos, kind = ExpectedFlowDelimiter })
+            else if (
+                (s.flow_level > 0)
+                    .and(on_line_start)
+                    .and(s.pos < s.size)
+                    .and(s.column <= current_indent(s))
+            ):
+                failure = Some({ offset = s.pos, kind = InvalidIndentation })
+
+            break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(s)
+
+
+private pure func skip_line_tail_comment(scanner: Scanner) -> Result[Scanner, ScanError]:
+    (s, _) = skip_blanks(scanner)
+
+    after_res: Result[Scanner, ScanError] = if (s.pos < s.size).and(
+        byte_at_or(s.source, s.pos) == HASH
+    ):
+        match scan_printable_to_eol(s):
+            Ok((after, _)): Ok(after)
+            Err(err): Err(err)
+    else:
+        Ok(s)
+
+    after_comment ?= after_res
+
+    if after_comment.pos >= after_comment.size:
+        Ok(after_comment)
+    else if is_break_byte(byte_at_or(after_comment.source, after_comment.pos)):
+        Ok(advance_break(after_comment))
+    else:
+        fail(after_comment.pos, InvalidDirective)
+
+
+private pure func scan_decimal_digits(s: String, size: Int, start: Int) -> Option[(Int, Int)]:
+    var p = start
+    var val = 0
+
+    while (p < size).and(is_digit(byte_at_or(s, p))):
+        d = (byte_at_or(s, p) - DIGIT_0).to_int()
+
+        if val < 1000000:
+            val = val * 10 + d
+
+        p = p + 1
+
+    if p == start:
+        None
+    else:
+        Some((val, p - start))
+
+
+private pure func fetch_yaml_directive(scanner: Scanner, start: Int) -> Result[Scanner, ScanError]:
+    if (scanner.pos >= scanner.size).or(
+        is_blank_byte(byte_at_or(scanner.source, scanner.pos)).not()
+    ):
+        fail(scanner.pos, InvalidDirective)
+    else:
+        (s0, _) = skip_blanks(scanner)
+
+        match scan_decimal_digits(s0.source, s0.size, s0.pos):
+            None:
+                fail(s0.pos, InvalidDirective)
+            Some((major, mlen)):
+                s1 = advance_ascii(s0, mlen)
+
+                if (s1.pos >= s1.size).or(byte_at_or(s1.source, s1.pos) != DOT):
+                    fail(s1.pos, InvalidDirective)
+                else:
+                    s2 = advance_ascii(s1, 1)
+
+                    match scan_decimal_digits(s2.source, s2.size, s2.pos):
+                        None:
+                            fail(s2.pos, InvalidDirective)
+                        Some((minor, nlen)):
+                            s3 = advance_ascii(s2, nlen)
+
+                            if is_blank_or_break(s3.source, s3.size, s3.pos).not():
+                                fail(s3.pos, InvalidDirective)
+                            else:
+                                match skip_line_tail_comment(s3):
+                                    Err(err):
+                                        Err(err)
+                                    Ok(done):
+                                        Ok(
+                                            push_token({ done | allow_simple_key = True }, {
+                                                offset = start,
+                                                kind = YamlDirective(major, minor)
+                                            })
+                                        )
+
+
+private pure func fetch_tag_directive(scanner: Scanner, start: Int) -> Result[Scanner, ScanError]:
+    if (scanner.pos >= scanner.size).or(
+        is_blank_byte(byte_at_or(scanner.source, scanner.pos)).not()
+    ):
+        fail(scanner.pos, InvalidDirective)
+    else:
+        (s0, _) = skip_blanks(scanner)
+
+        match scan_tag_handle(s0, True):
+            Err(err):
+                Err(err)
+            Ok((s1, handle)):
+                if (s1.pos >= s1.size).or(is_blank_byte(byte_at_or(s1.source, s1.pos)).not()):
+                    fail(s1.pos, InvalidDirective)
+                else:
+                    (s2, _) = skip_blanks(s1)
+
+                    if (s2.pos >= s2.size).or(
+                        (byte_at_or(s2.source, s2.pos) != BANG).and(
+                            is_tag_byte(byte_at_or(s2.source, s2.pos)).not()
+                        )
+                    ):
+                        fail(s2.pos, InvalidDirective)
+                    else:
+                        match scan_uri_chars(s2, InvalidDirective):
+                            Err(err):
+                                Err(err)
+                            Ok((sp, prefix)):
+                                if (
+                                    prefix
+                                        .is_empty()
+                                        .or(is_blank_or_break(sp.source, sp.size, sp.pos).not())
+                                ):
+                                    fail(sp.pos, InvalidDirective)
+                                else:
+                                    match skip_line_tail_comment(sp):
+                                        Err(err):
+                                            Err(err)
+                                        Ok(done):
+                                            Ok(
+                                                push_token({ done | allow_simple_key = True }, {
+                                                    offset = start,
+                                                    kind = TagDirective(handle, prefix)
+                                                })
+                                            )
+
+
+private pure func fetch_directive(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 = unwind_indent(scanner, -1)
+    s1 ?= remove_simple_key(s0)
+    s2 = { s1 | allow_simple_key = False, in_doc_prefix = False }
+    start = s2.pos
+    var s = advance_ascii(s2, 1)
+    name_start = s.pos
+    var failure: Option[ScanError] = None
+
+    while (s.pos < s.size).and(is_blank_or_break(s.source, s.size, s.pos).not()):
+        cp_start = s.pos
+        (next, cp) = advance_char(s)
+
+        if is_printable_nb(cp).not():
+            failure = Some({ offset = cp_start, kind = InvalidCharacter })
+            break
+
+        s = next
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            if s.pos == name_start:
+                fail(start, InvalidDirective)
+            else:
+                name = s.source
+                    .byte_slice(name_start, s.pos)
+                    .get_or("")
+
+                if name == "YAML":
+                    fetch_yaml_directive(s, start)
+                else if name == "TAG":
+                    fetch_tag_directive(s, start)
+                else:
+                    match scan_printable_to_eol(s):
+                        Err(err):
+                            Err(err)
+                        Ok((after, _)):
+                            done = if after.pos < after.size:
+                                advance_break(after)
+                            else:
+                                after
+
+                            Ok(
+                                push_token({ done | allow_simple_key = True }, {
+                                    offset = start,
+                                    kind = ReservedDirective(name)
+                                })
+                            )
+
+
+private pure func scan_tag_handle(
+    scanner: Scanner,
+    is_directive: Bool
+) -> Result[(Scanner, String), ScanError]:
+    start = scanner.pos
+
+    if (scanner.pos >= scanner.size).or(byte_at_or(scanner.source, scanner.pos) != BANG):
+        kind: ScanErrorKind = if is_directive:
+            InvalidDirective
+        else:
+            InvalidTag
+
+        fail(start, kind)
+    else:
+        var s = advance_ascii(scanner, 1)
+
+        if (s.pos < s.size).and(byte_at_or(s.source, s.pos) == BANG):
+            Ok((advance_ascii(s, 1), "!!"))
+        else:
+            word_start = s.pos
+
+            while (s.pos < s.size).and(is_word_byte(byte_at_or(s.source, s.pos))):
+                s = advance_ascii(s, 1)
+
+            if (s.pos < s.size).and(byte_at_or(s.source, s.pos) == BANG):
+                s = advance_ascii(s, 1)
+
+                Ok(
+                    (
+                        s,
+                        s.source
+                            .byte_slice(start, s.pos)
+                            .get_or("!")
+                    )
+                )
+            else if is_directive:
+                if s.pos == word_start:
+                    Ok((s, "!"))
+                else:
+                    fail(start, InvalidDirective)
+            else:
+                Ok((advance_ascii(scanner, 1), "!"))
+
+
+-- Percent-decodes `%XX` sequences in a tag shorthand suffix, validating UTF-8.
+private pure func decode_tag_suffix(
+    raw: String,
+    tag_start: Int,
+    suffix_start: Int
+) -> Result[String, ScanError]:
+    var out: List[UInt8] = []
+    var i = 0
+    len = raw.byte_length()
+    var failure: Option[ScanError] = None
+
+    while i < len:
+        b = byte_at_or(raw, i)
+
+        if b == PERCENT:
+            if i + 2 >= len:
+                failure = Some({ offset = suffix_start + i, kind = InvalidTag })
+                break
+
+            match (hex_digit(byte_at_or(raw, i + 1)), hex_digit(byte_at_or(raw, i + 2))):
+                (Some(hi), Some(lo)):
+                    out = out.append(
+                        (hi * 16 + lo)
+                            .to_uint8()
+                            .get_or(0)
+                    )
+
+                    i = i + 3
+                _:
+                    failure = Some({ offset = suffix_start + i, kind = InvalidTag })
+                    break
+        else:
+            out = out.append(b)
+            i = i + 1
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            match from_list(out).to_text():
+                Some(text): Ok(text)
+                None: fail(tag_start, InvalidTag)
+
+
+private pure func is_tag_terminator(s: String, size: Int, pos: Int) -> Bool:
+    is_blank_or_break(s, size, pos).or(is_flow_indicator(byte_at_or(s, pos)))
+
+
+private pure func fetch_tag(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 ?= save_simple_key(scanner, False)
+    s1 = { s0 | allow_simple_key = False, in_doc_prefix = False }
+    start = s1.pos
+
+    if (s1.pos + 1 < s1.size).and(byte_at_or(s1.source, s1.pos + 1) == LT):
+        -- Verbatim `!<uri>`: ns-uri-char+ (with valid `%XX`), no decoding, disallow `!<>` and `!<!>`.
+        match scan_uri_chars(advance_ascii(s1, 2), InvalidTag):
+            Err(err):
+                Err(err)
+            Ok((s_uri, uri)):
+                if (
+                    uri
+                        .is_empty()
+                        .or(s_uri.pos >= s_uri.size)
+                        .or(byte_at_or(s_uri.source, s_uri.pos) != GT)
+                ):
+                    fail(start, InvalidTag)
+                else:
+                    s = advance_ascii(s_uri, 1)
+
+                    if (uri == "!").or(is_tag_terminator(s.source, s.size, s.pos).not()):
+                        fail(start, InvalidTag)
+                    else:
+                        Ok(push_token(s, { offset = start, kind = Tag(TagToken.Verbatim(uri)) }))
+    else if is_tag_terminator(s1.source, s1.size, s1.pos + 1):
+        Ok(push_token(advance_ascii(s1, 1), { offset = start, kind = Tag(TagToken.NonSpecific) }))
+    else:
+        match scan_tag_handle(s1, False):
+            Err(err):
+                Err(err)
+            Ok((s_after, handle)):
+                var s = s_after
+                suffix_start = s.pos
+
+                while (s.pos < s.size).and(is_tag_byte(byte_at_or(s.source, s.pos))):
+                    s = advance_ascii(s, 1)
+
+                if s.pos == suffix_start:
+                    fail(start, InvalidTag)
+                else if is_tag_terminator(s.source, s.size, s.pos).not():
+                    fail(s.pos, InvalidTag)
+                else:
+                    raw_suffix = s.source
+                        .byte_slice(suffix_start, s.pos)
+                        .get_or("")
+
+                    match decode_tag_suffix(raw_suffix, start, suffix_start):
+                        Err(err):
+                            Err(err)
+                        Ok(decoded):
+                            Ok(
+                                push_token(s, {
+                                    offset = start,
+                                    kind = Tag(TagToken.Shorthand(handle, decoded))
+                                })
+                            )
+
+
+private pure func fetch_anchor(scanner: Scanner, is_alias: Bool) -> Result[Scanner, ScanError]:
+    s0 ?= save_simple_key(scanner, False)
+    s1 = { s0 | allow_simple_key = False, in_doc_prefix = False }
+    start = s1.pos
+    var s = advance_ascii(s1, 1)
+    name_start = s.pos
+    var failure: Option[ScanError] = None
+
+    while (s.pos < s.size).and(is_tag_terminator(s.source, s.size, s.pos).not()):
+        cp_start = s.pos
+        (next, cp) = advance_char(s)
+
+        if is_printable_nb(cp).not():
+            failure = Some({ offset = cp_start, kind = InvalidCharacter })
+            break
+
+        s = next
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            if s.pos == name_start:
+                fail(start, InvalidAnchor)
+            else:
+                name = s.source
+                    .byte_slice(name_start, s.pos)
+                    .get_or("")
+
+                kind = if is_alias:
+                    TokenKind.Alias(name)
+                else:
+                    TokenKind.Anchor(name)
+
+                Ok(push_token(s, { offset = start, kind = kind }))
+
+
+private pure func fetch_document_indicator(
+    scanner: Scanner,
+    is_start: Bool
+) -> Result[Scanner, ScanError]:
+    s0 = unwind_indent(scanner, -1)
+    s1 ?= remove_simple_key(s0)
+    start = s1.pos
+    s2 = advance_ascii(set_top_stale_key(s1, None), 3)
+
+    if is_start.not():
+        (after_b, _) = skip_blanks(s2)
+
+        if (
+            (after_b.pos < after_b.size)
+                .and(is_break_byte(byte_at_or(after_b.source, after_b.pos)).not())
+                .and(byte_at_or(after_b.source, after_b.pos) != HASH)
+        ):
+            fail(after_b.pos, TrailingData)
+        else:
+            s3 = { s2 |
+                allow_simple_key = False,
+                in_doc_prefix = True,
+                no_block_collection_line = -1
+            }
+
+            Ok(push_token(s3, { offset = start, kind = TokenKind.DocumentEnd }))
+    else:
+        s3 = { s2 |
+            allow_simple_key = False,
+            in_doc_prefix = False,
+            no_block_collection_line = s2.line
+        }
+
+        Ok(push_token(s3, { offset = start, kind = TokenKind.DocumentStart }))
+
+
+private pure func fetch_flow_collection_start(
+    scanner: Scanner,
+    is_mapping: Bool
+) -> Result[Scanner, ScanError]:
+    s0 ?= save_simple_key(scanner, True)
+    s1 = mark_simple_key_json_like(s0)
+    start = s1.pos
+    s2 = advance_ascii(s1, 1)
+
+    s3 = { s2 |
+        flow_level = s2.flow_level + 1,
+        simple_keys = s2.simple_keys.append(NO_SIMPLE_KEY),
+        flow_explicit_keys = s2.flow_explicit_keys.append(False),
+        stale_key_offsets = s2.stale_key_offsets.append(None),
+        allow_simple_key = True,
+        in_doc_prefix = False
+    }
+
+    kind = if is_mapping:
+        TokenKind.FlowMappingStart
+    else:
+        TokenKind.FlowSequenceStart
+
+    Ok(push_token(s3, { offset = start, kind = kind }))
+
+
+private pure func fetch_flow_collection_end(
+    scanner: Scanner,
+    is_mapping: Bool
+) -> Result[Scanner, ScanError]:
+    s0 ?= remove_simple_key(scanner)
+    start = s0.pos
+    s1 = advance_ascii(s0, 1)
+
+    s2 = if s1.flow_level > 0:
+        { s1 |
+            flow_level = s1.flow_level - 1,
+            simple_keys = s1.simple_keys.slice(0, s1.simple_keys.length() - 1),
+            flow_explicit_keys = s1.flow_explicit_keys.slice(0, s1.flow_explicit_keys.length() - 1),
+            stale_key_offsets = s1.stale_key_offsets.slice(0, s1.stale_key_offsets.length() - 1),
+            allow_simple_key = False,
+            in_doc_prefix = False
+        }
+    else:
+        { s1 | allow_simple_key = False, in_doc_prefix = False }
+
+    kind = if is_mapping:
+        TokenKind.FlowMappingEnd
+    else:
+        TokenKind.FlowSequenceEnd
+
+    Ok(push_token(s2, { offset = start, kind = kind }))
+
+
+private pure func fetch_flow_entry(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 ?= remove_simple_key(scanner)
+    start = s0.pos
+    s1 = set_top_stale_key(set_top_flow_explicit(advance_ascii(s0, 1), False), None)
+
+    Ok(
+        push_token({ s1 | allow_simple_key = True, in_doc_prefix = False }, {
+            offset = start,
+            kind = FlowEntry
+        })
+    )
+
+
+private pure func finish_block_indicator(
+    scanner: Scanner,
+    start: Int,
+    collection_kind: TokenKind,
+    indicator_kind: TokenKind
+) -> Result[Scanner, ScanError]:
+    s0 ?= roll_indent(
+        scanner,
+        scanner.column,
+        -1,
+        collection_kind,
+        start,
+        scanner.tab_after_indicator
+    )
+
+    s1 ?= remove_simple_key(s0)
+    s2 = advance_ascii(set_top_stale_key(s1, None), 1)
+
+    Ok(
+        push_token(
+            { s2 | allow_simple_key = True, in_doc_prefix = False, tab_after_indicator = False },
+            { offset = start, kind = indicator_kind }
+        )
+    )
+
+
+private pure func fetch_block_entry(scanner: Scanner) -> Result[Scanner, ScanError]:
+    start = scanner.pos
+
+    if (
+        scanner.allow_simple_key
+            .not()
+            .or(scanner.no_block_collection_line == scanner.line)
+    ):
+        fail(start, InvalidIndentation)
+    else:
+        finish_block_indicator(scanner, start, BlockSequenceStart, BlockEntry)
+
+
+private pure func fetch_key(scanner: Scanner) -> Result[Scanner, ScanError]:
+    start = scanner.pos
+
+    if scanner.flow_level == 0:
+        if (
+            scanner.allow_simple_key
+                .not()
+                .or(scanner.no_block_collection_line == scanner.line)
+        ):
+            fail(start, InvalidIndentation)
+        else:
+            finish_block_indicator(scanner, start, BlockMappingStart, Key)
+    else:
+        match remove_simple_key(scanner):
+            Err(err):
+                Err(err)
+            Ok(s0):
+                s1 = set_top_stale_key(set_top_flow_explicit(advance_ascii(s0, 1), True), None)
+
+                Ok(
+                    push_token({ s1 | allow_simple_key = False, in_doc_prefix = False }, {
+                        offset = start,
+                        kind = Key
+                    })
+                )
+
+
+private pure func finish_simple_value(
+    scanner: Scanner,
+    sk: SimpleKey,
+    start: Int
+) -> Result[Scanner, ScanError]:
+    s0 = set_top_stale_key(set_top_simple_key(scanner, NO_SIMPLE_KEY), None)
+    insert_idx = s0.token_head + (sk.token_number - s0.tokens_parsed)
+    s1 = insert_token_at(s0, insert_idx, { offset = sk.offset, kind = Key })
+
+    s2_res: Result[Scanner, ScanError] = if (s1.flow_level == 0).and(
+        current_indent(s1) < sk.column
+    ):
+        if s1.no_block_collection_line == sk.line:
+            fail(sk.offset, InvalidIndentation)
+        else:
+            roll_indent(s1, sk.column, insert_idx, BlockMappingStart, sk.offset, sk.tab_before_key)
+    else:
+        Ok(s1)
+
+    s2 ?= s2_res
+    s3 = advance_ascii(s2, 1)
+
+    no_block_line = if s3.flow_level == 0:
+        s3.line
+    else:
+        s3.no_block_collection_line
+
+    next = { s3 |
+        allow_simple_key = False,
+        in_doc_prefix = False,
+        tab_after_indicator = False,
+        no_block_collection_line = no_block_line
+    }
+
+    Ok(push_token(next, { offset = start, kind = Value }))
+
+
+private pure func fetch_value(scanner: Scanner) -> Result[Scanner, ScanError]:
+    start = scanner.pos
+    sk = top_simple_key(scanner)
+
+    if sk.possible:
+        if is_simple_key_stale(scanner, sk):
+            fail(sk.offset, InvalidSimpleKey)
+        else:
+            finish_simple_value(scanner, sk, start)
+    else if scanner.flow_level == 0:
+        if scanner.allow_simple_key.not():
+            match top_stale_key(scanner):
+                Some(off): fail(off, InvalidSimpleKey)
+                None: fail(start, ExpectedValue)
+        else if scanner.no_block_collection_line == scanner.line:
+            fail(start, InvalidIndentation)
+        else:
+            match roll_indent(
+                scanner,
+                scanner.column,
+                -1,
+                BlockMappingStart,
+                start,
+                scanner.tab_after_indicator
+            ):
+                Err(err):
+                    Err(err)
+                Ok(s0):
+                    s1 = advance_ascii(set_top_stale_key(s0, None), 1)
+
+                    -- YAML 1.2.2 [195] explicit value (`? a\n: - b` or `: - b`) permits
+                    -- compact block collections on the same line, unlike implicit `[194]`.
+                    next = { s1 |
+                        allow_simple_key = True,
+                        in_doc_prefix = False,
+                        tab_after_indicator = False
+                    }
+
+                    Ok(push_token(next, { offset = start, kind = Value }))
+    else if top_flow_explicit(scanner).or(scanner.allow_simple_key):
+        s1 = set_top_stale_key(set_top_flow_explicit(advance_ascii(scanner, 1), False), None)
+
+        Ok(
+            push_token({ s1 | allow_simple_key = False, in_doc_prefix = False }, {
+                offset = start,
+                kind = Value
+            })
+        )
+    else:
+        fail(top_stale_key(scanner).get_or(start), InvalidSimpleKey)
+
+
+-- === Block scalars (`|` and `>`) ===
+
+private fixed union Chomp:
+    Clip
+    Strip
+    Keep
+
+
+private pure func parse_block_scalar_header(
+    scanner: Scanner
+) -> Result[(Scanner, Chomp, Int), ScanError]:
+    var s = advance_ascii(scanner, 1)
+    var chomp: Option[Chomp] = None
+    var explicit_indent = 0
+    var failure: Option[ScanError] = None
+
+    while (s.pos < s.size).and(is_blank_or_break(s.source, s.size, s.pos).not()):
+        b = byte_at_or(s.source, s.pos)
+
+        if (b == DASH).and(chomp.is_none()):
+            chomp = Some(Strip)
+            s = advance_ascii(s, 1)
+        else if (b == PLUS).and(chomp.is_none()):
+            chomp = Some(Keep)
+            s = advance_ascii(s, 1)
+        else if (
+            (b >= DIGIT_0 + 1)
+                .and(b <= DIGIT_9)
+                .and(explicit_indent == 0)
+        ):
+            explicit_indent = (b - DIGIT_0).to_int()
+            s = advance_ascii(s, 1)
+        else:
+            failure = Some({ offset = s.pos, kind = InvalidBlockScalarHeader })
+            break
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            (s1, blanks) = skip_blanks(s)
+
+            saw_blank = blanks
+                .is_empty()
+                .not()
+
+            if (s1.pos < s1.size).and(byte_at_or(s1.source, s1.pos) == HASH):
+                if saw_blank.not():
+                    fail(s1.pos, InvalidBlockScalarHeader)
+                else:
+                    match scan_printable_to_eol(s1):
+                        Err(err):
+                            Err(err)
+                        Ok((after, _)):
+                            done = if after.pos < after.size:
+                                advance_break(after)
+                            else:
+                                after
+
+                            Ok((done, chomp.get_or(Clip), explicit_indent))
+            else if (s1.pos >= s1.size).or(is_break_byte(byte_at_or(s1.source, s1.pos))):
+                done = if s1.pos < s1.size:
+                    advance_break(s1)
+                else:
+                    s1
+
+                Ok((done, chomp.get_or(Clip), explicit_indent))
+            else:
+                fail(s1.pos, InvalidBlockScalarHeader)
+
+
+private pure func count_leading_spaces(s: String, size: Int, pos: Int) -> Int:
+    var p = pos
+
+    while (p < size).and(byte_at_or(s, p) == SPACE):
+        p = p + 1
+
+    p - pos
+
+
+private pure func flush_block_breaks(
+    out: String,
+    trailing_breaks: Int,
+    has_content: Bool,
+    fold_now: Bool
+) -> String:
+    if has_content.and(fold_now):
+        if trailing_breaks == 1:
+            out + " "
+        else:
+            append_newlines(out, trailing_breaks - 1)
+    else:
+        append_newlines(out, trailing_breaks)
+
+
+private pure func fetch_block_scalar(scanner: Scanner, folded: Bool) -> Result[Scanner, ScanError]:
+    s0 ?= remove_simple_key(scanner)
+    start = s0.pos
+    header ?= parse_block_scalar_header(s0)
+    (s_body, chomp, explicit_indent) = header
+    var s = s_body
+    parent = current_indent(s)
+    min_indent = (parent + 1).max(0)
+
+    -- Explicit indent uses `max(parent, 0) + explicit` (so root `|2` has indent 2).
+    var content_indent = if explicit_indent > 0:
+        parent.max(0) + explicit_indent
+    else:
+        -1
+
+    -- Phase 1: scan leading empty lines until `content_indent` is known or content begins.
+    var trailing_breaks = 0
+    var max_empty_spaces = 0
+    var max_empty_offset = s.pos
+    var failure: Option[ScanError] = None
+
+    while s.pos < s.size:
+        spaces = count_leading_spaces(s.source, s.size, s.pos)
+        after_sp = s.pos + spaces
+
+        if (after_sp >= s.size).or(is_break_byte(byte_at_or(s.source, after_sp))):
+            if (content_indent >= 0).and(spaces > content_indent):
+                break
+
+            if spaces > max_empty_spaces:
+                max_empty_spaces = spaces
+                max_empty_offset = s.pos
+
+            s = advance_ascii(s, spaces)
+
+            if s.pos < s.size:
+                s = advance_break(s)
+                trailing_breaks = trailing_breaks + 1
+            else:
+                break
+        else:
+            if (spaces == 0).and(is_doc_marker_at(s.source, s.size, s.pos)):
+                break
+
+            if content_indent < 0:
+                if spaces < min_indent:
+                    break
+
+                if max_empty_spaces > spaces:
+                    failure = Some({
+                        offset = max_empty_offset,
+                        kind = InvalidBlockScalarIndentation
+                    })
+
+                    break
+
+                content_indent = spaces
+            else if spaces < content_indent:
+                break
+
+            break
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            var out = ""
+            var has_content = False
+            var prev_more_indented = False
+
+            -- Phase 2: scan content lines at or above `content_indent`.
+            if content_indent >= 0:
+                while s.pos < s.size:
+                    spaces = count_leading_spaces(s.source, s.size, s.pos)
+                    after_sp = s.pos + spaces
+
+                    if (spaces == 0).and(is_doc_marker_at(s.source, s.size, s.pos)):
+                        break
+
+                    is_space_only = (after_sp >= s.size).or(
+                        is_break_byte(byte_at_or(s.source, after_sp))
+                    )
+
+                    if is_space_only.and(spaces <= content_indent):
+                        s = advance_ascii(s, spaces)
+
+                        if s.pos < s.size:
+                            s = advance_break(s)
+                            trailing_breaks = trailing_breaks + 1
+                        else:
+                            break
+                    else if spaces < content_indent:
+                        break
+                    else:
+                        s = advance_ascii(s, content_indent)
+                        more_indented = is_space_only.or(is_blank_byte(byte_at_or(s.source, s.pos)))
+
+                        fold_now = folded
+                            .and(prev_more_indented.not())
+                            .and(more_indented.not())
+
+                        out = flush_block_breaks(out, trailing_breaks, has_content, fold_now)
+                        trailing_breaks = 0
+
+                        match scan_printable_to_eol(s):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok((after_line, line_text)):
+                                s = after_line
+                                out = out + line_text
+                                has_content = True
+                                prev_more_indented = more_indented
+
+                                if s.pos < s.size:
+                                    s = advance_break(s)
+                                    trailing_breaks = 1
+
+            match failure:
+                Some(err):
+                    Err(err)
+                None:
+                    match chomp:
+                        Strip:
+                            void
+                        Clip:
+                            if has_content.and(trailing_breaks > 0):
+                                out = out + "\n"
+                        Keep:
+                            out = append_newlines(out, trailing_breaks)
+
+                    style = if folded:
+                        ScalarStyle.Folded
+                    else:
+                        ScalarStyle.Literal
+
+                    next = { s | allow_simple_key = s.flow_level == 0, in_doc_prefix = False }
+                    Ok(push_token(next, { offset = start, kind = Scalar(style, out) }))
+
+
+-- === Quoted scalars (`'...'` and `"..."`) ===
+
+private pure func scan_hex_codepoint(
+    scanner: Scanner,
+    count: Int
+) -> Result[(Scanner, Int), ScanError]:
+    var s = scanner
+    var val = 0
+    var failure: Option[ScanError] = None
+
+    for _ in 0..count:
+        if s.pos >= s.size:
+            failure = Some({ offset = s.pos, kind = ExpectedHexDigits })
+            break
+
+        match hex_digit(byte_at_or(s.source, s.pos)):
+            Some(d):
+                val = val * 16 + d
+                s = advance_ascii(s, 1)
+            None:
+                failure = Some({ offset = s.pos, kind = ExpectedHexDigits })
+                break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok((s, val))
+
+
+private pure func skip_flow_line_prefix(
+    scanner: Scanner,
+    min_indent: Int,
+    quote_start: Int
+) -> Result[Scanner, ScanError]:
+    var s = scanner
+
+    while (s.pos < s.size).and(byte_at_or(s.source, s.pos) == SPACE):
+        s = advance_ascii(s, 1)
+
+    if (s.column == 0).and(is_doc_marker_at(s.source, s.size, s.pos)):
+        fail(quote_start, UnclosedString)
+    else if (s.pos < s.size).and(is_break_byte(byte_at_or(s.source, s.pos)).not()):
+        if s.column < min_indent:
+            kind: ScanErrorKind = if byte_at_or(s.source, s.pos) == TAB:
+                InvalidTabIndentation
+            else:
+                InvalidIndentation
+
+            fail(s.pos, kind)
+        else:
+            (s1, _) = skip_blanks(s)
+            Ok(s1)
+    else:
+        Ok(s)
+
+
+-- Folds one or more unescaped line breaks inside a quoted scalar (shared by `'...'` and `"..."`).
+private pure func fold_quoted_breaks(
+    scanner: Scanner,
+    min_indent: Int,
+    quote_start: Int
+) -> Result[(Scanner, String), ScanError]:
+    var s = scanner
+    var breaks = 0
+    var failure: Option[ScanError] = None
+
+    while (s.pos < s.size).and(is_break_byte(byte_at_or(s.source, s.pos))):
+        s = advance_break(s)
+        breaks = breaks + 1
+
+        match skip_flow_line_prefix(s, min_indent, quote_start):
+            Ok(after):
+                s = after
+            Err(err):
+                failure = Some(err)
+                break
+
+        if (s.pos < s.size).and(is_break_byte(byte_at_or(s.source, s.pos)).not()):
+            break
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            folded = if breaks == 1:
+                " "
+            else:
+                append_newlines("", breaks - 1)
+
+            Ok((s, folded))
+
+
+private pure func fetch_single_quoted(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 ?= save_simple_key(scanner, True)
+    s1 = mark_simple_key_json_like(s0)
+    start = s1.pos
+    min_indent = current_indent(s1) + 1
+    var s = advance_ascii(s1, 1)
+    var out = ""
+    var pending_spaces = ""
+    var failure: Option[ScanError] = None
+    var closed = False
+
+    while s.pos < s.size:
+        b = byte_at_or(s.source, s.pos)
+
+        if b == SQUOTE:
+            if (s.pos + 1 < s.size).and(byte_at_or(s.source, s.pos + 1) == SQUOTE):
+                out = out + pending_spaces + "'"
+                pending_spaces = ""
+                s = advance_ascii(s, 2)
+            else:
+                out = out + pending_spaces
+                s = advance_ascii(s, 1)
+                closed = True
+                break
+        else if is_blank_byte(b):
+            (s_after, blanks) = skip_blanks(s)
+            pending_spaces = pending_spaces + blanks
+            s = s_after
+        else if is_break_byte(b):
+            pending_spaces = ""
+
+            match fold_quoted_breaks(s, min_indent, start):
+                Err(err):
+                    failure = Some(err)
+                    break
+                Ok((s_after, folded)):
+                    out = out + folded
+                    s = s_after
+        else:
+            cp_start = s.pos
+            (next, cp) = advance_char(s)
+
+            if is_nb_json(cp).not():
+                failure = Some({ offset = cp_start, kind = InvalidCharacter })
+                break
+
+            out = (
+                out
+                + pending_spaces
+                + s.source
+                    .byte_slice(cp_start, next.pos)
+                    .get_or("")
+            )
+
+            pending_spaces = ""
+            s = next
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            if closed.not():
+                fail(start, UnclosedString)
+            else:
+                next = { s | allow_simple_key = False, in_doc_prefix = False }
+                Ok(push_token(next, { offset = start, kind = Scalar(SingleQuoted, out) }))
+
+
+private pure func decode_short_escape(b: UInt8) -> Option[String]:
+    match b.to_int():
+        48: from_codepoint(0)
+        97: from_codepoint(7)
+        98: from_codepoint(8)
+        116 | 9: Some("\t")
+        110: Some("\n")
+        118: from_codepoint(11)
+        102: from_codepoint(12)
+        114: Some("\r")
+        101: from_codepoint(27)
+        32: Some(" ")
+        34: Some("\"")
+        47: Some("/")
+        92: Some("\\")
+        78: from_codepoint(133)
+        95: from_codepoint(160)
+        76: from_codepoint(8232)
+        80: from_codepoint(8233)
+        _: None
+
+
+private pure func scan_escaped_break(
+    scanner: Scanner,
+    min_indent: Int,
+    quote_start: Int
+) -> Result[(Scanner, String), ScanError]:
+    s1 ?= skip_flow_line_prefix(advance_break(scanner), min_indent, quote_start)
+    var s = s1
+    var empty_lines = 0
+    var failure: Option[ScanError] = None
+
+    while (s.pos < s.size).and(is_break_byte(byte_at_or(s.source, s.pos))):
+        s = advance_break(s)
+        empty_lines = empty_lines + 1
+
+        match skip_flow_line_prefix(s, min_indent, quote_start):
+            Ok(after):
+                s = after
+            Err(err):
+                failure = Some(err)
+                break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok((s, append_newlines("", empty_lines)))
+
+
+private pure func scan_hex_escape(
+    scanner: Scanner,
+    slash: Int,
+    esc: UInt8
+) -> Result[(Scanner, String), ScanError]:
+    digits = if esc == LOWER_X:
+        2
+    else if esc == LOWER_U:
+        4
+    else:
+        8
+
+    hex_res ?= scan_hex_codepoint(advance_ascii(scanner, 1), digits)
+    (s_hex, first) = hex_res
+
+    if (esc == LOWER_U).and((first >= SURROGATE_HIGH_MIN).and(first <= SURROGATE_HIGH_MAX)):
+        has_lo = (s_hex.pos + 1 < s_hex.size)
+            .and(byte_at_or(s_hex.source, s_hex.pos) == BACKSLASH)
+            .and(byte_at_or(s_hex.source, s_hex.pos + 1) == LOWER_U)
+
+        if has_lo.not():
+            fail(slash, InvalidUnicodeScalar)
+        else:
+            match scan_hex_codepoint(advance_ascii(s_hex, 2), 4):
+                Err(err):
+                    Err(err)
+                Ok((s_lo, second)):
+                    if (second >= SURROGATE_LOW_MIN).and(second <= SURROGATE_LOW_MAX):
+                        combined = (
+                            SUPPLEMENTARY_BASE
+                            + (first - SURROGATE_HIGH_MIN) * 1024
+                            + (second - SURROGATE_LOW_MIN)
+                        )
+
+                        match from_codepoint(combined):
+                            Some(ch): Ok((s_lo, ch))
+                            None: fail(slash, InvalidUnicodeScalar)
+                    else:
+                        fail(slash, InvalidUnicodeScalar)
+    else:
+        match from_codepoint(first):
+            Some(ch): Ok((s_hex, ch))
+            None: fail(slash, InvalidUnicodeScalar)
+
+
+private pure func scan_double_escape(
+    scanner: Scanner,
+    slash: Int,
+    min_indent: Int,
+    quote_start: Int
+) -> Result[(Scanner, String), ScanError]:
+    if scanner.pos >= scanner.size:
+        fail(slash, ExpectedEscape)
+    else:
+        esc = byte_at_or(scanner.source, scanner.pos)
+
+        if is_break_byte(esc):
+            scan_escaped_break(scanner, min_indent, quote_start)
+        else if (
+            (esc == LOWER_X)
+                .or(esc == LOWER_U)
+                .or(esc == UPPER_U)
+        ):
+            scan_hex_escape(scanner, slash, esc)
+        else:
+            match decode_short_escape(esc):
+                Some(ch): Ok((advance_ascii(scanner, 1), ch))
+                None: fail(slash, ExpectedEscape)
+
+
+private pure func fetch_double_quoted(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 ?= save_simple_key(scanner, True)
+    s1 = mark_simple_key_json_like(s0)
+    start = s1.pos
+    min_indent = current_indent(s1) + 1
+    var s = advance_ascii(s1, 1)
+    var out = ""
+    var pending_spaces = ""
+    var failure: Option[ScanError] = None
+    var closed = False
+
+    while s.pos < s.size:
+        b = byte_at_or(s.source, s.pos)
+
+        if b == DQUOTE:
+            out = out + pending_spaces
+            s = advance_ascii(s, 1)
+            closed = True
+            break
+        else if b == BACKSLASH:
+            slash = s.pos
+
+            match scan_double_escape(advance_ascii(s, 1), slash, min_indent, start):
+                Err(err):
+                    failure = Some(err)
+                    break
+                Ok((s_after, ch)):
+                    out = out + pending_spaces + ch
+                    pending_spaces = ""
+                    s = s_after
+        else if is_blank_byte(b):
+            (s_after, blanks) = skip_blanks(s)
+            pending_spaces = pending_spaces + blanks
+            s = s_after
+        else if is_break_byte(b):
+            pending_spaces = ""
+
+            match fold_quoted_breaks(s, min_indent, start):
+                Err(err):
+                    failure = Some(err)
+                    break
+                Ok((s_after, folded)):
+                    out = out + folded
+                    s = s_after
+        else:
+            cp_start = s.pos
+            (next, cp) = advance_char(s)
+
+            if is_nb_json(cp).not():
+                failure = Some({ offset = cp_start, kind = InvalidCharacter })
+                break
+
+            out = (
+                out
+                + pending_spaces
+                + s.source
+                    .byte_slice(cp_start, next.pos)
+                    .get_or("")
+            )
+
+            pending_spaces = ""
+            s = next
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            if closed.not():
+                fail(start, UnclosedString)
+            else:
+                next = { s | allow_simple_key = False, in_doc_prefix = False }
+                Ok(push_token(next, { offset = start, kind = Scalar(DoubleQuoted, out) }))
+
+
+-- === Plain scalars ===
+
+private pure func is_plain_stop_colon(s: String, size: Int, pos: Int, flow: Bool) -> Bool:
+    if byte_at_or(s, pos) != COLON:
+        False
+    else if is_blank_or_break(s, size, pos + 1):
+        True
+    else:
+        flow.and(is_flow_indicator(byte_at_or(s, pos + 1)))
+
+
+private pure func probe_plain_continuation(
+    scanner: Scanner,
+    flow: Bool,
+    min_indent: Int
+) -> Option[(Scanner, Int)]:
+    var probe = scanner
+    var breaks = 0
+    var stopped = False
+
+    while probe.pos < probe.size:
+        if is_break_byte(byte_at_or(probe.source, probe.pos)):
+            probe = advance_break(probe)
+            breaks = breaks + 1
+        else:
+            while (probe.pos < probe.size).and(byte_at_or(probe.source, probe.pos) == SPACE):
+                probe = advance_ascii(probe, 1)
+
+            if probe.column >= min_indent:
+                (after_b, _) = skip_blanks(probe)
+                probe = after_b
+
+            if probe.pos >= probe.size:
+                stopped = True
+                break
+
+            if is_break_byte(byte_at_or(probe.source, probe.pos)):
+                continue
+
+            nb = byte_at_or(probe.source, probe.pos)
+
+            if nb == TAB:
+                if rest_of_line_blank_or_comment(probe.source, probe.size, probe.pos):
+                    (after_t, _) = skip_blanks(probe)
+                    probe = after_t
+
+                    if (probe.pos < probe.size).and(byte_at_or(probe.source, probe.pos) == HASH):
+                        stopped = True
+                        break
+
+                    continue
+                else:
+                    stopped = True
+                    break
+
+            if (
+                (nb == HASH)
+                    .or(
+                        (probe.column == 0).and(
+                            is_doc_marker_at(probe.source, probe.size, probe.pos)
+                        )
+                    )
+                    .or(
+                        (flow.not())
+                            .and(probe.column == 0)
+                            .and(is_bom_at(probe.source, probe.size, probe.pos))
+                            .and(is_doc_start_at(probe.source, probe.size, probe.pos + 3))
+                    )
+            ):
+                stopped = True
+                break
+
+            if probe.column < min_indent:
+                stopped = True
+                break
+
+            if is_plain_stop_colon(probe.source, probe.size, probe.pos, flow).or(
+                flow.and(is_flow_indicator(nb))
+            ):
+                stopped = True
+                break
+
+            break
+
+    if stopped.or(probe.pos >= probe.size):
+        None
+    else:
+        Some((probe, breaks))
+
+
+private pure func fetch_plain(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 ?= save_simple_key(scanner, False)
+    start = s0.pos
+    flow = s0.flow_level > 0
+    min_indent = current_indent(s0) + 1
+    var s = s0
+    var out = ""
+    var pending_spaces = ""
+    var pending_breaks = 0
+    var failure: Option[ScanError] = None
+
+    while s.pos < s.size:
+        b = byte_at_or(s.source, s.pos)
+
+        if (b == HASH).and(
+            (
+                pending_spaces
+                    .is_empty()
+                    .not()
+            ).or(pending_breaks > 0)
+        ):
+            break
+
+        if is_plain_stop_colon(s.source, s.size, s.pos, flow).or(flow.and(is_flow_indicator(b))):
+            break
+
+        if is_blank_byte(b):
+            (s_after, blanks) = skip_blanks(s)
+            s = s_after
+
+            if pending_breaks == 0:
+                pending_spaces = pending_spaces + blanks
+        else if is_break_byte(b):
+            pending_spaces = ""
+
+            match probe_plain_continuation(s, flow, min_indent):
+                None:
+                    break
+                Some((probe, breaks)):
+                    s = probe
+                    pending_breaks = pending_breaks + breaks
+        else:
+            cp_start = s.pos
+            (next, cp) = advance_char(s)
+
+            if is_printable_nb(cp).not():
+                failure = Some({ offset = cp_start, kind = InvalidCharacter })
+                break
+
+            if pending_breaks > 0:
+                out = if pending_breaks == 1:
+                    out + " "
+                else:
+                    append_newlines(out, pending_breaks - 1)
+
+                pending_breaks = 0
+                pending_spaces = ""
+            else if (
+                pending_spaces
+                    .is_empty()
+                    .not()
+            ):
+                out = out + pending_spaces
+                pending_spaces = ""
+
+            out = (
+                out
+                + s.source
+                    .byte_slice(cp_start, next.pos)
+                    .get_or("")
+            )
+
+            s = next
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            next = { s | allow_simple_key = False, in_doc_prefix = False }
+            Ok(push_token(next, { offset = start, kind = Scalar(Plain, out) }))
+
+
+-- === Top-level token fetching ===
+
+private pure func fetch_next_token(scanner: Scanner) -> Result[Scanner, ScanError]:
+    s0 ?= scan_to_next_token(scanner)
+    s1 ?= stale_simple_keys(s0)
+    s2 = unwind_indent(s1, s1.column)
+
+    if s2.pos >= s2.size:
+        s3 = unwind_indent(s2, -1)
+
+        match remove_simple_key(s3):
+            Err(err):
+                Err(err)
+            Ok(s4):
+                s5 = { s4 | allow_simple_key = False, stream_end_produced = True }
+                Ok(push_token(s5, { offset = s5.pos, kind = StreamEnd }))
+    else:
+        b = byte_at_or(s2.source, s2.pos)
+        next_blank_or_break = is_blank_or_break(s2.source, s2.size, s2.pos + 1)
+        next_flow = (s2.flow_level > 0).and(is_flow_indicator(byte_at_or(s2.source, s2.pos + 1)))
+
+        if b == PERCENT:
+            if (s2.column == 0).and(s2.flow_level == 0):
+                fetch_directive(s2)
+            else:
+                fail(s2.pos, ExpectedValue)
+        else if (
+            (s2.column == 0)
+                .and(s2.flow_level == 0)
+                .and(is_doc_start_at(s2.source, s2.size, s2.pos))
+        ):
+            fetch_document_indicator(s2, True)
+        else if (
+            (s2.column == 0)
+                .and(s2.flow_level == 0)
+                .and(is_doc_end_at(s2.source, s2.size, s2.pos))
+        ):
+            fetch_document_indicator(s2, False)
+        else if b == LBRACKET:
+            fetch_flow_collection_start(s2, False)
+        else if b == LBRACE:
+            fetch_flow_collection_start(s2, True)
+        else if b == RBRACKET:
+            fetch_flow_collection_end(s2, False)
+        else if b == RBRACE:
+            fetch_flow_collection_end(s2, True)
+        else if b == COMMA:
+            fetch_flow_entry(s2)
+        else if (b == DASH).and(next_blank_or_break.or(next_flow)):
+            if s2.flow_level == 0:
+                fetch_block_entry(s2)
+            else:
+                fail(s2.pos, ExpectedValue)
+        else if (b == QUESTION).and(next_blank_or_break.or(next_flow)):
+            fetch_key(s2)
+        else if (b == COLON).and(
+            next_blank_or_break.or(
+                next_flow.or(
+                    (s2.flow_level > 0).and(
+                        (top_simple_key(s2).possible.and(top_simple_key(s2).json_like)).or(
+                            top_stale_key(s2).is_some()
+                        )
+                    )
+                )
+            )
+        ):
+            fetch_value(s2)
+        else if b == STAR:
+            fetch_anchor(s2, True)
+        else if b == AMP:
+            fetch_anchor(s2, False)
+        else if b == BANG:
+            fetch_tag(s2)
+        else if (b == PIPE).or(b == GT):
+            if s2.flow_level == 0:
+                fetch_block_scalar(s2, b == GT)
+            else:
+                fail(s2.pos, ExpectedValue)
+        else if b == SQUOTE:
+            fetch_single_quoted(s2)
+        else if b == DQUOTE:
+            fetch_double_quoted(s2)
+        else if (b == AT).or(b == BACKTICK):
+            fail(s2.pos, InvalidCharacter)
+        else if b == HASH:
+            fail(s2.pos, TrailingData)
+        else:
+            fetch_plain(s2)
+
+
+private pure func need_more_tokens(scanner: Scanner) -> Bool:
+    if scanner.stream_end_produced:
+        False
+    else if scanner.token_head >= scanner.tokens.length():
+        True
+    else:
+        var waiting = False
+
+        for sk in scanner.simple_keys:
+            if sk.possible.and(sk.token_number == scanner.tokens_parsed):
+                waiting = True
+                break
+
+        waiting
+
+
+private pure func compact_tokens(scanner: Scanner) -> Scanner:
+    if (scanner.token_head == scanner.tokens.length()).or(
+        scanner.token_head >= COMPACT_HEAD_THRESHOLD
+    ):
+        { scanner |
+            tokens = scanner.tokens.slice(scanner.token_head, scanner.tokens.length()),
+            token_head = 0
+        }
+    else:
+        scanner
+
+
+pure func new_scanner(source: String) -> Scanner:
+    {
+        source = source,
+        size = source.byte_length(),
+        pos = 0,
+        line = 0,
+        column = 0,
+        cp_index = 0,
+        flow_level = 0,
+        indents = [-1],
+        simple_keys = [NO_SIMPLE_KEY],
+        flow_explicit_keys = [False],
+        stale_key_offsets = [None],
+        allow_simple_key = True,
+        tokens = [{ offset = 0, kind = StreamStart }],
+        token_head = 0,
+        tokens_parsed = 0,
+        stream_end_produced = False,
+        in_doc_prefix = True,
+        tab_after_indicator = False,
+        no_block_collection_line = -1
+    }
+
+
+pure func peek_token(scanner: Scanner) -> Result[(Scanner, Token), ScanError]:
+    var s = scanner
+    var failure: Option[ScanError] = None
+
+    while need_more_tokens(s):
+        match fetch_next_token(s):
+            Ok(next):
+                s = next
+            Err(err):
+                failure = Some(err)
+                break
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            match s.tokens.get(s.token_head):
+                Some(tok): Ok((s, tok))
+                None: Ok((s, { offset = s.pos, kind = StreamEnd }))
+
+
+pure func next_token(scanner: Scanner) -> Result[(Scanner, Token), ScanError]:
+    peeked ?= peek_token(scanner)
+    (s, tok) = peeked
+
+    advanced = compact_tokens(
+        { s | token_head = s.token_head + 1, tokens_parsed = s.tokens_parsed + 1 }
+    )
+
+    Ok((advanced, tok))

@@ -1,0 +1,1209 @@
+(* Blorp: local selective function imports, scalar bindings, unions and
+   records, tail matches, ordinary type selections and an explicit target library.
+
+   This is a byte-level source grammar. No whitespace is implicit.
+   Dialect: `=` defines a rule; `;` ends it; juxtaposition concatenates;
+   `|` means alternatives; (...) groups; [...] is zero or one occurrence;
+   {...} is zero or more occurrences; quoted strings are literal bytes;
+   "A".."Z" is an inclusive single-byte range; comments use parentheses
+   around asterisks. X - Y excludes the complete strings of Y from X.
+   Grammar literal escapes are \n = LF (0x0A), \r = CR (0x0D), \t = TAB (0x09),
+   \" = double quote (0x22), and \xNN = the byte with hexadecimal value NN.
+   These grammar-literal escapes do not introduce source escapes.
+   EOF succeeds only at the exact end of the source, consuming no byte.
+
+   Lexical contracts:
+   - Identifiers use the longest consecutive identifier byte run.
+   - The parser also bounds how deep a module nests, which the rules below
+     cannot express: one budget of 256 levels along a path. A level is a
+     non-empty bracket pair, a block inside a function's body (the function's
+     own body is free) or inline match arm, a lambda body, the result of a
+     callable type, a header's expression, an interpolation hole, a prefix `-`,
+     an `else if`, a `^`, or a `.` or `[index]` link of a postfix chain. Each
+     other link of an operator chain costs a sixteenth of a level. A link also
+     pushes down the chain's operands already read, and the postfix links of a
+     chain's first operand stay counted for its later operands. Siblings
+     (statements, items, arguments, arms) do not add up.
+   - Every word GRAMMAR 1.4 reserves except `and`, `or`, `not`, `select` and `where`,
+     which are ordinary identifiers here, is reserved: `func`, `pure`, `match`, `var`,
+     `void`, `import`, `type`, `private`, `record`, `union`, `builtin`, `as`,
+     `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `allow`,
+     `disallow`, `mock`, `with`, `assert`, `alias`, `detach`, `foreign`, `from`,
+     `implements`, `resource`, `scoped`, `trait`, `try`, `yield` and `_`.
+     They are symbol tokens. Reserved names report
+     "`word` is a reserved keyword and cannot be used as a name". The words
+     `fixed`, `methods`, `tail_recursive`, `with_compatible`, `concurrent`, `pipeline`,
+     `ensemble`, `guarded`, `by`, `private_create`, `first`, `timeout`, `test`,
+     `template`, `text`, `holes`, `service`, `workers`, `init`, `on`, `action`,
+     `interval`, `release`, `stop`, `held` and the base type names are names in the host
+     too: the syntax recognises them by identity where a declaration, annotation,
+     variant, concurrent_block, pipeline_block, ensemble_block, first_block,
+     deadline_clause, test_declaration, gateway_clause, service_declaration or
+     parameter promise
+     begins, or as a template_declaration's two lines, and they remain valid
+     names elsewhere.
+     Lone `_` is a wildcard token. The lexer also classifies every other
+     identifier by its case (type_name, constant_name, value_name below, or
+     none of them); the parser checks the class of each name it declares, so
+     a name starting with an underscore is a declaration error.
+   - Integer tokens use the longest consecutive run of their base's digits; a
+     number never starts with a sign. `0x` starts a hexadecimal integer and
+     `0b` a binary one; the prefix is lowercase, hexadecimal digits may be
+     either case, and leading zeros after a prefix are kept. `0X`, `0B` and
+     octal `0o` are rejected with teaching diagnostics. `_` may stand only
+     between two digits of a literal's base, in an integer, a Float's integer
+     part, fraction or exponent; a decimal digit outside the base, even after
+     a separator, is a digit error, and a letter after a digit is a rejected
+     suffix. Parsing folds a prefix minus applied directly to a numeric literal
+     into one negative literal (see negative_literal). A decimal literal, or
+     any literal under a folded minus, is a value: parsing rejects decimal
+     leading zeros and values outside
+     -9223372036854775808..9223372036854775807. `-0` has value zero. A
+     hexadecimal or binary literal names bits: parsing rejects one that needs
+     more than 64 bits, leading zeros not counted, and checking fits it to any
+     integer type with at least that many bits, negative in a signed type when
+     it reaches the top bit.
+   - Source Float uses decimal digits with a fraction or exponent, no leading
+     zeros, hexadecimal forms or suffixes. Fractions need digits on both sides
+     of the dot; exponent digits follow optional +/- immediately.
+     Source overflow is rejected; subnormals and underflow to signed zero are
+     accepted. The exponent's sign belongs to its number; every other `+` or
+     `-` is an operator token. The '+' token also separates trait bounds. A dot followed by a digit belongs to a Float token; other dots
+     retain UFCS/field syntax, including `42.identity()` and `1.5.identity()`.
+     A dot directly after a decimal integer must be followed by fraction digits
+     or, after optional spaces, a field or function name; after a hexadecimal
+     or binary integer, only by the name, since those have no fraction.
+   - Equality symbols `==` and `!=` are adjacent two-byte tokens, recognized
+     before assignment `=`. Lone `!`, separated `! =`, `===` and `!==`
+     are invalid.
+   - Ordering symbols `<=` and `>=` are adjacent two-byte tokens, recognized
+     before `<` and `>`; `->` is recognized first, and `a<-1` is `<`, a minus
+     and the literal `1`. `=>` is an adjacent two-byte token that separates a
+     Dict entry's key and value; the parser rejects it anywhere else with the
+     comparison and lambda teaching diagnostic; inside a Dict a missing key
+     or a second `=>` in one entry gets a Dict diagnostic instead. `=<` and
+     `<>` are rejected with teaching diagnostics. The six comparisons do not
+     chain with one another; group an intended nested comparison explicitly.
+   - Arithmetic symbols `+`, `-`, `*`, `/`, `%` and `^` are one-byte tokens, and
+     spacing never changes them: `a-1`, `a -1` and `a - 1` are one
+     subtraction. `->` is recognized before `-`. The spellings `+=`, `-=`,
+     `*=`, `%=`, `/=`, `^=`, `**` and `//` are rejected over both bytes with
+     teaching diagnostics.
+   - Arrow bytes stay adjacent, as do the two dots of `..`; `0..n` is an
+     integer, the range symbol and a name. Spaces occur only where these rules permit.
+   - Identifiers remain ASCII; comments, documentation blocks and quoted values
+     admit valid UTF-8 (with comment exclusions for C1 controls, Unicode line
+     and paragraph separators, and Unicode 16.0 format characters). CR is
+     unsupported as a raw byte, including in comments, doc blocks and quotes.
+   - A `|` that is the first byte after a line's indentation, including a
+     continuation line inside brackets, starts a pipe String: the text after
+     each marker, verbatim, joined with LF, with no escapes. The literal
+     continues on the next line when that line starts with the first marker
+     line's exact indentation bytes and then `|`. The text starts after the
+     single marker, so `||` yields one `|`; `${expression}` opens a hole. The last
+     line's LF is the line's NEWLINE. Pipe text admits tabs, printable bytes
+     and UTF-8.
+   - A name that is not a reserved word, followed by nothing but spaces and
+     its LF, starts a multi-line template literal when the next line starts
+     with `|` after indentation deeper than both the line holding the name and
+     the innermost open level. Its marker lines lex as a pipe String's, from
+     an opening that spans the name, and its last LF is the line's NEWLINE.
+     Markers no deeper leave the name a value and start a pipe String on a
+     line of their own.
+   - The word `raw` in that position starts a raw block instead of a template
+     literal: the same marker lines, one token spanning `raw` to the block's
+     end, but `${` is text. `raw` followed directly by a quote is an error,
+     and no template can be named `raw`.
+   - A Char literal is one character or one escape pair between single
+     quotes on one line. The lexer produces the token; the parser rejects it
+     until the Char type exists.
+   - Quoted String values occupy one physical line. Nine fixed escapes and
+     \u{H} with one to six hexadecimal digits are accepted. Unicode escapes
+     must denote scalars through 10FFFF, excluding D800..DFFF. Raw UTF-8 must
+     use shortest scalar encodings. No normalization occurs. A String's length
+     counts Unicode scalar values and its byte_length UTF-8 bytes; internal
+     spans count UTF-8 bytes, and rendered diagnostic columns count 1-based
+     scalar values. Raw ASCII controls and DEL are unsupported inside quotes.
+   - Quoted and pipe Strings admit `${expression}` holes. Each hole holds
+     exactly one expression on one physical line; its braces balance record
+     braces and ignore braces inside plain quoted or Char tokens. Interpolated
+     Strings cannot occur inside holes. Hole expressions must have type String;
+     Int and Float require explicit to_string calls. Raw blocks keep `${` text.
+     Holes evaluate once in written order. Checking balances existing binary
+     String concat operations, so allocation association differs from a left fold.
+     Interpolation is not a String pattern, builtin label or closed initializer.
+   - `--` starts a single-line comment ending before LF or EOF; `->` still
+     forms an arrow. Directly after a value-ending token (a name, a literal, `void`,
+     `)`, `]` or `}`) `--` is rejected, so `a--1` cannot silently read as `a`;
+     write `a - -1`, or a space before the comment. After `(`, `[`, `,`, an
+     operator or a space it is a comment.
+   - A line holding only `---` at column 1, with optional trailing spaces,
+     opens a documentation block that the next such line closes. The block
+     is trivia; its text admits the same bytes and UTF-8 scalars as `--`
+     comments (`comment_byte`). `----` is a comment, but a comment that is
+     exactly `---` and then text on its line, such as `--- Returns one`, is an
+     error: it would silently be a comment. An unterminated block is an error
+     at its opening fence.
+   - Blank, whitespace-only and comment-only lines are lexical trivia. Their
+     indentation has no layout meaning. Only lines containing code produce
+     layout tokens, retaining their original byte offsets (see Layout below).
+
+   Syntax accepts an unreserved identifier in each declared position, in the form
+   that position requires (see type_name, constant_name and value_name).
+   `fixed` is a contextual word in record and union declaration headers and remains a valid
+   function, parameter or field name elsewhere; the reserved
+   words listed under Lexical contract remain keyword tokens.
+   Import blocks precede the module's declarations and select functions by their declared names from explicit ./ or leading
+   ../ paths, or bare paths under an explicitly supplied target-library root.
+   Paths omit .brp and contain adjacent identifier components; interior
+   dot segments, wildcards and reexports are unsupported. `path as alias`
+   names the module; the alias may stand alone or precede ':' and
+   selections. Symbol aliases are unsupported. A row names each selection, and
+   each listed constructor, once; repetition is rejected during parsing. Explicit
+   Union(First, Second) imports select a union and named constructors; Union()
+   selects its type alone. Bare names resolve functions or types the target declares, without
+   capitalization rules; a module never reexports what it imports.
+   A type selection supplies target-local receiver functions for UFCS. The contextual
+   suffix methods supplies receiver functions without importing the type or constructors.
+   A declaration may start with `private`; private declarations remain local.
+   Selections and qualified names expose only a target's own public declarations.
+   The prelude and _library_prelude are the only implicit imports. User
+   modules receive the prelude. Modules under the library root receive the
+   method selections of _library_prelude, except the modules it imports, and
+   otherwise see only their own declarations and written imports; they cannot
+   import user modules. The base module `_base` is imported like any module;
+   neither the prelude nor _library_prelude can be imported explicitly.
+   Every declaration has a program-wide identity and a defining module. Imports
+   preserve that identity. Bodies and annotations resolve in their defining
+   module. Import dependency cycles, including a module importing itself, are
+   rejected at the import that closes them. Each source is loaded once.
+   The checker requires exactly one nongeneric root-local `main` returning Int or Void,
+   with no parameters or one List[String] parameter. Index 0 is the executable name.
+   Every function and method signature writes an explicit return type (including
+   `-> Void`). Pure functions may return Void, including a generic instance whose
+   concrete return type is Void.
+   Int main returns its result as the process exit status; Void main exits 0.
+   Helper parameter and return types are `Int`, `Float`, `String`, `Void`, List[e] for any supported finite e, a declared union,
+   a declared record, or one of the function's rigid type parameters. Type parameters are
+   lower_snake_case (unambiguously distinct from CapitalizedCamelCase concrete types and traits).
+   Free functions declare only bounded type parameters in `[...]`; unbounded type parameters
+   are introduced implicitly at their first appearance in the signature.
+   Every body is checked once, including unused generic declarations. Generic
+   calls infer one consistent substitution from all arguments, then their known
+   expected result. Nested calls share private expression-local constraints;
+   caller-owned parameters remain rigid. A known nominal union or record head
+   supplies constructor/literal context even when its arguments remain unsolved.
+   A bare parameter supplies no nominal owner, including when another argument
+   constrains it. A uniquely resolved UFCS contract supplies receiver context;
+   overloads remain receiver-directed and are not ranked by expected returns.
+   New bindings and match scrutinees synthesize without enclosing return context;
+   discarded Void tails impose no result constraint. Zero-argument calls may
+   infer parameters represented in an expected result. Remaining unconstrained
+   or phantom parameters diagnose ambiguity, with no default type. Only complete
+   substitutions and accepted facts are published. Root-local main cannot be generic. List repeat, length, get, append, set
+   and concat builtin wrappers may be generic; other runtime builtin declarations cannot. Explicit call type arguments are deferred.
+   `fixed record` and `fixed union` promise inline storage with no counted
+   child, and checking enforces the same rules for both. A fixed type declares
+   no type parameters (rejected at the list). Every fixed record field is Int,
+   Float, a `fixed record` or a `fixed union`; every fixed union payload is one
+   of those or Void. An ordinary
+   record or union is not accepted even when it is stored inline today. No
+   fixed type contains itself, directly or through other fixed types; fields
+   and payloads are checked first.
+   Unions may declare ordered type parameters. Written applications take ordered
+   recursive type arguments: Int, Float, String, Void, in-scope parameters, records, ordinary
+   unions or further applications. Variants have zero or more ordered fields,
+   annotated with ordinary supported types, including applied records/unions,
+   Lists and their own parameters. Empty declaration parentheses are rejected;
+   a nullary variant has no parentheses. Unit(Void) has one real field. Concrete
+   Lists admit every supported finite element type, including Void, records, unions
+   and nested Lists. Finite inline
+   unions own every active managed child occurrence without an allocated union
+   root. Child layouts precede parents. Recursive record and union declarations
+   are supported, including mutual and generic forms. Recursive type arguments
+   that require infinitely many concrete instances are rejected. Runtime value
+   graphs remain acyclic. docs/README.md's Records and Unions sections describe the
+   supported forms and storage rules.
+   Phantom String applications remain valid. Instance identity includes the
+   declaration and complete ordered concrete arguments, independently of layout.
+   Type names occupy a separate module-local namespace from function and variant names.
+   Union type names are unique. In one union variant names are unique, and none
+   is spelled like its union. A variant marked `private` is built and matched
+   only in its module; a private union's variants are private already and take
+   no mark. A module's own variants may share a spelling: a
+   bare variant name resolves where one variant in scope has it and is
+   ambiguous otherwise, while an imported or prelude variant conflicts with any
+   other variant of its spelling. Outside its module a match covers a union's
+   private variants with `_`. A bare nullary variant needs an expected union type, determined by the
+   receiving function parameter or declared return type, which checks the
+   variant the name picks; `Union.Variant` names its union and needs none, unless
+   the union is generic. A payload-taking variant written without arguments (bare,
+   `Union.Variant` or `alias.Variant`) acts as a pure first-class constructor
+   function `pure (Field1, ..., FieldN) -> Union[...]` whenever its owning union
+   is not expected, subject to visibility (`private`, `private_create`), union
+   trait bounds and resource restrictions; generic constructor functions require
+   enough expected type evidence to instantiate every union type parameter. Parameters, locals and
+   field captures cannot reuse a visible function, constructor or module alias,
+   or an enclosing parameter, local or capture. Type-only names are separate.
+   A UFCS target resolves in the containing module; its receiver
+   uses the containing function's scope. Calls require matching arity and
+   nominal types, and pure callers calling only pure callees. Self and mutual
+   function recursion are accepted. Generic call substitutions must not contain
+   a parameter-dependency cycle that nests a parameter inside an application;
+   bare-parameter permutations and paths ending in concrete resets remain finite.
+   Unannotated calls use the ordinary C stack, without a constant-stack guarantee.
+   A function takes at most one annotation, on its own line above it (above
+   `private` when present). @with_compatible marks a free function that `with`
+   may open: its last parameter is a `scoped` or `held` callable of one
+   parameter, the resource; it returns what that body returns, `t` or
+   `Result[t, e]`, the latter with a `pure (E) -> e` parameter before the body;
+   no other parameter uses `t` or `e`; and the parameters before the body and
+   the mapper fix every other type parameter those two take. `with`
+   opens only a marked function or `Service.start`.
+   @tail_recursive requires nongeneric direct self recursion, with every self
+   call in a whole function or match-arm tail.
+   Direct and final UFCS self calls become explicit loop backedges at -O0.
+   Arguments, receivers, binding initializers, scrutinees, constructor/record
+   children and earlier postfix operations are non-tail. The signature and
+   every evaluated value must be unmanaged, including unused initializers.
+   Phantom String type arguments without managed payload are allowed.
+   Zero-argument annotated helpers and main are allowed; termination is not proved.
+   Annotations without direct self calls, generic annotations, and annotations
+   on builtin bodies are rejected. Mutual calls remain ordinary calls.
+   Functions without pure are impure. Nullary variants are bare values (never
+   zero-argument functions). A variant with fields uses an application with
+   exactly that many ordered arguments, evaluated once from left to right, or
+   may be named without arguments as a pure constructor function. Constructor
+   application is pure and is not a function call; constructor UFCS is deferred.
+   Bindings, reassignments and expression statements share one source order.
+   A non-final bare expression must return Void; another value is bound or
+   returned, or, for a Result or Option, matched or passed on with `?=`. Void has
+   exactly one value, `void`, and is unmanaged in every value position. A final
+   expression remains mandatory, even for Void functions.
+   A Void function evaluates and discards its final expression (of any type),
+   including each selected match-arm result, and returns the sole Void value.
+   Discarded expressions still undergo ordinary name, type and purity checking.
+   Matches are admitted as whole initializers, statements, function tails,
+   and arm or branch values. Their
+   scrutinee must synthesize a union, List, String, Int or structural tuple type. A union constructor
+   alone does not provide a receiving type; use a typed binding or function result. A whole-arm bare name must denote a visible
+   constructor of that union; an unknown name is an error and only `_` is a
+   catch-all. Constructors from another module must be imported with their union.
+   Bind the scrutinee before matching when an arm needs its whole value.
+   Constructor patterns contain one recursive pattern per declared field.
+   Tuple patterns contain one recursive pattern per ordered element, including
+   tuples nested inside constructor fields. Structural tuples have two to four
+   elements; singleton parentheses group a value or type, and a trailing comma
+   does not make a singleton tuple. Element expressions evaluate once in written
+   order, including Void elements. Tuple literal indices select logical fields;
+   their integer literal and range are established during checking. Tuple types
+   remain distinct from nominal records. After specialization they share managed
+   record storage and ownership; Void elements require no physical field.
+   List patterns select exact lengths or a prefix with a final rest capture;
+   String patterns compare all decoded UTF8 bytes, including embedded NUL.
+   Alternatives share one body and bind the same names at the same types.
+   Wildcards preserve positions;
+   binders in one pattern must be distinct. Nullary patterns allow Empty or
+   Empty(). Field binders and wildcards are irrefutable. Checking requires
+   exhaustive, useful arms and type-checks every arm result.
+   Bindings resolve initializer names before adding a new local. `var`
+   creates a mutable local under the same no-shadowing rule. Ordinary `=`
+   reassigns a visible mutable binding, rejects a visible immutable binding,
+   or creates a new immutable local. Duplicate declarations within one block
+   are rejected. Annotated occurrences declare a new binding and resolve the
+   written type before checking the initializer against it; unannotated new
+   locals infer their type. Reassignment retains the established type.
+   Flat tuple declarations always introduce immutable names and permit '_' to
+   discard elements. Flat for tuple binders introduce the same names per item.
+   Both forms require two to four names or wildcards and evaluate the subject
+   once. Nested declaration/for destructuring, member annotations, tuple binding
+   propagation, destructuring reassignment and subscript assignment remain
+   unsupported. An ordinary mutable variable may be replaced with another tuple
+   of its established type.
+   Bare constructors need a receiving type. Every initializer is
+   checked and evaluated, even when its binding is unused. An arm may contain
+   an inline expression or a depth-three block of statements and a final value.
+   Arm-local declarations do not enter sibling scopes. New declarations check
+   their initializer before a name collision; existing assignment errors precede
+   the RHS. Parameter types are resolved before body-scope name validation.
+   Records are nonempty, may declare ordered type parameters unless fixed, and
+   contain ordinary supported finite field types, within the fixed rules above
+   when fixed. Their type names share the builtin/union
+   type namespace; fields are unique within each record. Literals require a known
+   nominal record head, contain each field exactly once, and evaluate in written
+   order. Type arguments may still be inferred; field spellings never choose an
+   owner. Empty literals parse but fail checking for missing fields. Field reads
+   have no parentheses; UFCS calls have parentheses. A field read supplies no
+   literal-owner hint. Records whose fields are Int, Float, inline records or
+   fixed unions remain inline; a fixed record always does. Other supported
+   records have managed ARC roots, including those with Void or ordinary-union
+   fields. Copies and whole-value reassignment preserve
+   aliases; each managed stored occurrence owns its child independently.
+   Updates preserve the base's nominal type, evaluate it once, evaluate nonempty
+   replacements in written order, and construct fresh declaration-ordered storage.
+   Field assignment and empty records remain unsupported. Records may be
+   recursive through record fields, List elements and Option payloads, and
+   their braces may span lines.
+   Compiler-known builtin type syntax is parsed in ordinary modules and checked
+   only in the configured _base.brp foundation role, but for the channel ends,
+   which only the standard library's channel module declares. _base owns Int,
+   Float, String, Void and unary List exactly once, plus Bool/Option/Result
+   unions, which the foundation check designates by name: Bool declared
+   `fixed union` with exactly True and False, Option[a] with Some(a) and None, Result[value, error] with
+   Ok(value) and Err(error), in any order. It imports nothing and declares no functions. prelude.brp is an
+   ordinary module whose imports select base types and operation methods; it
+   cannot be imported explicitly. _library_prelude.brp is an ordinary module
+   whose imports select the methods of Option, Result and Bool for library
+   modules; it cannot be imported explicitly either. No runtime-name fallback
+   or positional prelude input remains.
+   A builtin type cannot be private.
+   Raw filesystem handle labels fs.open_read, fs.next_lines, fs.close,
+   fs.read_chunk, fs.writer_begin, fs.writer_write_all, fs.writer_finish and
+   fs.writer_discard may be declared only by loader-designated library modules.
+   Other builtin labels retain their normal declaration rules.
+   Closed builtin bodies are allowed as the sole body of module functions,
+   without statements or tail annotations. List repeat, length, get, append, set
+   and concat wrappers may be generic; other builtin wrappers must be nongeneric. A closed builtin label
+   establishes the operation identity and ordinary checking validates its contract.
+   Ordinary quoted expressions construct fresh owned String values. Builtin
+   declarations match their quoted raw label exactly, without escape decoding.
+   In module bodies, builtin is reserved: a body line starting with builtin
+   is the intrinsic form, and anything other than an opening parenthesis and
+   a quoted label after it is a syntax error.
+   The pure string.parse_int builtin returns the designated Option[Int]; checking
+   accepts that exact result and specialization translates the designated
+   constructors to concrete identities. string.parse_float returns Option[Float],
+   string.byte_at_uint8 returns Option[UInt8] for the byte at a byte index,
+   string.from_codepoint returns owning Option[String] for a Unicode scalar,
+   string.byte_slice owning Option[String] for byte offsets that are character
+   boundaries, string.codepoint_at Option[Int] for the scalar at a code point
+   index, and string.codepoint_slice a String whose code point bounds are clamped,
+   list.get Option[e], and int.equals, int.less_than and string.equals the designated Bool.
+   system.current_directory is impure, has no parameters, and returns the
+   designated Result[String, Int]. Ok owns a fresh String, validated as an
+   absolute UTF-8 pathname before publication; Err is a code
+   environment/current_directory decodes.
+   system.environment_variable is impure, borrows one String name, and returns
+   the designated Result[String, Int]. Ok owns a fresh UTF-8 String; Err is a
+   code environment/variables decodes (absent, invalid name, invalid UTF-8, or
+   too large).
+   fs.write_text is impure, borrows two Strings, and returns the designated
+   Result[Void, Int]: Ok stores Void and Err is a code files/write decodes.
+   Byte access rejects negative and out-of-bounds Int64 indices. Scalar encoding
+   rejects negative values, surrogates and values above U+10FFFF before narrowing;
+   NUL and noncharacters are valid. Some owns its fresh String payload.
+   string.parse_float's counted decimal input permits a leading sign and zeros, rejects nonfinite
+   or overflowing values, and preserves subnormals and signed zero on underflow.
+   Float arithmetic is binary64, with zero divisors returning positive zero.
+   float.to_string produces round-trip decimal text using 6..17 significant digits
+   and canonical nan/inf/-inf/-0 spellings. No locale or rounding mode is changed.
+   list.repeat, list.length and list.get retain their resolved element type through
+   specialization. repeat evaluates e and count once; nonpositive counts produce
+   empty Lists. Each initialized slot owns one occurrence. get returns an owned e
+   in its explicit present constructor, independently of the List's lifetime;
+   zero, Void, empty Strings and nullary variants do not imply absence. Negative
+   or out-of-range indices select the empty constructor. Only final root release
+   destroys initialized slots. A list literal constructs one fresh root of its
+   elements; append, set and concat return fresh Lists. The target library's
+   checked set_index returns Some(updated List) or None for an invalid index.
+   Option remains an ordinary library union. Int conversion consumes counted ASCII
+   bytes completely and rejects whitespace, NUL, suffixes and Int64 overflow.
+   Ownership admits borrowed managed parameters, locally owned prefixes and fresh
+   arm-local managed values in an ordinary terminating tail match. Each selected
+   arm discharges prefix and local obligations after securing its result, dropping
+   unused/intermediate owners or transferring its managed result. Field extraction
+   borrows the exact selected immutable parent value and acquires escaping children
+   independently. Repeated stored children retain separate obligations despite
+   sharing a value identity. Annotated loops remain unmanaged. A bound or
+   statement match is a join: each selected arm moves its value, with an owner
+   made in that arm, into the join, and owners live before it stay live
+   through every arm. Arms may reassign visible mutable bindings; each join
+   carries the selected arm's final versions, preserving unchanged edges and
+   earlier immutable aliases. Each managed outgoing occurrence owns a separate
+   obligation, acquired before its arm-local source may retire.
+*)
+
+letter           = "A".."Z" | "a".."z" ;
+digit            = "0".."9" ;
+identifier_start = letter | "_" ;
+identifier_byte  = identifier_start | digit ;
+identifier       = (identifier_start { identifier_byte })
+                 - ("func" | "pure" | "match" | "var" | "void" | "_" | "import" | "type" | "private" | "record"
+                    | "union" | "builtin" | "as" | "if" | "else"
+                    | "while" | "for" | "in" | "break" | "continue"
+                    | "allow" | "disallow" | "mock" | "with" | "assert" | "alias" | "detach" | "foreign" | "from"
+                    | "implements" | "resource" | "scoped" | "trait" | "try" | "yield") ;
+
+(* Naming rules. A declared name has the form its role requires, else it is a
+   parse error naming the role with the converted spelling as help. A single
+   capital word such as `ID` or `MAX` is both a type_name and a constant_name.
+   Used names are not rechecked, except that a field or method after a dot is a
+   value_name. Module paths and builtin labels are not names. *)
+upper            = "A".."Z" ;
+lower            = "a".."z" ;
+(* Types, variants and traits: CapitalizedCamelCase. *)
+type_name        = upper { letter | digit } ;
+(* Module constants: UPPER_SNAKE_CASE. *)
+constant_name    = upper { upper | digit } { "_" ( upper | digit ) { upper | digit } } ;
+(* Functions, methods, type parameters, parameters, locals, captures, fields
+   and import aliases: lower_snake_case. *)
+value_name       = lower { lower | digit } { "_" ( lower | digit ) { lower | digit } } ;
+
+space            = " " ;
+(* A line break inside an open bracket is trivia: a bracket_break may stand
+   wherever spaces may, but only while more "(", "[" or "{" than ")", "]" or
+   "}" have been read on the lines so far, and no bracketed block (see
+   Layout) is open at that depth. The lexer enforces that condition; a closer
+   with nothing open leaves the depth at zero. A column-1 fence line inside an
+   open bracket is an error, not a documentation block, and a "|" first on a
+   continuation line starts a pipe_string as on any line. *)
+bracket_trivia_line = { horizontal } [ line_comment ] ( "\n" | EOF ) ;
+bracket_break    = [ line_comment ] "\n" { bracket_trivia_line } { horizontal } ;
+spaces           = { space | bracket_break } ;
+required_spaces  = space spaces ;
+ascii_byte       = "\x00".."\x7F" ;
+(* A comment or documentation block accepts ASCII bytes other than LF and CR,
+   and valid UTF-8 scalars except C1 controls (U+0080..U+009F, including
+   U+0085), Unicode line and paragraph separators (U+2028, U+2029), and
+   Unicode 16.0 format characters (General Category Cf: U+00AD,
+   U+0600..U+0605, U+061C, U+06DD, U+070F, U+0890..U+0891, U+08E2, U+180E,
+   U+200B..U+200F, U+202A..U+202E, U+2060..U+2064, U+2066..U+206F, U+FEFF,
+   U+FFF9..U+FFFB, U+110BD, U+110CD, U+13430..U+1343F, U+1BCA0..U+1BCA3,
+   U+1D173..U+1D17A, U+E0001, U+E0020..U+E007F — including bidirectional
+   controls, zero-width joiners and spaces, BOM, soft hyphen and tag
+   characters). *)
+comment_byte     = ascii_byte - ("\n" | "\r") | utf8_scalar (* minus the excluded scalars above *) ;
+(* A line_comment never directly follows a value-ending token on its line:
+   an identifier, a numeric, String or Char literal, "void", ")", "]" or "}". *)
+(* A line_comment that starts with exactly "---" continues with spaces only,
+   up to its LF or EOF. *)
+line_comment     = "--" { comment_byte } ;
+horizontal       = space | "\t" ;
+doc_fence        = "---" { space } ( "\n" | EOF ) ;
+doc_text_line    = { comment_byte } "\n" ;
+doc_block        = doc_fence { doc_text_line - doc_fence } doc_fence ;
+(* A trivia line's comment starts its line, so no value precedes it. *)
+trivia_line      = { horizontal } [ line_comment ] ( "\n" | EOF ) | doc_block ;
+indentation      = { "\t" } | { "    " } ;
+
+(* Layout. The lexer turns line structure into the tokens NEWLINE, INDENT and
+   DEDENT, which the rules below use instead of LF bytes and indentation.
+   - Trivia lines produce no tokens. Every other line is a code line: an
+     indentation prefix, then code. The prefix's level is its tab count or its
+     count of four-space groups; any other prefix is an error.
+   - Every code line ends with NEWLINE: its trailing spaces and optional
+     comment, then its LF, or EOF when the source ends without one.
+   - A code line deeper than the innermost open level starts with INDENT and
+     opens its level, whatever the step (host 2.3, L2 case 4). A shallower
+     code line starts with one DEDENT for each level it closes and must land
+     on an open level; otherwise it is "inconsistent indentation". EOF closes
+     every open level.
+   - INDENT and DEDENT span the line's indentation prefix; at EOF they and
+     the final NEWLINE are empty spans at the end of the source.
+   - A line break inside an open bracket produces none of these tokens: the
+     code line continues on the next line, whose indentation is not checked
+     (see bracket_break). Layout resumes at the first line end at depth zero.
+   - Bracketed blocks (host GRAMMAR 2.2-2.3): a ":" that ends a line inside
+     brackets opens a block at that bracket depth, unless one is already open
+     at that depth or deeper. While it is open, line breaks at that depth are
+     significant again and its lines are laid out like any block: the first
+     is deeper (at any width) and starts with INDENT, and a line dedented to
+     the block's base closes it with DEDENT. Line breaks inside further brackets
+     nested within the block are trivia again. A closing bracket never closes
+     a block: the DEDENT comes with the next line, or at the end of the input.
+     A line at the block's bracket depth indented strictly between the block's
+     base and its level also closes it, dedenting to the base (L2 case 3).
+   Blocks nest by INDENT and DEDENT alone; no rule names a depth. *)
+NEWLINE          = spaces [ line_comment ] ( "\n" | EOF ) ;
+INDENT           = indentation ;
+DEDENT           = indentation ;
+
+(* A function has one header followed by zero or more ordered statement lines and a
+   mandatory expression line or tail match. A union has one header and one or more
+   variant lines. An inline comment does not continue an expression onto a later
+   code line. Spaces in a call are explicit, including f ( ) and 1 . f ( ). UFCS
+   supplies its receiver as the first argument, followed by the ordered explicit
+   arguments in its parentheses. All expressions stay on one line, including
+   scrutinees and arm results. A function's last match is its tail; an earlier
+   match is a bound or statement match, and an arm may end with a nested
+   match. Non-final expression statements
+   must have Void type. Void has the sole value void. A Void function evaluates
+   and discards its final expression before returning void. *)
+nonzero_digit    = "1".."9" ;
+(* An "_" separator stands only between two digits of the literal's base. *)
+decimal_integer  = "0" | nonzero_digit { [ "_" ] digit } ;
+hex_integer      = "0x" hex_digit { [ "_" ] hex_digit } ;
+binary_digit     = "0" | "1" ;
+binary_integer   = "0b" binary_digit { [ "_" ] binary_digit } ;
+integer          = hex_integer | binary_integer | decimal_integer ;
+exponent         = ("e" | "E") [ "+" | "-" ] digit { [ "_" ] digit } ;
+float            = decimal_integer (("." digit { [ "_" ] digit } [ exponent ]) | exponent) ;
+hex_digit        = digit | "A".."F" | "a".."f" ;
+unicode_escape   = "u{" hex_digit [ hex_digit [ hex_digit [ hex_digit [ hex_digit [ hex_digit ] ] ] ] ] "}" ;
+string_escape    = "\\" ("n" | "r" | "t" | "0" | "\\" | "\"" | "'" | "{" | "}" | unicode_escape) ;
+utf8_tail        = "\x80".."\xBF" ;
+utf8_scalar      = "\xC2".."\xDF" utf8_tail
+                 | "\xE0" "\xA0".."\xBF" utf8_tail
+                 | ("\xE1".."\xEC" | "\xEE".."\xEF") utf8_tail utf8_tail
+                 | "\xED" "\x80".."\x9F" utf8_tail
+                 | "\xF0" "\x90".."\xBF" utf8_tail utf8_tail
+                 | "\xF1".."\xF3" utf8_tail utf8_tail utf8_tail
+                 | "\xF4" "\x80".."\x8F" utf8_tail utf8_tail ;
+string_byte      = "\x20".."\x21" | "\x23".."\x5B" | "\x5D".."\x7E" | utf8_scalar ;
+string_contents  = { string_byte | string_escape } ;
+(* Raw interpolation openers are excluded; $\{ remains literal text. *)
+string_literal   = "\"" (string_contents - (string_contents "${" string_contents)) "\"" ;
+(* Lexing delimits a hole before parsing its expression: no LF or nested
+   interpolated String occurs within it, and nested record braces balance. *)
+interpolation_hole = "${" spaces expression spaces "}" ;
+quoted_text      = string_contents - (string_contents "${" string_contents) ;
+interpolated_string = "\"" quoted_text interpolation_hole { quoted_text interpolation_hole } quoted_text "\"" ;
+(* A name that is not a reserved word starts a template literal when a quote
+   follows it directly, or when it ends its line above deeper marker lines
+   (see Lexing). The lexer reads the opening as one token that carries the
+   name, either the name and the quote or the name alone, so nothing comes
+   between a name and its literal, and a keyword next to a String keeps its
+   meaning (`for c in"ab"`). A one-line literal's text and holes lex as an
+   interpolated String's do; a multi-line literal's lines are verbatim, as a
+   pipe String's are. No hole holds a template literal, and a quoted String
+   in a hole stays a hole. A name followed by a space and a quoted String is
+   rejected, naming both readings: a template literal, which touches its
+   quote, and a call. Checking requires the name to denote a template the
+   module declares or imports by name, never through a module alias, and
+   rewrites the literal into one call of the template's text function per
+   text run and one call of its hole trait's method per hole, in written
+   order, joined left to right by Addable's add; a literal with no parts is
+   one call of the text function on "". *)
+template_literal = value_name "\"" quoted_text { interpolation_hole quoted_text } "\""
+                 | value_name { space } "\n" indentation pipe_string ;
+char_byte        = "\x20".."\x26" | "\x28".."\x5B" | "\x5D".."\x7E" | utf8_scalar ;
+char_literal     = "'" ( char_byte | "\\" ( ascii_byte - "\n" ) ) "'" ;
+pipe_byte        = "\t" | "\x20".."\x7E" | utf8_scalar ;
+pipe_text        = { pipe_byte } - ( { pipe_byte } "${" { pipe_byte } ) ;
+raw_text         = { pipe_byte } ;
+(* Every marker after the first follows the first marker line's exact
+   indentation bytes; the lexer compares them. A pipe_string begins only
+   where a line's code begins, so a "|" after other code on its line is the
+   record update bar. *)
+pipe_line        = pipe_text { interpolation_hole pipe_text } ;
+pipe_string      = "|" pipe_line { "\n" indentation "|" pipe_line } ;
+(* As a template literal's marker lines, a raw block's are indented deeper
+   than the line holding `raw`; `raw` takes the place of a template name. *)
+raw_string       = "raw" { space } "\n" indentation "|" raw_text { "\n" indentation "|" raw_text } ;
+(* Every bracketed, comma-separated list admits one trailing comma. *)
+trailing_comma   = [ spaces "," ] ;
+arguments        = expression { spaces "," spaces expression } trailing_comma ;
+direct_call      = identifier spaces "(" spaces [ arguments ] spaces ")" ;
+record_field     = identifier spaces "=" spaces expression ;
+(* A braced form is decided after its "{": "}" closes an empty Dict, and a
+   name followed by "=" starts a record literal. Otherwise one expression is
+   read; "=>" after it makes a Dict, and anything else a record update, whose
+   "|" is then required. Blorp has no empty records, so "{}" is always a
+   Dict. *)
+record_literal   = "{" spaces record_field { spaces "," spaces record_field } trailing_comma spaces "}" ;
+record_update    = "{" spaces expression spaces "|" spaces record_field { spaces "," spaces record_field } trailing_comma spaces "}" ;
+(* Checking rewrites a Dict literal as calls to the functions of the module
+   that declares the prelude's Dict: "{}" is empty(), which takes k and v from
+   the expected type, and n entries are dict(n) then one set(key,
+   value) per entry, left to right, each key before its value. Keys and
+   values otherwise unify as a List literal's elements do; a repeated key
+   keeps its first position and its last value. *)
+dict_entry       = expression spaces "=>" spaces expression ;
+dict_literal     = "{" spaces [ dict_entry { spaces "," spaces dict_entry } trailing_comma ] spaces "}" ;
+(* A group is transparent: its expression is the result, and postfix
+   operations may follow the closing parenthesis. *)
+group            = "(" spaces expression spaces ")" ;
+tuple            = "(" spaces expression spaces "," spaces expression
+                   [ spaces "," spaces expression [ spaces "," spaces expression ] ] trailing_comma spaces ")" ;
+(* A qualified form is minted only when its first identifier is a module
+   alias of the import block, even when a local of that spelling is in
+   scope; otherwise `name . name` is a UFCS call or field read. Qualified
+   forms select the target module's own public declarations. *)
+qualified_name   = value_name spaces "." spaces identifier ;                (* alias.name *)
+qualified_variant = type_name spaces "." spaces type_name ;                (* Union.Variant *)
+qualified_call   = ( qualified_name | qualified_variant ) spaces "(" spaces [ arguments ] spaces ")" ;
+(* Every element has one type: the expected List's element when the context
+   supplies one, otherwise the first element's; an empty literal needs that
+   context. *)
+list_literal     = "[" spaces [ arguments ] spaces "]" ;
+primary          = "void" | float | integer | string_literal | interpolated_string | template_literal | pipe_string | raw_string | qualified_call | qualified_name | qualified_variant
+                 | identifier | direct_call | list_literal | record_literal | record_update | dict_literal | group | tuple ;
+receiver_call    = spaces "." spaces value_name spaces "(" spaces [ arguments ] spaces ")" ;
+field_read       = spaces "." spaces value_name ;
+tuple_index      = spaces "[" spaces expression spaces "]" ;
+(* Precedence, lowest first: comparison, "..", "+ -", "* / %", prefix "-",
+   "^", then postfix operations. The additive and multiplicative levels
+   associate left, so `a - b - c` is `(a - b) - c` and `-x.abs()` is
+   `-(x.abs())`; "^" associates right, so `2 ^ 3 ^ 2` is `2 ^ (3 ^ 2)`. There is no
+   prefix "+". Outside brackets a line break after an arithmetic operator
+   ends the expression, leaving its operand missing. A range has no postfix
+   operations of its own. Checking admits ascending, end-exclusive Int ranges
+   only as for iterables; general Range values remain unsupported. Boolean
+   logic has no operators: `and`, `or` and `not` are ordinary functions of
+   the `bool` module, unlike the host, which reserves them as keywords. *)
+(* A control form ends its expression at its last block's DEDENT: no
+   postfix operation, operator or range continues it on the next line, and
+   the line it ends needs no NEWLINE of its own. `else if` nests the next
+   if-expression as the else branch. The lexer's longest-identifier rule
+   makes `iftrue` a name, so `if` is followed by a space or a bracket. A
+   match is a control form everywhere but at a function's tail, where it is
+   the body itself (`tail`). *)
+control          = if_expr | match_body | lambda | first_block | ensemble_block | mock_block | with_block ;
+permission_name  = type_name ;   (* closed permission namespace *)
+permission_list  = permission_name { spaces "," spaces permission_name } ;
+(* A gateway is named as `restrict_to` in `blorp.toml` names it, by module path
+   and function: `network/tcp.connection`, with no spaces around `/` or `.`.
+   It has no `./` prefix, so this reuses module_components, not module_path. A
+   bare name and `alias.function` also parse (the second is a one-segment
+   path), so that checking can tell the user which path to write. *)
+gateway_name     = [ module_components "." ] value_name ;
+(* The expression after `if` is the gateway's runtime predicate. It ends where
+   the expression does, at the list's `,` or `)`. *)
+gateway_entry    = gateway_name [ required_spaces "if" required_spaces expression ] ;
+gateway_list     = gateway_entry { spaces "," spaces gateway_entry } trailing_comma ;
+allow_item       = permission_name [ "(" spaces gateway_list spaces ")" ] ;
+allow_items      = allow_item { spaces "," spaces allow_item } ;
+allow_header     = allow_items | "(" spaces allow_items trailing_comma spaces ")" ;
+disallow_header  = permission_list | "(" spaces permission_list trailing_comma spaces ")" ;
+permission_body  = { function_statement } [ expression NEWLINE ] ;
+(* A permission block is a statement, not an expression: nothing may take its
+   value. It gives a value only as the last line of a function's, lambda's or
+   test's body, or of a block at such a body's tail: an `if` or `match` arm, or
+   an `allow`, `disallow`, `mock` or `with` block. The parser refuses an
+   initializer or other taken value that ends in one. The names its own lines
+   bind stay visible after it, as if the enclosing block had bound them. *)
+(* Checking rejects permission blocks in pure functions, pure lambdas, pure
+   concurrent tasks, library modules and dependencies. Impure tasks
+   inherit their block's permission scope. *)
+permission_block = ( "allow" required_spaces allow_header
+                   | "disallow" required_spaces disallow_header ) spaces ":" NEWLINE
+                   INDENT permission_body DEDENT ;
+(* Test-only function and service mocking. Accepted by the parser in all modes so
+   `blorp format` works without `--test-suite`; checking restricts `mock` to
+   impure tests and `test func`s, and the function/service values inside them.
+   Multi-line mock bindings and trailing binding commas require the parenthesized
+   header form `mock (...):`. *)
+mock_target      = [ value_name spaces "." spaces ] ( value_name | type_name ) [ spaces type_arguments ] ;
+mock_binding     = mock_target spaces "=" spaces expression ;
+mock_bindings    = mock_binding { spaces "," spaces mock_binding } ;
+mock_header      = required_spaces mock_bindings
+                 | spaces "(" spaces mock_binding { spaces "," spaces mock_binding } trailing_comma spaces ")" ;
+mock_body        = { function_statement } [ expression NEWLINE ] ;
+mock_block       = "mock" mock_header spaces ":" NEWLINE
+                   INDENT mock_body DEDENT ;
+(* Scope-flattening block for `scoped`/`held` resource openers (`connection`,
+   `Service.start`, `transaction`/`savepoint`). `"with" "("` always opens a
+   parenthesized header, never a grouped opener expression; multi-line items
+   and trailing commas require `with (...):`. `?=` inside a `with` body exits
+   the innermost `with` block with LIFO cleanup, and `break`/`continue` cannot
+   cross a `with` boundary. *)
+with_binder      = value_name | "_" ;
+with_item        = expression spaces "as" required_spaces with_binder
+                   [ required_spaces "else" required_spaces expression ] ;
+with_items       = with_item { spaces "," spaces with_item } ;
+with_header      = required_spaces with_items
+                 | spaces "(" spaces with_item { spaces "," spaces with_item } trailing_comma spaces ")" ;
+with_body        = { function_statement } [ expression NEWLINE ] ;
+with_block       = "with" with_header spaces ":" NEWLINE
+                   INDENT with_body DEDENT ;
+(* A lambda body starts a new statement context (host 5.3): loop controls
+   need a loop of its own, and `?=` is invalid anywhere inside it (owner
+   rule; the host accepts it). Inside brackets a
+   block body is a bracketed block, which must end before the bracket closes
+   (host 4.9): a closing bracket on the block's last line is an error. *)
+lambda           = [ "pure" required_spaces ] "func" spaces "(" spaces [ lambda_param { spaces "," spaces lambda_param } trailing_comma ] spaces ")"
+                   [ spaces "->" spaces type_annotation ] spaces ":" ( spaces expression | NEWLINE INDENT block DEDENT ) ;
+lambda_param     = ( value_name | "_" ) [ spaces ":" spaces type_annotation ] ;
+if_expr          = "if" spaces expression spaces ":" NEWLINE INDENT block DEDENT [ else_branch ] ;
+else_branch      = "else" spaces ":" NEWLINE INDENT block DEDENT | "else" required_spaces if_expr ;
+(* Checking accepts a bare if at a return, initializer, condition or arm value,
+   through the ordinary typed join. Call/list/record operands remain excluded.
+   Conditions have the designated Bool type. Expected result types flow into
+   both branches; otherwise the then result establishes the else expectation.
+   Without else the then block must be Void or statement-only, and the if yields
+   Void even in a binding. A Void return with else discards the selected value.
+   Propagation remains invalid inside every if/match block. *)
+(* Method chains continue across lines (host 4.2): a line starting with "."
+   at the same indentation, or one level deeper (an indented chain, whose
+   INDENT the chain owns and whose DEDENT ends it), continues the postfix
+   operations. The same-indentation leading dot follows the host's current
+   behaviour while GRAMMAR D4 is open. Inside an indented chain every line
+   starts with ".". A chain that ends inline, with an operator after its
+   last line, leaves its owned DEDENTs to the enclosing statement, which
+   consumes them after its line end (host D4); an `if`, `while`, `for` or
+   `match` header has no line end to consume them, so an indented chain
+   there is an error. *)
+indented_chain   = NEWLINE INDENT "." ( receiver_call | field_read ) { receiver_call | field_read | NEWLINE "." ( receiver_call | field_read ) | indented_chain } [ NEWLINE ] DEDENT ;
+operand          = control | primary { receiver_call | field_read | tuple_index | NEWLINE "." ( receiver_call | field_read ) | indented_chain } ;
+(* A prefix minus applied directly to a numeric literal token, whatever the
+   spacing, is one negative literal: the range check sees the sign and `-0.0`
+   is negative zero. A postfix operation after such a literal is rejected,
+   since `-2.abs()` would otherwise read as `(-2).abs()`; write `(-2).abs()`
+   or `-(2.abs())`. *)
+negative_literal = "-" spaces ( float | integer ) ;
+(* A sign directly before a power is rejected, so `-x ^ 2` and `-2 ^ 2` need
+   parentheses: write `-(x ^ 2)` or `(-x) ^ 2`. In terms of this grammar, the
+   operand of a "-" is never a power_expr that has its "^" part unparenthesized,
+   and a negative_literal is never followed by "^". The exponent is a
+   prefix_expr, so `2 ^ -1` needs none. *)
+power_expr       = operand [ spaces "^" spaces prefix_expr ] ;
+prefix_expr      = negative_literal | "-" spaces prefix_expr | power_expr ;
+multiplicative_op = "*" | "/" | "%" ;
+multiplicative_expr = prefix_expr { spaces multiplicative_op spaces prefix_expr } ;
+additive_op      = "+" | "-" ;
+additive_expr    = multiplicative_expr { spaces additive_op spaces multiplicative_expr } ;
+range_expr       = additive_expr [ spaces ".." spaces additive_expr ] ;
+comparison_expr  = range_expr [ spaces comparison_op spaces range_expr ] ;
+comparison_op    = "==" | "!=" | "<" | ">" | "<=" | ">=" ;
+expression       = comparison_expr ;
+(* In a type, a dot can only qualify, so no alias set is consulted. *)
+type_arguments   = "[" spaces type_annotation { spaces "," spaces type_annotation } trailing_comma spaces "]" ;
+type_annotation  = named_type | function_type | grouped_type | tuple_type ;
+named_type       = type_parameter | [ value_name spaces "." spaces ] type_name spaces [ type_arguments ] ;
+grouped_type     = "(" spaces type_annotation spaces ")" ;
+tuple_type       = "(" spaces type_annotation spaces "," spaces type_annotation
+                   [ spaces "," spaces type_annotation [ spaces "," spaces type_annotation ] ] trailing_comma spaces ")" ;
+function_type    = [ "pure" spaces ] "(" spaces [ type_annotation { spaces "," spaces type_annotation } trailing_comma ]
+                   spaces ")" spaces "->" spaces type_annotation ;
+(* Function types recurse through parameters/results and are ordinary value types,
+   including aggregate fields, Lists, local bindings and returns. Pure callable
+   values may satisfy an impure-capable context with the same parameter/result
+   types; purity is checked statically. Declared references, payload-taking union
+   constructors, lambdas and immutable callable bindings may be stored, passed
+   or returned. Immutable outer values,
+   including callables, are captured by value; mutable captures remain rejected.
+   Lambda inputs and results both require complete contextual or annotated types:
+   lambdas never infer their return type from their body, and purity (`pure`) is
+   always written explicitly. Statically selected
+   callbacks retain ordinary direct-call specialization. Stored callables retain
+   their concrete signature and managed environment through ordinary ownership.
+   Invocation uses a local name; field-call precedence is unchanged. *)
+(* A parameter named `_` discards its argument: it binds no name, so the body
+   cannot refer to it, and a signature may repeat it. A discarded parameter
+   cannot have a callable type. *)
+(* scoped and held are declaration-parameter promises; checking requires a
+   callable type and rejects trait requirement promises and service parameters.
+   Neither is a type qualifier: the parser rejects them wherever a type begins.
+   `held` is contextual: in `name: held` it names a type unless followed by `(`
+   or `pure` before `(`. *)
+parameter        = ( value_name | "_" ) spaces ":" spaces [ ( "scoped" | "held" ) required_spaces ] type_annotation ;
+type_parameter   = value_name ;
+(* Function, implementation, record and union parameters take bounds. Parse
+   retains each located annotation; Check requires visible parameterless trait
+   names, including module-qualified names, and rejects value types. Free-function
+   and implementation `[...]` lists accept only bounded parameters that appear in
+   the signature or receiver; unbounded type parameters are implicit. Every
+   applied record or union proves its declaration's bounds under the bounds in
+   scope, which restate them: nothing is implied from a signature or a field. A
+   fixed record or union takes no type parameters. *)
+type_bounds      = type_annotation { spaces "+" spaces type_annotation } ;
+bounded_parameter = type_parameter [ spaces ":" spaces type_bounds ] ;
+bounded_parameters = "[" spaces bounded_parameter { spaces "," spaces bounded_parameter } trailing_comma spaces "]" spaces ;
+qualified_parameter = type_parameter spaces ":" spaces type_bounds ;
+qualified_parameters = "[" spaces qualified_parameter { spaces "," spaces qualified_parameter } trailing_comma spaces "]" spaces ;
+(* A `test func` is one that only tests may use: checking refuses any other use. *)
+function_signature = [ "pure" required_spaces ] [ "test" required_spaces ] "func" required_spaces value_name spaces [ qualified_parameters ] "(" spaces
+                   [ parameter { spaces "," spaces parameter } trailing_comma ] spaces ")" spaces "->" spaces type_annotation spaces ;
+method_signature = [ "pure" required_spaces ] "func" required_spaces value_name spaces "(" spaces
+                   [ parameter { spaces "," spaces parameter } trailing_comma ] spaces ")" spaces "->" spaces type_annotation spaces ;
+function_header  = function_signature ":" NEWLINE ;
+tail_annotation  = "@tail_recursive" NEWLINE ;
+function_annotation = tail_annotation | "@with_compatible" NEWLINE ;
+(* A gateway clause declares a flat permission gateway: only a function's first
+   line, never a method's or a lambda's, and only `guarded` followed by `by`
+   starts one. A bare clause is its domain alone. Otherwise the targets are
+   distinct parameters of the function, and the denial follows `else` on the
+   same line or, indented, on the next. *)
+gateway_targets  = "(" spaces value_name { spaces "," spaces value_name } trailing_comma spaces ")" ;
+gateway_clause   = "guarded" required_spaces "by" required_spaces permission_name
+                   [ gateway_targets required_spaces "else" initializer ] ;
+function         = function_header INDENT [ gateway_clause ] body DEDENT ;
+method           = [ tail_annotation ] method_signature ":" NEWLINE INDENT body DEDENT ;
+(* Constructor, tuple and List fields contain recursive patterns. Alternatives
+   separated by "|" must bind the same names with identical semantic types;
+   each successful alternative enters the same arm body.
+   A list pattern takes no trailing comma, as in the host; the rest comes last.
+   Without a rest it requires an exact length; with a rest it requires at
+   least the number of explicit elements. *)
+spread_target    = "..." spaces ( value_name | "_" ) ;
+list_pattern     = "[" spaces ( [ spread_target ] | pattern { spaces "," spaces pattern } [ spaces "," spaces spread_target ] ) spaces "]" ;
+tuple_pattern    = "(" spaces pattern spaces "," spaces pattern
+                   [ spaces "," spaces pattern [ spaces "," spaces pattern ] ] trailing_comma spaces ")" ;
+(* String patterns compare exact decoded bytes. Integer patterns compare one
+   value, which checking resolves in the scrutinee's format as it does an
+   expression's literal; a "-" before the digits folds into the literal,
+   whatever the spacing, as in negative_literal, with the same range check and
+   leading-zero rule. Float literals are rejected as patterns, because NaN
+   never equals itself. Char patterns remain rejected until a Char type is
+   supported. *)
+int_pattern      = [ "-" spaces ] integer ;
+(* A dot in a pattern qualifies a constructor by a module alias, when the
+   qualifier is a value_name, or by its union, when the qualifier is a type_name.
+   Qualified and bare heads have the same recursive field patterns. *)
+pattern_head     = [ ( value_name | type_name ) spaces "." spaces ] identifier ;
+alternative      = "_" | string_literal | int_pattern | char_literal | list_pattern | tuple_pattern
+                 | pattern_head spaces [ "(" spaces [ pattern { spaces "," spaces pattern } trailing_comma ] spaces ")" ] ;
+pattern          = alternative { spaces "|" spaces alternative } ;
+(* After '=' the value is on the same line, or alone on an indented next
+   line whose DEDENT closes it. *)
+initializer      = spaces expression NEWLINE | NEWLINE INDENT expression NEWLINE DEDENT ;
+(* An annotation supplies the initializer's expected type. It declares a new
+   binding under the same no-shadowing rule as var. *)
+binding          = [ "var" required_spaces ] value_name [ spaces ":" spaces type_annotation ] spaces "=" initializer ;
+tuple_binder     = "(" spaces ( value_name | "_" ) spaces "," spaces ( value_name | "_" )
+                   [ spaces "," spaces ( value_name | "_" ) [ spaces "," spaces ( value_name | "_" ) ] ] trailing_comma spaces ")" ;
+tuple_binding    = tuple_binder spaces "=" initializer ;
+(* A union is read with `match`, so a line `Name(binders) = value`,
+   `Union.Name(binders) = value` or `alias.Name(binders) = value`, each also
+   with `?=`, is rejected: "a union is read with match, not destructured". The
+   parser finds it as a variant, then a "(" whose matching ")" is followed by
+   "=" or "?=", so a value_name qualifier counts as a module alias only when
+   the import block declares it and `list.append(x)` stays an expression. *)
+(* `name ?= value` binds the success payload; `_ ?= value` discards it.
+   Both return the failure without evaluating the continuation. Propagation is
+   never `var` and is valid among a function body's or `with` block's own top-level
+   statements and inside top-level `allow`/`disallow`/`mock` blocks (statement,
+   or tail, and as a `mock` block's binding/tuple-binding/`?=` RHS), never inside a test, if/match block,
+   loop body, lambda body, concurrent task, constant initializer, or nested expression
+   (including blocks within while conditions and for iterables). Checking accepts
+   canonical Result propagation (with matching error types) and canonical Option
+   propagation; the unwrapped payload type and enclosing return payload type may
+   differ. In a `test func` that returns a TestFailure or TestStop it accepts
+   either, with any error type (except a TestFailure `test func` refuses
+   TestStop). Annotated tail-recursive functions remain rejected for both. *)
+propagation      = ( value_name | "_" ) [ spaces ":" spaces type_annotation ] spaces "?=" initializer ;
+(* Loops are statements with no value. `break` and `continue` are valid only
+   inside a loop body (host 5.3); neither may sit in an `if`, `match` or
+   `mock` used as a value within a loop (owner rule). A function body
+   starts a new context.
+   The parser enforces these. Checking accepts nested while with designated Bool
+   conditions and for over Lists or ascending end-exclusive Int ranges. Bounds
+   and the List expression evaluate once, in written order, before iteration;
+   equal/reversed ranges and empty Lists run no body. The item is immutable.
+   Break/continue target the nearest loop through statement if/match; continue
+   advances a for cursor. Carried values use ordinary concrete ownership layouts,
+   including managed records and unions. Each iteration creates fresh locals;
+   older aliases and borrowed outer values remain valid. Managed annotated tail loops
+   remain unsupported. *)
+while_loop       = "while" spaces expression [ loop_index ] spaces ":" NEWLINE INDENT block DEDENT ;
+for_loop         = "for" required_spaces ( value_name | "_" | tuple_binder ) required_spaces "in" required_spaces expression [ loop_index ] spaces ":" NEWLINE INDENT block DEDENT ;
+(* `index` is a word only here. The name is an immutable Int, visible in the
+   block, that counts the turns begun before this one, from 0. *)
+loop_index       = required_spaces "index" required_spaces value_name ;
+(* `concurrent` heads a block only before ":" and a line end, so
+   `concurrent: Int = 5` and `concurrent = 5` are bindings. Every statement of
+   the block is a task, a last expression line included, since the block has
+   no value; its bindings join the enclosing scope after it. Inside a task the
+   parser rejects `?=` at any depth, and `break` and `continue` outside a loop
+   the task holds, since each would leave the task. *)
+concurrent_block = "concurrent" spaces ":" NEWLINE INDENT block DEDENT ;
+(* `pipeline` heads a block, outside a control header, when a name and then
+   ":", "(", "," or "=" follow it, when "(", a name and ":" follow it, or
+   when ":" and a line end follow it. Only the first two begin a valid
+   header; the others are read to report the mistake. So `pipeline = 5`,
+   `pipeline: Int = 5`, `pipeline (5)`, `pipeline.next()` and `if pipeline:` read as
+   before. An unparenthesized header allows no trailing comma; a
+   parenthesized one may wrap and end with one. A channel's capacity is an
+   expression of type Int, evaluated in the enclosing scope before any line
+   starts. Each line is a task, read as a `concurrent:` block's are; a
+   channel's name reads its receiving end in the lines alone, and
+   `name.sender` its sending end. A pipeline block has no value, so it is a
+   statement only. `ensemble` heads an ensemble_block by the same rule, and
+   its header reads as a pipeline block's. An ensemble block stands where a
+   first_block does, as a binding's initializer or a body's final
+   expression, and gives Result[t, Deadlock], t the type of its last line's
+   `yield` and Void with none. A yield_line is the block's last line, at most
+   one: the parser reads it wherever a statement may stand and checking
+   refuses it elsewhere. It is not a task: it runs after the lines, sees the
+   names they bind, and cannot name the block's channels. Checking refuses an
+   ensemble block elsewhere. *)
+pipeline_block   = "pipeline" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
+ensemble_block   = "ensemble" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
+yield_line       = "yield" required_spaces expression NEWLINE ;
+channel_header   = channel_list
+                 | "(" spaces channel_list trailing_comma spaces ")" ;
+channel_list     = channel_decl { spaces "," spaces channel_decl } ;
+channel_decl     = value_name spaces ":" spaces type_annotation spaces "(" spaces expression spaces ")" ;
+(* `first` heads a block only before ":" and a line end, so `first: Int = 5`
+   remains a binding. A control header owns its colon: `if first:`,
+   `while first:`, `for item in first:` and `match second < first:` still read
+   the ordinary name. It stands only as a binding's initializer or a body's
+   final expression. Each branch is one impure expression, with all branches
+   returning the same type; task control-flow rules apply, and branches cannot
+   capture mutable bindings or scoped callables. A branch that is one call of
+   the channel module's send or receive, alone or as a variant constructor's
+   only argument, is a commit: its operands are evaluated before the race,
+   and it sends or receives only if it wins. A work branch may not call send
+   or receive, or loop over a receiver, in its own body. A branch may capture a lent
+   resource only for at most one direct call to `terminal/input.read_input`,
+   `terminal/keys.read_events`, `network/tcp.serve` or
+   `network/http_server.serve_http`, outside any loop, with pure surrounding
+   evaluation.
+   The block returns First[t] from the explicitly imported first module.
+   A direct timeout(...) line is its optional deadline clause; parenthesizing
+   `(timeout(...))` parses it as an ordinary branch expression. There is at
+   most one deadline, and at least one branch. Its expression has the
+   designated Duration type, needs Clock, and evaluates once before all branch
+   captures, regardless of its written position. A callable named timeout in
+   scope is refused beside the clause. Cancellation joins all branches before
+   returning. `detach` and a `select:` block are refused: every task belongs to
+   a block that waits for it, and `first:` replaces `select:`. *)
+first_block      = "first" spaces ":" NEWLINE INDENT first_line { first_line } DEDENT ;
+first_line       = deadline_clause | permission_block | expression NEWLINE ;
+deadline_clause  = "timeout" spaces "(" spaces expression trailing_comma spaces ")" NEWLINE ;
+(* The parser reads an assert wherever a statement may stand. Checking admits it
+   in a test, or in a `test func` that returns a TestFailure or TestStop, at any
+   depth, except inside a lambda, a `concurrent:` task or a block that gives a
+   value. An `allow`, `disallow` or `mock` block directly in that body may hold
+   one even when it gives a value. The condition is not a tuple. Its type is
+   Bool, or the Result[Void, TestFailure] or Result[Void, TestStop] of a check
+   from testing.brp; the message is a String (rejected on a direct
+   testing.skip(...) call). *)
+assert_statement = "assert" spaces expression [ spaces "," spaces expression ] NEWLINE ;
+statement        = binding | tuple_binding | while_loop | for_loop | concurrent_block | pipeline_block | assert_statement | yield_line | permission_block | "break" NEWLINE | "continue" NEWLINE | expression NEWLINE ;
+function_statement = propagation | statement ;
+(* A block's value is its last item when that item is an expression or, where
+   `permission_block` says, a permission block; a block
+   may end after a statement and then has none. Where an expression is a
+   control form, its final DEDENT stands in for the NEWLINE that ends the
+   statement, initializer or value. Whether a block without a
+   value is allowed where it stands is the checker's decision: an arm producing a
+   non-Void value must have one. *)
+block            = { statement } [ expression NEWLINE ] ;
+(* A match case is the one place a statement may share the line with its
+   header (host case_body); such an arm has no value. *)
+match_arm        = pattern spaces ":" (spaces statement | spaces expression NEWLINE | NEWLINE INDENT block DEDENT) ;
+match_body       = "match" required_spaces expression spaces ":" NEWLINE INDENT match_arm { match_arm } DEDENT ;
+(* A function's last match is its tail body; a match followed by further
+   lines is an expression statement. *)
+tail             = expression NEWLINE | permission_block | match_body ;
+body             = { function_statement } tail | builtin_body ;
+(* A variant may be marked `private` (hidden outside its module) or
+   `private_create` (importable and matchable outside its module, but
+   constructible only inside it). In a `private union` neither mark is allowed. *)
+variant          = [ ( "private" | "private_create" ) required_spaces ] type_name spaces [ "(" spaces type_annotation { spaces "," spaces type_annotation } trailing_comma spaces ")" ] NEWLINE ;
+(* A resource union declares a resource: it has one or more variants, each
+   private by its mark or through a private union (not `private_create`), with
+   one or more payloads each, and no type parameters. The parser reports any
+   other shape as one error; checking rejects a service-handle payload
+   beside any other kind, in one variant or across them. *)
+union_decl       = [ ( "fixed" | "resource" ) required_spaces ] "union" required_spaces type_name spaces [ bounded_parameters ] ":"
+                   NEWLINE INDENT variant { variant } DEDENT ;
+record_member    = value_name spaces ":" spaces type_annotation ;
+record_decl      = [ "fixed" required_spaces ] "record" required_spaces type_name spaces [ bounded_parameters ] "{" spaces
+                   record_member { spaces "," spaces record_member } trailing_comma spaces "}" NEWLINE ;
+(* Module constants require an explicit annotation. Checking admits closed
+   scalar/Void literals, constructors, records, Lists, tuples, named function
+   references and payload-taking union constructors, as well as pure compile-time
+   computation over them (calls, operators, loops, non-capturing lambdas and
+   other constants).
+   All constant annotations precede signatures/entrypoint diagnostics, then
+   initializer checking and function bodies. Each read borrows the constant's
+   static value; callable constants admit direct and qualified invocation. *)
+constant         = constant_name spaces ":" spaces type_annotation spaces "=" initializer ;
+(* Trait requirements have no colon/body; defaults have ordinary bodies.
+   Checking requires nongeneric signatures; a pure method takes no resource.
+   The first parameter is exactly Self, with no top-level callable formals.
+   Every trait method writes an explicit `-> ReturnType` (including `-> Void`).
+   Trait declarations are parameterless. An implementation receiver names a
+   concrete type head (optionally module-qualified) and optional receiver type
+   arguments, which may be type parameters, concrete types, nested
+   applications, tuples, or repeated type parameters. All type-parameter bounds
+   go in one bounds list after `for`, directly before the receiver head;
+   unbounded parameters appear implicitly in the receiver. Checking rejects
+   overlapping implementations for the same trait and receiver head by
+   structural unification (ignoring bounds), requires the module to declare
+   the trait or the receiver head, validates type-argument well-formedness,
+   and rejects resource types in generic receiver arguments. A default-only
+   implementation omits ':' and its body. Ordinary final-line EOF handling
+   also applies to that header.
+   Supertraits follow the trait's colon, written as bounds are. Their methods
+   follow a second colon; without one the line ends a bundle, which has no
+   body and may be the file's last line. A trait needs methods or supertraits.
+   Check requires each supertrait to be a visible trait, rejects inheritance
+   cycles and a private supertrait of a public trait, and forbids supertraits
+   on canonical Equatable. A bound provides every trait above it. Implementing
+   a trait requires an implementation of each direct supertrait matching the
+   receiver, whose required bounds the implementation's bounds entail.
+   A method reference uses the existing named-reference expression grammar;
+   Check requires a callable expectation that determines Self.
+   `trait Name = builtin` declares a trait with no methods whose
+   implementations check derives. Check accepts one, Sendable, and only in the
+   standard library's channel module. *)
+trait_method     = method_signature ( NEWLINE | ":" NEWLINE INDENT body DEDENT ) ;
+trait_methods    = INDENT trait_method { trait_method } DEDENT ;
+trait_declaration = "trait" required_spaces type_name spaces
+                    ( ":" ( NEWLINE trait_methods
+                          | spaces type_bounds ( spaces ":" NEWLINE trait_methods | NEWLINE ) )
+                    | "=" spaces "builtin" NEWLINE ) ;
+receiver_head    = [ value_name spaces "." spaces ] type_name ;
+implementation   = "implements" required_spaces type_annotation required_spaces "for" required_spaces
+                   [ qualified_parameters ] receiver_head spaces [ type_arguments spaces ]
+                   ( NEWLINE | ":" NEWLINE INDENT method { method } DEDENT ) ;
+(* A record may be marked `private` (named only in its module) or
+   `private_create` (named, read and compared anywhere, but built by a
+   literal or an update only in its module); not both. *)
+(* `test` starts a test only at column 1, so it stays a name everywhere else, and
+   `test: Int = 5` is a constant with the wrong case. The parser reads a test in any
+   file; assembly rejects one outside a file named `*.test.brp`, and a description
+   used twice in a file. The description is not empty and holds no `${`. The body
+   has no value: its last expression is a statement like the others. `test`
+   touching its description, as in `test"x":`, starts a template literal, which
+   the parser rejects where a declaration begins with help to add the space. *)
+test_declaration = [ "pure" required_spaces ] "test" spaces string_literal spaces ":" NEWLINE
+                   INDENT function_statement { function_statement } DEDENT ;
+(* `template` followed by a name starts a template declaration where a
+   declaration begins; it stays a name elsewhere. Checking requires `text` to
+   name a public pure function of the template's module from one String to
+   some type T, and `holes` a trait with exactly one method, pure from Self
+   to T. T is declared in the template's module and created only there, a
+   `private_create` record or a union whose variants are all
+   `private_create`, and T implements Addable. Templates have their own name
+   space, so a module that imports `html` may bind a local `html`; a module
+   may not declare a template and a value of one spelling. *)
+(* A `service` declares a lent handle type and a fixed-size worker pool owning
+   per-worker state and optional lent resources. Clauses appear in fixed
+   lifecycle order: `workers`, zero or more `resource` clauses, `init`, one
+   required `on action` and optional `on interval(...)` and `on release` (each
+   at most once, in any order), and optional `stop`. Every handler clause is a
+   lambda. `on action` annotates both parameters and returns
+   `ActionStep[State, Reply]`; its `Action` and `Reply` must be `Sendable`.
+   Worker state is internal and determined from `init`. Callers
+   open a service with `Name.start(args..., [on_error,] body)` and interact
+   via `.call(action)` and `.hold(body)`. *)
+service_resource = "resource" required_spaces value_name spaces "=" spaces expression
+                   ( required_spaces "else" initializer | NEWLINE ) ;
+service_event    = "on" required_spaces ( "action" | "release" | "interval" spaces "(" spaces expression spaces ")" )
+                   spaces "=" handler ;
+service_stop     = "stop" spaces "=" handler ;
+handler          = spaces lambda NEWLINE | NEWLINE INDENT lambda NEWLINE DEDENT ;
+service_declaration = "service" required_spaces type_name
+                      "(" spaces [ parameter { spaces "," spaces parameter } trailing_comma ] spaces ")" spaces ":" NEWLINE
+                      INDENT
+                      "workers" spaces "=" initializer
+                      { service_resource }
+                      "init" spaces "=" handler
+                      service_event { service_event }
+                      [ service_stop ]
+                      DEDENT ;
+template_declaration = "template" required_spaces value_name spaces ":" NEWLINE
+                       INDENT "text" spaces "=" spaces value_name NEWLINE
+                       "holes" spaces "=" spaces type_name NEWLINE DEDENT ;
+declaration      = [ function_annotation ] [ "private" required_spaces ] function
+                 | test_declaration
+                 | [ "private" required_spaces ] ( trait_declaration | implementation | union_decl | constant | template_declaration | service_declaration )
+                 | [ ( "private" | "private_create" ) required_spaces ] record_decl
+                 | builtin_type ;
+relative_prefix  = "./" | "../" { "../" } ;
+module_components = identifier { "/" identifier } ;
+module_path      = [ relative_prefix ] module_components ;
+constructor_selection = spaces "(" spaces [ identifier { spaces "," spaces identifier } trailing_comma ] spaces ")" ;
+import_symbol    = identifier [ constructor_selection | required_spaces "methods" ] ;
+import_selection = import_symbol { spaces "," spaces import_symbol } trailing_comma ;
+(* The selections follow the path on its line, or on an indented block of
+   lines, each holding one or more selections. *)
+selection_line   = import_selection NEWLINE ;
+module_alias     = required_spaces "as" required_spaces value_name ;
+import_row       = module_path ( [ module_alias ] spaces ":" ( spaces import_selection NEWLINE
+                   | NEWLINE INDENT selection_line { selection_line } DEDENT )
+                   | module_alias NEWLINE ) ;
+import_block     = "import" spaces ":" NEWLINE INDENT import_row { import_row } DEDENT ;
+program          = { import_block } { declaration } EOF ;
+
+(* Foundation declarations use the ordinary module parser.
+   An empty module parses; designated foundation validation requires seven builtins
+   and the three designated unions. *)
+(* A channel end's parameter is bounded by Sendable. Check accepts the ends only
+   in the standard library's channel module. *)
+builtin_type     = "type" required_spaces (("Int" | "UInt8" | "Int32" | "UInt32" | "Float" | "Float32" | "String" | "Void") spaces
+                   | "List" spaces "[" spaces type_parameter spaces "]" spaces
+                   | ("ChannelSender" | "ChannelReceiver") spaces "[" spaces type_parameter spaces ":" spaces "Sendable" spaces "]" spaces)
+                   "=" spaces "builtin" NEWLINE ;
+(* Public files Reader/Writer scopes use resource unions and scoped parameters.
+   The raw fs.open_read/next_lines/close/read_chunk/writer_* and audio.* labels
+   below are library-only declarations, checked by module role after parsing. *)
+builtin_label    = "\"int.to_string\"" | "\"string.add\"" | "\"string.print\"" | "\"string.print_error\""
+                   | "\"string.append_int\""
+                   | "\"int.add\"" | "\"int.subtract\"" | "\"int.multiply\""
+                   | "\"int.divide\"" | "\"int.remainder\""
+                   | "\"float.add\"" | "\"float.subtract\"" | "\"float.multiply\""
+                   | "\"float.divide\"" | "\"float.remainder\"" | "\"float.to_string\""
+                   | "\"float.copy_sign\"" | "\"float.equals\"" | "\"float.less_than\""
+                   | "\"float.sqrt\"" | "\"float.floor\"" | "\"float.ceil\"" | "\"float.round\""
+                   | "\"float.sin\"" | "\"float.cos\"" | "\"float.tan\""
+                   | "\"float.log\"" | "\"float.atan2\"" | "\"float.pow\""
+                   | "\"float.to_int\"" | "\"int.to_float\""
+                   | "\"float.to_bits\"" | "\"float.from_bits\""
+                   | "\"int.bit_and\"" | "\"int.bit_or\"" | "\"int.bit_xor\""
+                   | "\"int.shift_left\"" | "\"int.shift_right\""
+                   | "\"list.repeat\"" | "\"list.length\""
+                   | "\"list.append\"" | "\"list.set\"" | "\"list.concat\"" | "\"list.slice\""
+                   | "\"string.parse_int\"" | "\"string.parse_float\"" | "\"list.get\""
+                   | "\"string.byte_at_uint8\"" | "\"string.from_codepoint\""
+                   | "\"string.byte_length\"" | "\"string.byte_slice\"" | "\"string.codepoint_length\""
+                   | "\"string.codepoint_slice\"" | "\"string.codepoint_at\""
+                   | "\"system.current_directory\""
+                   | "\"process.capture_command\"" | "\"process.run\"" | "\"process.find_program\""
+                   | "\"process.fault\"" | "\"process.exit_interrupted\""
+                   | "\"fs.read_text\"" | "\"fs.write_text\"" | "\"fs.entry_kind\""
+                   | "\"fs.list_directory\"" | "\"fs.create_directory\""
+                   | "\"fs.create_directories\"" | "\"fs.remove_file\""
+                   | "\"fs.remove_directory\"" | "\"fs.rename\""
+                   | "\"fs.remove_directory_tree\"" | "\"fs.create_temporary_directory\""
+                   | "\"fs.open_read\"" | "\"fs.next_lines\"" | "\"fs.close\""
+                   | "\"fs.read_chunk\"" | "\"fs.writer_begin\"" | "\"fs.writer_write_all\""
+                   | "\"fs.writer_finish\"" | "\"fs.writer_discard\""
+                   | "\"console.write\"" | "\"console.write_error\"" | "\"console.flush\""
+                   | "\"console.read_line\"" | "\"console.read_exact\""
+                   | "\"system.random_seed\"" | "\"system.random_bytes\""
+                   | "\"clock.elapsed\"" | "\"clock.sleep\""
+                   | "\"terminal.enter_raw_mode\"" | "\"terminal.leave\""
+                   | "\"terminal.read_input\"" | "\"terminal.size\""
+                   | "\"int.equals\"" | "\"int.less_than\"" | "\"string.equals\""
+                   | "\"int.wrap_to_uint8\"" | "\"uint8.equals\"" | "\"uint8.less_than\""
+                   | "\"uint8.add\"" | "\"uint8.subtract\"" | "\"uint8.multiply\""
+                   | "\"uint8.divide\"" | "\"uint8.remainder\"" | "\"uint8.to_string\""
+                   | "\"uint8.to_int\"" | "\"string.to_bytes\"" | "\"bytes.to_text\""
+                   | "\"uint8.bit_and\"" | "\"uint8.bit_or\"" | "\"uint8.bit_xor\""
+                   | "\"uint8.shift_left\"" | "\"uint8.shift_right\""
+                   | "\"int.wrap_to_int32\"" | "\"int32.equals\"" | "\"int32.less_than\""
+                   | "\"int32.add\"" | "\"int32.subtract\"" | "\"int32.multiply\""
+                   | "\"int32.divide\"" | "\"int32.remainder\"" | "\"int32.to_string\""
+                   | "\"int32.to_int\""
+                   | "\"int.wrap_to_uint32\"" | "\"uint32.equals\"" | "\"uint32.less_than\""
+                   | "\"uint32.add\"" | "\"uint32.subtract\"" | "\"uint32.multiply\""
+                   | "\"uint32.divide\"" | "\"uint32.remainder\"" | "\"uint32.to_string\""
+                   | "\"uint32.to_int\"" | "\"uint32.bit_and\"" | "\"uint32.bit_or\""
+                   | "\"uint32.bit_xor\"" | "\"uint32.shift_left\"" | "\"uint32.shift_right\""
+                   | "\"float.to_float32\"" | "\"float32.equals\"" | "\"float32.less_than\""
+                   | "\"float32.add\"" | "\"float32.subtract\"" | "\"float32.multiply\""
+                   | "\"float32.divide\"" | "\"float32.remainder\"" | "\"float32.to_string\""
+                   | "\"float32.to_float\"" | "\"int.to_float32\""
+                   | "\"float32.to_bits\"" | "\"float32.from_bits\""
+                   | "\"float32.copy_sign\"" | "\"float32.sqrt\"" | "\"float32.floor\""
+                   | "\"float32.ceil\"" | "\"float32.round\"" | "\"float32.sin\""
+                   | "\"float32.cos\"" | "\"float32.tan\"" | "\"float32.log\""
+                   | "\"float32.atan2\"" | "\"float32.pow\"" | "\"float32.to_int\""
+                   | "\"fs.read_bytes\"" | "\"fs.write_bytes\"" | "\"fs.append_text\"" | "\"fs.append_bytes\""
+                   | "\"audio.open_output\"" | "\"audio.close_output\""
+                   | "\"audio.output_sample_rate\"" | "\"audio.output_channels\""
+                   | "\"audio.output_buffer_frames\"" | "\"audio.writable_frames\""
+                   | "\"audio.queued_frames\"" | "\"audio.underruns\""
+                   | "\"audio.is_connected\"" | "\"audio.push_frames\""
+                   | "\"audio.wait_output\"" | "\"audio.drain_output\""
+                   | "\"audio.pause_output\"" | "\"audio.resume_output\""
+                   | "\"audio.clear_output\""
+                   | "\"concurrency.simulate\"" | "\"concurrency.cancelled\""
+                   | "\"workers.with_workers\"" | "\"workers.run\""
+                   | "\"workers.launch\"" | "\"workers.each\"" | "\"workers.map\""
+                   | "\"channel.send\"" | "\"channel.receive\""
+                   | "\"tls.guard_create\"" | "\"tls.guard_close\""
+                   | "\"tls.guard_bind\"" | "\"tls.guard_claim_send\""
+                   | "\"tls.guard_claim_final_send\"" | "\"tls.guard_claim_recv\""
+                   | "\"tls.guard_poison\""
+                   | "\"progress.open\"" | "\"progress.close\""
+                   | "\"progress.put_unread\"" | "\"progress.take_unread\""
+                   | "\"progress.count\"" | "\"progress.set_count\""
+                   | "\"system.environment_variable\""
+                   | "\"certificates.load_trust\"" | "\"certificates.verify_server\"" ;
+builtin_body     = "builtin" spaces "(" spaces builtin_label spaces ")" NEWLINE ;

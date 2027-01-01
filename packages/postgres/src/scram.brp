@@ -1,0 +1,185 @@
+---
+SCRAM-SHA-256 as Postgres uses it (RFC 5802, with RFC 7677's hash): the
+messages of the login exchange, with no channel binding and no SASLprep, so a
+password is used as given. Pure: the nonce comes in. A program has no use for
+this module; it is public so that its tests can check it against RFC 7677's
+test vector.
+---
+import:
+    base64: from_base64, to_base64
+    binary: append_int32_be
+    bytes: Bytes, from_list, String methods
+    sha256: Sha256Digest, hmac_sha256, sha256
+
+
+-- The most iterations a server may ask for. Each is two HMACs, so a hostile
+-- server that asks for billions would stall the login; Postgres asks for 4096
+-- unless `scram_iterations` says otherwise.
+private MAXIMUM_ITERATIONS: Int = 100000
+
+
+---
+What the server's first message asks.
+---
+record ServerFirst {
+    nonce: String,
+    salt: Bytes,
+    iterations: Int
+}
+
+
+---
+What the client sends in its last message, and the signature the server must
+answer with to prove that it knows the password.
+---
+record ClientFinal {
+    message: String,
+    expected_server_signature: Bytes
+}
+
+
+-- A user name in a message: `=` and `,` are written `=3D` and `=2C`.
+private pure func saslname(user: String) -> String:
+    user
+        .replace("=", "=3D")
+        .replace(",", "=2C")
+
+
+---
+The client-first message without its `n,,` header, which the proof signs.
+---
+pure func client_first_bare(user: String, nonce: String) -> String:
+    "n=${saslname(user)},r=${nonce}"
+
+
+pure func client_first(user: String, nonce: String) -> String:
+    "n,," + client_first_bare(user, nonce)
+
+
+-- The value of `name=value`, when `text` is that.
+private pure func attribute(text: Option[String], name: String) -> Option[String]:
+    text.and_then(pure func(part: String) -> Option[String]:
+        part.strip_prefix(name + "=")
+    )
+
+
+---
+Reads `r=<nonce>,s=<salt in base64>,i=<iterations>`, and refuses a nonce that
+does not extend the client's, an empty salt, and an iteration count that is not
+1 to 100,000.
+---
+pure func read_server_first(text: String, client_nonce: String) -> Result[ServerFirst, String]:
+    parts = text.split(",")
+
+    match (
+        attribute(parts.get(0), "r"),
+        attribute(parts.get(1), "s"),
+        attribute(parts.get(2), "i")
+    ):
+        (Some(nonce), Some(encoded), Some(count)):
+            iterations = count
+                .parse_int()
+                .get_or(0)
+
+            salt = from_base64(encoded).get_or(from_list([]))
+
+            if (
+                (parts.length() != 3)
+                    .or(
+                        nonce
+                            .starts_with(client_nonce)
+                            .not()
+                    )
+                    .or(nonce.length() == client_nonce.length())
+            ):
+                Err("the server's nonce does not extend the client's")
+            else if salt.is_empty():
+                Err("the server's salt is empty or not base64")
+            else if (iterations < 1).or(iterations > MAXIMUM_ITERATIONS):
+                Err(
+                    "the server asks for ${count} iterations, and this client does 1 to ${MAXIMUM_ITERATIONS}"
+                )
+            else:
+                Ok({ nonce = nonce, salt = salt, iterations = iterations })
+        _:
+            Err("the server's first message is not `r=`, `s=` and `i=`")
+
+
+private pure func xor_bytes(left: Bytes, right: Bytes) -> Bytes:
+    var mixed: List[UInt8] = []
+
+    for index in 0..left.length():
+        mixed = mixed.append(
+            left
+                .get_or(index, 0)
+                .bit_xor(right.get_or(index, 0))
+        )
+
+    from_list(mixed)
+
+
+---
+`Hi()` of RFC 5802: PBKDF2 with HMAC-SHA256, one 32-byte block.
+---
+pure func salted_password(password: String, salt: Bytes, iterations: Int) -> Bytes:
+    key = password.to_bytes()
+
+    var previous = key
+        .hmac_sha256(salt.append_int32_be(1))
+        .to_bytes()
+
+    var result = previous
+
+    for _ in 1..iterations:
+        previous = key
+            .hmac_sha256(previous)
+            .to_bytes()
+
+        result = xor_bytes(result, previous)
+
+    result
+
+
+---
+The client-final message with its proof (RFC 5802, section 3).
+---
+pure func client_final(
+    user: String,
+    password: String,
+    client_nonce: String,
+    server_first_text: String,
+    server_first: ServerFirst
+) -> ClientFinal:
+    without_proof = "c=biws,r=${server_first.nonce}"
+    auth_message = "${client_first_bare(user, client_nonce)},${server_first_text},${without_proof}".to_bytes()
+    salted = salted_password(password, server_first.salt, server_first.iterations)
+
+    client_key = salted
+        .hmac_sha256("Client Key".to_bytes())
+        .to_bytes()
+
+    client_signature = client_key
+        .sha256()
+        .to_bytes()
+        .hmac_sha256(auth_message)
+        .to_bytes()
+
+    server_key = salted
+        .hmac_sha256("Server Key".to_bytes())
+        .to_bytes()
+
+    {
+        message = "${without_proof},p=${xor_bytes(client_key, client_signature).to_base64()}",
+        expected_server_signature = server_key
+            .hmac_sha256(auth_message)
+            .to_bytes()
+    }
+
+
+---
+Whether the server's final message is `v=` and the signature the client expects.
+---
+pure func server_final_matches(text: String, expected: Bytes) -> Bool:
+    match attribute(Some(text), "v"):
+        Some(encoded): from_base64(encoded) == Ok(expected)
+        None: False

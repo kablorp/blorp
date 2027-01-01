@@ -1,0 +1,293 @@
+-- First-party keep-alive HTTP & HTTPS UpstreamClient services exercising
+-- `write_persistent_request`, public `network/tls` (`alpn = Some("http/1.1")`),
+-- `on interval` idle sweep, and `Connection: close` / peer-EOF recycle via
+-- `ReplyAndRestart`.
+import:
+    _base: Int, String, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    bytes: Bytes, from_list, to_text, String methods
+    certificates: SystemTrust, system_trust
+    network/http:
+        BodyPart(Content, End),
+        DEFAULT_LIMITS,
+        GET,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        ResponseFraming(Framed),
+        ResponseHead,
+        find_field,
+        read_body_part,
+        read_response_head,
+        write_persistent_request
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp: ConnectError, Connection, Received, receive, send, connection
+    network/tls:
+        TlsError,
+        TlsGuard,
+        TlsReceived,
+        TlsSession,
+        close_session,
+        receive_timeout,
+        send_timeout,
+        session_guard,
+        shake_hands
+    service: ActionStep(Reply, ReplyAndRestart), EventStep(Continue, Restart)
+    time: Duration, elapsed, milliseconds, seconds
+    url: to_url
+
+
+union UpstreamAction:
+    Get(String)
+
+
+union UpstreamError:
+    Connect(ConnectError)
+    Tls(TlsError)
+
+
+private record PlainState {
+    used: Bool,
+    last_used: Duration
+}
+
+
+private record TlsState {
+    tls: Option[TlsSession],
+    used: Bool,
+    last_used: Duration
+}
+
+
+private record WireOutcome[s] {
+    transport: Option[s],
+    reply: Result[String, String],
+    recycle: Bool
+}
+
+
+private IO_TIMEOUT: Duration = seconds(5)
+private SWEEP_TICK: Duration = milliseconds(50)
+private IDLE_LIMIT: Duration = milliseconds(300)
+private EMPTY: Bytes = from_list([])
+
+
+private pure func map_connect(error: ConnectError) -> UpstreamError:
+    UpstreamError.Connect(error)
+
+
+private pure func map_tls(error: TlsError) -> UpstreamError:
+    UpstreamError.Tls(error)
+
+
+private func read_reply_body(
+    transport: s,
+    recv_chunk: scoped (s) -> Result[(s, Option[Bytes]), String],
+    head: ResponseHead,
+    initial: Bytes,
+    start: Int
+) -> WireOutcome[s]:
+    close_header = head.fields.find_field("connection") == Some("close")
+
+    match head.framing:
+        Framed(framing):
+            var cur = transport
+            var buf = initial
+            var offset = start
+            var prev = start
+            var body = EMPTY
+            var out: Option[WireOutcome[s]] = None
+
+            while out.is_none():
+                match read_body_part(buf, offset, prev, framing, body.length(), DEFAULT_LIMITS):
+                    Complete(Content(part), used):
+                        body = body + part
+                        offset = offset + used
+                        prev = offset
+                    Complete(End(_), _):
+                        out = Some({
+                            transport = Some(cur),
+                            reply = Ok(
+                                body
+                                    .to_text()
+                                    .get_or("utf8")
+                            ),
+                            recycle = close_header
+                        })
+                    Incomplete:
+                        prev = buf.length()
+
+                        match recv_chunk(cur):
+                            Ok((next_t, Some(chunk))):
+                                cur = next_t
+                                buf = buf + chunk
+                            Ok((next_t, None)):
+                                out = Some({
+                                    transport = Some(next_t),
+                                    reply = Err("closed"),
+                                    recycle = True
+                                })
+                            Err(msg):
+                                out = Some({ transport = None, reply = Err(msg), recycle = True })
+                    Rejected(_):
+                        out = Some({
+                            transport = Some(cur),
+                            reply = Err("body-fault"),
+                            recycle = True
+                        })
+
+            out.get_or({ transport = None, reply = Err("body"), recycle = True })
+        _:
+            { transport = Some(transport), reply = Err("framing"), recycle = True }
+
+
+private func exchange_over(
+    transport: s,
+    url_text: String,
+    send_all: scoped (s, Bytes) -> Result[s, String],
+    recv_chunk: scoped (s) -> Result[(s, Option[Bytes]), String]
+) -> WireOutcome[s]:
+    match url_text.to_url():
+        Err(_):
+            { transport = Some(transport), reply = Err("url"), recycle = False }
+        Ok(parsed):
+            match write_persistent_request(GET, parsed, [], EMPTY):
+                None:
+                    { transport = Some(transport), reply = Err("write"), recycle = False }
+                Some(wire):
+                    match send_all(transport, wire):
+                        Err(msg):
+                            { transport = None, reply = Err(msg), recycle = True }
+                        Ok(after_send):
+                            var cur = after_send
+                            var buf = EMPTY
+                            var prev = 0
+                            var out: Option[WireOutcome[s]] = None
+
+                            while out.is_none():
+                                match read_response_head(buf, 0, prev, GET, DEFAULT_LIMITS):
+                                    Complete(head, used):
+                                        out = Some(
+                                            read_reply_body(cur, recv_chunk, head, buf, used)
+                                        )
+                                    Incomplete:
+                                        prev = buf.length()
+
+                                        match recv_chunk(cur):
+                                            Ok((next_t, Some(chunk))):
+                                                cur = next_t
+                                                buf = buf + chunk
+                                            Ok((next_t, None)):
+                                                out = Some({
+                                                    transport = Some(next_t),
+                                                    reply = Err("closed"),
+                                                    recycle = True
+                                                })
+                                            Err(msg):
+                                                out = Some({
+                                                    transport = None,
+                                                    reply = Err(msg),
+                                                    recycle = True
+                                                })
+                                    Rejected(_):
+                                        out = Some({
+                                            transport = Some(cur),
+                                            reply = Err("head-fault"),
+                                            recycle = True
+                                        })
+
+                            out.get_or({ transport = None, reply = Err("head"), recycle = True })
+
+
+service PlainUpstream(port: Int):
+    workers = 1
+    resource conn = connection(LOOPBACK_IPV4, port, IO_TIMEOUT) else map_connect
+
+    init = func() -> Result[PlainState, UpstreamError]:
+        Ok({ used = False, last_used = elapsed() })
+
+    on action = func(
+        st: PlainState,
+        act: UpstreamAction
+    ) -> ActionStep[PlainState, Result[String, String]]:
+        match act:
+            Get(path):
+                res = exchange_over(
+                    void,
+                    "http://127.0.0.1:${port}${path}",
+                    func(_: Void, data: Bytes) -> Result[Void, String]:
+                        send(conn, data, IO_TIMEOUT).map_err(pure func(_) -> String:
+                            "send"
+                        )
+                    ,
+                    func(_: Void) -> Result[(Void, Option[Bytes]), String]:
+                        match receive(conn, IO_TIMEOUT):
+                            Ok(Received.Chunk(data)): Ok((void, Some(data)))
+                            Ok(_): Ok((void, None))
+                            Err(_): Err("closed")
+                )
+
+                if res.recycle:
+                    ReplyAndRestart(res.reply)
+                else:
+                    next: PlainState = { used = True, last_used = elapsed() }
+                    Reply(next, res.reply)
+
+    on interval(Some(SWEEP_TICK)) = func(st: PlainState) -> EventStep[PlainState]:
+        if st.used.and(elapsed() - st.last_used >= IDLE_LIMIT):
+            Restart
+        else:
+            Continue(st)
+
+
+service TlsUpstream(port: Int, trust: SystemTrust):
+    workers = 1
+    resource conn = connection(LOOPBACK_IPV4, port, IO_TIMEOUT) else map_connect
+    resource guard = session_guard()
+
+    init = func() -> Result[TlsState, UpstreamError]:
+        match shake_hands(guard, conn, trust, "localhost", Some("http/1.1"), IO_TIMEOUT):
+            Ok(session): Ok({ tls = Some(session), used = False, last_used = elapsed() })
+            Err(error): Err(map_tls(error))
+
+    on action = func(
+        st: TlsState,
+        act: UpstreamAction
+    ) -> ActionStep[TlsState, Result[String, String]]:
+        match (act, st.tls):
+            (Get(path), Some(session)):
+                res = exchange_over(
+                    session,
+                    "https://localhost:${port}${path}",
+                    func(cur: TlsSession, data: Bytes) -> Result[TlsSession, String]:
+                        send_timeout(guard, cur, conn, data, IO_TIMEOUT).map_err(
+                            pure func(_) -> String:
+                                "tls-send"
+                        )
+                    ,
+                    func(cur: TlsSession) -> Result[(TlsSession, Option[Bytes]), String]:
+                        match receive_timeout(guard, cur, conn, IO_TIMEOUT):
+                            Ok((next_tls, TlsReceived.Chunk(data))): Ok((next_tls, Some(data)))
+                            Ok((next_tls, TlsReceived.EndOfInput)): Ok((next_tls, None))
+                            Err(_): Err("closed")
+                )
+
+                if res.recycle:
+                    ReplyAndRestart(res.reply)
+                else:
+                    next: TlsState = { tls = res.transport, used = True, last_used = elapsed() }
+                    Reply(next, res.reply)
+            _:
+                ReplyAndRestart(Err("closed"))
+
+    on interval(Some(SWEEP_TICK)) = func(st: TlsState) -> EventStep[TlsState]:
+        if st.used.and(elapsed() - st.last_used >= IDLE_LIMIT):
+            Restart
+        else:
+            Continue(st)
+
+    stop = func(st: TlsState) -> Void:
+        match st.tls:
+            Some(session): close_session(guard, session, conn, milliseconds(500))
+            None: void
+
+
+func system_judge() -> Option[SystemTrust]:
+    system_trust()

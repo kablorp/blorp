@@ -1,0 +1,378 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble:
+        ParsedAssembly,
+        append_module,
+        EMPTY_ASSEMBLY,
+        parse_next_module
+    ../../../../src/common/analysis/check/check: check, checked_functions
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/ids: TraitId
+    ../../../../src/common/analysis/namespace/builtins: PrimitiveType(BuiltinInt)
+    ../../../../src/common/analysis/namespace/namespace:
+        TypeHead(ListHead, PrimitiveHead, RecordHead, UnionHead)
+    ../../../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(
+            UserModule,
+            LibraryModule,
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule
+        ),
+        COMPILER_SOURCE,
+        module_id
+    ../../../../src/common/syntax/syntax: Diagnostic, IntegerFormat(Int64Format), diagnostic
+    ../../../support/input: setup_diagnostic
+    ../../../support/module_input: FOUNDATION_TYPES, sealed
+
+
+-- The root at 0, an Int library at 1, the base at 2 and the prelude at 3. The
+-- library implements both traits for Int. The root implements Named for Point
+-- and receives Point's automatic equality. Point and Bool are the first record
+-- and union, whose heads may share one hash; equality tells them apart.
+private BASE_POSITION: Int = 2
+
+
+private TRAITS: String =
+    |trait Equatable:
+    |    pure func equals(left: Self, right: Self) -> Bool
+    |trait Named:
+    |    pure func name(value: Self) -> Int
+    |
+
+
+private LIBRARY: String =
+    |import:
+    |    _base: Int, Bool, Equatable, Named
+    |implements Equatable for Int:
+    |    pure func equals(left: Self, right: Self) -> Bool:
+    |        builtin("int.equals")
+    |implements Named for Int:
+    |    pure func name(value: Self) -> Int:
+    |        value
+    |
+
+
+private ROOT: String =
+    |fixed record Point { x: Int }
+    |implements Named for Point:
+    |    pure func name(value: Self) -> Int:
+    |        value.x
+    |func main() -> Int:
+    |    0
+    |
+
+
+private PRELUDE: String =
+    |import:
+    |    _base: Int, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err), Equatable, Named
+    |
+
+
+private pure func append_source(
+    assembly: ParsedAssembly,
+    position: Int,
+    source: String,
+    targets: List[ModuleId],
+    role: ModuleKind
+) -> Result[ParsedAssembly, Diagnostic]:
+    module ?= module_id(position).to_result(
+        diagnostic(
+            { source = COMPILER_SOURCE, start = 0, end = 0 },
+            "invalid implementation table fixture module",
+            "use the five fixture module positions"
+        )
+    )
+
+    pending ?= assembly.parse_next_module(module, source, None)
+    append_module(pending, targets, role, None, "module_".append_int(position))
+
+
+private pure func checked_traits_for(
+    root_source: String
+) -> Result[model.AcceptedTraits, Diagnostic]:
+    base ?= module_id(BASE_POSITION).to_result(
+        diagnostic(
+            { source = COMPILER_SOURCE, start = 0, end = 0 },
+            "invalid implementation table fixture base",
+            "use the five fixture module positions"
+        )
+    )
+
+    root ?= append_source(EMPTY_ASSEMBLY, 0, root_source, [], UserModule)
+    library ?= append_source(root, 1, LIBRARY, [base], LibraryModule)
+
+    types ?= append_source(
+        library,
+        BASE_POSITION,
+        FOUNDATION_TYPES + TRAITS,
+        [],
+        FoundationTypesModule
+    )
+
+    prelude ?= append_source(types, 3, PRELUDE, [base], FoundationPreludeModule)
+    methods ?= append_source(prelude, 4, "", [], FoundationMethodsModule)
+    parsed ?= sealed(methods)
+    program ?= check(parsed).map_err(setup_diagnostic)
+    Ok(checked_functions(program).traits)
+
+
+private pure func checked_traits() -> Result[model.AcceptedTraits, Diagnostic]:
+    checked_traits_for(ROOT)
+
+
+private pure func is_record_row(row: model.AcceptedImplementation) -> Bool:
+    match row.receiver_head:
+        model.NamedHead(RecordHead(_)): True
+        _: False
+
+
+-- Point's written Named implementation and its automatic equality.
+private pure func point_rows(
+    rows: List[model.AcceptedImplementation]
+) -> Option[(model.AcceptedImplementation, model.AcceptedImplementation)]:
+    named = rows.find(pure func(row): is_record_row(row).and(row.method_provider.is_some()))
+    equality = rows.find(pure func(row): is_record_row(row).and(row.method_provider.is_none()))
+
+    match (named, equality):
+        (Some(written), Some(automatic)): Some((written, automatic))
+        _: None
+
+
+-- The family of a row's receiver: a tuple of the arity has elements of one type.
+private pure func family_of(
+    traits: model.AcceptedTraits,
+    equality: TraitId,
+    head: model.ImplementationHead
+) -> Option[model.AcceptedImplementation]:
+    match head:
+        model.NamedHead(named):
+            model.families_for(traits, equality, named).get(0)
+        model.TupleHead(arity):
+            var elements: List[model.TypeRef] = []
+
+            for position in 0..arity:
+                elements = elements.append(model.VoidType)
+
+            match model.match_implementation(traits, equality, model.TupleType(elements)):
+                model.MatchedImplementation(implementation, _): Some(implementation)
+                model.NoImplementationMatch: None
+
+
+private pure func same_rows(
+    left: List[model.AcceptedImplementation],
+    right: List[model.AcceptedImplementation]
+) -> Bool:
+    var same = left.length() == right.length()
+    var position = 0
+
+    for row in left:
+        match right.get(position):
+            Some(other): same = same.and(row.span == other.span)
+            None: same = False
+
+        position = position + 1
+
+    same
+
+
+pure test func each_row_is_the_family_of_its_trait_and_head() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    rows = model.implementation_rows(traits.implementations)
+
+    assert rows.any_match(
+        pure func(row): row.receiver_head == model.NamedHead(PrimitiveHead(BuiltinInt))
+    )
+
+    assert rows.any_match(pure func(row): is_record_row(row))
+
+    assert rows.any_match(pure func(row) -> Bool:
+        match row.receiver_head:
+            model.NamedHead(UnionHead(_)): True
+            _: False
+    )
+
+    for row in rows:
+        match family_of(traits, row.trait_id, row.receiver_head):
+            Some(family): assert family.span == row.span
+            None: assert False, "expected a family for the row's trait and head"
+
+    Ok(void)
+
+
+-- Named has a row for Point, but none for Bool or List.
+pure test func a_head_without_the_trait_has_no_family() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    rows = model.implementation_rows(traits.implementations)
+
+    union_row ?= rows.find(pure func(row) -> Bool:
+        match row.receiver_head:
+            model.NamedHead(UnionHead(_)): True
+            _: False
+    )
+
+    pair ?= point_rows(rows)
+    (named, _) = pair
+
+    assert testing.expect_none(family_of(traits, named.trait_id, union_row.receiver_head))
+    assert model.families_for(traits, named.trait_id, ListHead).is_empty()
+    Ok(void)
+
+
+-- Checking adds one canonical row per tuple arity of two to four, keyed on the
+-- arity, and none for an arity the parser rejects.
+pure test func each_tuple_arity_has_its_own_equality_family() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    rows = model.implementation_rows(traits.implementations)
+
+    automatic ?= rows.find(pure func(row): is_record_row(row).and(row.method_provider.is_none()))
+    equality = automatic.trait_id
+
+    for arity in [2, 3, 4]:
+        assert family_of(traits, equality, model.TupleHead(arity)).is_some()
+
+    assert testing.expect_none(family_of(traits, equality, model.TupleHead(5)))
+    assert testing.expect_none(family_of(traits, equality, model.TupleHead(1)))
+    Ok(void)
+
+
+pure test func rebuilding_the_rows_keeps_their_order() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    rows = model.implementation_rows(traits.implementations)
+    table ?= model.implementation_table(rows)
+
+    assert same_rows(model.implementation_rows(table), rows)
+    Ok(void)
+
+
+pure test func a_second_family_for_one_trait_and_head_is_rejected() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    rows = model.implementation_rows(traits.implementations)
+    first ?= rows.get(0)
+
+    assert model.implementation_table(rows.append(first)).is_none()
+    Ok(void)
+
+
+pure test func a_member_of_another_trait_is_rejected() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    pair ?= point_rows(model.implementation_rows(traits.implementations))
+    (named, automatic) = pair
+    _ ?= model.implementation_table([named])
+
+    assert model.implementation_table([{ named | methods = automatic.methods }]).is_none()
+    Ok(void)
+
+
+pure test func disjoint_partial_rows_match_and_overlapping_rows_reject() -> Result[Void, TestFailure]:
+    partial_root: String =
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |implements Tag for List[Int]:
+        |    pure func tag(value: Self) -> Int:
+        |        1
+        |implements Tag for List[String]:
+        |    pure func tag(value: Self) -> Int:
+        |        2
+        |implements Tag for Pair[a, a]:
+        |    pure func tag(value: Self) -> Int:
+        |        3
+        |implements Tag for Pair[List[a], a]:
+        |    pure func tag(value: Self) -> Int:
+        |        4
+        |func main() -> Int:
+        |    0
+        |
+
+    traits ?= checked_traits_for(partial_root)
+    rows = model.implementation_rows(traits.implementations)
+    list_int ?= rows.find(pure func(row): row.receiver_head == model.NamedHead(ListHead))
+    tag_trait = list_int.trait_id
+    list_rows = model.families_for(traits, tag_trait, ListHead)
+    int_type = model.IntegerType(Int64Format)
+    string_type = model.StringType
+
+    assert list_rows.length() == 2
+
+    match model.match_implementation(traits, tag_trait, model.ListType(int_type)):
+        model.MatchedImplementation(_, _): void
+        model.NoImplementationMatch: assert False, "expected List[Int] to match an implementation"
+
+    match model.match_implementation(traits, tag_trait, model.ListType(string_type)):
+        model.MatchedImplementation(_, _):
+            void
+        model.NoImplementationMatch:
+            assert False, "expected List[String] to match an implementation"
+
+    match model.match_implementation(traits, tag_trait, model.ListType(model.VoidType)):
+        model.NoImplementationMatch:
+            void
+        model.MatchedImplementation(_, _):
+            assert False, "expected List[Void] to match no implementation"
+
+    pair_rows = rows.filter(pure func(row): (row.trait_id == tag_trait).and(is_record_row(row)))
+
+    match pair_rows:
+        [same_pair, nested_pair]:
+            assert model.implementation_table([same_pair, same_pair]).is_none()
+            assert model.implementation_table([same_pair, nested_pair]).is_some()
+        _:
+            assert False, "expected two Pair rows for Tag, not ${pair_rows.length()}"
+
+    Ok(void)
+
+
+-- Tuple rows are keyed on the trait and the arity: an arity has a row for each
+-- trait, but one trait has one row per arity.
+pure test func a_tuple_arity_has_one_row_per_trait() -> Result[Void, TestFailure]:
+    traits ?= checked_traits()
+    rows = model.implementation_rows(traits.implementations)
+    pair ?= point_rows(rows)
+    (named, _) = pair
+
+    tuple ?= rows.find(pure func(row) -> Bool:
+        row.receiver_head == model.TupleHead(2)
+    )
+
+    other_trait = { tuple | trait_id = named.trait_id, methods = [] }
+
+    assert model.implementation_table(rows.append(other_trait)).is_some()
+    assert model.implementation_table(rows.append(tuple)).is_none()
+    Ok(void)
+
+
+pure test "each row is the family of its trait and head":
+    assert each_row_is_the_family_of_its_trait_and_head()
+
+
+pure test "a head without the trait has no family":
+    assert a_head_without_the_trait_has_no_family()
+
+
+pure test "each tuple arity has its own equality family":
+    assert each_tuple_arity_has_its_own_equality_family()
+
+
+pure test "rebuilding the rows keeps their order":
+    assert rebuilding_the_rows_keeps_their_order()
+
+
+pure test "a second family for one trait and head is rejected":
+    assert a_second_family_for_one_trait_and_head_is_rejected()
+
+
+pure test "a member of another trait is rejected":
+    assert a_member_of_another_trait_is_rejected()
+
+
+pure test "disjoint partial rows match and overlapping rows reject":
+    assert disjoint_partial_rows_match_and_overlapping_rows_reject()
+
+
+pure test "a tuple arity has one row per trait":
+    assert a_tuple_arity_has_one_row_per_trait()

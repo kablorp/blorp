@@ -1,0 +1,2913 @@
+---
+The checked program model that checking publishes and specialization reads:
+resolved types, signatures, bindings, values and function bodies.
+---
+import:
+    bool: or
+    dict: combine_hash
+    list: repeat
+    ../../syntax/names: NameId
+    ../../syntax/permissions: Permission, PermissionSet
+    ../../syntax/source: FunctionLabel, ModuleId
+    ../../syntax/syntax:
+        IntegerFormat(Int64Format, UInt8Format, Int32Format, UInt32Format),
+        FloatFormat(Float64Format, Float32Format),
+        ChannelDirection(Sending, Receiving),
+        Entrypoint,
+        FunctionExecution,
+        LiteralPattern,
+        PermissionScopeKind,
+        Purity,
+        Span,
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
+        WrittenName
+    ../../utils/stack: push_at
+    ../ids:
+        ImplId,
+        ServiceId,
+        TemplateId,
+        TraitId,
+        TraitMethodId,
+        ConstantId,
+        FunctionId,
+        RecordId,
+        UnionId,
+        VariantId
+    ../namespace/builtins:
+        integer_primitive,
+        float_primitive,
+        PrimitiveType(
+            BuiltinInt,
+            BuiltinUInt8,
+            BuiltinInt32,
+            BuiltinUInt32,
+            BuiltinFloat,
+            BuiltinFloat32,
+            BuiltinString,
+            BuiltinVoid
+        ),
+        RuntimeOperation,
+        DesignatedBoolean,
+        DesignatedDeadlock,
+        DesignatedOption,
+        DesignatedRace,
+        DesignatedUnions
+    ../namespace/namespace:
+        TypeHead(ListHead, ChannelEndHead, ChannelHead, PrimitiveHead, RecordHead, UnionHead)
+
+
+-- Check admission owns these complete per-module lookups until body checking
+-- ends. Signatures remain the contract authority; CheckedProgram keeps no scopes.
+record ReceiverFunction {
+    id: FunctionId,
+    import_site: Option[Span]
+}
+
+
+-- Stored function rows are nonempty; an absent map entry is a semantic miss.
+union ReceiverLookup:
+    VisibleMethod(TraitMethodId)
+    VisibleFunctions(List[ReceiverFunction])
+
+
+record AdmittedReceiverScope {
+    names: Dict[NameId, ReceiverLookup]
+}
+
+
+private fixed record FieldIdentity {
+    owner: RecordId,
+    position: Int
+}
+
+
+fixed union FieldId:
+    private Underlying(FieldIdentity)
+
+
+-- A declared record field: its identity, written name and type annotation.
+record CheckedField {
+    id: FieldId,
+    name: WrittenName,
+    value_type: TypeUse
+}
+
+
+-- Where values of a record may be created: anywhere, or only in the module
+-- that declares it (`private_create record`). Reading fields is never
+-- restricted. A `private record` is `CreatedAnywhere`: no other module can
+-- name it.
+fixed union RecordCreation:
+    CreatedAnywhere
+    CreatedOnlyIn(ModuleId)
+
+
+-- A record declaration. A `fixed` record's promise of plain data is checked
+-- on its fields and leaves no mark here: storage follows from the fields.
+record CheckedRecord {
+    id: RecordId,
+    type_parameters: List[TypeParameterId],
+    -- The written bounds on the type parameters; every application proves them.
+    requirements: List[TraitRequirement],
+    fields: List[CheckedField],
+    creation: RecordCreation,
+    -- Whether the declaration's fields, followed at its own type parameters
+    -- through the records, unions and tuples they store by value, reach it
+    -- again. Every instance of such a record is a counted
+    -- cell; any other record is stored by value when that is cheaper.
+    contains_itself: Bool
+}
+
+
+fixed union TypeParameterOwner:
+    TraitDeclaration(TraitId)
+    FunctionDeclaration(FunctionId)
+    ImplementationDeclaration(ImplId)
+    UnionDeclaration(UnionId)
+    RecordDeclaration(RecordId)
+    -- The elements of every tuple of this arity: one structural template.
+    TupleDeclaration(Int)
+    -- The element of List, the one builtin type with a parameter, in a row
+    -- check derives for it.
+    BuiltinDeclaration
+    -- A constant declares none, so its initializer's substitution replaces
+    -- nothing.
+    ConstantDeclaration(ConstantId)
+
+
+-- Owner and declaration position identify a rigid parameter within this compilation.
+private fixed record TypeParameterIdentity {
+    owner: TypeParameterOwner,
+    position: Int
+}
+
+
+fixed union TypeParameterId:
+    private Underlying(TypeParameterIdentity)
+
+
+union TypeRef:
+    VoidType
+    IntegerType(IntegerFormat)
+    FloatType(FloatFormat)
+    StringType
+    ListType(TypeRef)
+    -- An end of a channel carrying the element type: lent to the functions
+    -- that send or receive, never stored or returned (resource_types).
+    ChannelEndType(ChannelDirection, TypeRef)
+    TupleType(List[TypeRef])
+    -- A record or union applied to its type arguments, which
+    -- match the declaration's arity; a nongeneric declaration has none.
+    NominalType(AggregateId, List[TypeRef])
+    ParameterType(TypeParameterId)
+    CallableType(Purity, List[TypeRef], TypeRef)
+
+
+-- What starts the hash of each TypeRef case, so that equal numbers in different cases
+-- hash differently.
+private VOID_TYPE_HASH: Int = 1
+private INTEGER_TYPE_HASH: Int = 2
+private FLOAT_TYPE_HASH: Int = 3
+private STRING_TYPE_HASH: Int = 4
+private LIST_TYPE_HASH: Int = 5
+private TUPLE_TYPE_HASH: Int = 6
+private NOMINAL_TYPE_HASH: Int = 7
+private PARAMETER_TYPE_HASH: Int = 8
+private CALLABLE_TYPE_HASH: Int = 9
+private CHANNEL_SENDER_TYPE_HASH: Int = 10
+private CHANNEL_RECEIVER_TYPE_HASH: Int = 11
+
+
+-- Equal types hash equally. A leaf's hash is its case alone, so integer formats and
+-- parameters collide, as do callables that differ only in purity; `==` tells them
+-- apart. It lets a walk remember the types it has met in a Set rather than a List.
+implements Hashable for TypeRef:
+    pure func hash(value: Self) -> Int:
+        match value:
+            VoidType:
+                VOID_TYPE_HASH
+            IntegerType(_):
+                INTEGER_TYPE_HASH
+            FloatType(_):
+                FLOAT_TYPE_HASH
+            StringType:
+                STRING_TYPE_HASH
+            ParameterType(_):
+                PARAMETER_TYPE_HASH
+            ListType(element):
+                combine_hash(LIST_TYPE_HASH, element.hash())
+            ChannelEndType(Sending, element):
+                combine_hash(CHANNEL_SENDER_TYPE_HASH, element.hash())
+            ChannelEndType(Receiving, element):
+                combine_hash(CHANNEL_RECEIVER_TYPE_HASH, element.hash())
+            TupleType(elements):
+                combine_hash(TUPLE_TYPE_HASH, elements.hash())
+            NominalType(aggregate, arguments):
+                combine_hash(
+                    combine_hash(
+                        NOMINAL_TYPE_HASH,
+                        aggregate
+                            .aggregate_head()
+                            .hash()
+                    ),
+                    arguments.hash()
+                )
+            CallableType(_, parameters, result):
+                combine_hash(combine_hash(CALLABLE_TYPE_HASH, parameters.hash()), result.hash())
+
+
+-- The types a type is built from, in visiting order: a callable's parameters
+-- then its result, a tuple's elements, a List's or channel end's element and
+-- a nominal type's arguments. A leaf has none.
+pure func type_children(value_type: TypeRef) -> List[TypeRef]:
+    match value_type:
+        ListType(element) | ChannelEndType(_, element): [element]
+        TupleType(elements): elements
+        CallableType(_, parameters, result): parameters.append(result)
+        NominalType(_, arguments): arguments
+        -- No integer format has type children.
+        VoidType | IntegerType(_) | FloatType(_) | StringType | ParameterType(_): []
+
+
+-- The type with each rigid parameter of `owner` replaced, simultaneously, by the
+-- value at its declaration position. Replacements are terminal: they are never
+-- substituted again, so a caller's own parameters may appear among them. The
+-- error names a parameter of `owner` that has no value.
+pure func substitute_parameters(
+    value_type: TypeRef,
+    owner: TypeParameterOwner,
+    values: List[TypeRef]
+) -> Result[TypeRef, TypeParameterId]:
+    match value_type:
+        TupleType(elements):
+            elements
+                .substitute_each(owner, values)
+                .map(pure func(replaced): TupleType(replaced))
+        CallableType(purity, parameters, result):
+            match parameters.substitute_each(owner, values):
+                Err(missing):
+                    Err(missing)
+                Ok(replaced):
+                    result
+                        .substitute_parameters(owner, values)
+                        .map(pure func(value): CallableType(purity, replaced, value))
+        ListType(element):
+            element
+                .substitute_parameters(owner, values)
+                .map(pure func(value): ListType(value))
+        ChannelEndType(direction, element):
+            element
+                .substitute_parameters(owner, values)
+                .map(pure func(value): ChannelEndType(direction, value))
+        NominalType(declaration, arguments):
+            arguments
+                .substitute_each(owner, values)
+                .map(pure func(replaced): NominalType(declaration, replaced))
+        ParameterType(id):
+            replacement = if id.parameter_owner() == owner:
+                values.get(id.parameter_position())
+            else:
+                None
+
+            match replacement:
+                Some(value): Ok(value)
+                None: Err(id)
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            Ok(value_type)
+
+
+private pure func substitute_each(
+    types: List[TypeRef],
+    owner: TypeParameterOwner,
+    values: List[TypeRef]
+) -> Result[List[TypeRef], TypeParameterId]:
+    var replaced: List[TypeRef] = []
+    var missing: Option[TypeParameterId] = None
+
+    for value_type in types:
+        match value_type.substitute_parameters(owner, values):
+            Ok(value):
+                replaced = replaced.append(value)
+            Err(id):
+                missing = Some(id)
+                break
+
+    match missing:
+        Some(id): Err(id)
+        None: Ok(replaced)
+
+
+-- Whether a rigid type parameter occurs anywhere in the type.
+pure func contains_parameter(value_type: TypeRef) -> Bool:
+    match value_type:
+        ParameterType(_):
+            True
+        _:
+            value_type
+                .type_children()
+                .any_match(contains_parameter)
+
+
+pure func mentions_type_parameter(value_type: TypeRef, target: TypeParameterId) -> Bool:
+    match value_type:
+        ParameterType(id):
+            id == target
+        _:
+            value_type
+                .type_children()
+                .any_match(pure func(child): child.mentions_type_parameter(target))
+
+
+-- A declared variant: its identity, written name and ordered field annotations.
+-- `visibility` is `VariantRow`'s effective visibility: a private variant is
+-- named only in its union's module; a `private_create` variant is matchable
+-- everywhere and constructible only in its union's module.
+record CheckedVariant {
+    id: VariantId,
+    visibility: VariantVisibility,
+    name: WrittenName,
+    fields: List[TypeUse]
+}
+
+
+-- `fixed` is a declared promise checking has verified: every instance is
+-- stored inline with no counted child.
+record CheckedUnion {
+    id: UnionId,
+    -- The declaring module, where its private variants may always be named.
+    module: ModuleId,
+    name: WrittenName,
+    type_parameters: List[TypeParameterId],
+    -- The written bounds on the type parameters; every application proves them.
+    requirements: List[TraitRequirement],
+    variants: List[CheckedVariant],
+    fixed: Bool,
+    storage: UnionStorage
+}
+
+
+-- How every instance of a union is stored, classified once in check, which
+-- specialization reads. StoredAsPayload: one variant with one payload that
+-- never reaches the union again by any path, so the union is that payload with
+-- no tag (rule 8). StoredOnHeap: the payloads, followed at the union's own type
+-- parameters through the unions, tuples and records that do not
+-- contain themselves they store by value, reach it again, so every instance
+-- is a counted heap node. StoredByValue: any other union, a tagged value.
+fixed union UnionStorage:
+    StoredAsPayload
+    StoredByValue
+    StoredOnHeap
+
+
+-- The variants of `declaration` that a module may name: every one where its
+-- private variants are open to it (`opens_private_variants`), as in the
+-- declaring module, and the public and `private_create` ones elsewhere. Each
+-- path that could show another module a variant asks this one query. Every
+-- match column asks it, so when nothing is hidden it returns the union's own
+-- list and copies nothing.
+pure func visible_variants(declaration: CheckedUnion, private_open: Bool) -> List[CheckedVariant]:
+    var hidden: Bool = False
+
+    if private_open.not():
+        for variant in declaration.variants:
+            match variant.visibility:
+                HiddenVariant(_): hidden = True
+                PublicVariant | PrivateCreateVariant(_): void
+
+    if hidden:
+        declaration.variants.filter(pure func(variant) -> Bool:
+            match variant.visibility:
+                HiddenVariant(_): False
+                PublicVariant | PrivateCreateVariant(_): True
+        )
+    else:
+        declaration.variants
+
+
+record TypeUse {
+    value_type: TypeRef,
+    span: Span
+}
+
+
+-- A declared bound belongs to one genuine parameter domain. Receiver goals
+-- are substituted transiently at a call/reference, never retained in a registry.
+fixed record TraitRequirement {
+    parameter: TypeParameterId,
+    required_trait: TraitId,
+    span: Span
+}
+
+
+record FunctionSignature {
+    type_parameters: List[TypeParameterId],
+    requirements: List[TraitRequirement],
+    purity: Purity,
+    parameters: List[TypeUse],
+    return_type: TypeUse
+}
+
+
+record AcceptedTraitMethod {
+    id: TraitMethodId,
+    signature: FunctionSignature,
+    default_body: Option[FunctionId]
+}
+
+
+-- Supertraits are the direct ones only; `entails` walks them for the closure.
+record AcceptedTrait {
+    id: TraitId,
+    supertraits: List[LocatedTrait],
+    methods: List[AcceptedTraitMethod]
+}
+
+
+-- Every issued TraitId has its accepted row, so the `None` arm never runs.
+pure func direct_supertraits(traits: List[AcceptedTrait], id: TraitId) -> List[LocatedTrait]:
+    match traits.get(id.trait_number()):
+        Some(accepted): accepted.supertraits
+        None: []
+
+
+-- A held bound proves itself and every trait above it. Each trait is queued
+-- once, so a diamond or a repeated supertrait costs one visit however many
+-- routes reach it, and a failed proof ends after every trait above `held`.
+pure func entails(traits: List[AcceptedTrait], held: TraitId, required: TraitId) -> Bool:
+    if held == required:
+        True
+    else:
+        var queued: List[Bool] = repeat(False, traits.length())
+        queued = queued.set(held.trait_number(), True)
+        var pending: List[TraitId] = [held]
+        var pending_count: Int = 1
+        var found: Bool = False
+
+        while (
+            found
+                .not()
+                .and(pending_count > 0)
+        ):
+            pending_count = pending_count - 1
+
+            match pending.get(pending_count):
+                Some(current):
+                    for supertrait in traits.direct_supertraits(current):
+                        next = supertrait.required_trait
+
+                        if next == required:
+                            found = True
+                        else:
+                            match queued.get(next.trait_number()):
+                                Some(False):
+                                    queued = queued.set(next.trait_number(), True)
+                                    pending = pending.push_at(pending_count, next)
+                                    pending_count = pending_count + 1
+                                _:
+                                    void
+                -- `pending` holds at least `pending_count` traits, so this arm never runs.
+                None:
+                    void
+
+        found
+
+
+-- Full receiver families own head/argument positions, not a fabricated
+-- generic owner. These located bounds are resolved once at the header.
+fixed record LocatedTrait {
+    required_trait: TraitId,
+    span: Span
+}
+
+
+record ImplementationHeader {
+    receiver_head: TypeHead,
+    pattern_owner: TypeParameterOwner,
+    receiver_pattern: TypeRef,
+    parameters: List[WrittenName],
+    parameter_bounds: List[List[LocatedTrait]]
+}
+
+
+-- Authored methods normalize each header argument into their own function
+-- domain. A default normalizes only whole Self into its actual function domain.
+union ImplementedBody:
+    AuthoredMethod(FunctionId)
+    TraitDefault(FunctionId)
+    StructuralEquality(AggregateId, CheckedEqualityBody)
+    -- Every tuple of an arity compares its elements in order.
+    TupleEquality(Int, TupleEqualityRecipe)
+
+
+fixed union EqualityMember:
+    EqualityField(FieldId)
+    EqualityPayload(VariantId, Int)
+
+
+-- Why a record or union is not Sendable: the path to the function it holds,
+-- from a member of `owner`, through the members of the types each names.
+record SendableUnavailable {
+    owner: AggregateId,
+    path: List[EqualityMember]
+}
+
+
+-- A record or union declaration: the declaration a nominal type names, the
+-- head of that type and the owner of a derived structural equality.
+fixed union AggregateId:
+    RecordAggregate(RecordId)
+    UnionAggregate(UnionId)
+
+
+-- One ordinary template, owned by its canonical equals member.
+record CheckedEqualityBody {
+    label: FunctionLabel,
+    signature: FunctionSignature,
+    bindings: List[BindingDefinition],
+    body: CheckedBody
+}
+
+
+record ImplementedMethod {
+    method: TraitMethodId,
+    body: ImplementedBody
+}
+
+
+record AcceptedImplementation {
+    span: Span,
+    trait_id: TraitId,
+    receiver_head: ImplementationHead,
+    pattern_owner: TypeParameterOwner,
+    receiver_pattern: TypeRef,
+    parameter_bounds: List[List[LocatedTrait]],
+    methods: List[ImplementedMethod],
+    -- Written name-publication authority; None supplies automatic capability
+    -- without publishing names, rather than denoting unknown body ownership.
+    method_provider: Option[ModuleId]
+}
+
+
+-- What builds a tuple's equality template. Programs that never compare a tuple
+-- never pay for one: specialization builds it for an arity when asked.
+record TupleEqualityRecipe {
+    method: AcceptedTraitMethod,
+    boolean: DesignatedBoolean[VariantId]
+}
+
+
+-- The receiver an implementation row is for: a head a written name denotes, or
+-- a tuple of an arity. A tuple has no name, so no implementation header can
+-- write one; only checking adds a tuple row.
+fixed union ImplementationHead:
+    NamedHead(TypeHead)
+    TupleHead(Int)
+
+
+-- One trait implemented for one named receiver head: zero or more disjoint
+-- accepted rows keyed by receiver pattern.
+fixed record ImplementationKey {
+    trait_id: TraitId,
+    head: TypeHead
+}
+
+
+implements Hashable for ImplementationKey:
+    pure func hash(value: Self) -> Int:
+        combine_hash(combine_hash(0, value.trait_id.trait_number()), value.head.hash())
+
+
+-- Accepted implementations in acceptance order, indexed by trait and named
+-- receiver head (multiple disjoint patterns may share one head), plus tuple
+-- rows apart so named lookups build no wrapper. Only `implementation_table`
+-- builds one, so the indexes cannot disagree with the rows.
+private union ImplementationBucket:
+    SingleImplementation(AcceptedImplementation)
+    MultipleImplementations(List[AcceptedImplementation])
+
+
+private record ImplementationRows {
+    ordered: List[AcceptedImplementation],
+    by_key: Dict[ImplementationKey, ImplementationBucket],
+    tuples: List[AcceptedImplementation]
+}
+
+
+union ImplementationTable:
+    private Underlying(ImplementationRows)
+
+
+union ImplementationMatch:
+    NoImplementationMatch
+    MatchedImplementation(AcceptedImplementation, List[TypeRef])
+
+
+private pure func is_pattern_variable(
+    id: TypeParameterId,
+    left: TypeParameterOwner,
+    right: TypeParameterOwner
+) -> Bool:
+    owner = id.parameter_owner()
+    (owner == left).or(owner == right)
+
+
+private pure func deref_binding(subst: List[(TypeParameterId, TypeRef)], value: TypeRef) -> TypeRef:
+    var current = value
+    var stepped: Bool = True
+
+    while stepped:
+        stepped = False
+
+        match current:
+            ParameterType(id):
+                match (subst.find(pure func(entry) -> Bool:
+                    match entry:
+                        (parameter, _): parameter == id
+                )):
+                    Some((_, bound)):
+                        current = bound
+                        stepped = True
+                    None:
+                        void
+            _:
+                void
+
+    current
+
+
+private pure func occurs_in(
+    subst: List[(TypeParameterId, TypeRef)],
+    target: TypeParameterId,
+    value: TypeRef
+) -> Bool:
+    match subst.deref_binding(value):
+        ParameterType(id):
+            id == target
+        ListType(element) | ChannelEndType(_, element):
+            subst.occurs_in(target, element)
+        NominalType(_, arguments) | TupleType(arguments):
+            arguments.any_match(pure func(arg): subst.occurs_in(target, arg))
+        CallableType(_, inputs, result):
+            inputs
+                .any_match(pure func(arg): subst.occurs_in(target, arg))
+                .or(subst.occurs_in(target, result))
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            False
+
+
+private pure func append_pairs(
+    work: List[(TypeRef, TypeRef)],
+    left: List[TypeRef],
+    right: List[TypeRef]
+) -> List[(TypeRef, TypeRef)]:
+    var out = work
+
+    for i in 0..left.length():
+        match (left.get(i), right.get(i)):
+            (Some(a), Some(b)): out = out.append((a, b))
+            _: void
+
+    out
+
+
+-- First-order structural unification with occurs check (ignoring bounds).
+-- Distinct `ImplementationDeclaration` owners keep variable domains disjoint.
+pure func patterns_overlap(
+    left_owner: TypeParameterOwner,
+    left_pattern: TypeRef,
+    right_owner: TypeParameterOwner,
+    right_pattern: TypeRef
+) -> Bool:
+    if left_pattern == right_pattern:
+        True
+    else:
+        var subst: List[(TypeParameterId, TypeRef)] = []
+        var work: List[(TypeRef, TypeRef)] = [(left_pattern, right_pattern)]
+        var index = 0
+        var unifiable: Bool = True
+
+        while unifiable.and(index < work.length()):
+            match work.get(index):
+                Some((raw_a, raw_b)):
+                    a = subst.deref_binding(raw_a)
+                    b = subst.deref_binding(raw_b)
+
+                    if a != b:
+                        a_var: Option[TypeParameterId] = match a:
+                            ParameterType(id):
+                                if id.is_pattern_variable(left_owner, right_owner):
+                                    Some(id)
+                                else:
+                                    None
+                            _:
+                                None
+
+                        b_var: Option[TypeParameterId] = match b:
+                            ParameterType(id):
+                                if id.is_pattern_variable(left_owner, right_owner):
+                                    Some(id)
+                                else:
+                                    None
+                            _:
+                                None
+
+                        match (a_var, b_var):
+                            (Some(id), _):
+                                if subst.occurs_in(id, b):
+                                    unifiable = False
+                                else:
+                                    subst = subst.append((id, b))
+                            (_, Some(id)):
+                                if subst.occurs_in(id, a):
+                                    unifiable = False
+                                else:
+                                    subst = subst.append((id, a))
+                            (None, None):
+                                match (a, b):
+                                    (ListType(la), ListType(lb)):
+                                        work = work.append((la, lb))
+                                    (ChannelEndType(da, la), ChannelEndType(db, lb)):
+                                        if da == db:
+                                            work = work.append((la, lb))
+                                        else:
+                                            unifiable = False
+                                    (NominalType(oa, aa), NominalType(ob, ab)):
+                                        if (oa == ob).and(aa.length() == ab.length()):
+                                            work = work.append_pairs(aa, ab)
+                                        else:
+                                            unifiable = False
+                                    (TupleType(aa), TupleType(ab)):
+                                        if aa.length() == ab.length():
+                                            work = work.append_pairs(aa, ab)
+                                        else:
+                                            unifiable = False
+                                    (CallableType(pa, ia, ra), CallableType(pb, ib, rb)):
+                                        if (pa == pb).and(ia.length() == ib.length()):
+                                            work = work
+                                                .append_pairs(ia, ib)
+                                                .append((ra, rb))
+                                        else:
+                                            unifiable = False
+                                    _:
+                                        unifiable = False
+                None:
+                    void
+
+            index = index + 1
+
+        unifiable
+
+
+private pure func bind_pattern(
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    concrete: TypeRef,
+    bindings: List[Option[TypeRef]]
+) -> Option[List[Option[TypeRef]]]:
+    match pattern:
+        ParameterType(id):
+            if id.parameter_owner() == owner:
+                pos = id.parameter_position()
+
+                match bindings.get(pos):
+                    Some(None):
+                        Some(bindings.set(pos, Some(concrete)))
+                    Some(Some(existing)):
+                        if existing == concrete:
+                            Some(bindings)
+                        else:
+                            None
+                    None:
+                        None
+            else if pattern == concrete:
+                Some(bindings)
+            else:
+                None
+        ListType(pe):
+            match concrete:
+                ListType(ce): owner.bind_pattern(pe, ce, bindings)
+                _: None
+        ChannelEndType(direction, pe):
+            match concrete:
+                ChannelEndType(concrete_direction, ce):
+                    if direction == concrete_direction:
+                        owner.bind_pattern(pe, ce, bindings)
+                    else:
+                        None
+                _:
+                    None
+        NominalType(pa, pargs):
+            match concrete:
+                NominalType(ca, cargs):
+                    if (pa == ca).and(pargs.length() == cargs.length()):
+                        owner.bind_pattern_list(pargs, cargs, bindings)
+                    else:
+                        None
+                _:
+                    None
+        TupleType(pels):
+            match concrete:
+                TupleType(cels):
+                    if pels.length() == cels.length():
+                        owner.bind_pattern_list(pels, cels, bindings)
+                    else:
+                        None
+                _:
+                    None
+        CallableType(pp, pins, pret):
+            match concrete:
+                CallableType(cp, cins, cret):
+                    if (pp == cp).and(pins.length() == cins.length()):
+                        match owner.bind_pattern_list(pins, cins, bindings):
+                            Some(after): owner.bind_pattern(pret, cret, after)
+                            None: None
+                    else:
+                        None
+                _:
+                    None
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            if pattern == concrete:
+                Some(bindings)
+            else:
+                None
+
+
+private pure func bind_pattern_list(
+    owner: TypeParameterOwner,
+    patterns: List[TypeRef],
+    concretes: List[TypeRef],
+    bindings: List[Option[TypeRef]]
+) -> Option[List[Option[TypeRef]]]:
+    var current: Option[List[Option[TypeRef]]] = Some(bindings)
+    var index = 0
+
+    for pattern in patterns:
+        match (current, concretes.get(index)):
+            (Some(held), Some(concrete)): current = owner.bind_pattern(pattern, concrete, held)
+            _: current = None
+
+        if current.is_none():
+            break
+
+        index = index + 1
+
+    current
+
+
+-- Matches `concrete` against `pattern` in `owner`'s parameter domain, enforcing
+-- structural equality and repeated-parameter agreement.
+pure func match_receiver(
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    arity: Int,
+    concrete: TypeRef
+) -> Option[List[TypeRef]]:
+    if arity == 0:
+        if pattern == concrete:
+            Some([])
+        else:
+            None
+    else:
+        match (pattern, concrete):
+            (NominalType(pa, [ParameterType(p)]), NominalType(ca, cargs)):
+                if (
+                    (pa == ca)
+                        .and(arity == 1)
+                        .and(p == type_parameter_id(owner, 0))
+                        .and(cargs.length() == 1)
+                ):
+                    Some(cargs)
+                else:
+                    None
+            (ListType(ParameterType(p)), ListType(ce)):
+                if (arity == 1).and(p == type_parameter_id(owner, 0)):
+                    Some([ce])
+                else:
+                    None
+            _:
+                owner.match_receiver_pattern(pattern, arity, concrete)
+
+
+private pure func match_receiver_pattern(
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    arity: Int,
+    concrete: TypeRef
+) -> Option[List[TypeRef]]:
+    empty: Option[TypeRef] = None
+
+    match owner.bind_pattern(pattern, concrete, repeat(empty, arity)):
+        None:
+            None
+        Some(bound):
+            var resolved: List[TypeRef] = []
+            var complete: Bool = True
+
+            for slot in bound:
+                match slot:
+                    Some(value):
+                        resolved = resolved.append(value)
+                    None:
+                        complete = False
+                        break
+
+            if complete:
+                Some(resolved)
+            else:
+                None
+
+
+-- `rows` indexed, or None if two rows for the same trait and head have
+-- overlapping patterns or a row holds another trait's member.
+pure func implementation_table(rows: List[AcceptedImplementation]) -> Option[ImplementationTable]:
+    var by_key: Dict[ImplementationKey, ImplementationBucket] = {}
+    var tuples: List[AcceptedImplementation] = []
+    var valid: Bool = True
+
+    for row in rows:
+        other_trait_member = row.methods.any_match(
+            pure func(member): member.method.trait_method_owner() != row.trait_id
+        )
+
+        match row.receiver_head:
+            NamedHead(head):
+                if other_trait_member:
+                    valid = False
+                else:
+                    key: ImplementationKey = { trait_id = row.trait_id, head = head }
+
+                    match by_key.get(key):
+                        None:
+                            by_key = by_key.set(key, SingleImplementation(row))
+                        Some(SingleImplementation(first)):
+                            if patterns_overlap(
+                                first.pattern_owner,
+                                first.receiver_pattern,
+                                row.pattern_owner,
+                                row.receiver_pattern
+                            ):
+                                valid = False
+                            else:
+                                by_key = by_key.set(key, MultipleImplementations([first, row]))
+                        Some(MultipleImplementations(existing)):
+                            overlaps = existing.any_match(
+                                pure func(other): patterns_overlap(
+                                    other.pattern_owner,
+                                    other.receiver_pattern,
+                                    row.pattern_owner,
+                                    row.receiver_pattern
+                                )
+                            )
+
+                            if overlaps:
+                                valid = False
+                            else:
+                                by_key = by_key.set(
+                                    key,
+                                    MultipleImplementations(existing.append(row))
+                                )
+            TupleHead(_):
+                repeated = tuples.any_match(
+                    pure func(other): (other.trait_id == row.trait_id).and(
+                        other.receiver_head == row.receiver_head
+                    )
+                )
+
+                if (
+                    repeated
+                        .not()
+                        .and(other_trait_member.not())
+                ):
+                    tuples = tuples.append(row)
+                else:
+                    valid = False
+
+        if valid.not():
+            break
+
+    if valid:
+        Some(ImplementationTable.Underlying({ ordered = rows, by_key = by_key, tuples = tuples }))
+    else:
+        None
+
+
+-- The same traits with the tuple rows left out of the row list, which lookups
+-- by receiver still reach. The growth analysis reads these first and widens to
+-- the tuple rows only when the program has a tuple to widen for.
+pure func without_tuple_rows(traits: AcceptedTraits) -> AcceptedTraits:
+    rows = match traits.implementations:
+        ImplementationTable.Underlying(rows): rows
+
+    var named: List[AcceptedImplementation] = []
+
+    for row in rows.ordered:
+        match row.receiver_head:
+            NamedHead(_): named = named.append(row)
+            TupleHead(_): void
+
+    { traits | implementations = ImplementationTable.Underlying({ rows | ordered = named }) }
+
+
+-- The rows in acceptance order.
+pure func implementation_rows(table: ImplementationTable) -> List[AcceptedImplementation]:
+    match table:
+        ImplementationTable.Underlying(contents): contents.ordered
+
+
+-- All accepted implementations of `required` for a named `head`.
+pure func families_for(
+    traits: AcceptedTraits,
+    required: TraitId,
+    head: TypeHead
+) -> List[AcceptedImplementation]:
+    key: ImplementationKey = { trait_id = required, head = head }
+
+    match traits.implementations:
+        ImplementationTable.Underlying(contents):
+            match contents.by_key.get(key):
+                None: []
+                Some(SingleImplementation(single)): [single]
+                Some(MultipleImplementations(many)): many
+
+
+pure func has_family_for(traits: AcceptedTraits, required: TraitId, head: TypeHead) -> Bool:
+    key: ImplementationKey = { trait_id = required, head = head }
+
+    match traits.implementations:
+        ImplementationTable.Underlying(contents): contents.by_key.contains(key)
+
+
+pure func any_family_for(
+    traits: AcceptedTraits,
+    required: TraitId,
+    head: TypeHead,
+    predicate: pure (AcceptedImplementation) -> Bool
+) -> Bool:
+    key: ImplementationKey = { trait_id = required, head = head }
+
+    match traits.implementations:
+        ImplementationTable.Underlying(contents):
+            match contents.by_key.get(key):
+                None: False
+                Some(SingleImplementation(single)): predicate(single)
+                Some(MultipleImplementations(many)): many.any_match(predicate)
+
+
+-- The unique accepted implementation of `required` matching `receiver`, with
+-- the concrete bindings for each of its pattern parameters.
+pure func match_implementation(
+    traits: AcceptedTraits,
+    required: TraitId,
+    receiver: TypeRef
+) -> ImplementationMatch:
+    contents = match traits.implementations:
+        ImplementationTable.Underlying(contents): contents
+
+    match receiver:
+        TupleType(elements):
+            arity = elements.length()
+
+            match (contents.tuples.find(
+                pure func(row): (row.trait_id == required).and(
+                    row.receiver_head == TupleHead(arity)
+                )
+            )):
+                Some(row):
+                    match match_receiver(
+                        row.pattern_owner,
+                        row.receiver_pattern,
+                        row.parameter_bounds.length(),
+                        receiver
+                    ):
+                        Some(bindings): MatchedImplementation(row, bindings)
+                        None: NoImplementationMatch
+                None:
+                    NoImplementationMatch
+        _:
+            match receiver.type_head():
+                None:
+                    NoImplementationMatch
+                Some(head):
+                    key: ImplementationKey = { trait_id = required, head = head }
+
+                    match contents.by_key.get(key):
+                        None:
+                            NoImplementationMatch
+                        Some(SingleImplementation(candidate)):
+                            match match_receiver(
+                                candidate.pattern_owner,
+                                candidate.receiver_pattern,
+                                candidate.parameter_bounds.length(),
+                                receiver
+                            ):
+                                Some(bindings): MatchedImplementation(candidate, bindings)
+                                None: NoImplementationMatch
+                        Some(MultipleImplementations(candidates)):
+                            var matched: ImplementationMatch = NoImplementationMatch
+
+                            for candidate in candidates:
+                                match match_receiver(
+                                    candidate.pattern_owner,
+                                    candidate.receiver_pattern,
+                                    candidate.parameter_bounds.length(),
+                                    receiver
+                                ):
+                                    Some(bindings):
+                                        matched = MatchedImplementation(candidate, bindings)
+                                        break
+                                    None:
+                                        void
+
+                            matched
+
+
+private record CanonicalEqualityContents {
+    equals: TraitMethodId,
+    not_equals: Option[TraitMethodId]
+}
+
+
+union CanonicalEquality:
+    private Underlying(CanonicalEqualityContents)
+
+
+-- Admission supplies validated members of one canonical trait. Consumers keep
+-- identities only; the equals member owns the descriptor's trait identity.
+pure func canonical_equality(
+    equals_method: TraitMethodId,
+    not_equals_method: Option[TraitMethodId]
+) -> CanonicalEquality:
+    CanonicalEquality.Underlying({ equals = equals_method, not_equals = not_equals_method })
+
+
+pure func canonical_equals(contract: CanonicalEquality) -> TraitMethodId:
+    match contract:
+        CanonicalEquality.Underlying(contents): contents.equals
+
+
+pure func canonical_not_equals(contract: CanonicalEquality) -> Option[TraitMethodId]:
+    match contract:
+        CanonicalEquality.Underlying(contents): contents.not_equals
+
+
+pure func canonical_owner(contract: CanonicalEquality) -> TraitId:
+    contract
+        .canonical_equals()
+        .trait_method_owner()
+
+
+-- Ordering requires all four members, so each operator has its own identity.
+private fixed record CanonicalOrderingContents {
+    less_than: TraitMethodId,
+    greater_than: TraitMethodId,
+    less_than_or_equal: TraitMethodId,
+    greater_than_or_equal: TraitMethodId
+}
+
+
+fixed union CanonicalOrdering:
+    private Underlying(CanonicalOrderingContents)
+
+
+pure func canonical_ordering(
+    less_than: TraitMethodId,
+    greater_than: TraitMethodId,
+    less_than_or_equal: TraitMethodId,
+    greater_than_or_equal: TraitMethodId
+) -> CanonicalOrdering:
+    CanonicalOrdering.Underlying({
+        less_than = less_than,
+        greater_than = greater_than,
+        less_than_or_equal = less_than_or_equal,
+        greater_than_or_equal = greater_than_or_equal
+    })
+
+
+pure func canonical_less_than(contract: CanonicalOrdering) -> TraitMethodId:
+    match contract:
+        CanonicalOrdering.Underlying(contents): contents.less_than
+
+
+pure func canonical_greater_than(contract: CanonicalOrdering) -> TraitMethodId:
+    match contract:
+        CanonicalOrdering.Underlying(contents): contents.greater_than
+
+
+pure func canonical_less_than_or_equal(contract: CanonicalOrdering) -> TraitMethodId:
+    match contract:
+        CanonicalOrdering.Underlying(contents): contents.less_than_or_equal
+
+
+pure func canonical_greater_than_or_equal(contract: CanonicalOrdering) -> TraitMethodId:
+    match contract:
+        CanonicalOrdering.Underlying(contents): contents.greater_than_or_equal
+
+
+-- A trait's one abstract member, which its operator or an interpolation hole calls.
+fixed union CanonicalOperation:
+    private Underlying(TraitMethodId)
+
+
+pure func canonical_operation(member: TraitMethodId) -> CanonicalOperation:
+    CanonicalOperation.Underlying(member)
+
+
+pure func canonical_operation_member(contract: CanonicalOperation) -> TraitMethodId:
+    match contract:
+        CanonicalOperation.Underlying(contents): contents
+
+
+-- A template whose declaration checking accepted. A literal's text goes
+-- through `text`, a pure function (String) -> result, and each hole through
+-- `hole`, the one method of its hole trait, pure (Self) -> result. `result` is
+-- a type its module declares and only that module creates, and `add`, its
+-- Addable implementation's method, joins the parts.
+record AcceptedTemplate {
+    id: TemplateId,
+    text: FunctionId,
+    hole: TraitMethodId,
+    result: TypeRef,
+    add: AcceptedMethodCall
+}
+
+
+-- What a literal with holes builds: a String, whose text and String holes are
+-- used as they are and whose other holes call Stringable, or a template's type.
+union InterpolationTarget:
+    StringTarget
+    TemplateTarget(AcceptedTemplate)
+
+
+-- The prelude's Dict, and what the compiler calls on it: `empty`, `dict` and
+-- `set` for a literal, `debug_text` for `debug.to_string`. Found once at
+-- admission among the functions its own module declares.
+fixed record DesignatedDict {
+    union_id: UnionId,
+    empty: FunctionId,
+    dict: FunctionId,
+    set: FunctionId,
+    debug_text: FunctionId
+}
+
+
+-- Every prelude-selected operator, hole and literal contract, and the trait
+-- check derives for channels, each admitted once. Each arithmetic operator has
+-- its own trait, so `a - b` is never `a + -b`.
+record CanonicalContracts {
+    equality: Option[CanonicalEquality],
+    ordering: Option[CanonicalOrdering],
+    addition: Option[CanonicalOperation],
+    subtraction: Option[CanonicalOperation],
+    multiplication: Option[CanonicalOperation],
+    division: Option[CanonicalOperation],
+    remainder: Option[CanonicalOperation],
+    negation: Option[CanonicalOperation],
+    exponentiation: Option[CanonicalOperation],
+    stringable: Option[CanonicalOperation],
+    dict: Option[DesignatedDict],
+    -- The channel module's builtin trait, when the program loads it.
+    sendable: Option[TraitId]
+}
+
+
+record AcceptedTraitContracts {
+    declarations: List[AcceptedTrait],
+    canonical: CanonicalContracts
+}
+
+
+record AcceptedTraits {
+    declarations: List[AcceptedTrait],
+    implementations: ImplementationTable,
+    canonical: CanonicalContracts
+}
+
+
+private record MethodCallContents {
+    method: TraitMethodId,
+    receiver: TypeRef
+}
+
+
+union AcceptedMethodCall:
+    private Underlying(MethodCallContents)
+
+
+pure func accepted_method(method: TraitMethodId, receiver: TypeRef) -> AcceptedMethodCall:
+    AcceptedMethodCall.Underlying({ method = method, receiver = receiver })
+
+
+pure func method_identity(call: AcceptedMethodCall) -> TraitMethodId:
+    match call:
+        AcceptedMethodCall.Underlying(contents): contents.method
+
+
+pure func method_receiver(call: AcceptedMethodCall) -> TypeRef:
+    match call:
+        AcceptedMethodCall.Underlying(contents): contents.receiver
+
+
+-- A transient projection into the ordinary function-request graph, not a
+-- second dispatch table or a retained per-call proof.
+record SelectedMethodBody {
+    body: BodyOwner,
+    arguments: List[TypeRef]
+}
+
+
+pure func receiver_arguments(receiver: TypeRef) -> List[TypeRef]:
+    match receiver:
+        NominalType(_, arguments): arguments
+        ListType(element) | ChannelEndType(_, element): [element]
+        TupleType(elements): elements
+        _: []
+
+
+pure func method_body(
+    traits: AcceptedTraits,
+    call: AcceptedMethodCall
+) -> Option[SelectedMethodBody]:
+    var found: Option[SelectedMethodBody] = None
+    receiver = call.method_receiver()
+    method = call.method_identity()
+
+    match traits.match_implementation(method.trait_method_owner(), receiver):
+        NoImplementationMatch:
+            void
+        MatchedImplementation(implementation, bindings):
+            for member in implementation.methods:
+                if member.method == method:
+                    match member.body:
+                        AuthoredMethod(function):
+                            found = Some({ body = DeclaredBody(function), arguments = bindings })
+                        TraitDefault(function):
+                            found = Some({ body = DeclaredBody(function), arguments = [receiver] })
+                        StructuralEquality(aggregate, _):
+                            found = Some({
+                                body = DerivedEqualityBody(aggregate),
+                                arguments = bindings
+                            })
+                        TupleEquality(arity, _):
+                            found = Some({
+                                body = DerivedTupleEquality(arity),
+                                arguments = bindings
+                            })
+
+                    break
+
+    found
+
+
+private fixed record CallableParameterIdentity {
+    owner: FunctionId,
+    position: Int
+}
+
+
+fixed union CallableParameterId:
+    private Underlying(CallableParameterIdentity)
+
+
+pure func callable_parameter(owner: FunctionId, position: Int) -> CallableParameterId:
+    CallableParameterId.Underlying({ owner = owner, position = position })
+
+
+pure func callable_owner(id: CallableParameterId) -> FunctionId:
+    match id:
+        CallableParameterId.Underlying(identity): identity.owner
+
+
+pure func callable_position(id: CallableParameterId) -> Int:
+    match id:
+        CallableParameterId.Underlying(identity): identity.position
+
+
+union CallableChoice:
+    MethodCallable(AcceptedMethodCall)
+    NamedCallable(FunctionId, List[TypeRef])
+    VariantCallable(VariantId, List[TypeRef])
+    ForwardedCallable(CallableParameterId)
+    LambdaCallable(LambdaId, List[CheckedExpr])
+    StoredCallable(CheckedExpr)
+
+
+union CheckedCallOperand:
+    ValueOperand(CheckedExpr)
+    CallableOperand(CallableParameterId, CallableChoice, Span)
+
+
+union CallIdentity:
+    RuntimeTarget(RuntimeOperation[VariantId, TypeRef])
+    MethodTarget(TraitMethodId)
+    DeclaredTarget(FunctionId)
+    ParameterTarget(CallableParameterId)
+    ValueTarget(ScopedBindingId, NameId)
+    ConstantTarget(ConstantId)
+    ServiceStartTarget(ServiceStartCall)
+    ServiceHoldTarget(ServiceHoldCall)
+
+
+-- A lambda a `concurrent:` block made of a task, or of the tasks after one,
+-- with the values it captures, read where the block is.
+record BlockTask {
+    lambda: LambdaId,
+    captures: List[CheckedExpr],
+    span: Span
+}
+
+
+union CallTarget:
+    TraitMethod(AcceptedMethodCall)
+    UserFunction(FunctionId, List[TypeRef])
+    CallableParameter(CallableParameterId)
+    ValueCall(CheckedExpr)
+    RuntimeFunction(RuntimeOperation[VariantId, TypeRef])
+    -- A block's one task, called in place: it has nothing to run beside it.
+    RunTask(BlockTask)
+    -- Two of a block's tasks, run by the join operation, possibly at once.
+    -- Its value is the pair of their results.
+    JoinTasks(BlockTask, BlockTask)
+    -- A block's impure tasks as fibers in one scope the call waits for.
+    -- Its value is the tuple of the fibers' results, then beside's.
+    StartFibers(BlockFibers)
+    RaceTasks(BlockRace)
+    -- A channel block's lines as fibers in one scope the call waits
+    -- for, each channel opened first with the capacity its call's operand at
+    -- the channel's header position gives. Its value is what the block's
+    -- kind says.
+    StartChannelBlock(ChannelBlock)
+    StartService(ServiceStartCall)
+    ServiceHold(ServiceHoldCall)
+    ServiceRunLoop(ServiceRunLoopCall)
+
+
+-- Static `Name.start(args..., [on_error,] body)` lowered into a checked call.
+-- Operands are `[p0..pK, body_operand]` (infallible) or `[p0..pK, on_error_operand, body_operand]` (fallible).
+record ServiceStartCall {
+    service: ServiceId,
+    workers_count_fn: FunctionId,
+    worker_fn: FunctionId,
+    action_type: TypeRef,
+    reply_type: TypeRef,
+    start_error: Option[ServiceStartErrorInfo],
+    has_interval: Bool,
+    site_span: Span
+}
+
+
+record ServiceStartErrorInfo {
+    error_type: TypeRef,
+    result_union: UnionId,
+    ok_variant: VariantId,
+    err_variant: VariantId,
+    option_some: VariantId,
+    option_none: VariantId
+}
+
+
+-- `handle.hold(body)` lowered into a checked call. Operands are `[handle, body]`.
+record ServiceHoldCall {
+    service: ServiceId,
+    worker_fn: FunctionId,
+    option: DesignatedOption[VariantId]
+}
+
+
+-- Worker inner event loop synthesized by check/services and emitted as C by emit.brp.
+-- Operands: `[worker_raw, interval_opt_or_zero, init_cb, action_cb, (release_cb?), (interval_cb?), (stop_cb?)]`.
+record ServiceRunLoopCall {
+    service: ServiceId,
+    action_type: TypeRef,
+    reply_type: TypeRef,
+    state_type: TypeRef,
+    designated_service: DesignatedService,
+    interval_option: Option[(DesignatedOption[VariantId], VariantId)],
+    init_fallible: Bool,
+    start_error: Option[ServiceStartErrorInfo],
+    has_release: Bool,
+    has_interval: Bool,
+    has_stop: Bool,
+    interval_span: Option[Span]
+}
+
+
+-- Designated `service.brp` step unions, resolved when `service` is loaded.
+record DesignatedService {
+    action_step: UnionId,
+    reply_variant: VariantId,
+    reply_and_restart_variant: VariantId,
+    event_step: UnionId,
+    continue_variant: VariantId,
+    restart_variant: VariantId
+}
+
+
+-- What `@with_compatible` adds to a function's signature. The body is the last
+-- parameter and the error mapper, if any, the one before it, so only the
+-- positions, among the type parameters, of the two types a `with` block chooses
+-- are recorded. A fallible opener is one with an error parameter.
+record OpenerContract {
+    result_parameter: Int,
+    error_parameter: Option[Int]
+}
+
+
+-- Validated header facts for one `resource` clause of a `service`.
+record CheckedServiceResource {
+    opener_fn: FunctionId,
+    resource_type: TypeRef,
+    opener_error_type: Option[TypeRef],
+    t_param_index: Int
+}
+
+
+-- Validated header facts for one declared `service`, published before body
+-- elaboration so `Name.start`, `.call`, `.hold`, and synthesized worker bodies
+-- all read one source of truth.
+record CheckedService {
+    id: ServiceId,
+    union_id: UnionId,
+    module: ModuleId,
+    workers_count_fn: FunctionId,
+    worker_fn: FunctionId,
+    -- The state `on action` takes, which Pass 2 holds to `init`'s.
+    action_state: TypeUse,
+    action_type: TypeUse,
+    reply_type: TypeUse,
+    -- Known in Pass 1 when `init` annotates its return type; None for an
+    -- unannotated infallible `init`, whose state type is inferred in Pass 2.
+    state_type: Option[TypeUse],
+    parameters: List[TypeUse],
+    public_protocol: Bool,
+    resources: List[CheckedServiceResource],
+    init_fallible: Bool,
+    start_error: Option[ServiceStartErrorInfo],
+    has_interval: Bool,
+    interval_span: Option[Span]
+}
+
+
+-- The tasks of a block with an impure task and some other task: the impure
+-- ones, in the block's order, at least one, and the call of the pure ones, run
+-- while the fibers run.
+record BlockFibers {
+    first: BlockTask,
+    more: List[BlockTask],
+    beside: Option[PureTasks]
+}
+
+
+-- A first: block's branches, in order, at least one. Checking seals the exact
+-- constructors once; later phases receive no names.
+record BlockRace {
+    first: RaceBranch,
+    more: List[RaceBranch],
+    designation: DesignatedRace[VariantId]
+}
+
+
+-- Work that runs as a fiber, or one channel operation that commits only if it wins.
+union RaceBranch:
+    WorkBranch(BlockTask)
+    CommitBranch(ChannelCommit)
+
+
+-- A branch that is one builtin send or receive, alone or as a variant's only
+-- payload. Its operands are checked and evaluated where the race stands,
+-- before the race, so a commit runs no code of its own.
+record ChannelCommit {
+    operation: CommitOperation,
+    element: TypeRef,
+    -- The variant whose only payload is the operation, if any.
+    wrap: Option[VariantId],
+    span: Span
+}
+
+
+-- Only a send carries a value, so the value lives in its variant, beside
+-- the designated union its result is built in.
+union CommitOperation:
+    -- The receiver; gives Option[t].
+    CommitReceive(CheckedExpr, DesignatedOption[VariantId])
+    -- The sender and the value; gives Bool.
+    CommitSend(CheckedExpr, CheckedExpr, DesignatedBoolean[VariantId])
+
+
+-- A channel block, resolved: its channels and the lines that start
+-- as its fibers. Only check's resolution of the block builds one, after
+-- validating every wiring rule its kind has, so each channel has one writer
+-- line and at least one reader line, and every position is a line of
+-- `lines`. Under PipelineKind every reader is below its writer; under
+-- EnsembleKind the wiring has a cycle or the last line writes (C6).
+record ChannelBlock {
+    kind: ChannelBlockKind,
+    -- In header order, each with its writer line and its reader lines.
+    channels: List[BlockChannel],
+    -- The block's lines, in order, each a fiber.
+    lines: List[BlockTask]
+}
+
+
+-- The guarantee a block gives (STREAMS_AND_CHANNELS_PLAN.md, "The rules").
+union ChannelBlockKind:
+    -- Readers below writers, writer lines cancelled by their last reader; its
+    -- value is the tuple of the lines' results, which the lines that write
+    -- nothing bind after the block.
+    PipelineKind
+    -- Free wiring; the value is the last line's, as Result[t, Deadlock]. Check
+    -- seals the constructors once; later phases receive no names.
+    EnsembleKind(DesignatedDeadlock[VariantId])
+
+
+-- One channel of a block. Its name reads `receiver`, its ChannelReceiver, in
+-- the block's lines, and `name.sender` reads `sender`, its ChannelSender:
+-- both are bindings of the body that holds the block, which no statement
+-- initializes, since they are the one channel's two ends.
+record BlockChannel {
+    -- Its name as the header spells it, which a deadlock report shows; the
+    -- phases after check have no name table.
+    name: String,
+    receiver: BindingId,
+    sender: BindingId,
+    -- The t of the header's Channel[t], resolved as any type annotation is.
+    element: TypeRef,
+    -- By position among the block's lines: one writer, at least one reader.
+    writer: Int,
+    readers: List[Int]
+}
+
+
+-- What RunTask and JoinTasks run, without the block.
+union PureTasks:
+    OnePureTask(BlockTask)
+    JoinedPureTasks(BlockTask, BlockTask)
+
+
+-- A fiber block's tasks in its call's order: the fibers, then beside's.
+pure func fiber_block_tasks(block: BlockFibers) -> List[BlockTask]:
+    fibers = [block.first].concat(block.more)
+
+    match block.beside:
+        None:
+            fibers
+        Some(OnePureTask(only)):
+            fibers.append(only)
+        Some(JoinedPureTasks(left, right)):
+            fibers
+                .append(left)
+                .append(right)
+
+
+-- A race's work branches, in order.
+pure func race_tasks(race: BlockRace) -> List[BlockTask]:
+    var tasks: List[BlockTask] = []
+
+    for branch in [race.first].concat(race.more):
+        match branch:
+            WorkBranch(task): tasks = tasks.append(task)
+            CommitBranch(_): void
+
+    tasks
+
+
+-- Each commit's operands, in branch order.
+pure func race_commit_operands(race: BlockRace) -> List[CheckedExpr]:
+    var values: List[CheckedExpr] = []
+
+    for branch in [race.first].concat(race.more):
+        match branch:
+            WorkBranch(_): void
+            CommitBranch(commit): values = values.concat(commit.operation.commit_operands())
+
+    values
+
+
+-- What a race evaluates where it stands, after its deadline, in its call's
+-- order: captures, which are reads, then the commits' operands by branch.
+pure func race_operands(race: BlockRace) -> List[CheckedExpr]:
+    race
+        .race_tasks()
+        .block_captures()
+        .concat(race.race_commit_operands())
+
+
+-- A commit's end, then a send's value.
+pure func commit_operands(operation: CommitOperation) -> List[CheckedExpr]:
+    match operation:
+        CommitReceive(end, _): [end]
+        CommitSend(end, value, _): [end, value]
+
+
+-- What `tasks` capture where their block is, in order.
+pure func block_captures(tasks: List[BlockTask]) -> List[CheckedExpr]:
+    var captures: List[CheckedExpr] = []
+
+    for task in tasks:
+        captures = captures.concat(task.captures)
+
+    captures
+
+
+-- UFCS places its receiver first; values and callbacks retain written order.
+-- Specialization erases callbacks or places their environments at those positions.
+record CheckedCall {
+    target: CallTarget,
+    operands: List[CheckedCallOperand],
+    span: Span
+}
+
+
+pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
+    match value_type:
+        BuiltinVoid: VoidType
+        BuiltinInt: IntegerType(Int64Format)
+        BuiltinUInt8: IntegerType(UInt8Format)
+        BuiltinInt32: IntegerType(Int32Format)
+        BuiltinUInt32: IntegerType(UInt32Format)
+        BuiltinFloat: FloatType(Float64Format)
+        BuiltinFloat32: FloatType(Float32Format)
+        BuiltinString: StringType
+
+
+-- A dense ordinal within one checked function, issued in binding order by body
+-- checking. binding_id is public only so the checking modules can issue them;
+-- an ordinal names a binding, never a role.
+fixed union BindingId:
+    private Underlying(Int)
+
+
+fixed union LambdaId:
+    private Underlying(Int)
+
+
+fixed union BodyOwner:
+    DeclaredBody(FunctionId)
+    LambdaBody(LambdaId)
+    DerivedEqualityBody(AggregateId)
+    DerivedTupleEquality(Int)
+    DebugFormatBody
+    -- A constant's initializer: a pure body with no parameters whose result
+    -- is the annotation, so its bindings, lambdas and name uses scope to it.
+    InitializerBody(ConstantId)
+    -- Synthesized constructor function for a payload-taking union variant.
+    VariantConstructorBody(VariantId)
+
+
+-- The declaration a written body belongs to, whose type parameters and
+-- label its lambdas take: a function, or a constant's initializer.
+fixed union BodyRoot:
+    FunctionRoot(FunctionId)
+    InitializerRoot(ConstantId)
+
+
+fixed record ScopedBindingId {
+    owner: BodyOwner,
+    binding: BindingId
+}
+
+
+private fixed record CaptureIdentity {
+    owner: LambdaId,
+    position: Int
+}
+
+
+fixed union CaptureId:
+    private Underlying(CaptureIdentity)
+
+
+pure func capture_id(owner: LambdaId, position: Int) -> CaptureId:
+    CaptureId.Underlying({ owner = owner, position = position })
+
+
+pure func capture_owner(id: CaptureId) -> LambdaId:
+    match id:
+        CaptureId.Underlying(identity): identity.owner
+
+
+pure func capture_number(id: CaptureId) -> Int:
+    match id:
+        CaptureId.Underlying(identity): identity.position
+
+
+pure func lambda_id(ordinal: Int) -> LambdaId:
+    LambdaId.Underlying(ordinal)
+
+
+pure func lambda_number(id: LambdaId) -> Int:
+    match id:
+        LambdaId.Underlying(number): number
+
+
+pure func aggregate_head(aggregate: AggregateId) -> TypeHead:
+    match aggregate:
+        RecordAggregate(record_row): RecordHead(record_row)
+        UnionAggregate(union_row): UnionHead(union_row)
+
+
+pure func aggregate_owner(aggregate: AggregateId) -> TypeParameterOwner:
+    match aggregate:
+        RecordAggregate(record_row): RecordDeclaration(record_row)
+        UnionAggregate(union_row): UnionDeclaration(union_row)
+
+
+pure func tuple_equality_recipe(traits: AcceptedTraits, arity: Int) -> Option[TupleEqualityRecipe]:
+    var found: Option[TupleEqualityRecipe] = None
+
+    match traits.canonical.equality:
+        None:
+            void
+        Some(equality):
+            canonical = equality.canonical_owner()
+
+            tuples = match traits.implementations:
+                ImplementationTable.Underlying(contents): contents.tuples
+
+            for implementation in tuples:
+                if (implementation.trait_id == canonical).and(
+                    implementation.receiver_head == TupleHead(arity)
+                ):
+                    for member in implementation.methods:
+                        match member.body:
+                            TupleEquality(owner, recipe):
+                                if owner == arity:
+                                    found = Some(recipe)
+                                    break
+                            _:
+                                void
+
+                    if found.is_some():
+                        break
+
+    found
+
+
+pure func equality_body(
+    traits: AcceptedTraits,
+    aggregate: AggregateId
+) -> Option[CheckedEqualityBody]:
+    var found: Option[CheckedEqualityBody] = None
+
+    match traits.canonical.equality:
+        None:
+            void
+        Some(equality):
+            for implementation in traits.families_for(
+                equality.canonical_owner(),
+                aggregate.aggregate_head()
+            ):
+                for member in implementation.methods:
+                    match member.body:
+                        StructuralEquality(owner, body):
+                            if owner == aggregate:
+                                found = Some(body)
+                                break
+                        _:
+                            void
+
+                if found.is_some():
+                    break
+
+    found
+
+
+fixed union BindingOrigin:
+    ParameterBinding(Int)
+    CallableParameterBinding(CallableParameterId)
+    BodyLocal
+    MatchCapture
+    -- An end of a channel block's channel, which its lines read: the
+    -- channel's name or `name.sender`.
+    BlockChannelEnd
+
+
+record BindingDefinition {
+    origin: BindingOrigin,
+    mutable: Bool,
+    -- Whether a written name declares this binding. A discarded `_` and a
+    -- value the compiler binds itself, such as a tuple binding's subject, have
+    -- no declaration in source.
+    named: Bool,
+    value_type: TypeRef,
+    span: Span
+}
+
+
+pure func binding_number(id: BindingId) -> Int:
+    match id:
+        BindingId.Underlying(number): number
+
+
+record CheckedRecordField {
+    field: FieldId,
+    value: CheckedExpr,
+    span: Span
+}
+
+
+record RetainedRecordField {
+    field: FieldId,
+    value_type: TypeRef
+}
+
+
+-- `replacements` are the written fields in written order, which is their
+-- evaluation order; `inherited` are the remaining fields in declaration order.
+-- Checking guarantees at construction that together they name each of the
+-- record's declared fields exactly once (`plan_record_update` in constructors.brp).
+record CheckedRecordUpdate {
+    base: CheckedExpr,
+    base_expression_span: Span,
+    replacements: List[CheckedRecordField],
+    inherited: List[RetainedRecordField]
+}
+
+
+-- A gateway operation resolved inside `allow Domain(gw1, gw2):`.
+-- `named_by_import` is set for an item written through an import (`http.send`),
+-- which `allow` refuses once the item is known to name a gateway.
+fixed record ResolvedScopeGateway {
+    domain: Permission,
+    function: FunctionId,
+    span: Span,
+    named_by_import: Bool
+}
+
+
+-- A declared checkable gateway, from a `guarded by` clause.
+fixed record DeclaredGateway {
+    function: FunctionId,
+    domain: Permission,
+    span: Span
+}
+
+
+-- Scope metadata retained across checking and erased before specialization.
+record PermissionScopeInfo {
+    kind: PermissionScopeKind,
+    coarse_domains: PermissionSet,
+    gateways: List[ResolvedScopeGateway],
+    header_span: Span,
+    span: Span
+}
+
+
+-- Boxed payload for `CheckedForm.PermissionScope` so adding permission scopes
+-- does not widen `CheckedForm` (and therefore every `CheckedExpr`) by 16 bytes.
+record CheckedPermissionScope {
+    info: PermissionScopeInfo,
+    statements: List[CheckedStatement],
+    value: CheckedExpr
+}
+
+
+-- Whether a checked body contains permission scopes and/or `mock` blocks.
+-- Stored inline so propagation stays a single field with zero heap allocation.
+fixed record BodyScopes {
+    has_permission: Bool,
+    has_mock: Bool
+}
+
+
+NO_SCOPES: BodyScopes = { has_permission = False, has_mock = False }
+
+PERMISSION_ONLY_SCOPE: BodyScopes = { has_permission = True, has_mock = False }
+
+MOCK_ONLY_SCOPE: BodyScopes = { has_permission = False, has_mock = True }
+
+
+pure func merge_scopes(left: BodyScopes, right: BodyScopes) -> BodyScopes:
+    {
+        has_permission = or(left.has_permission, right.has_permission),
+        has_mock = or(left.has_mock, right.has_mock)
+    }
+
+
+-- Ground concrete target of a `mock` binding: a concrete or generic free
+-- function, authored/default/builtin trait method, derived equality body,
+-- or declared `service`.
+union CheckedMockTarget:
+    FunctionMockTarget(BodyOwner, List[TypeRef])
+    ServiceMockTarget(ServiceId)
+
+
+-- Replacement shape carried by a service `mock` binding's `handler` local:
+-- - `StatelessServiceMock(action, reply)`: `pure (action) -> reply`
+-- - `StatefulServiceMock(record_id, state, action, reply)`:
+--     synthesized 0-arg `pure () -> StatefulServiceMock[state, action, reply]`
+-- - `StartErrorServiceMock(error)`:
+--     synthesized 0-arg `pure () -> error`
+union ServiceMockForm:
+    StatelessServiceMock(TypeRef, TypeRef)
+    StatefulServiceMock(RecordId, TypeRef, TypeRef, TypeRef)
+    StartErrorServiceMock(TypeRef)
+
+
+union CheckedMockKind:
+    MockFunction(BodyOwner, List[TypeRef])
+    MockService(ServiceId, ServiceMockForm)
+
+
+record CheckedMockBinding {
+    kind: CheckedMockKind,
+    handler: BindingId,
+    span: Span
+}
+
+
+pure func checked_mock_target(binding: CheckedMockBinding) -> CheckedMockTarget:
+    match binding.kind:
+        MockFunction(body, arguments): FunctionMockTarget(body, arguments)
+        MockService(service, _): ServiceMockTarget(service)
+
+
+-- A guarded `allow`'s predicate for one gateway, in every phase's form: a
+-- binding until lowering, then a value, then an owned argument. It names the
+-- gateway's declaration, so every instance of a generic gateway checks the
+-- same frames.
+record GuardBinding[predicate] {
+    gateway: FunctionId,
+    predicate: predicate,
+    span: Span
+}
+
+
+-- The bindings one dynamic frame pushes while its block runs: a `mock` block's
+-- replacements, or a guarded `allow`'s predicates. A frame is one or the
+-- other, and keeps its kind in every phase's form of it, down to the push. The
+-- kind also says whose names the block binds: a `mock` block's end with it,
+-- and an `allow` block's are the enclosing body's, read after its frame pops.
+union FrameBindings[mock_binding, guard_binding]:
+    MockBindings(List[mock_binding])
+    GuardBindings(List[guard_binding])
+
+
+-- A frame's mock replacements. A guard frame replaces nothing, so permission
+-- checking sees its block as the enclosing scope's.
+pure func frame_mocks(
+    bindings: FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]
+) -> List[CheckedMockBinding]:
+    match bindings:
+        MockBindings(mocks): mocks
+        GuardBindings(_): []
+
+
+-- Boxed payload for `CheckedForm.FrameScope` so a frame does not widen
+-- `CheckedForm`. `setup` initializes the handlers or predicates in the
+-- enclosing scope for non-`?=` scopes (`?=` splits emit them once before the
+-- first piece).
+record CheckedFrameScope {
+    bindings: FrameBindings[CheckedMockBinding, GuardBinding[BindingId]],
+    setup: List[CheckedStatement],
+    statements: List[CheckedStatement],
+    value: CheckedExpr,
+    span: Span
+}
+
+
+record CheckedFrameStatements {
+    bindings: FrameBindings[CheckedMockBinding, GuardBinding[BindingId]],
+    setup: List[CheckedStatement],
+    statements: List[CheckedStatement],
+    span: Span
+}
+
+
+-- What an expression computes. A payload-free variant has no arguments.
+union CheckedForm:
+    MakeCallable(CallableChoice)
+    LiteralVoid
+    LiteralInteger(Int)
+    LiteralFloat(Float)
+    LiteralString(String)
+    ReadBinding(BindingId)
+    ReadCapture(CaptureId)
+    -- A read of a module constant's value, which its CheckedConstant row holds.
+    ReadConstant(ConstantId)
+    ConstructVariant(VariantId, List[CheckedExpr])
+    ConstructRecord(RecordId, List[CheckedRecordField])
+    ConstructList(List[CheckedExpr])
+    ConstructTuple(List[CheckedExpr])
+    -- A value match, including an ordinary function's tail expression.
+    Match(CheckedJoin)
+    -- Value-position `allow`/`disallow` block; erased at the end of checking.
+    PermissionScope(CheckedPermissionScope)
+    -- A value-position `mock` block, or a guarded `allow`'s predicates around
+    -- its scope; survives permission erasure into specialization.
+    FrameScope(CheckedFrameScope)
+    UpdateRecord(RecordId, CheckedRecordUpdate)
+    InvokeFunction(CheckedCall)
+    ReadRecordField(CheckedExpr, FieldId)
+    ReadTupleElement(CheckedExpr, Int)
+
+
+-- One checked expression. `span` is the node's own occurrence: a written base's
+-- extent, or a postfix's extent from the written base to that postfix. A call's
+-- callee anchor is a separate fact, the span of its CheckedCall.
+record CheckedExpr {
+    form: CheckedForm,
+    value_type: TypeRef,
+    span: Span
+}
+
+
+record CheckedScopedStatements {
+    info: PermissionScopeInfo,
+    statements: List[CheckedStatement]
+}
+
+
+union CheckedStatement:
+    InitializeBinding(BindingId, CheckedExpr)
+    ReassignBinding(BindingId, CheckedExpr)
+    DiscardExpression(CheckedExpr)
+    -- Statement-position `allow`/`disallow` block; erased at the end of checking.
+    ScopedStatements(CheckedScopedStatements)
+    -- A statement-position `mock` block, or a guarded `allow`'s predicates
+    -- around its scope; survives permission erasure into specialization.
+    FrameStatements(CheckedFrameStatements)
+    RunWhile(CheckedWhile)
+    RunFor(CheckedFor)
+    BreakSourceLoop(Span)
+    ContinueSourceLoop(Span)
+
+
+-- The outer `var`s a loop or match may reassign, in binding order, and its
+-- exit: how many of the body's loops and matches that carry any have ended when
+-- it has, itself included (body_bindings.brp).
+record CarriedBindings {
+    bindings: List[BindingId],
+    exit: Int
+}
+
+
+NOTHING_CARRIED: CarriedBindings = { bindings = [], exit = 0 }
+
+
+-- Whether code checked after `exit` reads `id`. `last_reads` is the body's.
+pure func read_after(last_reads: List[Int], id: BindingId, exit: Int) -> Bool:
+    last_reads.get_or(id.binding_number(), 0) >= exit
+
+
+-- Check owns the condition's designation and ordered enclosing writes. Locals
+-- belong to the body; specialization decides header eligibility from layouts.
+record CheckedWhile {
+    condition: CheckedExpr,
+    -- The `Int` the header's `index` clause binds, in the body only.
+    index: Option[BindingId],
+    body: List[CheckedStatement],
+    carried: CarriedBindings,
+    boolean: DesignatedBoolean[VariantId],
+    span: Span
+}
+
+
+union CheckedIteration:
+    ListIteration(CheckedExpr, TypeRef)
+    AscendingIntRange(CheckedExpr, CheckedExpr, DesignatedBoolean[VariantId])
+    -- Each turn receives one value, and the loop ends when `receive` gives
+    -- None: the channel's end, or the reading task's cancel. The type is the
+    -- element; the option is the one `receive` returns.
+    ChannelReceiverIteration(CheckedExpr, TypeRef, DesignatedOption[VariantId])
+
+
+record CheckedFor {
+    iteration: CheckedIteration,
+    item: Option[BindingId],
+    -- The `Int` the header's `index` clause binds, in the body only.
+    index: Option[BindingId],
+    body: List[CheckedStatement],
+    carried: CarriedBindings,
+    span: Span
+}
+
+
+-- Selection identities live within one checked match and survive specialization.
+fixed union MatchArmId:
+    private Underlying(Int)
+
+
+fixed union DecisionNodeId:
+    private Underlying(Int)
+
+
+pure func match_arm_id(ordinal: Int) -> MatchArmId:
+    MatchArmId.Underlying(ordinal)
+
+
+pure func match_arm_number(id: MatchArmId) -> Int:
+    match id:
+        MatchArmId.Underlying(number): number
+
+
+pure func decision_node_id(ordinal: Int) -> DecisionNodeId:
+    DecisionNodeId.Underlying(ordinal)
+
+
+pure func decision_node_number(id: DecisionNodeId) -> Int:
+    match id:
+        DecisionNodeId.Underlying(number): number
+
+
+record CheckedPatternPlace {
+    value_type: TypeRef,
+    route: CheckedPatternRoute
+}
+
+
+union CheckedPatternRoute:
+    MatchRoot
+    UnionField(CheckedPatternPlace, VariantId, Int)
+    ListElement(CheckedPatternPlace, Int)
+    RecordField(CheckedPatternPlace, Int)
+
+
+fixed union ListLengthTest:
+    ExactLength(Int)
+    MinimumLength(Int)
+
+
+union CheckedPatternArgument:
+    BorrowPlace(CheckedPatternPlace)
+    CopyListSuffix(CheckedPatternPlace, Int)
+
+
+union CheckedDecisionNode:
+    TestVariant(CheckedPatternPlace, VariantId, DecisionNodeId, DecisionNodeId)
+    EnterArm(MatchArmId, List[CheckedPatternArgument])
+    TestListLength(CheckedPatternPlace, ListLengthTest, DecisionNodeId, DecisionNodeId)
+    TestLiteral(CheckedPatternPlace, LiteralPattern, DecisionNodeId, DecisionNodeId)
+
+
+-- Successors precede their tests; exhaustive checking establishes the last entry.
+record CheckedSelection {
+    nodes: List[CheckedDecisionNode],
+    entry: DecisionNodeId
+}
+
+
+record CheckedArm {
+    id: MatchArmId,
+    inputs: List[BindingId],
+    statements: List[CheckedStatement],
+    body: CheckedExit
+}
+
+
+record CheckedMatch {
+    scrutinee: CheckedExpr,
+    selection: CheckedSelection,
+    arms: List[CheckedArm]
+}
+
+
+union CheckedExit:
+    ReturnExpression(CheckedExpr)
+    RecurWith(List[CheckedExpr], Span)
+
+
+-- A value-match arm, including an ordinary function tail: after its
+-- statements it yields `value` to the join, then the enclosing body continues.
+record CheckedJoinArm {
+    id: MatchArmId,
+    inputs: List[BindingId],
+    statements: List[CheckedStatement],
+    value: CheckedExpr
+}
+
+
+-- A value match: the enclosing body continues with the selected arm's value,
+-- including the return after an ordinary function tail. The expression's type
+-- is Void for a statement match; annotated root tails use CheckedMatchBody.
+record CheckedJoin {
+    scrutinee: CheckedExpr,
+    selection: CheckedSelection,
+    arms: List[CheckedJoinArm],
+    carried: CarriedBindings
+}
+
+
+union CheckedBody:
+    CheckedValueBody(CheckedExit)
+    CheckedMatchBody(CheckedMatch)
+
+
+record CheckedFunction {
+    id: FunctionId,
+    -- A debugging annotation in generated C, never semantics.
+    label: FunctionLabel,
+    signature: FunctionSignature,
+    -- Where each type parameter is declared (explicit `[...]` span or
+    -- first-appearance span for implicit parameters). Populated for free
+    -- functions and implementation methods when collecting editor name uses;
+    -- empty during compilation and for trait defaults whose `Self` is owned by
+    -- the trait.
+    type_parameter_spans: List[Span],
+    elaboration: FunctionElaboration
+}
+
+
+-- Every user body is elaborated; a library body only when checked code can
+-- reach it (bodies.brp says how), so a compile skips the library bodies it
+-- never uses. A body specialization reaches but checking did not is missing.
+union FunctionElaboration:
+    ElaboratedBody(CheckedFunctionBody)
+    -- A `builtin(...)` body: its operation, which a selected trait method's
+    -- call runs directly, and the body, which applies it to the parameters,
+    -- for every other use. Both come from the one accepted body.
+    ElaboratedBuiltin(RuntimeOperation[VariantId, TypeRef], CheckedFunctionBody)
+    BodyNotReached
+
+
+record CheckedFunctionBody {
+    execution: FunctionExecution,
+    bindings: List[BindingDefinition],
+    -- By binding, the newest exit before a read of it, as `read_after` takes
+    -- them.
+    last_reads: List[Int],
+    statements: List[CheckedStatement],
+    body: CheckedBody
+}
+
+
+-- One global row per admitted site; local bindings belong to this body only.
+-- `name` and the span of `value_type` are the capture's first use, where a
+-- rejection of the capture points.
+record CheckedCapture {
+    binding: ScopedBindingId,
+    name: NameId,
+    value_type: TypeUse
+}
+
+
+-- Who wrote a lambda: the user, or check for a `concurrent:` block, as a task
+-- or as the rest of a chain of tasks, which only runs them.
+fixed union LambdaOrigin:
+    WrittenLambda
+    BlockTask
+    BlockRest
+
+
+record CheckedLambda {
+    purity: Purity,
+    origin: LambdaOrigin,
+    root: BodyRoot,
+    parameters: List[TypeUse],
+    return_type: TypeUse,
+    bindings: List[BindingDefinition],
+    last_reads: List[Int],
+    captures: List[CheckedCapture],
+    statements: List[CheckedStatement],
+    body: CheckedBody
+}
+
+
+-- Construction rows retain the lexical parent while descendants resolve free
+-- reads. Only CheckedLambda rows pass the final Check publication boundary.
+record PendingLambdaRow {
+    parent: BodyOwner,
+    captures: List[CheckedCapture],
+    -- Whether a task's body called an impure callee, which makes the task
+    -- impure (FIBERS_PLAN.md, "Impure tasks"). A written lambda declares its
+    -- purity, so nothing sets this for one.
+    calls_impure: Bool
+}
+
+
+union LambdaRow:
+    CollectingLambda(PendingLambdaRow)
+    -- Carries whether the lambda body contains permission scopes and/or mock
+    -- blocks so erasure and permission passes touch only scoped lambdas.
+    CheckedLambdaRow(CheckedLambda, BodyScopes)
+
+
+-- What a constant's readers and its initializer need before any initializer
+-- is checked: its annotation, which every read has, and its label.
+record ConstantHeader {
+    annotation: TypeUse,
+    label: FunctionLabel
+}
+
+
+-- A constant's checked initializer, its InitializerBody: the value, of the
+-- annotation's type, and the bindings it declares. Bodies read the constant as
+-- ReadConstant; specialization makes the initializer an instance, which
+-- evaluation runs once.
+record CheckedConstant {
+    id: ConstantId,
+    -- A debugging annotation in generated C: its lambdas' labels extend it.
+    label: FunctionLabel,
+    annotation: Span,
+    bindings: List[BindingDefinition],
+    last_reads: List[Int],
+    value: CheckedExpr
+}
+
+
+record CheckedFunctions {
+    traits: AcceptedTraits,
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    -- Every constant, dense by ConstantId.
+    constants: List[CheckedConstant],
+    designated: DesignatedUnions,
+    entrypoint: Entrypoint[FunctionId],
+    -- Deduplicated concrete targets mocked anywhere in this build.
+    -- Empty in `ApplicationBuild`.
+    mocked_targets: List[CheckedMockTarget],
+    -- Every gateway a guarded `allow` in a checked body names, once each.
+    guarded_gateways: List[GuardedGateway]
+}
+
+
+-- A gateway some guarded `allow` names: what specialization needs to build
+-- its guard test, which runs the frames' predicates on the target and returns
+-- `refusal` when one refuses. Derived at the end of checking from the
+-- gateway's accepted target, its declared denial and the frames that name it.
+record GuardedGateway {
+    gateway: FunctionId,
+    -- The positions of the parameters the gateway checks.
+    targets: List[Int],
+    -- `Err(denial)`, in the gateway body's bindings.
+    refusal: CheckedExpr,
+    -- The functions whose bodies, or whose lambdas' bodies, hold a guarded
+    -- `allow` that names the gateway. A constant cannot hold an `allow`.
+    named_in: List[FunctionId]
+}
+
+
+pure func field_owner(id: FieldId) -> RecordId:
+    match id:
+        FieldId.Underlying(identity): identity.owner
+
+
+pure func field_number(id: FieldId) -> Int:
+    match id:
+        FieldId.Underlying(identity): identity.position
+
+
+-- The namespace's identity for a type's outermost constructor. A rigid type
+-- parameter names no visible type.
+pure func type_head(value_type: TypeRef) -> Option[TypeHead]:
+    match value_type:
+        VoidType: Some(PrimitiveHead(BuiltinVoid))
+        IntegerType(format): Some(PrimitiveHead(integer_primitive(format)))
+        FloatType(format): Some(PrimitiveHead(float_primitive(format)))
+        StringType: Some(PrimitiveHead(BuiltinString))
+        ListType(_): Some(ListHead)
+        ChannelEndType(direction, _): Some(ChannelEndHead(direction))
+        NominalType(aggregate, _): Some(aggregate.aggregate_head())
+        ParameterType(_) | CallableType(_, _, _) | TupleType(_): None
+
+
+-- Header arity is established before this semantic application is requested.
+pure func receiver_type(head: TypeHead, arguments: List[TypeRef]) -> Option[TypeRef]:
+    match head:
+        PrimitiveHead(primitive):
+            Some(primitive.primitive_ref())
+        RecordHead(owner):
+            Some(NominalType(RecordAggregate(owner), arguments))
+        UnionHead(owner):
+            Some(NominalType(UnionAggregate(owner), arguments))
+        ListHead:
+            match arguments:
+                [element]: Some(ListType(element))
+                _: None
+        ChannelEndHead(direction):
+            match arguments:
+                [element]: Some(ChannelEndType(direction, element))
+                _: None
+        -- No value has a channel's type (R7).
+        ChannelHead:
+            None
+
+
+pure func parameter_owner(id: TypeParameterId) -> TypeParameterOwner:
+    match id:
+        TypeParameterId.Underlying(identity): identity.owner
+
+
+pure func parameter_position(id: TypeParameterId) -> Int:
+    match id:
+        TypeParameterId.Underlying(identity): identity.position
+
+
+-- A union type's declaration and its ordered type arguments; a nongeneric
+-- union occurrence has none.
+record UnionOccurrence {
+    owner: UnionId,
+    arguments: List[TypeRef]
+}
+
+
+pure func union_occurrence(value: TypeRef) -> Option[UnionOccurrence]:
+    match value:
+        NominalType(UnionAggregate(id), arguments): Some({ owner = id, arguments = arguments })
+        _: None
+
+
+-- The expressions a callable choice evaluates when it is created or passed: a
+-- stored value, or a lambda's capture reads. Its body is a separate request.
+private pure func choice_expressions(choice: CallableChoice) -> List[CheckedExpr]:
+    match choice:
+        StoredCallable(child): [child]
+        LambdaCallable(_, captures): captures
+        MethodCallable(_) | NamedCallable(_, _) | VariantCallable(_, _) | ForwardedCallable(_): []
+
+
+-- The expressions a form evaluates directly, in evaluation order: a call's
+-- callee then its operands, a match's scrutinee then each arm's statements and
+-- value. Every walk of checked bodies steps through these. A lambda's captures
+-- are children; each is a variable read, so visiting them finds no call.
+pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
+    match form:
+        ReadTupleElement(child, _):
+            [child]
+        ReadRecordField(child, _):
+            [child]
+        ConstructTuple(elements):
+            elements
+        ConstructList(elements):
+            elements
+        ConstructVariant(_, elements):
+            elements
+        ConstructRecord(_, fields):
+            fields.map(pure func(field): field.value)
+        UpdateRecord(_, update):
+            [update.base].concat(update.replacements.map(pure func(field): field.value))
+        MakeCallable(choice):
+            choice.choice_expressions()
+        Match(join):
+            var children = [join.scrutinee]
+
+            for arm in join.arms:
+                children = children
+                    .concat(arm.statements.statement_expressions())
+                    .append(arm.value)
+
+            children
+        PermissionScope(scope):
+            scope.statements
+                .statement_expressions()
+                .append(scope.value)
+        FrameScope(scope):
+            scope.setup
+                .statement_expressions()
+                .concat(scope.statements.statement_expressions())
+                .append(scope.value)
+        InvokeFunction(call):
+            var children: List[CheckedExpr] = match call.target:
+                ValueCall(callee):
+                    [callee]
+                RunTask(task):
+                    task.captures
+                JoinTasks(left, right):
+                    left.captures.concat(right.captures)
+                StartFibers(block):
+                    block
+                        .fiber_block_tasks()
+                        .block_captures()
+                RaceTasks(_) | StartChannelBlock(_) | StartService(_) | ServiceHold(_) | ServiceRunLoop(_) | TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
+                    []
+
+            for operand in call.operands:
+                match operand:
+                    ValueOperand(argument):
+                        children = children.append(argument)
+                    CallableOperand(_, choice, _):
+                        children = children.concat(choice.choice_expressions())
+
+            -- A race's deadline and a block's capacities come before its tasks.
+            match call.target:
+                RaceTasks(race): children.concat(race.race_operands())
+                StartChannelBlock(block): children.concat(block.lines.block_captures())
+                _: children
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | ReadCapture(_) | ReadConstant(_):
+            []
+
+
+-- The expressions a statement list evaluates, in order; a loop's body follows
+-- its header expressions.
+pure func statement_expressions(statements: List[CheckedStatement]) -> List[CheckedExpr]:
+    var values: List[CheckedExpr] = []
+
+    for statement in statements:
+        match statement:
+            InitializeBinding(_, value):
+                values = values.append(value)
+            ReassignBinding(_, value):
+                values = values.append(value)
+            DiscardExpression(value):
+                values = values.append(value)
+            ScopedStatements(scope):
+                values = values.concat(scope.statements.statement_expressions())
+            FrameStatements(scope):
+                values = values
+                    .concat(scope.setup.statement_expressions())
+                    .concat(scope.statements.statement_expressions())
+            RunWhile(loop):
+                values = values
+                    .append(loop.condition)
+                    .concat(loop.body.statement_expressions())
+            RunFor(loop):
+                match loop.iteration:
+                    ListIteration(iterable, _) | ChannelReceiverIteration(iterable, _, _):
+                        values = values.append(iterable)
+                    AscendingIntRange(start, end, _):
+                        values = values
+                            .append(start)
+                            .append(end)
+
+                values = values.concat(loop.body.statement_expressions())
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                void
+
+    values
+
+
+private pure func exit_expressions(exit: CheckedExit) -> List[CheckedExpr]:
+    match exit:
+        ReturnExpression(value): [value]
+        RecurWith(arguments, _): arguments
+
+
+-- What a checked function's body calls and creates; nothing when it has no body.
+pure func function_uses(function: CheckedFunction) -> BodyUses:
+    match function.elaboration:
+        ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+            body_uses(elaborated.statements, elaborated.body)
+        BodyNotReached:
+            { calls = [], requests = [] }
+
+
+-- Also builds the requests list and drops it; acceptable because its one
+-- production caller, the permission gateways, is cold.
+pure func body_calls(statements: List[CheckedStatement], body: CheckedBody) -> List[CheckedCall]:
+    body_uses(statements, body).calls
+
+
+-- Like `child_expressions`, but omits `DiscardExpression(value)` statements
+-- matching `skip_discard` inside nested `Match` arms.
+private pure func child_expressions_excluding(
+    form: CheckedForm,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    match form:
+        Match(join):
+            var children = [join.scrutinee]
+
+            for arm in join.arms:
+                children = children
+                    .concat(arm.statements.statement_expressions_excluding(skip_discard))
+                    .append(arm.value)
+
+            children
+        PermissionScope(scope):
+            scope.statements
+                .statement_expressions_excluding(skip_discard)
+                .append(scope.value)
+        FrameScope(scope):
+            scope.setup
+                .statement_expressions_excluding(skip_discard)
+                .concat(scope.statements.statement_expressions_excluding(skip_discard))
+                .append(scope.value)
+        _:
+            form.child_expressions()
+
+
+private pure func statement_expressions_excluding(
+    statements: List[CheckedStatement],
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    var values: List[CheckedExpr] = []
+
+    for statement in statements:
+        match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value):
+                values = values.append(value)
+            DiscardExpression(value):
+                if skip_discard(value).not():
+                    values = values.append(value)
+            ScopedStatements(scope):
+                values = values.concat(
+                    scope.statements.statement_expressions_excluding(skip_discard)
+                )
+            FrameStatements(scope):
+                values = values
+                    .concat(scope.setup.statement_expressions_excluding(skip_discard))
+                    .concat(scope.statements.statement_expressions_excluding(skip_discard))
+            RunWhile(loop):
+                values = values
+                    .append(loop.condition)
+                    .concat(loop.body.statement_expressions_excluding(skip_discard))
+            RunFor(loop):
+                match loop.iteration:
+                    ListIteration(iterable, _) | ChannelReceiverIteration(iterable, _, _):
+                        values = values.append(iterable)
+                    AscendingIntRange(start, end, _):
+                        values = values
+                            .append(start)
+                            .append(end)
+
+                values = values.concat(loop.body.statement_expressions_excluding(skip_discard))
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                void
+
+    values
+
+
+private pure func body_expressions_excluding(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    var values = statements.statement_expressions_excluding(skip_discard)
+
+    match body:
+        CheckedValueBody(exit):
+            values.concat(exit.exit_expressions())
+        CheckedMatchBody(matched):
+            values = values.append(matched.scrutinee)
+
+            for arm in matched.arms:
+                values = values
+                    .concat(arm.statements.statement_expressions_excluding(skip_discard))
+                    .concat(arm.body.exit_expressions())
+
+            values
+
+
+-- Used by `--release` specialization to omit calls and creations inside elided
+-- `debug.log` statements without cloning the checked AST.
+pure func body_uses_excluding(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> BodyUses:
+    { calls = [], requests = [] }.append_uses_excluding(
+        body_expressions_excluding(statements, body, skip_discard),
+        skip_discard
+    )
+
+
+-- Every expression a body evaluates, in order: its statements, then its value
+-- or its scrutinee with each arm's statements and exit.
+private pure func body_expressions(
+    statements: List[CheckedStatement],
+    body: CheckedBody
+) -> List[CheckedExpr]:
+    var values = statements.statement_expressions()
+
+    match body:
+        CheckedValueBody(exit):
+            values.concat(exit.exit_expressions())
+        CheckedMatchBody(matched):
+            values = values.append(matched.scrutinee)
+
+            for arm in matched.arms:
+                values = values
+                    .concat(arm.statements.statement_expressions())
+                    .concat(arm.body.exit_expressions())
+
+            values
+
+
+pure func field_id(owner: RecordId, position: Int) -> FieldId:
+    FieldId.Underlying({ owner = owner, position = position })
+
+
+pure func type_parameter_id(owner: TypeParameterOwner, position: Int) -> TypeParameterId:
+    TypeParameterId.Underlying({ owner = owner, position = position })
+
+
+pure func binding_id(ordinal: Int) -> BindingId:
+    BindingId.Underlying(ordinal)
+
+
+pure func has_callable_parameters(signature: FunctionSignature) -> Bool:
+    signature.parameters.any_match(pure func(parameter):
+        match parameter.value_type:
+            CallableType(_, _, _): True
+            _: False
+    )
+
+
+-- What a body calls and creates, from one walk of its expression tree. Calls
+-- come in evaluation order: a node's children left to right, then the node.
+-- Requests are the values that request an instance without running it: a
+-- created callable requests its body's, and a constant read its constant's.
+-- They come in pre-order. The walk follows only evaluated operands; each
+-- lambda's body is a separate request.
+--
+-- Both lists come from one walk because every consumer wants both, and each
+-- depends on its list's order: specialization prepares every creation before
+-- any call, and each list keeps its own order; checking only scans both.
+record BodyUses {
+    calls: List[CheckedCall],
+    requests: List[CheckedExpr]
+}
+
+
+-- Each list is taken out of `found` before it grows, and handed to `inner` and
+-- taken back. The appends are in place only while `found` and `inner` are dead
+-- after their fields are taken (last-use moves), so each list has one owner
+-- when appended to; keeping either record live across an append would copy
+-- both lists.
+private pure func append_uses(found: BodyUses, values: List[CheckedExpr]) -> BodyUses:
+    var calls = found.calls
+    var requests = found.requests
+
+    for value in values:
+        match value.form:
+            MakeCallable(_) | ReadConstant(_): requests = requests.append(value)
+            _: void
+
+        inner = { calls = calls, requests = requests }.append_uses(value.form.child_expressions())
+
+        calls = inner.calls
+        requests = inner.requests
+
+        match value.form:
+            InvokeFunction(call): calls = calls.append(call)
+            _: void
+
+    { calls = calls, requests = requests }
+
+
+private pure func append_uses_excluding(
+    found: BodyUses,
+    values: List[CheckedExpr],
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> BodyUses:
+    var calls = found.calls
+    var requests = found.requests
+
+    for value in values:
+        match value.form:
+            MakeCallable(_) | ReadConstant(_): requests = requests.append(value)
+            _: void
+
+        inner = { calls = calls, requests = requests }.append_uses_excluding(
+            value.form.child_expressions_excluding(skip_discard),
+            skip_discard
+        )
+
+        calls = inner.calls
+        requests = inner.requests
+
+        match value.form:
+            InvokeFunction(call): calls = calls.append(call)
+            _: void
+
+    { calls = calls, requests = requests }
+
+
+-- What one expression calls and creates.
+pure func expression_uses(value: CheckedExpr) -> BodyUses:
+    { calls = [], requests = [] }.append_uses([value])
+
+
+-- What a body's statements and exit call and create.
+pure func body_uses(statements: List[CheckedStatement], body: CheckedBody) -> BodyUses:
+    { calls = [], requests = [] }.append_uses(body_expressions(statements, body))
+
+
+-- The callable parameters a body uses as values: a read of a parameter's own
+-- binding (a returned or stored callable, or a nested lambda's capture) or a
+-- forwarded creation. Specialization turns each into a runtime closure.
+pure func body_callable_parameter_values(
+    bindings: List[BindingDefinition],
+    statements: List[CheckedStatement],
+    body: CheckedBody
+) -> List[CallableParameterId]:
+    callable_parameter_values(bindings, body_expressions(statements, body))
+
+
+private pure func callable_parameter_values(
+    bindings: List[BindingDefinition],
+    values: List[CheckedExpr]
+) -> List[CallableParameterId]:
+    var found: List[CallableParameterId] = []
+
+    for value in values:
+        match value.form:
+            MakeCallable(ForwardedCallable(parameter)):
+                found = found.append(parameter)
+            ReadBinding(id):
+                match bindings.get(id.binding_number()):
+                    Some(binding):
+                        match binding.origin:
+                            CallableParameterBinding(parameter): found = found.append(parameter)
+                            _: void
+                    -- Unreachable: check issues every ReadBinding id from this
+                    -- body's own binding table.
+                    None:
+                        void
+            _:
+                void
+
+        found = found.concat(callable_parameter_values(bindings, value.form.child_expressions()))
+
+    found

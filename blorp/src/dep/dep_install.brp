@@ -1,0 +1,763 @@
+---
+`blorp dep vendor` and `blorp dep install` (local and remote HTTPS `.blorpkg`
+archives, plus local workspace/path dependencies).
+---
+import:
+    bytes: Bytes
+    files/entry: EntryKind(Directory), entry_kind
+    network/http: GET
+    network/http_client: HttpError, HttpRequest, http_request, redirected, send
+    path as path_ops: Path, normalize
+    sha256: Sha256Digest, sha256
+    time: Duration, elapsed, seconds
+    url: to_url
+    ../common/analysis/assemble: manifest_spec_names
+    ../common/analysis/load/manifest:
+        DependencyOrigin(LocalArchive, LocalPackage, LocalPath, RemoteArchive),
+        DependencySpec,
+        Manifest,
+        PackageSpec,
+        validate_remote_package_url
+    ../common/analysis/load/package_archive:
+        MAX_PACKAGE_ARCHIVE_BYTES,
+        PackageArchive,
+        PackageCollectError(PackageIoError, PackagePolicyError),
+        PackageFile,
+        collect_strict_package_dir,
+        decode_package_archive,
+        package_has_entry,
+        package_root_modules,
+        read_bounded_file
+    ../common/analysis/load/package_cache:
+        CacheVerifyError(CacheCorrupted, CacheMissing, CacheReadFailed),
+        PACKAGE_CACHE_ENV,
+        cache_entry_path,
+        install_archive_to_cache,
+        resolve_package_cache_root,
+        verify_cached_package,
+        write_package_tree_atomically
+    ../common/cli/usage: EXIT_PATH, EXIT_REJECTED
+    ./dep_check:
+        DepFailure,
+        collect_package_or_fail,
+        current_dir_or_fail,
+        dep_err,
+        finish_dep,
+        format_toml_string_array,
+        join_dep_segment,
+        load_manifest_in,
+        resolve_under
+    ./dep_command: DepInstallRequest, DepVendorRequest
+
+
+private VENDOR_DIR_NAME: String = "vendor"
+private VENDOR_STAGING_PREFIX: String = ".vendor-"
+private REMOTE_FETCH_TIMEOUT: Duration = seconds(30)
+private MAX_REMOTE_REDIRECTS: Int = 10
+private HTTP_OK_CODE: Int = 200
+private REDIRECT_STATUS_CODES: List[Int] = [301, 302, 303, 307, 308]
+
+
+private func resolve_cache_or_fail(explicit_cache_root: Option[Path]) -> Result[Path, DepFailure]:
+    match explicit_cache_root:
+        Some(dir):
+            Ok(dir)
+        None:
+            resolve_package_cache_root().map_err(pure func(err: String) -> DepFailure:
+                dep_err(
+                    EXIT_PATH,
+                    "could not determine package cache directory: ${err}",
+                    "set `${PACKAGE_CACHE_ENV}` or ensure `HOME` is an absolute path"
+                )
+            )
+
+
+private pure func select_dependencies(
+    manifest: Manifest,
+    alias_opt: Option[String],
+    archives_only_when_omitted: Bool
+) -> Result[List[DependencySpec], DepFailure]:
+    match alias_opt:
+        None:
+            if archives_only_when_omitted:
+                Ok(
+                    manifest.dependencies.filter(pure func(d: DependencySpec) -> Bool:
+                        match d.origin:
+                            RemoteArchive(_, _) | LocalArchive(_, _): True
+                            LocalPackage(_) | LocalPath(_, _): False
+                    )
+                )
+            else:
+                Ok(manifest.dependencies)
+        Some(dep_alias):
+            match manifest.dependencies.find(pure func(d: DependencySpec) -> Bool:
+                d.name == dep_alias
+            ):
+                Some(dep):
+                    Ok([dep])
+                None:
+                    declared = manifest.dependencies.map(pure func(d: DependencySpec) -> String:
+                        d.name
+                    )
+
+                    help = if declared.is_empty():
+                        "declare `${dep_alias}` under `[dependencies]` in blorp.toml"
+                    else:
+                        "declared dependencies are: ${declared.join(", ")}"
+
+                    Err(
+                        dep_err(
+                            EXIT_REJECTED,
+                            "unknown dependency `${dep_alias}` in blorp.toml",
+                            help
+                        )
+                    )
+
+
+private pure func check_entry_or_fail(
+    dep: DependencySpec,
+    files: List[PackageFile]
+) -> Result[Void, DepFailure]:
+    if package_has_entry(files, dep.entry_name):
+        Ok(void)
+    else:
+        first_root = package_root_modules(files).get(0)
+
+        help = match dep.origin:
+            LocalPath(_, _):
+                match first_root:
+                    Some(found):
+                        "add `entry = \"${found}\"` to dependency `${dep.name}` in blorp.toml, or add `src/${dep.entry_name}.brp`"
+                    None:
+                        "add `src/${dep.entry_name}.brp` or set `entry` for `${dep.name}` in blorp.toml"
+            LocalArchive(_, _) | RemoteArchive(_, _):
+                match first_root:
+                    Some(found):
+                        "ensure the archive filename matches its root module (`${found}-<version>.blorpkg`) or add `src/${dep.entry_name}.brp`"
+                    None:
+                        "ensure the `.blorpkg` archive includes `src/${dep.entry_name}.brp`"
+            LocalPackage(pkg_name):
+                "add `src/${pkg_name}.brp` under `[packages.${pkg_name}]`"
+
+        Err(
+            dep_err(
+                EXIT_REJECTED,
+                "dependency `${dep.name}` is missing its entry module `src/${dep.entry_name}.brp`",
+                help
+            )
+        )
+
+
+-- Verifies `<cache_root>/sha256/<expected_hex>/`: returns `Ok(Some(archive))`
+-- on a valid hit, `Ok(None)` on `CacheMissing`, or a structured `DepFailure`
+-- on invalid hash, corruption, or unreadable cache.
+private func lookup_cache_entry(
+    cache_root: Path,
+    dep_name: String,
+    expected_hex: String
+) -> Result[Option[PackageArchive], DepFailure]:
+    entry_dir ?= cache_entry_path(cache_root, expected_hex).map_err(
+        pure func(err: String) -> DepFailure:
+            dep_err(
+                EXIT_REJECTED,
+                "invalid cache hash for `${dep_name}`: ${err}",
+                "check `hash` for `${dep_name}` in blorp.toml"
+            )
+    )
+
+    match verify_cached_package(entry_dir, expected_hex):
+        Ok(verified):
+            Ok(Some(verified))
+        Err(CacheMissing):
+            Ok(None)
+        Err(CacheCorrupted(msg)):
+            Err(
+                dep_err(
+                    EXIT_PATH,
+                    "cached dependency `${dep_name}` is corrupted: ${msg}",
+                    "remove `${entry_dir}` and run `blorp dep install ${dep_name}`"
+                )
+            )
+        Err(CacheReadFailed(msg)):
+            Err(
+                dep_err(
+                    EXIT_PATH,
+                    "could not read cached dependency `${dep_name}`: ${msg}",
+                    "check permissions on `${entry_dir}` or set `${PACKAGE_CACHE_ENV}`"
+                )
+            )
+
+
+private func load_verified_cache_entry(
+    cache_root: Path,
+    dep: DependencySpec,
+    expected_hex: String
+) -> Result[PackageArchive, DepFailure]:
+    found ?= lookup_cache_entry(cache_root, dep.name, expected_hex)
+
+    archive ?= found.to_result(
+        dep_err(
+            EXIT_PATH,
+            "dependency `${dep.name}` (`sha256:${expected_hex}`) is not in the package cache",
+            "run `blorp dep install ${dep.name}` first"
+        )
+    )
+
+    _ ?= check_entry_or_fail(dep, archive.files)
+    Ok(archive)
+
+
+private pure func format_vendor_toml(dep: DependencySpec, sha256_hex: String) -> String:
+    var parts: List[String] = ["path = \"${VENDOR_DIR_NAME}/${dep.name}\""]
+
+    if dep.entry_name != dep.name:
+        parts = parts.append("entry = \"${dep.entry_name}\"")
+
+    parts = parts.append("hash = \"sha256:${sha256_hex}\"")
+    perms = manifest_spec_names(dep.restrict_to)
+
+    if (
+        perms
+            .is_empty()
+            .not()
+    ):
+        parts = parts.append("restrict_to = ${format_toml_string_array(perms)}")
+
+    "${dep.name} = { ${parts.join(", ")} }"
+
+
+private func collect_local_dep_archive(
+    dep: DependencySpec,
+    source_dir: Path,
+    expected_hash: Option[String]
+) -> Result[PackageArchive, DepFailure]:
+    archive ?= collect_package_or_fail("local dependency `${dep.name}`", source_dir)
+
+    _: Void ?= match expected_hash:
+        None:
+            Ok(void)
+        Some(expected):
+            if archive.sha256_hex == expected:
+                Ok(void)
+            else:
+                Err(
+                    dep_err(
+                        EXIT_REJECTED,
+                        "SHA-256 mismatch for dependency `${dep.name}`: expected `sha256:${expected}`, got `sha256:${archive.sha256_hex}`",
+                        "audit changes in `${source_dir}` and update `hash` in blorp.toml if intended"
+                    )
+                )
+
+    _ ?= check_entry_or_fail(dep, archive.files)
+    Ok(archive)
+
+
+private func vendor_one_dep(
+    base_dir: Path,
+    explicit_cache_root: Option[Path],
+    dep: DependencySpec
+) -> Result[List[String], DepFailure]:
+    vendor_raw ?= join_dep_segment(base_dir, VENDOR_DIR_NAME, EXIT_PATH)
+    vendor_parent = path_ops.normalize(vendor_raw)
+    target_raw ?= join_dep_segment(vendor_parent, dep.name, EXIT_REJECTED)
+    vendor_dir = path_ops.normalize(target_raw)
+
+    archive: PackageArchive ?= match dep.origin:
+        RemoteArchive(_, hex) | LocalArchive(_, hex):
+            match resolve_cache_or_fail(explicit_cache_root):
+                Err(err): Err(err)
+                Ok(cache_root): load_verified_cache_entry(cache_root, dep, hex)
+        LocalPackage(pkg_name):
+            Err(
+                dep_err(
+                    EXIT_REJECTED,
+                    "cannot vendor workspace package dependency `${dep.name}` (`package = \"${pkg_name}\"`)",
+                    "workspace packages already live in this repository"
+                )
+            )
+        LocalPath(raw_dir, expected_hash):
+            match resolve_under(base_dir, raw_dir):
+                Err(msg):
+                    Err(dep_err(EXIT_REJECTED, msg, "fix `path` for `${dep.name}` in blorp.toml"))
+                Ok(src_dir):
+                    if src_dir == vendor_dir:
+                        Err(
+                            dep_err(
+                                EXIT_REJECTED,
+                                "dependency `${dep.name}` already points to `${VENDOR_DIR_NAME}/${dep.name}`",
+                                "`${dep.name}` is already vendored at `${VENDOR_DIR_NAME}/${dep.name}`"
+                            )
+                        )
+                    else:
+                        collect_local_dep_archive(dep, src_dir, expected_hash)
+
+    match vendor_dir.entry_kind():
+        Ok(Some(Directory)):
+            match collect_strict_package_dir(vendor_dir):
+                Ok(existing):
+                    if existing.sha256_hex == archive.sha256_hex:
+                        Ok([
+                            "up to date ${VENDOR_DIR_NAME}/${dep.name} (sha256:${archive.sha256_hex})"
+                        ])
+                    else:
+                        Err(
+                            dep_err(
+                                EXIT_REJECTED,
+                                "`${VENDOR_DIR_NAME}/${dep.name}` already exists with different contents (expected `sha256:${archive.sha256_hex}`, got `sha256:${existing.sha256_hex}`)",
+                                "remove `${VENDOR_DIR_NAME}/${dep.name}` before re-vendoring"
+                            )
+                        )
+                Err(PackageIoError(msg)):
+                    Err(
+                        dep_err(
+                            EXIT_PATH,
+                            "could not inspect `${VENDOR_DIR_NAME}/${dep.name}`: ${msg}",
+                            "check filesystem permissions for `${VENDOR_DIR_NAME}/${dep.name}`"
+                        )
+                    )
+                Err(PackagePolicyError(msg)):
+                    Err(
+                        dep_err(
+                            EXIT_REJECTED,
+                            "`${VENDOR_DIR_NAME}/${dep.name}` already exists and failed validation: ${msg}",
+                            "remove `${VENDOR_DIR_NAME}/${dep.name}` before re-vendoring"
+                        )
+                    )
+        Ok(Some(_)):
+            Err(
+                dep_err(
+                    EXIT_REJECTED,
+                    "`${VENDOR_DIR_NAME}/${dep.name}` already exists and is not a directory",
+                    "remove `${VENDOR_DIR_NAME}/${dep.name}` before vendoring"
+                )
+            )
+        Err(err):
+            Err(
+                dep_err(
+                    EXIT_PATH,
+                    "could not inspect `${vendor_dir}`: ${err}",
+                    "check filesystem permissions for `${VENDOR_DIR_NAME}/`"
+                )
+            )
+        Ok(None):
+            match write_package_tree_atomically(
+                vendor_parent,
+                vendor_dir,
+                VENDOR_STAGING_PREFIX,
+                archive.files
+            ):
+                Err(msg):
+                    Err(
+                        dep_err(
+                            EXIT_PATH,
+                            "could not vendor `${dep.name}` into `${vendor_dir}`: ${msg}",
+                            "check write permissions for `${VENDOR_DIR_NAME}/`"
+                        )
+                    )
+                Ok(True):
+                    Ok([
+                        "vendored ${VENDOR_DIR_NAME}/${dep.name} (sha256:${archive.sha256_hex})",
+                        "  ${format_vendor_toml(dep, archive.sha256_hex)}"
+                    ])
+                Ok(False):
+                    Err(
+                        dep_err(
+                            EXIT_REJECTED,
+                            "`${VENDOR_DIR_NAME}/${dep.name}` was created concurrently during vendoring",
+                            "re-run `blorp dep vendor ${dep.name}` to verify its contents"
+                        )
+                    )
+
+
+---
+Runs `blorp dep vendor` in `base_dir`, returning formatted stdout lines or a
+structured failure.
+---
+func dep_vendor_at(
+    base_dir: Path,
+    explicit_cache_root: Option[Path],
+    request: DepVendorRequest
+) -> Result[List[String], DepFailure]:
+    parsed ?= load_manifest_in(base_dir)
+    (_, manifest) = parsed
+    deps ?= select_dependencies(manifest, request.dep_alias, True)
+
+    if deps.is_empty():
+        Ok(["no archive dependencies to vendor"])
+    else:
+        needs_cache = deps.any_match(pure func(d: DependencySpec) -> Bool:
+            match d.origin:
+                RemoteArchive(_, _) | LocalArchive(_, _): True
+                LocalPackage(_) | LocalPath(_, _): False
+        )
+
+        resolved_cache: Result[Option[Path], DepFailure] = if needs_cache:
+            resolve_cache_or_fail(explicit_cache_root).map(pure func(dir: Path) -> Option[Path]:
+                Some(dir)
+            )
+        else:
+            Ok(None)
+
+        match resolved_cache:
+            Err(err):
+                Err(err)
+            Ok(cache_opt):
+                var lines: List[String] = []
+                var failure: Option[DepFailure] = None
+
+                for dep in deps:
+                    match vendor_one_dep(base_dir, cache_opt, dep):
+                        Err(err):
+                            failure = Some(err)
+                            break
+                        Ok(dep_lines):
+                            lines = lines.concat(dep_lines)
+
+                match failure:
+                    Some(err): Err(err)
+                    None: Ok(lines)
+
+
+---
+Executes `blorp dep vendor` in the current working directory.
+---
+func run_dep_vendor(request: DepVendorRequest) -> Int:
+    match current_dir_or_fail():
+        Err(err): finish_dep(Err(err))
+        Ok(cwd): finish_dep(dep_vendor_at(cwd, None, request))
+
+
+private func install_verified_archive_bytes(
+    cache_root: Path,
+    dep: DependencySpec,
+    source_label: String,
+    raw: Bytes,
+    expected_hex: String
+) -> Result[String, DepFailure]:
+    -- Security invariant: verify exact SHA-256 BEFORE decoding or unpacking archive bytes.
+    actual_hex = raw
+        .sha256()
+        .to_hex()
+
+    _: Void ?= if actual_hex == expected_hex:
+        Ok(void)
+    else:
+        Err(
+            dep_err(
+                EXIT_REJECTED,
+                "SHA-256 mismatch for dependency `${dep.name}` (`${source_label}`): expected `sha256:${expected_hex}`, got `sha256:${actual_hex}`",
+                "verify the archive contents and update `hash` in blorp.toml if intended"
+            )
+        )
+
+    archive ?= decode_package_archive(raw).map_err(pure func(msg: String) -> DepFailure:
+        dep_err(
+            EXIT_REJECTED,
+            "invalid `.blorpkg` archive for `${dep.name}` (`${source_label}`): ${msg}",
+            "re-pack the archive with `blorp dep pack`"
+        )
+    )
+
+    _ ?= check_entry_or_fail(dep, archive.files)
+
+    _ ?= install_archive_to_cache(cache_root, archive).map_err(pure func(msg: String) -> DepFailure:
+        dep_err(
+            EXIT_PATH,
+            "could not install `${dep.name}` into package cache: ${msg}",
+            "check write permissions on the package cache or set `${PACKAGE_CACHE_ENV}`"
+        )
+    )
+
+    Ok("installed ${dep.name} (sha256:${expected_hex})")
+
+
+private func install_missing_local_archive(
+    base_dir: Path,
+    cache_root: Path,
+    dep: DependencySpec,
+    raw_path: String,
+    expected_hex: String
+) -> Result[String, DepFailure]:
+    archive_path ?= resolve_under(base_dir, raw_path).map_err(pure func(msg: String) -> DepFailure:
+        dep_err(EXIT_REJECTED, msg, "fix `from` for `${dep.name}` in blorp.toml")
+    )
+
+    raw ?= read_bounded_file(archive_path, MAX_PACKAGE_ARCHIVE_BYTES).map_err(
+        pure func(err: PackageCollectError) -> DepFailure:
+            match err:
+                PackageIoError(msg):
+                    dep_err(
+                        EXIT_PATH,
+                        "could not read archive for `${dep.name}` (`${archive_path}`): ${msg}",
+                        "check that `${archive_path}` exists and is readable"
+                    )
+                PackagePolicyError(msg):
+                    dep_err(
+                        EXIT_REJECTED,
+                        "invalid archive for `${dep.name}` (`${archive_path}`): ${msg}",
+                        "archives must be regular `.blorpkg` files of at most 1 MiB"
+                    )
+    )
+
+    install_verified_archive_bytes(cache_root, dep, "${archive_path}", raw, expected_hex)
+
+
+private func install_local_archive(
+    base_dir: Path,
+    cache_root: Path,
+    dep: DependencySpec,
+    raw_path: String,
+    expected_hex: String
+) -> Result[String, DepFailure]:
+    found ?= lookup_cache_entry(cache_root, dep.name, expected_hex)
+
+    match found:
+        Some(verified):
+            match check_entry_or_fail(dep, verified.files):
+                Err(err): Err(err)
+                Ok(_): Ok("cached ${dep.name} (sha256:${expected_hex})")
+        None:
+            install_missing_local_archive(base_dir, cache_root, dep, raw_path, expected_hex)
+
+
+private func install_local_dir_dep(
+    cache_root: Path,
+    dep: DependencySpec,
+    source_dir: Path,
+    expected_hash: Option[String]
+) -> Result[String, DepFailure]:
+    archive ?= collect_local_dep_archive(dep, source_dir, expected_hash)
+    found ?= lookup_cache_entry(cache_root, dep.name, archive.sha256_hex)
+
+    match found:
+        Some(_):
+            Ok("cached ${dep.name} (sha256:${archive.sha256_hex})")
+        None:
+            match install_archive_to_cache(cache_root, archive):
+                Err(msg):
+                    Err(
+                        dep_err(
+                            EXIT_PATH,
+                            "could not cache `${dep.name}`: ${msg}",
+                            "check write permissions on the package cache or set `${PACKAGE_CACHE_ENV}`"
+                        )
+                    )
+                Ok(_):
+                    Ok("refreshed ${dep.name} (sha256:${archive.sha256_hex})")
+
+
+private pure func map_http_error(dep_name: String, url_text: String, err: HttpError) -> DepFailure:
+    match err:
+        HttpError.ResponseTooLarge:
+            dep_err(
+                EXIT_REJECTED,
+                "remote archive for `${dep_name}` (`${url_text}`) exceeds the 1 MiB (${MAX_PACKAGE_ARCHIVE_BYTES} bytes) limit",
+                "packages must be `.blorpkg` archives of at most 1 MiB"
+            )
+        _:
+            dep_err(
+                EXIT_PATH,
+                "could not fetch `${dep_name}` from `${url_text}`: ${err}",
+                "check network connectivity and that `from` in blorp.toml points to a reachable `.blorpkg` URL"
+            )
+
+
+private func fetch_remote_bytes(dep_name: String, raw_url: String) -> Result[Bytes, DepFailure]:
+    initial_url ?= to_url(raw_url).map_err(pure func(err) -> DepFailure:
+        dep_err(
+            EXIT_REJECTED,
+            "invalid URL for `${dep_name}` (`${raw_url}`): ${err}",
+            "fix `from` for `${dep_name}` in blorp.toml"
+        )
+    )
+
+    _ ?= validate_remote_package_url(initial_url).map_err(pure func(msg: String) -> DepFailure:
+        dep_err(
+            EXIT_REJECTED,
+            "disallowed URL for `${dep_name}` (`${raw_url}`): ${msg}",
+            "use an `https://` URL (or loopback `http://127.0.0.1` / `http://[::1]` for local testing)"
+        )
+    )
+
+    deadline = elapsed() + REMOTE_FETCH_TIMEOUT
+
+    var current: HttpRequest = { http_request(GET, initial_url) |
+        timeout = REMOTE_FETCH_TIMEOUT,
+        max_body_bytes = MAX_PACKAGE_ARCHIVE_BYTES
+    }
+
+    var result: Result[Bytes, DepFailure] = Err(
+        dep_err(
+            EXIT_PATH,
+            "too many redirects (limit ${MAX_REMOTE_REDIRECTS}) while fetching `${dep_name}` from `${raw_url}`",
+            "use a direct `.blorpkg` URL with at most ${MAX_REMOTE_REDIRECTS} redirects"
+        )
+    )
+
+    for hop in 0..(MAX_REMOTE_REDIRECTS + 1):
+        match send(current):
+            Err(err):
+                result = Err(map_http_error(dep_name, "${current.url}", err))
+                break
+            Ok(response):
+                match current.redirected(response):
+                    Some(following):
+                        match validate_remote_package_url(following.url):
+                            Err(msg):
+                                result = Err(
+                                    dep_err(
+                                        EXIT_REJECTED,
+                                        "refused redirect while fetching `${dep_name}` (`${current.url}` -> `${following.url}`): ${msg}",
+                                        "redirects must stay on `https://` (or loopback `http://127.0.0.1` / `http://[::1]`) with no userinfo"
+                                    )
+                                )
+
+                                break
+                            Ok(_):
+                                if hop == MAX_REMOTE_REDIRECTS:
+                                    break
+                                else:
+                                    now = elapsed()
+
+                                    if now >= deadline:
+                                        result = Err(
+                                            map_http_error(
+                                                dep_name,
+                                                "${following.url}",
+                                                HttpError.TimedOut
+                                            )
+                                        )
+
+                                        break
+                                    else:
+                                        current = { following | timeout = deadline - now }
+                    None:
+                        if response.status.code == HTTP_OK_CODE:
+                            result = Ok(response.body)
+                        else if REDIRECT_STATUS_CODES.contains(response.status.code):
+                            result = Err(
+                                dep_err(
+                                    EXIT_REJECTED,
+                                    "refused redirect (HTTP ${response.status.code}) while fetching `${dep_name}` from `${current.url}`",
+                                    "use a direct `https://` `.blorpkg` URL that does not downgrade to `http://` or omit a valid `Location` header"
+                                )
+                            )
+                        else:
+                            result = Err(
+                                dep_err(
+                                    EXIT_PATH,
+                                    "failed to fetch `${dep_name}` from `${current.url}`: server returned HTTP ${response.status.code}",
+                                    "check that the URL in blorp.toml points to an accessible `.blorpkg` file"
+                                )
+                            )
+
+                        break
+
+    result
+
+
+private func install_remote_archive(
+    cache_root: Path,
+    dep: DependencySpec,
+    raw_url: String,
+    expected_hex: String
+) -> Result[String, DepFailure]:
+    found ?= lookup_cache_entry(cache_root, dep.name, expected_hex)
+
+    match found:
+        Some(verified):
+            match check_entry_or_fail(dep, verified.files):
+                Err(err): Err(err)
+                Ok(_): Ok("cached ${dep.name} (sha256:${expected_hex})")
+        None:
+            match fetch_remote_bytes(dep.name, raw_url):
+                Err(err): Err(err)
+                Ok(raw): install_verified_archive_bytes(cache_root, dep, raw_url, raw, expected_hex)
+
+
+private func install_one_dep(
+    base_dir: Path,
+    cache_root: Path,
+    manifest: Manifest,
+    dep: DependencySpec
+) -> Result[String, DepFailure]:
+    match dep.origin:
+        RemoteArchive(raw_url, expected_hex):
+            install_remote_archive(cache_root, dep, raw_url, expected_hex)
+        LocalArchive(raw_path, expected_hex):
+            install_local_archive(base_dir, cache_root, dep, raw_path, expected_hex)
+        LocalPackage(pkg_name):
+            match manifest.packages.find(pure func(p: PackageSpec) -> Bool:
+                p.name == pkg_name
+            ):
+                None:
+                    Err(
+                        dep_err(
+                            EXIT_REJECTED,
+                            "unknown workspace package `${pkg_name}` in dependency `${dep.name}`",
+                            "declare `[packages.${pkg_name}]` in blorp.toml"
+                        )
+                    )
+                Some(pkg):
+                    match resolve_under(base_dir, pkg.path):
+                        Err(msg):
+                            Err(
+                                dep_err(
+                                    EXIT_REJECTED,
+                                    msg,
+                                    "fix `[packages.${pkg_name}].path` in blorp.toml"
+                                )
+                            )
+                        Ok(pkg_dir):
+                            install_local_dir_dep(cache_root, dep, pkg_dir, None)
+        LocalPath(raw_dir, expected_hash):
+            match resolve_under(base_dir, raw_dir):
+                Err(msg):
+                    Err(dep_err(EXIT_REJECTED, msg, "fix `path` for `${dep.name}` in blorp.toml"))
+                Ok(dir):
+                    install_local_dir_dep(cache_root, dep, dir, expected_hash)
+
+
+---
+Runs `blorp dep install` in `base_dir`, returning status lines or a structured
+failure.
+---
+func dep_install_at(
+    base_dir: Path,
+    explicit_cache_root: Option[Path],
+    request: DepInstallRequest
+) -> Result[List[String], DepFailure]:
+    parsed ?= load_manifest_in(base_dir)
+    (_, manifest) = parsed
+    deps ?= select_dependencies(manifest, request.dep_alias, False)
+
+    if deps.is_empty():
+        Ok(["no dependencies declared in blorp.toml"])
+    else:
+        match resolve_cache_or_fail(explicit_cache_root):
+            Err(err):
+                Err(err)
+            Ok(cache_root):
+                var lines: List[String] = []
+                var failure: Option[DepFailure] = None
+
+                for dep in deps:
+                    match install_one_dep(base_dir, cache_root, manifest, dep):
+                        Err(err):
+                            failure = Some(err)
+                            break
+                        Ok(line):
+                            lines = lines.append(line)
+
+                match failure:
+                    Some(err): Err(err)
+                    None: Ok(lines)
+
+
+---
+Executes `blorp dep install` in the current working directory.
+---
+func run_dep_install(request: DepInstallRequest) -> Int:
+    match current_dir_or_fail():
+        Err(err): finish_dep(Err(err))
+        Ok(cwd): finish_dep(dep_install_at(cwd, None, request))

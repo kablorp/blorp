@@ -1,0 +1,256 @@
+---
+Reading a file, as text or as bytes, with one error type for every way it can
+fail.
+
+`read_text` and `read_bytes` read a whole file; `reader`, `read_chunk` and
+`fold_lines` read it piece by piece.
+---
+-- A native reports a failure as an Int code, which the decoder below turns into
+-- the one error union this module's operations can produce.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        Void,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    _native_errors: NativeErrorKind, native_error_kind, other_os_number
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods
+    path: Path
+
+
+---
+Why a file could not be opened or read.
+
+`OtherOs` keeps the platform's own errno number.
+---
+fixed union ReadError:
+    NotFound
+    PermissionDenied
+    NotADirectory
+    IsADirectory
+    -- EFBIG and EOVERFLOW, or contents beyond the String capacity.
+    FileTooLarge
+    -- Found after reading bytes.
+    InvalidUtf8
+    -- Any other errno, such as ELOOP, ENAMETOOLONG or EMFILE.
+    OtherOs(Int)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as _native_errors does: an unnamed errno arrives negated, so OtherOs keeps the
+-- platform's number, and a positive code that no variant names is a
+-- disagreement between the two tables that stays visible as a negative.
+pure func decode_read_error(code: Int) -> ReadError:
+    match native_error_kind(code):
+        Some(NativeErrorKind.NotFound): NotFound
+        Some(NativeErrorKind.PermissionDenied): PermissionDenied
+        Some(NativeErrorKind.NotADirectory): NotADirectory
+        Some(NativeErrorKind.IsADirectory): IsADirectory
+        Some(NativeErrorKind.FileTooLarge): FileTooLarge
+        Some(NativeErrorKind.InvalidUtf8): InvalidUtf8
+        _: OtherOs(other_os_number(code))
+
+
+-- The fixed phrase for a variant: "no such file". Never the operating
+-- system's own wording.
+implements Stringable for ReadError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotFound: "no such file"
+            PermissionDenied: "permission denied"
+            NotADirectory: "not a directory"
+            IsADirectory: "is a directory"
+            FileTooLarge: "file too large"
+            InvalidUtf8: "contents are not valid UTF-8"
+            OtherOs(number): "operating system error ${number}"
+
+
+private func native_read_text(path: String) -> Result[String, Int]:
+    builtin("fs.read_text")
+
+
+private func native_read_bytes(path: String) -> Result[List[UInt8], Int]:
+    builtin("fs.read_bytes")
+
+
+---
+A scoped synchronous file reader handle lent to the body of `reader`.
+---
+resource union Reader:
+    private Underlying(Int)
+
+
+private func native_open_read(path: String) -> Result[Int, Int]:
+    builtin("fs.open_read")
+
+
+private func native_next_lines(descriptor: Int, carried: String) -> Result[List[String], Int]:
+    builtin("fs.next_lines")
+
+
+private func native_close(descriptor: Int) -> Result[Void, Int]:
+    builtin("fs.close")
+
+
+---
+Reads `path` to EOF and validates its contents as UTF-8.
+
+Fails with `IsADirectory` on directories and `InvalidUtf8` on non-UTF-8 bytes.
+A FIFO blocks until its writer closes. There is no size limit: an unbounded
+file or device such as `/dev/zero` exhausts memory and aborts.
+---
+func read_text(path: Path) -> Result[String, ReadError]:
+    guarded by FileRead(path) else ReadError.PermissionDenied
+
+    path
+        .to_string()
+        .native_read_text()
+        .map_err(decode_read_error)
+
+
+---
+Reads `path` to EOF as raw `Bytes` under `read_text`'s open and read rules
+(including FIFO blocking and no size limit), without UTF-8 validation.
+
+Fails with `IsADirectory` on directories and never returns `InvalidUtf8`.
+---
+func read_bytes(path: Path) -> Result[Bytes, ReadError]:
+    guarded by FileRead(path) else ReadError.PermissionDenied
+
+    path
+        .to_string()
+        .native_read_bytes()
+        .map(from_list)
+        .map_err(decode_read_error)
+
+
+---
+Opens `path` for reading, runs `body` with a scoped `Reader`, and always closes
+the descriptor before returning (ignoring read-only close failures).
+
+Open failures are mapped through `on_error`.
+---
+@with_compatible
+func reader(
+    path: Path,
+    on_error: pure (ReadError) -> e,
+    body: scoped (Reader) -> Result[t, e]
+) -> Result[t, e]:
+    guarded by FileRead(path) else on_error(ReadError.PermissionDenied)
+
+    opened ?= path
+        .to_string()
+        .native_open_read()
+        .map_err(decode_read_error)
+        .map_err(on_error)
+
+    outcome = body(Reader.Underlying(opened))
+    -- Bound because only a Void call can stand alone as a statement.
+    closed = native_close(opened)
+    outcome
+
+
+private func native_read_chunk(descriptor: Int) -> Result[List[UInt8], Int]:
+    builtin("fs.read_chunk")
+
+
+---
+Reads the next nonempty chunk of up to 64 KiB from `input`, or `Ok(None)` at EOF.
+
+Chunks may be shorter than 64 KiB and do not align to character or line boundaries.
+---
+func read_chunk(input: Reader) -> Result[Option[Bytes], ReadError]:
+    handle = match input:
+        Reader.Underlying(handle): handle
+
+    data ?= native_read_chunk(handle).map_err(decode_read_error)
+
+    if data.is_empty():
+        Ok(None)
+    else:
+        Ok(Some(from_list(data)))
+
+
+-- How many of a batch's elements are complete lines (D37): with two or more,
+-- every element but the last, which is the line still unfinished; with fewer,
+-- the file has ended, and the one element, if any, is its last line.
+private pure func complete_lines(batch_length: Int) -> Int:
+    if batch_length > 1:
+        batch_length - 1
+    else:
+        batch_length
+
+
+private func fold_reader(
+    input: Reader,
+    initial: t,
+    step: scoped (t, String) -> Result[t, e],
+    on_error: pure (ReadError) -> e
+) -> Result[t, e]:
+    handle = match input:
+        Reader.Underlying(handle): handle
+
+    var folded: Result[t, e] = Ok(initial)
+    var carried = ""
+    var reading: Bool = True
+
+    while reading:
+        match native_next_lines(handle, carried):
+            Ok(batch):
+                batch_length = batch.length()
+
+                -- At end of file the last element is the last line, and the
+                -- loop ends before `carried` is read again.
+                carried = batch
+                    .last()
+                    .get_or("")
+
+                for line in batch.take(batch_length.complete_lines()):
+                    match folded:
+                        Ok(state): folded = step(state, line)
+                        Err(_): break
+
+                -- A step's Err stops the reading here; the break only skips the
+                -- rest of this batch, and another read could replace that Err.
+                -- Two or more elements mean the file has not ended (D37).
+                reading = folded
+                    .is_ok()
+                    .and(batch_length > 1)
+            Err(code):
+                folded = Err(on_error(code.decode_read_error()))
+                reading = False
+
+    folded
+
+
+---
+Streams `path` line by line, folding `step` over each UTF-8 line with memory
+proportional to the longest line rather than the whole file.
+
+Lines end at LF with an optional preceding CR stripped; a final line without LF
+is included, and an empty file yields no lines. Stops on the first `Err` from
+`step` or I/O (mapped via `on_error`) and always closes the file before
+returning. A failed read delivers none of its block's lines, while earlier
+`step` side effects remain; a FIFO blocks until a line arrives or its writer
+closes.
+
+Note: `step` borrows its accumulator, so appending to a `List` inside `step`
+copies on each line (quadratic overall); use `read_text` when collecting all lines.
+---
+func fold_lines(
+    path: Path,
+    initial: t,
+    step: scoped (t, String) -> Result[t, e],
+    on_error: pure (ReadError) -> e
+) -> Result[t, e]:
+    path.reader(on_error, func(input: Reader) -> Result[t, e]:
+        input.fold_reader(initial, step, on_error)
+    )

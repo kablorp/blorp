@@ -1,0 +1,888 @@
+---
+LSP support for `mock` blocks:
+- a test file may `mock` in a `test func`
+- non-test files still report `MockInApplicationBuild`
+- semantic tokens, go-to-definition, hover, and find-references on mock targets
+- scoped `"mock"` keyword gating and `mock ¦` / `mock alias.¦` target completion
+---
+import:
+    bool: and
+    testing: TestFailure
+    ../../src/common/analysis/check/check:
+        Analysis,
+        analyze,
+        declaration_inventory,
+        declaration_span,
+        function_hover,
+        name_uses
+    ../../src/common/analysis/check/name_uses:
+        NameUse,
+        Referent(FunctionReferent, ModuleReferent, TraitMethodReferent, TypeReferent)
+    ../../src/common/analysis/check/render: render_failure
+    ../../src/common/analysis/load/load: LibrarySource(EmbeddedLibrary)
+    ../../src/common/cli/report: render_diagnostics
+    ../../src/common/syntax/source: SourceFile, ROOT_MODULE_ID
+    ../../src/lsp/completion:
+        CompletionKind(EnumItem, FunctionItem, MethodItem),
+        CompletionPlan(Answered, Probing),
+        Offered,
+        completion_plan,
+        probe_hole,
+        probe_outcome,
+        probed_completion
+    ../../src/lsp/syntax_tokens: contextual_keywords
+    ../support/mock_fs: empty_fs, load_program_with_sources_in_fs
+    ../support/text_search: find_text, replace_first
+
+
+-- A test file, whose `test` and `test func` bodies may `mock`.
+private TEST_ROOT: String = "/work/mock_cases.test.brp"
+
+-- A program, whose functions may not.
+private APP_ROOT: String = "/work/app.brp"
+
+private HELPER: String = "/work/helper_mod.brp"
+
+private CURSOR: String = "¦"
+
+
+private test func analyze_sources(
+    root: String,
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Analysis, String]:
+    overrides = [{ path = root, contents = source }].concat(extra)
+
+    match load_program_with_sources_in_fs(empty_fs(), root, EmbeddedLibrary, overrides, None):
+        Err(_):
+            Err("load failed")
+        Ok(loaded):
+            match analyze(loaded.program):
+                Ok(analysis): Ok(analysis)
+                Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private test func complete_items_with(
+    root: String,
+    marked: String,
+    extra: List[SourceFile],
+    cached: Option[Analysis]
+) -> List[Offered]:
+    text = marked.replace_first(CURSOR, "")
+    offset = find_text(marked, CURSOR, 0).get_or(0)
+    overrides = [{ path = root, contents = text }].concat(extra)
+
+    match completion_plan(text, offset, cached):
+        Answered(Some(done)):
+            done.items
+        Answered(None):
+            []
+        Probing(site):
+            loaded = load_program_with_sources_in_fs(
+                empty_fs(),
+                root,
+                EmbeddedLibrary,
+                overrides,
+                Some(site.probe_hole())
+            )
+
+            probed_completion(site, probe_outcome(loaded), cached).items
+
+
+private test func complete_labels_with(
+    root: String,
+    marked: String,
+    extra: List[SourceFile],
+    cached: Option[Analysis]
+) -> List[String]:
+    complete_items_with(root, marked, extra, cached).map(pure func(item: Offered) -> String:
+        item.label
+    )
+
+
+private test func complete_labels(
+    root: String,
+    marked: String,
+    extra: List[SourceFile]
+) -> List[String]:
+    complete_labels_with(root, marked, extra, None)
+
+
+test func lsp_allows_mock_in_a_test_func_and_rejects_it_in_app_files() -> Result[Void, TestFailure]:
+    test_file =
+        |func work() -> Int:
+        |    1
+        |test func test_one() -> Bool:
+        |    mock work = pure func(): 2:
+        |        work() == 2
+        |test "one":
+        |    assert test_one()
+        |
+
+    app_file =
+        |func work() -> Int:
+        |    1
+        |func main() -> Int:
+        |    mock work = pure func(): 2:
+        |        work()
+        |
+
+    _ ?= analyze_sources(TEST_ROOT, test_file, [])
+
+    rendered ?= testing.expect_err(
+        analyze_sources(APP_ROOT, app_file, []).map(pure func(_) -> Void:
+            void
+        )
+    )
+
+    assert find_text(rendered, "`mock` belongs in a test", 0).is_some(), "expected the mock rejection, not ${rendered}"
+    Ok(void)
+
+
+test func lsp_records_name_uses_for_unqualified_and_qualified_mock_targets() -> Result[Void, TestFailure]:
+    helper_src =
+        |func remote_step(x: Int) -> Int:
+        |    x + 1
+        |
+
+    root_src =
+        |import:
+        |    ./helper_mod as hmod
+        |func local_step(x: Int) -> Int:
+        |    x + 1
+        |test func test_one() -> Bool:
+        |    mock local_step = pure func(x): x, hmod.remote_step = pure func(x): x:
+        |        local_step(1) + hmod.remote_step(1) == 2
+        |test "one":
+        |    assert test_one()
+        |
+
+    analysis ?= analyze_sources(TEST_ROOT, root_src, [{ path = HELPER, contents = helper_src }])
+    uses = analysis.name_uses()
+    local_offset = find_text(root_src, "local_step = ", 0).get_or(0)
+    mod_offset = find_text(root_src, "hmod.remote_step = ", 0).get_or(0)
+    remote_offset = find_text(root_src, "remote_step = ", 0).get_or(0)
+
+    has_local: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            FunctionReferent(fn_id):
+                and(
+                    and(
+                        use.span.start == local_offset,
+                        analysis
+                            .declaration_span(use.referent)
+                            .is_some()
+                    ),
+                    analysis
+                        .function_hover(fn_id)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    has_mod: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            ModuleReferent(_):
+                and(
+                    use.span.start == mod_offset,
+                    analysis
+                        .declaration_span(use.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    has_remote: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            FunctionReferent(fn_id):
+                and(
+                    and(
+                        use.span.start == remote_offset,
+                        analysis
+                            .declaration_span(use.referent)
+                            .is_some()
+                    ),
+                    analysis
+                        .function_hover(fn_id)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    assert has_local
+    assert has_mod
+    assert has_remote
+    Ok(void)
+
+
+test func lsp_gates_mock_keyword_and_completes_mockable_targets() -> Result[Void, TestFailure]:
+    helper_src =
+        |func ok_remote(x: Int) -> Int:
+        |    x + 1
+        |pure func generic_remote(x: t) -> t:
+        |    x
+        |CONST_VAL: Int = 5
+        |
+
+    extra: List[SourceFile] = [{ path = HELPER, contents = helper_src }]
+
+    test_impure =
+        |test func test_one() -> Bool:
+        |    ¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    test_pure =
+        |pure func helper() -> Bool:
+        |    ¦
+        |    True
+        |test func test_one() -> Bool:
+        |    helper()
+        |test "one":
+        |    assert test_one()
+        |
+
+    ordinary_func =
+        |test func test_one() -> Bool:
+        |    True
+        |func helper() -> Bool:
+        |    ¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    app_impure =
+        |func main() -> Int:
+        |    ¦
+        |    0
+        |
+
+    mock_target_hole =
+        |import:
+        |    ./helper_mod as hmod
+        |func ok_local(x: Int) -> Int:
+        |    x
+        |pure func generic_local(x: t) -> t:
+        |    x
+        |test func test_one() -> Bool:
+        |    local_val = 1
+        |    mock ¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    mock_member_hole =
+        |import:
+        |    ./helper_mod as hmod
+        |test func test_one() -> Bool:
+        |    mock hmod.¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    mock_replacement_call_arg_hole =
+        |import:
+        |    ./helper_mod as hmod
+        |func ok_local(x: Int) -> Int:
+        |    x
+        |pure func wrap(x: Int) -> pure (Int) -> Int:
+        |    pure func(y): x + y
+        |test func test_one() -> Bool:
+        |    mock ok_local = wrap(hmod.¦)
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    mock_replacement_second_arg_hole =
+        |import:
+        |    ./helper_mod as hmod
+        |func ok_local(x: Int) -> Int:
+        |    x
+        |pure func make(a: Int, b: Int) -> pure (Int) -> Int:
+        |    pure func(y): a + b + y
+        |test func test_one() -> Bool:
+        |    mock ok_local = make(1, hmod.¦)
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    mock_multiline_block_lambda_second_target_hole =
+        |import:
+        |    ./helper_mod as hmod
+        |func ok_local(x: Int) -> Int:
+        |    x
+        |test func test_one() -> Bool:
+        |    mock (
+        |        ok_local = pure func(x):
+        |            x
+        |        ,
+        |        hmod.¦
+        |    ):
+        |        ok_local(1) == 1
+        |test "one":
+        |    assert test_one()
+        |
+
+    cached_baseline =
+        |import:
+        |    ./helper_mod as hmod
+        |func ok_local(x: Int) -> Int:
+        |    x
+        |pure func wrap(x: Int) -> pure (Int) -> Int:
+        |    pure func(y): x + y
+        |pure func make(a: Int, b: Int) -> pure (Int) -> Int:
+        |    pure func(y): a + b + y
+        |test func test_one() -> Bool:
+        |    hmod.ok_remote(1) == 2
+        |test "one":
+        |    assert test_one()
+        |
+
+    cached ?= analyze_sources(TEST_ROOT, cached_baseline, extra)
+    cached_analysis: Option[Analysis] = Some(cached)
+
+    in_test_impure = complete_labels(TEST_ROOT, test_impure, extra)
+    in_test_pure = complete_labels(TEST_ROOT, test_pure, extra)
+    in_ordinary_func = complete_labels(TEST_ROOT, ordinary_func, extra)
+    in_app_impure = complete_labels(APP_ROOT, app_impure, extra)
+    at_target = complete_labels(TEST_ROOT, mock_target_hole, extra)
+    at_member = complete_labels_with(TEST_ROOT, mock_member_hole, extra, cached_analysis)
+
+    at_repl_call_arg = complete_labels_with(
+        TEST_ROOT,
+        mock_replacement_call_arg_hole,
+        extra,
+        cached_analysis
+    )
+
+    at_repl_second_arg = complete_labels_with(
+        TEST_ROOT,
+        mock_replacement_second_arg_hole,
+        extra,
+        cached_analysis
+    )
+
+    at_multiline_target = complete_labels_with(
+        TEST_ROOT,
+        mock_multiline_block_lambda_second_target_hole,
+        extra,
+        cached_analysis
+    )
+
+    assert in_test_impure.contains("mock")
+
+    assert in_test_pure
+        .contains("mock")
+        .not()
+
+    assert in_ordinary_func
+        .contains("mock")
+        .not()
+
+    assert in_app_impure
+        .contains("mock")
+        .not()
+
+    assert at_target.contains("hmod")
+    assert at_target.contains("ok_local")
+    assert at_target.contains("generic_local")
+
+    assert at_target
+        .contains("local_val")
+        .not()
+
+    assert at_member.contains("ok_remote")
+    assert at_member.contains("generic_remote")
+
+    assert at_member
+        .contains("CONST_VAL")
+        .not()
+
+    assert at_repl_call_arg.contains("CONST_VAL")
+    assert at_repl_call_arg.contains("ok_remote")
+    assert at_repl_second_arg.contains("CONST_VAL")
+    assert at_repl_second_arg.contains("ok_remote")
+
+    assert at_multiline_target.contains("ok_remote")
+    assert at_multiline_target.contains("generic_remote")
+
+    assert at_multiline_target
+        .contains("CONST_VAL")
+        .not()
+
+    Ok(void)
+
+
+test func lsp_highlights_first_and_timeout_inside_mock() -> Result[Void, TestFailure]:
+    source =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |func work(x: Int) -> Int:
+        |    x
+        |test func test_one() -> Bool:
+        |    allow Clock:
+        |        mock work = pure func(x): x + 1:
+        |            r = first:
+        |                timeout(milliseconds(5))
+        |                work(1)
+        |                work(2)
+        |            match r:
+        |                Finished(_): True
+        |                Timeout: False
+        |test "one":
+        |    assert test_one()
+        |
+
+    analysis ?= analyze_sources(TEST_ROOT, source, [])
+
+    spans = analysis
+        .declaration_inventory()
+        .contextual_keywords(ROOT_MODULE_ID)
+
+    first_start ?= find_text(source, "first:\n", 0)
+    timeout_start ?= find_text(source, "timeout(", 0)
+    assert spans.any_match(pure func(span): span.start == first_start)
+    assert spans.any_match(pure func(span): span.start == timeout_start)
+    Ok(void)
+
+
+test func lsp_d2_generic_and_trait_name_uses_and_completion() -> Result[Void, TestFailure]:
+    store_src =
+        |record Config { name: String }
+        |resource union Handle:
+        |    private Underlying(Int)
+        |trait Store:
+        |    func fetch(self: Self, key: String) -> String
+        |    func close_handle(self: Self, h: Handle) -> Void
+        |func load_typed(cfg: t) -> t:
+        |    cfg
+        |func scoped_fn(cb: scoped () -> Int) -> Int:
+        |    cb()
+        |
+
+    extra: List[SourceFile] = [{ path = HELPER, contents = store_src }]
+
+    uses_src =
+        |import:
+        |    ./helper_mod as store
+        |record Point { x: Int }
+        |implements Stringable for Point:
+        |    pure func to_string(self: Self) -> String:
+        |        "p"
+        |test func test_one() -> Bool:
+        |    p: Point = { x = 1 }
+        |    c: store.Config = { name = "a" }
+        |    mock store.load_typed[store.Config] = pure func(x): x, to_string[Point] = pure func(_): "q":
+        |        (store.load_typed(c).name == "a").and(p.to_string() == "q")
+        |test "one":
+        |    assert test_one()
+        |
+
+    analysis ?= analyze_sources(TEST_ROOT, uses_src, extra)
+    uses = analysis.name_uses()
+    fn_offset = find_text(uses_src, "load_typed[", 0).get_or(0)
+    arg_mod_offset = find_text(uses_src, "store.Config] = ", 0).get_or(0)
+    arg_type_offset = find_text(uses_src, "Config] = ", 0).get_or(0)
+    method_offset = find_text(uses_src, "to_string[Point]", 0).get_or(0)
+    rec_offset = find_text(uses_src, "Point] = ", 0).get_or(0)
+
+    has_generic_fn: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            FunctionReferent(fn_id):
+                and(
+                    use.span.start == fn_offset,
+                    and(
+                        analysis
+                            .declaration_span(use.referent)
+                            .is_some(),
+                        analysis
+                            .function_hover(fn_id)
+                            .is_some()
+                    )
+                )
+            _:
+                False
+    )
+
+    has_arg_mod: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            ModuleReferent(_):
+                and(
+                    use.span.start == arg_mod_offset,
+                    analysis
+                        .declaration_span(use.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    has_arg_type: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            TypeReferent(_):
+                and(
+                    use.span.start == arg_type_offset,
+                    analysis
+                        .declaration_span(use.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    has_trait_method: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            TraitMethodReferent(_):
+                and(
+                    use.span.start == method_offset,
+                    analysis
+                        .declaration_span(use.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    has_receiver_type: Bool = uses.any_match(pure func(use: NameUse) -> Bool:
+        match use.referent:
+            TypeReferent(_):
+                and(
+                    use.span.start == rec_offset,
+                    analysis
+                        .declaration_span(use.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    assert has_generic_fn
+    assert has_arg_mod
+    assert has_arg_type
+    assert has_trait_method
+    assert has_receiver_type
+
+    cached_baseline =
+        |import:
+        |    list as list_mod
+        |    ./helper_mod as store
+        |trait LocalTrait:
+        |    func ping(self: Self) -> Int
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |test func test_one() -> Bool:
+        |    c: store.Config = { name = "a" }
+        |    store.load_typed(c).name == "a"
+        |test "one":
+        |    assert test_one()
+        |
+
+    cached ?= analyze_sources(TEST_ROOT, cached_baseline, extra)
+    cached_analysis: Option[Analysis] = Some(cached)
+
+    hole_bare =
+        |import:
+        |    files/read: fold_lines
+        |    list: append
+        |    ./helper_mod as store
+        |resource union LocalHandle:
+        |    private Underlying(Int)
+        |trait LocalTrait:
+        |    func ping(self: Self) -> Int
+        |    func drop_handle(self: Self, h: LocalHandle) -> Void
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |test func test_one() -> Bool:
+        |    mock ¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    hole_store_member =
+        |import:
+        |    ./helper_mod as store
+        |test func test_one() -> Bool:
+        |    mock store.¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    hole_after_generic_binding =
+        |import:
+        |    ./helper_mod as store
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |test func test_one() -> Bool:
+        |    mock pair_fn[Int, String] = pure func(a, _): a, store.¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    hole_inside_type_args =
+        |import:
+        |    ./helper_mod as store
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |test func test_one() -> Bool:
+        |    mock pair_fn[Int, store.¦] = pure func(a, _): a:
+        |        True
+        |test "one":
+        |    assert test_one()
+        |
+
+    hole_rename_generic_target =
+        |import:
+        |    ./helper_mod as store
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |test func test_one() -> Bool:
+        |    mock p¦air_fn[Int, String] = pure func(a, _): a:
+        |        True
+        |test "one":
+        |    assert test_one()
+        |
+
+    hole_rename_qualified_target =
+        |import:
+        |    ./helper_mod as store
+        |test func test_one() -> Bool:
+        |    mock store.l¦oad_typed[Int] = pure func(x): x:
+        |        True
+        |test "one":
+        |    assert test_one()
+        |
+
+    bare_items = complete_items_with(TEST_ROOT, hole_bare, extra, cached_analysis)
+    store_items = complete_items_with(TEST_ROOT, hole_store_member, extra, cached_analysis)
+
+    after_binding_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_after_generic_binding,
+        extra,
+        cached_analysis
+    )
+
+    inside_args_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_inside_type_args,
+        extra,
+        cached_analysis
+    )
+
+    rename_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_rename_generic_target,
+        extra,
+        cached_analysis
+    )
+
+    rename_qual_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_rename_qualified_target,
+        extra,
+        cached_analysis
+    )
+
+    bare_has_method = bare_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "ping", item.kind == MethodItem)
+    )
+
+    bare_has_prelude_method = bare_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "to_string", item.kind == MethodItem)
+    )
+
+    bare_has_generic_fn = bare_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "pair_fn", item.kind == FunctionItem)
+    )
+
+    bare_excludes_unmockable = bare_items
+        .any_match(pure func(item: Offered) -> Bool:
+            item.label
+                .equals("fold_lines")
+                .or(item.label == "append")
+        )
+        .not()
+
+    bare_includes_resource_method = bare_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "drop_handle", item.kind == MethodItem)
+    )
+
+    store_has_method = store_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "fetch", item.kind == MethodItem)
+    )
+
+    store_has_resource_method = store_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "close_handle", item.kind == MethodItem)
+    )
+
+    store_has_fn = store_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "load_typed", item.kind == FunctionItem)
+    )
+
+    store_excludes_scoped = store_items
+        .any_match(pure func(item: Offered) -> Bool:
+            item.label.equals("scoped_fn")
+        )
+        .not()
+
+    assert bare_has_method
+    assert bare_has_prelude_method
+    assert bare_has_generic_fn
+    assert bare_excludes_unmockable
+    assert bare_includes_resource_method
+    assert store_has_method
+    assert store_has_resource_method
+    assert store_has_fn
+    assert store_excludes_scoped
+
+    assert after_binding_labels.contains("load_typed")
+    assert after_binding_labels.contains("fetch")
+
+    assert after_binding_labels
+        .contains("Config")
+        .not()
+
+    assert inside_args_labels.contains("Config")
+    assert rename_labels.contains("pair_fn")
+    assert rename_qual_labels.contains("load_typed")
+    Ok(void)
+
+
+test "LSP allows mock in a test func of a test file and rejects it in app files":
+    assert lsp_allows_mock_in_a_test_func_and_rejects_it_in_app_files()
+
+
+test "LSP records NameUses for unqualified and qualified mock targets":
+    assert lsp_records_name_uses_for_unqualified_and_qualified_mock_targets()
+
+
+test "LSP gates mock keyword on test impure scope and filters mock target completions":
+    assert lsp_gates_mock_keyword_and_completes_mockable_targets()
+
+
+test "LSP highlights contextual first and timeout keywords inside mock blocks":
+    assert lsp_highlights_first_and_timeout_inside_mock()
+
+
+test "LSP handles D2 generic and trait mock targets for uses, hover, and completions":
+    assert lsp_d2_generic_and_trait_name_uses_and_completion()
+
+
+private test func lsp_m2_service_mock_uses_and_completion() -> Result[Void, TestFailure]:
+    svc_mod =
+        |import:
+        |    service: ActionStep(Reply)
+        |union Act:
+        |    Ping
+        |union Tag:
+        |    Cache
+        |service Cache():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+
+    extra: List[SourceFile] = [
+        { path = "/work/cache_mod.brp", contents = svc_mod },
+        { path = "/work/cache_alias.brp", contents = svc_mod }
+    ]
+
+    source =
+        |import:
+        |    ./cache_alias as cm
+        |    ./cache_mod: Cache
+        |test func test_one() -> Bool:
+        |    mock Cache = pure func(_): 1:
+        |        mock cm.Cache = pure func(_): 2:
+        |            True
+        |test "one":
+        |    assert test_one()
+        |
+
+    analysis ?= analyze_sources(TEST_ROOT, source, extra)
+    uses = analysis.name_uses()
+    first_off = find_text(source, "mock Cache", 0).get_or(0) + 5
+    second_off = find_text(source, "cm.Cache", 0).get_or(0) + 3
+
+    has_unqual = uses.any_match(pure func(u: NameUse) -> Bool:
+        match u.referent:
+            TypeReferent(_):
+                and(
+                    u.span.start == first_off,
+                    analysis
+                        .declaration_span(u.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    has_qual = uses.any_match(pure func(u: NameUse) -> Bool:
+        match u.referent:
+            TypeReferent(_):
+                and(
+                    u.span.start == second_off,
+                    analysis
+                        .declaration_span(u.referent)
+                        .is_some()
+                )
+            _:
+                False
+    )
+
+    hole_bare =
+        |import:
+        |    ./cache_mod: Cache
+        |test func test_one() -> Bool:
+        |    mock ¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    hole_qual =
+        |import:
+        |    ./cache_alias as cm
+        |test func test_one() -> Bool:
+        |    mock cm.¦
+        |    True
+        |test "one":
+        |    assert test_one()
+        |
+
+    bare_items = complete_items_with(TEST_ROOT, hole_bare, extra, Some(analysis))
+    qual_items = complete_items_with(TEST_ROOT, hole_qual, extra, Some(analysis))
+
+    assert has_unqual
+    assert has_qual
+
+    assert bare_items.any_match(pure func(item: Offered) -> Bool:
+        and(item.label == "Cache", item.kind == EnumItem)
+    )
+
+    qual_cache = qual_items.filter(pure func(item: Offered) -> Bool:
+        and(item.label == "Cache", item.kind == EnumItem)
+    )
+
+    assert qual_cache.length() == 1
+
+    Ok(void)
+
+
+test "LSP M2 completes service mock targets and records TypeReferent uses":
+    assert lsp_m2_service_mock_uses_and_completion()

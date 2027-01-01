@@ -1,0 +1,280 @@
+---
+Pseudo-random numbers and operating-system cryptographic entropy.
+
+`random_bytes` and `random_seed` read cryptographically secure randomness from the
+operating system (`getentropy`), suitable for keys, tokens, and nonces.
+
+The `Random` generator (`seeded`, `next_int`, `next_below`, `next_float`, `split`,
+and the OS-seeded `random_generator`, `random_below`, and `random_float` built on
+it) is a pure SplitMix64 generator: fast and replayable for simulations, tests,
+and games, and not for cryptography.
+---
+-- The generator is SplitMix64 (Steele, Lea and Flood, OOPSLA 2014), as
+-- splitmix64.c writes it: state stepped by an odd gamma, and each state's bits
+-- mixed into the output. Each function draws what java.util.SplittableRandom
+-- draws from the same seed:
+--   seeded(seed)      new SplittableRandom(seed)
+--   next_int          nextLong(), the 64-bit draw
+--   next_below(bound) nextLong(bound); a bound of 0 or less gives 0, where the
+--                     JDK throws
+--   next_float        nextDouble()
+--   split             split(), returned as RandomSplit { parent, child }; the
+--                     child's gamma is derived, as the JDK derives it
+import:
+    _base: Int, UInt8, Float, List, Bool(True, False), Result(Ok, Err)
+    _native_errors: fault, other_os_number
+    bytes: Bytes, from_list
+    int64: Int methods, INT_MAX
+
+
+---
+A pure SplitMix64 pseudo-random generator value.
+
+Not suitable for cryptography; use for simulations, tests, and games.
+---
+fixed union Random:
+    private Underlying(Int, Int)
+
+
+---
+One drawn value alongside the advanced generator to use for the next draw.
+---
+record RandomDraw[t] {
+    value: t,
+    next: Random
+}
+
+
+---
+Two independent generators returned by `split`: `parent` continues this
+generator's sequence and `child` starts a separate sequence with its own gamma.
+---
+fixed record RandomSplit {
+    parent: Random,
+    child: Random
+}
+
+
+-- Each constant reaches the top bit, so as a signed Int it is negative; Int's
+-- wrapping + and * match the unsigned arithmetic.
+-- The gamma is 2^64 divided by the golden ratio, made odd.
+private GOLDEN_GAMMA: Int = 0x9E37_79B9_7F4A_7C15
+-- The output mix's multipliers.
+private FIRST_MIX: Int = 0xBF58_476D_1CE4_E5B9
+private SECOND_MIX: Int = 0x94D0_49BB_1331_11EB
+-- MurmurHash3's finalizer.
+private FIRST_GAMMA_MIX: Int = 0xFF51_AFD7_ED55_8CCD
+private SECOND_GAMMA_MIX: Int = 0xC4CE_B9FE_1A85_EC53
+-- The bits a poorly mixed gamma is flipped against.
+private ALTERNATING_BITS: Int = 0xAAAA_AAAA_AAAA_AAAA
+-- A gamma with fewer bit changes than this between neighbours is poorly mixed.
+private MINIMUM_GAMMA_TRANSITIONS: Int = 24
+private INT_BITS: Int = 64
+-- 2^-53, exactly: 53 random bits times it fill [0, 1) evenly.
+private FLOAT_UNIT: Float = 1.1102230246251565e-16
+-- The bits of an Int beyond a Float's 53-bit significand.
+private FLOAT_DISCARDED_BITS: Int = 11
+
+
+---
+Creates a deterministic generator from `seed`, matching Java's
+`new SplittableRandom(seed)`. Every `Int` is a good seed.
+---
+pure func seeded(seed: Int) -> Random:
+    Underlying(seed, GOLDEN_GAMMA)
+
+
+---
+Draws any 64-bit `Int`, each with equal chance, alongside the next generator.
+---
+pure func next_int(generator: Random) -> RandomDraw[Int]:
+    match generator:
+        Underlying(state, gamma):
+            advanced = state + gamma
+            { value = advanced.mixed(), next = Underlying(advanced, gamma) }
+
+
+-- SplitMix64's output mix (Stafford's variant 13), as splitmix64.c and the
+-- JDK's mix64 write it.
+private pure func mixed(state: Int) -> Int:
+    first = state.bit_xor(state.shift_right(30)) * FIRST_MIX
+    second = first.bit_xor(first.shift_right(27)) * SECOND_MIX
+    second.bit_xor(second.shift_right(31))
+
+
+---
+Draws an `Int` uniformly from `0` up to, not including, `bound`, alongside the
+next generator.
+
+A `bound` of 0 or less returns `0` with `generator` unchanged.
+---
+pure func next_below(generator: Random, bound: Int) -> RandomDraw[Int]:
+    if bound <= 0:
+        { value = 0, next = generator }
+    else if bound.bit_and(bound - 1) == 0:
+        draw = generator.next_int()
+        { value = draw.value.bit_and(bound - 1), next = draw.next }
+    else:
+        generator.drawn_below(bound)
+
+
+-- Draws 63 bits, from 0 to INT_MAX, and keeps their remainder unless they fall
+-- in the last block of `bound` values, which INT_MAX cuts short: a remainder
+-- from it would make the low values likelier. Then it draws again, which
+-- happens with a chance below one half.
+@tail_recursive
+private pure func drawn_below(generator: Random, bound: Int) -> RandomDraw[Int]:
+    draw = generator.next_int()
+    candidate = draw.value.shift_right(1)
+    remainder = candidate % bound
+
+    match candidate - remainder <= INT_MAX - (bound - 1):
+        True: { value = remainder, next = draw.next }
+        False: draw.next.drawn_below(bound)
+
+
+---
+Draws a `Float` uniformly from `[0.0, 1.0)` (one of `2^53` evenly spaced
+values), alongside the next generator.
+---
+pure func next_float(generator: Random) -> RandomDraw[Float]:
+    draw = generator.next_int()
+
+    significand = draw.value
+        .shift_right(FLOAT_DISCARDED_BITS)
+        .to_float()
+
+    { value = significand * FLOAT_UNIT, next = draw.next }
+
+
+---
+Splits `generator` into two independent generators for separate streams, such
+as parallel work: `parent` continues this stream and `child` receives a
+derived gamma.
+---
+pure func split(generator: Random) -> RandomSplit:
+    match generator:
+        Underlying(state, gamma):
+            first = state + gamma
+            second = first + gamma
+
+            {
+                parent = Underlying(second, gamma),
+                child = Underlying(first.mixed(), second.mixed_gamma())
+            }
+
+
+-- MurmurHash3's finalizer, made odd, and flipped against alternating bits if
+-- too few neighbouring bits differ, as the JDK's mixGamma does.
+private pure func mixed_gamma(state: Int) -> Int:
+    first = state.bit_xor(state.shift_right(33)) * FIRST_GAMMA_MIX
+    second = first.bit_xor(first.shift_right(33)) * SECOND_GAMMA_MIX
+
+    gamma = second
+        .bit_xor(second.shift_right(33))
+        .bit_or(1)
+
+    if (
+        gamma
+            .bit_xor(gamma.shift_right(1))
+            .bit_count()
+        < MINIMUM_GAMMA_TRANSITIONS
+    ):
+        gamma.bit_xor(ALTERNATING_BITS)
+    else:
+        gamma
+
+
+-- How many bits of `value` are set; a loop, since only `split` needs it.
+private pure func bit_count(value: Int) -> Int:
+    var count = 0
+
+    for position in 0..INT_BITS:
+        count = (
+            count
+            + value
+                .shift_right(position)
+                .bit_and(1)
+        )
+
+    count
+
+
+-- Seeds from the operating system: the only impure part of randomness. Once a
+-- program has a seed, every draw is pure, so a run replays from the seed it
+-- printed or saved.
+
+
+-- The operating system's error code on failure, as an OtherOs code.
+private func native_random_seed() -> Result[Int, Int]:
+    builtin("system.random_seed")
+
+
+private func native_random_bytes(count: Int) -> Result[List[UInt8], Int]:
+    builtin("system.random_bytes")
+
+
+---
+Reads 64 bits of entropy from the operating system (`getentropy`).
+
+Faults only if the OS entropy source fails, which does not happen on supported
+systems.
+---
+func random_seed() -> Int:
+    guarded by Random
+
+    match native_random_seed():
+        Ok(seed):
+            seed
+        Err(code):
+            fault(
+                "the operating system's entropy source failed with error ${other_os_number(code)}"
+            )
+
+
+---
+Reads `count` cryptographically random bytes from the operating system (`getentropy`),
+allocating `count` bytes synchronously, or returns empty `Bytes` when `count <= 0`.
+
+Suitable for cryptographic keys, nonces, and tokens. Faults only if the OS entropy
+source fails, which does not happen on supported systems.
+---
+func random_bytes(count: Int) -> Bytes:
+    guarded by Random
+
+    if count <= 0:
+        from_list([])
+    else:
+        match native_random_bytes(count):
+            Ok(raw):
+                from_list(raw)
+            Err(code):
+                fault(
+                    "the operating system's entropy source failed with error ${other_os_number(code)}"
+                )
+
+
+---
+Returns a freshly OS-seeded `Random` generator.
+---
+func random_generator() -> Random:
+    seeded(random_seed())
+
+
+---
+Draws one `Int` in `0..bound` from a fresh OS seed, or `0` when `bound <= 0`.
+
+For many draws, create one generator with `random_generator` and draw from it.
+---
+func random_below(bound: Int) -> Int:
+    if bound <= 0:
+        0
+    else:
+        random_generator().next_below(bound).value
+
+
+---
+Draws one `Float` in `[0.0, 1.0)` from a fresh OS seed.
+---
+func random_float() -> Float:
+    random_generator().next_float().value

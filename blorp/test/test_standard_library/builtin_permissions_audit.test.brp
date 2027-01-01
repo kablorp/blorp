@@ -1,0 +1,2074 @@
+---
+Structural permission audit over every non-pure `builtin(...)` declaration in the
+standard library, keyed exhaustively off `OperationAuthority`
+in `namespace/builtins.brp`:
+
+- `Requires(domain)`: must live in a public module (except `_test_runner.brp:native_record`),
+  every upward path in the checked call graph
+  (across functions, lambdas, trait methods, services, and constants) must hit a
+  same-owner public `guarded by domain` gateway with no dead recursive private helper
+  cycles, and no `Requires` operation may be duplicated across modules (except
+  `files/temporary_directory.brp`'s private cleanup `fs.remove_directory_tree`).
+- `LentResource`: must never be directly exposed as a public builtin, every upward path
+  must hit a same-owner `guarded by` opener or a same-owner function taking a public
+  structurally unforgeable union (`ResourceUnion`, or `OrdinaryUnion`/`FixedUnion` with
+  only `private`/`private_create` variants — never `ServiceHandleUnion` or `private union`),
+  every authorizing handle union's variant minting sites (`ConstructVariant` /
+  `VariantCallable`) must themselves be well-founded in `guarded by` openers (no constant
+  minting, no circular minting), and the operation set is pinned.
+- `RuntimeScheduler`: must live in a public module, pinned to the exact 17 in-process
+  concurrency/scheduler/guard operations, distinguishing directly-public typed operations
+  from private raw-handle natives whose upward paths must terminate at same-module public
+  wrappers or unforgeable handle holders (`Listener`, `WorkerGroup`, `TlsGuard`).
+- `RuntimeFault`: pinned strictly to private `_native_errors.brp:native_fault`
+  (`process.fault`) in an internal library module, with no duplicates and no constant
+  references.
+---
+import:
+    list: repeat
+    testing: TestFailure
+    ../../src/common/analysis/assemble: ParsedContents, ParsedModuleRow, parsed_contents
+    ../../src/common/analysis/check/check:
+        Analysis,
+        analyze_whole_library,
+        analyzed_constants,
+        analyzed_functions,
+        analyzed_lambdas,
+        analyzed_traits
+    ../../src/common/analysis/check/model:
+        AcceptedMethodCall,
+        AcceptedTraits,
+        AggregateId(UnionAggregate),
+        BodyOwner(
+            DebugFormatBody,
+            DeclaredBody,
+            DerivedEqualityBody,
+            DerivedTupleEquality,
+            InitializerBody,
+            LambdaBody,
+            VariantConstructorBody
+        ),
+        BodyRoot(FunctionRoot, InitializerRoot),
+        CallTarget(StartService, TraitMethod, UserFunction),
+        CallableChoice(MethodCallable, NamedCallable, VariantCallable),
+        CheckedBody(CheckedMatchBody, CheckedValueBody),
+        CheckedCallOperand(CallableOperand),
+        CheckedConstant,
+        CheckedExit(RecurWith, ReturnExpression),
+        CheckedExpr,
+        CheckedForm(ConstructVariant, InvokeFunction, MakeCallable, ReadConstant),
+        CheckedFunction,
+        CheckedLambda,
+        CheckedStatement,
+        FunctionElaboration(ElaboratedBody),
+        ImplementedBody(AuthoredMethod, StructuralEquality, TraitDefault, TupleEquality),
+        TypeRef(NominalType),
+        child_expressions,
+        implementation_rows,
+        method_body,
+        method_identity,
+        statement_expressions
+    ../../src/common/analysis/check/render: render_failure
+    ../../src/common/analysis/ids:
+        ConstantId,
+        FunctionId,
+        FunctionRole(
+            FreeFunctionBody,
+            ImplementationBody,
+            ServiceCountBody,
+            ServiceWorkerBody,
+            TraitDefaultBody
+        ),
+        FunctionRow,
+        TraitMethodId,
+        UnionId,
+        UnionRow,
+        VariantRow,
+        constant_number,
+        function_number,
+        inventory_functions,
+        inventory_services,
+        inventory_traits,
+        inventory_unions,
+        service_number,
+        trait_method_number,
+        trait_method_owner,
+        trait_number,
+        union_number,
+        variant_owner
+    ../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../src/common/analysis/namespace/builtins:
+        OperationAuthority(LentResource, Requires, RuntimeFault, RuntimeScheduler),
+        RuntimeEffect(ImpureEffect, PureEffect),
+        parsed_runtime_effect
+    ../../src/common/cli/report: render_diagnostics
+    ../../src/common/syntax/names: name_spelling
+    ../../src/common/syntax/permissions: PermissionSet, permission_set_names, single_permission
+    ../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(
+            DependencyModule,
+            FoundationMethodsModule,
+            FoundationPreludeModule,
+            FoundationTypesModule,
+            InternalDependencyModule,
+            InternalLibraryModule,
+            LibraryModule,
+            TestModule,
+            UserModule
+        ),
+        SourceFile,
+        SourceInputs,
+        module_number
+    ../../src/common/syntax/syntax:
+        ParsedBody(ParsedBuiltinBody),
+        UnionKind(FixedUnion, OrdinaryUnion, ResourceUnion, ServiceHandleUnion),
+        VariantVisibility(HiddenVariant, PrivateCreateVariant, PublicVariant),
+        Visibility(Private, Public),
+        parsed_runtime_operation_label,
+        singleton_diagnostic
+    ../support/mock_fs: add_file, add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../support/whole_library: load_whole_library
+
+
+-- 47 unique Requires operations + 1 allowed cleanup duplicate (`fs.remove_directory_tree`
+-- in `files/temporary_directory.brp`).
+private EXPECTED_REQUIRES_DECLARATIONS: Int = 48
+
+
+private PINNED_LENT_RESOURCE_LABELS: List[String] = [
+    "audio.clear_output",
+    "audio.close_output",
+    "audio.drain_output",
+    "audio.is_connected",
+    "audio.output_buffer_frames",
+    "audio.output_channels",
+    "audio.output_sample_rate",
+    "audio.pause_output",
+    "audio.push_frames",
+    "audio.queued_frames",
+    "audio.resume_output",
+    "audio.underruns",
+    "audio.wait_output",
+    "audio.writable_frames",
+    "certificates.verify_server",
+    "fs.close",
+    "fs.next_lines",
+    "fs.read_chunk",
+    "fs.writer_discard",
+    "fs.writer_finish",
+    "fs.writer_write_all",
+    "tcp.close",
+    "tcp.discard_input",
+    "tcp.finish_sending",
+    "tcp.local_port",
+    "tcp.peer_address",
+    "tcp.peer_port",
+    "tcp.receive",
+    "tcp.send",
+    "terminal.leave",
+    "terminal.read_input"
+]
+
+
+private PINNED_PUBLIC_TYPED_SCHEDULER_LABELS: List[String] = [
+    "channel.receive",
+    "channel.send",
+    "concurrency.cancelled"
+]
+
+
+private PINNED_WRAPPED_SCHEDULER_LABELS: List[String] = [
+    "concurrency.simulate",
+    "progress.open",
+    "tls.guard_close",
+    "tls.guard_create",
+    "workers.with_workers"
+]
+
+
+private PINNED_HANDLE_SCHEDULER_LABELS: List[String] = [
+    "progress.close",
+    "progress.count",
+    "progress.put_unread",
+    "progress.set_count",
+    "progress.take_unread",
+    "tcp.accept_each",
+    "tls.guard_bind",
+    "tls.guard_claim_final_send",
+    "tls.guard_claim_recv",
+    "tls.guard_claim_send",
+    "tls.guard_poison",
+    "workers.each",
+    "workers.launch",
+    "workers.map",
+    "workers.run"
+]
+
+
+private PINNED_SCHEDULER_LABELS: List[String] = PINNED_PUBLIC_TYPED_SCHEDULER_LABELS
+    .concat(PINNED_WRAPPED_SCHEDULER_LABELS)
+    .concat(PINNED_HANDLE_SCHEDULER_LABELS)
+
+
+private record SeenRequiresOp {
+    label: String,
+    module_path: String
+}
+
+
+private record ExprRefs {
+    callees: List[FunctionId],
+    read_constants: List[ConstantId],
+    minted_unions: List[UnionId]
+}
+
+
+private record AuditGraph {
+    callers_of: List[List[FunctionId]],
+    minters_of: List[List[FunctionId]],
+    const_refs: List[FunctionId],
+    const_minted_unions: List[UnionId]
+}
+
+
+private union CallerOutcome:
+    Authorized
+    Ascend
+    Violation(String)
+
+
+private pure func is_audited_module(role: ModuleKind) -> Bool:
+    match role:
+        LibraryModule | InternalLibraryModule:
+            True
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | DependencyModule | InternalDependencyModule | UserModule | TestModule:
+            False
+
+
+private pure func is_public_module(role: ModuleKind) -> Bool:
+    match role:
+        LibraryModule:
+            True
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | InternalLibraryModule | DependencyModule | InternalDependencyModule | UserModule | TestModule:
+            False
+
+
+private pure func is_public_visibility(visibility: Visibility) -> Bool:
+    match visibility:
+        Public: True
+        Private(_): False
+
+
+-- Effective external callability of a declared or synthesized function:
+-- `service` bodies carry `Private` on their synthesized `ParsedFunction` even
+-- when the `service` is `Public`, and `private implements` still enters the
+-- global `ImplementationTable` for any public trait.
+private pure func is_externally_callable(parsed: ParsedContents, row: FunctionRow) -> Bool:
+    match row.role:
+        FreeFunctionBody:
+            is_public_visibility(row.declaration.visibility)
+        ServiceCountBody(service_id) | ServiceWorkerBody(service_id):
+            match (
+                parsed.declarations
+                    .inventory_services()
+                    .get(service_id.service_number())
+            ):
+                Some(service_row): is_public_visibility(service_row.declaration.visibility)
+                None: True
+        TraitDefaultBody(trait_id):
+            match (
+                parsed.declarations
+                    .inventory_traits()
+                    .get(trait_id.trait_number())
+            ):
+                Some(trait_row): is_public_visibility(trait_row.visibility)
+                None: True
+        ImplementationBody(_):
+            match module_row_of(parsed, row.declaration.module):
+                Some(mod_row): is_public_module(mod_row.role)
+                None: True
+
+
+-- Scans for the last match so an ancestor directory named `standard_library` never mis-slices.
+private pure func relative_module_path(full_path: String) -> String:
+    var matched: Option[String] = None
+
+    for marker in ["<standard library>/", "standard_library/"]:
+        var last_pos: Option[Int] = None
+        var index = 0
+        limit = full_path.byte_length() - marker.byte_length()
+
+        while index <= limit:
+            if full_path.byte_slice(index, index + marker.byte_length()) == Some(marker):
+                last_pos = Some(index)
+
+            index = index + 1
+
+        match last_pos:
+            Some(pos):
+                matched = full_path.byte_slice(pos + marker.byte_length(), full_path.byte_length())
+                break
+            None:
+                void
+
+    matched.get_or(full_path)
+
+
+private pure func module_path_of(sources: SourceInputs, module: ModuleId) -> String:
+    match sources.modules.get(module.module_number()):
+        Some(src): relative_module_path(src.path)
+        None: "<unknown>"
+
+
+private pure func module_row_of(
+    parsed: ParsedContents,
+    module: ModuleId
+) -> Option[ParsedModuleRow]:
+    parsed.modules.get(module.module_number())
+
+
+-- Two declarations share an owner when they live in the same standard library
+-- module.
+private pure func same_owner(_: ParsedContents, left: ModuleId, right: ModuleId) -> Bool:
+    left == right
+
+
+-- A public union that callers outside its owning module cannot construct:
+-- a `resource union`, or an ordinary/fixed union whose every variant is
+-- `private` or `private_create`. `ServiceHandleUnion` and `private union`
+-- are rejected explicitly.
+private pure func is_unforgeable_union(union_row: UnionRow) -> Bool:
+    if is_public_visibility(union_row.visibility).not():
+        False
+    else:
+        match union_row.kind:
+            ResourceUnion:
+                True
+            ServiceHandleUnion:
+                False
+            OrdinaryUnion | FixedUnion:
+                union_row.variants
+                    .is_empty()
+                    .not()
+                    .and(
+                        union_row.variants.all_match(pure func(variant: VariantRow) -> Bool:
+                            match variant.visibility:
+                                HiddenVariant(_) | PrivateCreateVariant(_): True
+                                PublicVariant: False
+                        )
+                    )
+
+
+private pure func same_owner_unforgeable_handle_params(
+    parsed: ParsedContents,
+    checked: CheckedFunction,
+    owner_module: ModuleId
+) -> List[UnionId]:
+    unions = parsed.declarations.inventory_unions()
+    var found: List[UnionId] = []
+
+    for param in checked.signature.parameters:
+        match param.value_type:
+            NominalType(UnionAggregate(union_id), _):
+                match unions.get(union_id.union_number()):
+                    Some(union_row):
+                        if (
+                            same_owner(parsed, owner_module, union_row.module)
+                                .and(is_unforgeable_union(union_row))
+                                .and(
+                                    found
+                                        .contains(union_id)
+                                        .not()
+                                )
+                        ):
+                            found = found.append(union_id)
+                    None:
+                        void
+            _:
+                void
+
+    found
+
+
+private pure func build_member_bodies(traits: AcceptedTraits) -> List[List[List[FunctionId]]]:
+    var index: List[List[List[FunctionId]]] = traits.declarations.map(
+        pure func(declaration) -> List[List[FunctionId]]:
+            declaration.methods.map(pure func(_) -> List[FunctionId]:
+                []
+            )
+    )
+
+    for implementation in traits.implementations.implementation_rows():
+        for member in implementation.methods:
+            match member.body:
+                AuthoredMethod(function) | TraitDefault(function):
+                    owner = member.method
+                        .trait_method_owner()
+                        .trait_number()
+
+                    no_members: List[List[FunctionId]] = []
+                    no_bodies: List[FunctionId] = []
+                    trait_rows = index.get_or(owner, no_members)
+                    existing = trait_rows.get_or(member.method.trait_method_number(), no_bodies)
+
+                    index = index.set(
+                        owner,
+                        trait_rows.set(
+                            member.method.trait_method_number(),
+                            existing.append(function)
+                        )
+                    )
+                StructuralEquality(_, _) | TupleEquality(_, _):
+                    void
+
+    index
+
+
+private pure func member_bodies_of(
+    members: List[List[List[FunctionId]]],
+    member: TraitMethodId
+) -> List[FunctionId]:
+    no_members: List[List[FunctionId]] = []
+    no_bodies: List[FunctionId] = []
+
+    members
+        .get_or(
+            member
+                .trait_method_owner()
+                .trait_number(),
+            no_members
+        )
+        .get_or(member.trait_method_number(), no_bodies)
+
+
+private pure func resolve_method_targets(
+    call: AcceptedMethodCall,
+    traits: AcceptedTraits,
+    members: List[List[List[FunctionId]]]
+) -> List[FunctionId]:
+    match traits.method_body(call):
+        Some(selected):
+            match selected.body:
+                DeclaredBody(function):
+                    [function]
+                DerivedTupleEquality(_):
+                    members.member_bodies_of(call.method_identity())
+                LambdaBody(_) | DerivedEqualityBody(_) | DebugFormatBody | InitializerBody(_) | VariantConstructorBody(_):
+                    []
+        None:
+            members.member_bodies_of(call.method_identity())
+
+
+private pure func exit_exprs(exit: CheckedExit) -> List[CheckedExpr]:
+    match exit:
+        ReturnExpression(value): [value]
+        RecurWith(args, _): args
+
+
+private pure func body_root_exprs(
+    statements: List[CheckedStatement],
+    body: CheckedBody
+) -> List[CheckedExpr]:
+    var exprs = statement_expressions(statements)
+
+    match body:
+        CheckedValueBody(exit):
+            exprs.concat(exit_exprs(exit))
+        CheckedMatchBody(matched):
+            exprs = exprs.append(matched.scrutinee)
+
+            for arm in matched.arms:
+                exprs = exprs
+                    .concat(statement_expressions(arm.statements))
+                    .concat(exit_exprs(arm.body))
+
+            exprs
+
+
+private pure func append_unique_fn(items: List[FunctionId], item: FunctionId) -> List[FunctionId]:
+    if items.contains(item):
+        items
+    else:
+        items.append(item)
+
+
+private pure func append_unique_const(
+    items: List[ConstantId],
+    item: ConstantId
+) -> List[ConstantId]:
+    if items.contains(item):
+        items
+    else:
+        items.append(item)
+
+
+private pure func append_unique_union(items: List[UnionId], item: UnionId) -> List[UnionId]:
+    if items.contains(item):
+        items
+    else:
+        items.append(item)
+
+
+private pure func extract_expr_refs(
+    roots: List[CheckedExpr],
+    traits: AcceptedTraits,
+    members: List[List[List[FunctionId]]]
+) -> ExprRefs:
+    var stack = roots
+    var callees: List[FunctionId] = []
+    var read_constants: List[ConstantId] = []
+    var minted_unions: List[UnionId] = []
+    var head = 0
+
+    while head < stack.length():
+        match stack.get(head):
+            None:
+                break
+            Some(expr):
+                head = head + 1
+
+                match expr.form:
+                    InvokeFunction(call):
+                        match call.target:
+                            UserFunction(callee, _):
+                                callees = callees.append_unique_fn(callee)
+                            StartService(service_start):
+                                callees = callees
+                                    .append_unique_fn(service_start.workers_count_fn)
+                                    .append_unique_fn(service_start.worker_fn)
+                            TraitMethod(method_call):
+                                for target in resolve_method_targets(method_call, traits, members):
+                                    callees = callees.append_unique_fn(target)
+                            _:
+                                void
+
+                        for operand in call.operands:
+                            match operand:
+                                CallableOperand(_, NamedCallable(callee, _), _):
+                                    callees = callees.append_unique_fn(callee)
+                                CallableOperand(_, MethodCallable(method_call), _):
+                                    for target in resolve_method_targets(
+                                        method_call,
+                                        traits,
+                                        members
+                                    ):
+                                        callees = callees.append_unique_fn(target)
+                                CallableOperand(_, VariantCallable(variant_id, _), _):
+                                    minted_unions = minted_unions.append_unique_union(
+                                        variant_id.variant_owner()
+                                    )
+                                _:
+                                    void
+                    MakeCallable(NamedCallable(callee, _)):
+                        callees = callees.append_unique_fn(callee)
+                    MakeCallable(MethodCallable(method_call)):
+                        for target in resolve_method_targets(method_call, traits, members):
+                            callees = callees.append_unique_fn(target)
+                    MakeCallable(VariantCallable(variant_id, _)):
+                        minted_unions = minted_unions.append_unique_union(
+                            variant_id.variant_owner()
+                        )
+                    ConstructVariant(variant_id, _):
+                        minted_unions = minted_unions.append_unique_union(
+                            variant_id.variant_owner()
+                        )
+                    ReadConstant(const_id):
+                        read_constants = read_constants.append_unique_const(const_id)
+                    _:
+                        void
+
+                for child in expr.form.child_expressions():
+                    stack = stack.append(child)
+
+    { callees = callees, read_constants = read_constants, minted_unions = minted_unions }
+
+
+private pure func record_fn_edge(
+    edges: List[List[FunctionId]],
+    index: Int,
+    caller: FunctionId
+) -> List[List[FunctionId]]:
+    match edges.get(index):
+        Some(existing):
+            if existing.contains(caller):
+                edges
+            else:
+                edges.set(index, existing.append(caller))
+        None:
+            edges
+
+
+private pure func build_audit_graph(parsed: ParsedContents, analysis: Analysis) -> AuditGraph:
+    functions = analysis.analyzed_functions()
+    lambdas = analysis.analyzed_lambdas()
+    constants = analysis.analyzed_constants()
+    traits = analysis.analyzed_traits()
+    members = build_member_bodies(traits)
+
+    union_count = parsed.declarations
+        .inventory_unions()
+        .length()
+
+    -- 1. Extract references from every constant initializer and its `InitializerRoot` lambdas.
+    var const_exprs: List[List[CheckedExpr]] = constants.map(
+        pure func(constant: CheckedConstant) -> List[CheckedExpr]:
+            [constant.value]
+    )
+
+    for lambda in lambdas:
+        match lambda.root:
+            InitializerRoot(const_id):
+                idx = const_id.constant_number()
+
+                match const_exprs.get(idx):
+                    Some(existing):
+                        const_exprs = const_exprs.set(
+                            idx,
+                            existing.concat(body_root_exprs(lambda.statements, lambda.body))
+                        )
+                    None:
+                        void
+            FunctionRoot(_):
+                void
+
+    var const_refs_by_id: List[ExprRefs] = const_exprs.map(
+        pure func(exprs: List[CheckedExpr]) -> ExprRefs:
+            extract_expr_refs(exprs, traits, members)
+    )
+
+    -- Propagate constant-to-constant `ReadConstant` references to a fixed point.
+    var changed = True
+
+    while changed:
+        changed = False
+        var idx = 0
+
+        while idx < const_refs_by_id.length():
+            match const_refs_by_id.get(idx):
+                Some(entry):
+                    var next_callees = entry.callees
+                    var next_minted = entry.minted_unions
+
+                    for dep_const in entry.read_constants:
+                        match const_refs_by_id.get(dep_const.constant_number()):
+                            Some(dep):
+                                for fn_id in dep.callees:
+                                    next_callees = next_callees.append_unique_fn(fn_id)
+
+                                for u_id in dep.minted_unions:
+                                    next_minted = next_minted.append_unique_union(u_id)
+                            None:
+                                void
+
+                    if (next_callees.length() != entry.callees.length()).or(
+                        next_minted.length() != entry.minted_unions.length()
+                    ):
+                        const_refs_by_id = const_refs_by_id.set(
+                            idx,
+                            { entry | callees = next_callees, minted_unions = next_minted }
+                        )
+
+                        changed = True
+                None:
+                    void
+
+            idx = idx + 1
+
+    var all_const_refs: List[FunctionId] = []
+    var all_const_minted: List[UnionId] = []
+
+    for entry in const_refs_by_id:
+        for fn_id in entry.callees:
+            all_const_refs = all_const_refs.append_unique_fn(fn_id)
+
+        for u_id in entry.minted_unions:
+            all_const_minted = all_const_minted.append_unique_union(u_id)
+
+    -- 2. Build reverse caller edges and union-minting sites across all functions and `FunctionRoot` lambdas.
+    var callers_of: List[List[FunctionId]] = repeat([], functions.length())
+    var minters_of: List[List[FunctionId]] = repeat([], union_count)
+
+    var fn_exprs: List[List[CheckedExpr]] = functions.map(
+        pure func(function: CheckedFunction) -> List[CheckedExpr]:
+            match function.elaboration:
+                ElaboratedBody(body): body_root_exprs(body.statements, body.body)
+                _: []
+    )
+
+    for lambda in lambdas:
+        match lambda.root:
+            FunctionRoot(owner_id):
+                idx = owner_id.function_number()
+
+                match fn_exprs.get(idx):
+                    Some(existing):
+                        fn_exprs = fn_exprs.set(
+                            idx,
+                            existing.concat(body_root_exprs(lambda.statements, lambda.body))
+                        )
+                    None:
+                        void
+            InitializerRoot(_):
+                void
+
+    var fn_idx = 0
+
+    while fn_idx < functions.length():
+        match (functions.get(fn_idx), fn_exprs.get(fn_idx)):
+            (Some(function), Some(exprs)):
+                refs = extract_expr_refs(exprs, traits, members)
+                var all_callees = refs.callees
+                var all_minted = refs.minted_unions
+
+                for dep_const in refs.read_constants:
+                    match const_refs_by_id.get(dep_const.constant_number()):
+                        Some(dep):
+                            for fn_id in dep.callees:
+                                all_callees = all_callees.append_unique_fn(fn_id)
+
+                            for u_id in dep.minted_unions:
+                                all_minted = all_minted.append_unique_union(u_id)
+                        None:
+                            void
+
+                for callee in all_callees:
+                    callers_of = callers_of.record_fn_edge(callee.function_number(), function.id)
+
+                for union_id in all_minted:
+                    minters_of = minters_of.record_fn_edge(union_id.union_number(), function.id)
+            _:
+                void
+
+        fn_idx = fn_idx + 1
+
+    {
+        callers_of = callers_of,
+        minters_of = minters_of,
+        const_refs = all_const_refs,
+        const_minted_unions = all_const_minted
+    }
+
+
+private pure func function_label(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    row: FunctionRow
+) -> String:
+    mod_path = module_path_of(sources, row.declaration.module)
+
+    fn_name = parsed.names
+        .name_spelling(row.declaration.function_name.id)
+        .get_or("<unknown>")
+
+    "${mod_path}:${fn_name}"
+
+
+private pure func union_label(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    union_row: UnionRow
+) -> String:
+    mod_path = module_path_of(sources, union_row.module)
+
+    name = parsed.names
+        .name_spelling(union_row.type_name.id)
+        .get_or("<unknown>")
+
+    "${mod_path}:${name}"
+
+
+-- Upward BFS over `graph.callers_of` from `seeds`, plus backward reachability from
+-- `Authorized` boundary nodes to catch dead recursive private helper cycles and
+-- constant references to any intermediate non-authorized helper.
+private pure func verify_upward_paths(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    rows: List[FunctionRow],
+    graph: AuditGraph,
+    subject_label: String,
+    seeds: List[FunctionId],
+    classify: pure (FunctionRow) -> CallerOutcome
+) -> List[String]:
+    if seeds.is_empty():
+        ["${subject_label}: has no caller"]
+    else:
+        var violations: List[String] = []
+        var work = seeds
+        var head = 0
+        var authorized: List[FunctionId] = []
+        var ascending: List[FunctionId] = []
+
+        while head < work.length():
+            match work.get(head):
+                None:
+                    break
+                Some(caller_id):
+                    head = head + 1
+
+                    match rows.get(caller_id.function_number()):
+                        None:
+                            violations = violations.append("${subject_label}: unknown caller")
+                        Some(caller_row):
+                            caller_label = function_label(parsed, sources, caller_row)
+
+                            match classify(caller_row):
+                                Authorized:
+                                    authorized = authorized.append_unique_fn(caller_id)
+                                Violation(reason):
+                                    violations = violations.append("${subject_label}: ${reason}")
+                                Ascend:
+                                    ascending = ascending.append_unique_fn(caller_id)
+
+                                    if graph.const_refs.contains(caller_id):
+                                        violations = violations.append(
+                                            "${subject_label}: private helper ${caller_label} referenced by a constant"
+                                        )
+
+                                    parents = graph.callers_of.get_or(
+                                        caller_id.function_number(),
+                                        []
+                                    )
+
+                                    if parents.is_empty():
+                                        violations = violations.append(
+                                            "${subject_label}: private helper ${caller_label} has no authorized caller"
+                                        )
+                                    else:
+                                        for parent in parents:
+                                            if (
+                                                work
+                                                    .contains(parent)
+                                                    .not()
+                                            ):
+                                                work = work.append(parent)
+
+        -- Backward reachability from `authorized` down `ascending`: catches dead
+        -- self-recursive or mutually recursive private helper cycles.
+        var can_reach_auth = authorized
+        var grew = True
+
+        while grew:
+            grew = False
+
+            for node in ascending:
+                if (
+                    can_reach_auth
+                        .contains(node)
+                        .not()
+                ):
+                    known_auth = can_reach_auth
+                    parents = graph.callers_of.get_or(node.function_number(), [])
+
+                    reaches = parents.any_match(pure func(parent: FunctionId) -> Bool:
+                        known_auth.contains(parent)
+                    )
+
+                    if reaches:
+                        can_reach_auth = can_reach_auth.append(node)
+                        grew = True
+
+        for node in ascending:
+            if (
+                can_reach_auth
+                    .contains(node)
+                    .not()
+            ):
+                parents = graph.callers_of.get_or(node.function_number(), [])
+
+                if (
+                    parents
+                        .is_empty()
+                        .not()
+                ):
+                    label = match rows.get(node.function_number()):
+                        Some(r): function_label(parsed, sources, r)
+                        None: "<unknown>"
+
+                    violations = violations.append(
+                        "${subject_label}: private helper cycle through ${label} cannot reach any authorized boundary"
+                    )
+
+        if (
+            authorized
+                .is_empty()
+                .and(violations.is_empty())
+        ):
+            violations = violations.append("${subject_label}: no authorized caller reached")
+
+        violations
+
+
+private pure func classify_requires_caller(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    builtin_module: ModuleId,
+    required: PermissionSet,
+    caller_row: FunctionRow
+) -> CallerOutcome:
+    caller_label = function_label(parsed, sources, caller_row)
+
+    if same_owner(parsed, builtin_module, caller_row.declaration.module).not():
+        Violation("reached across module boundary by ${caller_label}")
+    else:
+        match caller_row.declaration.gateway:
+            Some(gw):
+                caller_is_public_mod: Bool = match module_row_of(
+                    parsed,
+                    caller_row.declaration.module
+                ):
+                    Some(m): is_public_module(m.role)
+                    None: False
+
+                if (
+                    is_externally_callable(parsed, caller_row)
+                        .and(caller_is_public_mod)
+                        .not()
+                ):
+                    Violation("gateway ${caller_label} is not public")
+                else if single_permission(gw.domain.permission) != required:
+                    Violation("gateway ${caller_label} guards wrong domain")
+                else:
+                    Authorized
+            None:
+                if is_externally_callable(parsed, caller_row):
+                    Violation("reached by unguarded externally callable ${caller_label}")
+                else:
+                    Ascend
+
+
+private pure func audit_requires_builtin(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    rows: List[FunctionRow],
+    graph: AuditGraph,
+    row: FunctionRow,
+    label: String,
+    required: PermissionSet
+) -> List[String]:
+    var violations: List[String] = []
+    mod_path = module_path_of(sources, row.declaration.module)
+    fn_label = function_label(parsed, sources, row)
+
+    fn_name = parsed.names
+        .name_spelling(row.declaration.function_name.id)
+        .get_or("<unknown>")
+
+    subject = "${fn_label} (${label})"
+    is_test_record = (mod_path == "_test_runner.brp").and(label == "test.record")
+
+    if graph.const_refs.contains(row.id):
+        violations = violations.append("${subject}: Requires builtin referenced by a constant")
+
+    -- Rule A1: must live in a public module (except test.record).
+    match module_row_of(parsed, row.declaration.module):
+        Some(mod_row):
+            if (
+                is_public_module(mod_row.role)
+                    .not()
+                    .and(is_test_record.not())
+            ):
+                violations = violations.append(
+                    "${subject}: Requires builtin declared in internal module"
+                )
+        None:
+            violations = violations.append("${subject}: unknown module")
+
+    -- Rule A2: test.record stays private inside `_test_runner.brp`; every other Requires
+    -- builtin must terminate at same-owner public `guarded by domain` gateway(s).
+    if is_test_record:
+        if (is_public_visibility(row.declaration.visibility)).or(fn_name != "native_record"):
+            violations = violations.append(
+                "${subject}: test.record exception must be private `native_record`"
+            )
+
+        for caller_id in graph.callers_of.get_or(row.id.function_number(), []):
+            match rows.get(caller_id.function_number()):
+                Some(caller_row):
+                    if caller_row.declaration.module != row.declaration.module:
+                        violations = violations.append(
+                            "${subject}: test.record called outside `_test_runner.brp` by ${function_label(parsed, sources, caller_row)}"
+                        )
+                None:
+                    void
+    else:
+        match row.declaration.gateway:
+            Some(gw):
+                if is_externally_callable(parsed, row).not():
+                    violations = violations.append(
+                        "${subject}: guarded Requires builtin is not public"
+                    )
+
+                if single_permission(gw.domain.permission) != required:
+                    violations = violations.append(
+                        "${subject}: gateway domain does not match Requires(${permission_set_names(required).join(", ")})"
+                    )
+            None:
+                if is_externally_callable(parsed, row):
+                    violations = violations.append(
+                        "${subject}: public Requires builtin is missing `guarded by`"
+                    )
+
+                direct = graph.callers_of.get_or(row.id.function_number(), [])
+
+                if direct.is_empty():
+                    violations = violations.append(
+                        "${subject}: Requires builtin has no public guarded gateway caller"
+                    )
+                else:
+                    violations = violations.concat(
+                        verify_upward_paths(
+                            parsed,
+                            sources,
+                            rows,
+                            graph,
+                            subject,
+                            direct,
+                            pure func(caller_row: FunctionRow) -> CallerOutcome:
+                                classify_requires_caller(
+                                    parsed,
+                                    sources,
+                                    row.declaration.module,
+                                    required,
+                                    caller_row
+                                )
+                        )
+                    )
+
+    violations
+
+
+private record LentAuditResult {
+    violations: List[String],
+    handles: List[UnionId]
+}
+
+
+-- Inside a module that owns a `LentResource` builtin, every upward path must hit either
+-- a same-owner `guarded by` opener (e.g. `close`/`leave` cleanup) or a same-owner
+-- function taking a public unforgeable handle union whose minting sites are audited
+-- separately by `audit_handle_minting`.
+private pure func audit_lent_resource_builtin(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    rows: List[FunctionRow],
+    checked_fns: List[CheckedFunction],
+    graph: AuditGraph,
+    row: FunctionRow,
+    label: String
+) -> LentAuditResult:
+    var violations: List[String] = []
+    var handles: List[UnionId] = []
+    fn_label = function_label(parsed, sources, row)
+    subject = "${fn_label} (${label})"
+
+    if graph.const_refs.contains(row.id):
+        violations = violations.append("${subject}: LentResource builtin referenced by a constant")
+
+    -- Rule B1: never directly exposed as a public builtin.
+    if is_externally_callable(parsed, row):
+        violations = violations.append(
+            "${subject}: LentResource builtin must not be directly public"
+        )
+
+    -- Rule B3: operation must be in the pinned LentResource set.
+    if (
+        PINNED_LENT_RESOURCE_LABELS
+            .contains(label)
+            .not()
+    ):
+        violations = violations.append(
+            "${subject}: unexpected LentResource builtin not in pinned audit list"
+        )
+
+    -- Rule B2: verify upward paths and collect authorizing handle unions for minting audit.
+    direct = graph.callers_of.get_or(row.id.function_number(), [])
+
+    if direct.is_empty():
+        violations = violations.append("${subject}: LentResource builtin has no caller")
+    else:
+        violations = violations.concat(
+            verify_upward_paths(
+                parsed,
+                sources,
+                rows,
+                graph,
+                subject,
+                direct,
+                pure func(caller_row: FunctionRow) -> CallerOutcome:
+                    caller_label = function_label(parsed, sources, caller_row)
+
+                    if same_owner(parsed, row.declaration.module, caller_row.declaration.module).not():
+                        Violation("LentResource reached across owner boundary by ${caller_label}")
+                    else:
+                        is_opener = caller_row.declaration.gateway.is_some()
+
+                        caller_handles: List[UnionId] = match checked_fns.get(
+                            caller_row.id.function_number()
+                        ):
+                            Some(checked):
+                                same_owner_unforgeable_handle_params(
+                                    parsed,
+                                    checked,
+                                    row.declaration.module
+                                )
+                            None:
+                                []
+
+                        if is_opener.or(
+                            caller_handles
+                                .is_empty()
+                                .not()
+                        ):
+                            Authorized
+                        else if is_externally_callable(parsed, caller_row):
+                            Violation(
+                                "externally callable ${caller_label} neither declares `guarded by` nor takes an unforgeable handle"
+                            )
+                        else:
+                            Ascend
+            )
+        )
+
+        -- Collect the handle unions taken by every reachable authorized caller so we can
+        -- verify their variant minting sites are well-founded in `guarded by` openers.
+        var work = direct
+        var head = 0
+
+        while head < work.length():
+            match work.get(head):
+                None:
+                    break
+                Some(caller_id):
+                    head = head + 1
+
+                    match (
+                        rows.get(caller_id.function_number()),
+                        checked_fns.get(caller_id.function_number())
+                    ):
+                        (Some(caller_row), Some(caller_checked)):
+                            if same_owner(
+                                parsed,
+                                row.declaration.module,
+                                caller_row.declaration.module
+                            ):
+                                caller_handles = same_owner_unforgeable_handle_params(
+                                    parsed,
+                                    caller_checked,
+                                    row.declaration.module
+                                )
+
+                                for u_id in caller_handles:
+                                    handles = handles.append_unique_union(u_id)
+
+                                if (
+                                    caller_row.declaration.gateway
+                                        .is_none()
+                                        .and(caller_handles.is_empty())
+                                        .and(is_externally_callable(parsed, caller_row).not())
+                                ):
+                                    for parent in graph.callers_of.get_or(
+                                        caller_id.function_number(),
+                                        []
+                                    ):
+                                        if (
+                                            work
+                                                .contains(parent)
+                                                .not()
+                                        ):
+                                            work = work.append(parent)
+                        _:
+                            void
+
+    { violations = violations, handles = handles }
+
+
+-- Verifies that every authorizing `LentResource` handle union is well-founded:
+-- never minted in a constant, and every minting site's upward paths terminate at
+-- a same-owner `guarded by` opener or an already-rooted handle union (forbidding
+-- unguarded minting and circular mutual forgery).
+private pure func audit_handle_minting(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    rows: List[FunctionRow],
+    checked_fns: List[CheckedFunction],
+    graph: AuditGraph,
+    handles: List[UnionId]
+) -> List[String]:
+    unions = parsed.declarations.inventory_unions()
+    var rooted: List[UnionId] = []
+    var grew = True
+
+    while grew:
+        grew = False
+
+        for union_id in handles:
+            if (
+                rooted
+                    .contains(union_id)
+                    .not()
+            ):
+                match unions.get(union_id.union_number()):
+                    Some(union_row):
+                        minters = graph.minters_of.get_or(union_id.union_number(), [])
+
+                        if (
+                            graph.const_minted_unions
+                                .contains(union_id)
+                                .not()
+                                .and(
+                                    minters
+                                        .is_empty()
+                                        .not()
+                                )
+                        ):
+                            known_rooted = rooted
+
+                            check_violations = verify_upward_paths(
+                                parsed,
+                                sources,
+                                rows,
+                                graph,
+                                union_label(parsed, sources, union_row),
+                                minters,
+                                pure func(caller_row: FunctionRow) -> CallerOutcome:
+                                    caller_label = function_label(parsed, sources, caller_row)
+
+                                    if same_owner(
+                                        parsed,
+                                        union_row.module,
+                                        caller_row.declaration.module
+                                    ).not():
+                                        Violation("minted outside owning module by ${caller_label}")
+                                    else:
+                                        is_opener = caller_row.declaration.gateway.is_some()
+
+                                        holds_rooted: Bool = match checked_fns.get(
+                                            caller_row.id.function_number()
+                                        ):
+                                            Some(checked):
+                                                same_owner_unforgeable_handle_params(
+                                                    parsed,
+                                                    checked,
+                                                    union_row.module
+                                                ).any_match(pure func(param_u: UnionId) -> Bool:
+                                                    known_rooted.contains(param_u)
+                                                )
+                                            None:
+                                                False
+
+                                        if is_opener.or(holds_rooted):
+                                            Authorized
+                                        else if is_externally_callable(parsed, caller_row):
+                                            Violation(
+                                                "minted by unguarded externally callable ${caller_label}"
+                                            )
+                                        else:
+                                            Ascend
+                            )
+
+                            if check_violations.is_empty():
+                                rooted = rooted.append(union_id)
+                                grew = True
+                    None:
+                        void
+
+    var violations: List[String] = []
+
+    for union_id in handles:
+        if (
+            rooted
+                .contains(union_id)
+                .not()
+        ):
+            match unions.get(union_id.union_number()):
+                Some(union_row):
+                    u_label = union_label(parsed, sources, union_row)
+
+                    if graph.const_minted_unions.contains(union_id):
+                        violations = violations.append(
+                            "${u_label}: handle union minted inside a constant"
+                        )
+                    else:
+                        minters = graph.minters_of.get_or(union_id.union_number(), [])
+
+                        if minters.is_empty():
+                            violations = violations.append(
+                                "${u_label}: handle union has no minting site"
+                            )
+                        else:
+                            violations = violations.append(
+                                "${u_label}: handle union minting is not well-founded in `guarded by` openers"
+                            )
+                None:
+                    violations = violations.append("unknown handle union")
+
+    violations
+
+
+-- Whether a function takes a `resource union` of `owner`, a private one included: only
+-- `owner` can make one, and nothing can keep it.
+private pure func takes_own_resource(
+    parsed: ParsedContents,
+    checked: CheckedFunction,
+    owner: ModuleId
+) -> Bool:
+    unions = parsed.declarations.inventory_unions()
+
+    checked.signature.parameters.any_match(pure func(param) -> Bool:
+        match param.value_type:
+            NominalType(UnionAggregate(union_id), _):
+                match unions.get(union_id.union_number()):
+                    Some(union_row):
+                        same_owner(parsed, owner, union_row.module).and(
+                            union_row.kind == ResourceUnion
+                        )
+                    None:
+                        False
+            _:
+                False
+    )
+
+
+private pure func audit_scheduler_builtin(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    rows: List[FunctionRow],
+    checked_fns: List[CheckedFunction],
+    graph: AuditGraph,
+    row: FunctionRow,
+    label: String
+) -> List[String]:
+    var violations: List[String] = []
+    fn_label = function_label(parsed, sources, row)
+    subject = "${fn_label} (${label})"
+
+    match module_row_of(parsed, row.declaration.module):
+        Some(mod_row):
+            if is_public_module(mod_row.role).not():
+                violations = violations.append(
+                    "${subject}: RuntimeScheduler builtin declared in internal module"
+                )
+        None:
+            violations = violations.append("${subject}: unknown module")
+
+    if (
+        PINNED_SCHEDULER_LABELS
+            .contains(label)
+            .not()
+    ):
+        violations = violations.append(
+            "${subject}: unexpected RuntimeScheduler builtin not in pinned audit list"
+        )
+    else if PINNED_PUBLIC_TYPED_SCHEDULER_LABELS.contains(label):
+        if is_externally_callable(parsed, row).not():
+            violations = violations.append(
+                "${subject}: typed RuntimeScheduler builtin must be public"
+            )
+    else:
+        -- Wrapped (`concurrency.simulate`, `progress.open`,
+        -- `tls.guard_create`/`guard_close`, `workers.with_workers`) and raw-handle
+        -- (the other `progress` operations, `tcp.accept_each`,
+        -- `tls.guard_bind`/`claim_send`/`claim_final_send`/`claim_recv`/`poison`,
+        -- `workers.run`/`launch`/`each`/`map`) scheduler builtins must stay
+        -- private, never be referenced by constants, and have every upward path
+        -- hit an authorized same-module wrapper.
+        if graph.const_refs.contains(row.id):
+            violations = violations.append(
+                "${subject}: private RuntimeScheduler builtin referenced by a constant"
+            )
+
+        if is_externally_callable(parsed, row):
+            violations = violations.append(
+                "${subject}: raw/wrapped RuntimeScheduler builtin must not be directly public"
+            )
+
+        needs_handle = PINNED_HANDLE_SCHEDULER_LABELS.contains(label)
+        direct = graph.callers_of.get_or(row.id.function_number(), [])
+
+        violations = violations.concat(
+            verify_upward_paths(
+                parsed,
+                sources,
+                rows,
+                graph,
+                subject,
+                direct,
+                pure func(caller_row: FunctionRow) -> CallerOutcome:
+                    caller_label = function_label(parsed, sources, caller_row)
+
+                    if same_owner(parsed, row.declaration.module, caller_row.declaration.module).not():
+                        Violation("reached across module boundary by ${caller_label}")
+                    else if needs_handle:
+                        holds_handle: Bool = match checked_fns.get(caller_row.id.function_number()):
+                            Some(checked):
+                                takes_own_resource(parsed, checked, row.declaration.module).or(
+                                    same_owner_unforgeable_handle_params(
+                                        parsed,
+                                        checked,
+                                        row.declaration.module
+                                    )
+                                        .is_empty()
+                                        .not()
+                                )
+                            None:
+                                False
+
+                        if holds_handle:
+                            Authorized
+                        else if is_externally_callable(parsed, caller_row):
+                            Violation(
+                                "externally callable ${caller_label} calls raw-handle scheduler builtin without an unforgeable handle"
+                            )
+                        else:
+                            Ascend
+                    else if is_externally_callable(parsed, caller_row):
+                        Authorized
+                    else:
+                        Ascend
+            )
+        )
+
+    violations
+
+
+private pure func audit_fault_builtin(
+    parsed: ParsedContents,
+    sources: SourceInputs,
+    rows: List[FunctionRow],
+    graph: AuditGraph,
+    row: FunctionRow,
+    label: String
+) -> List[String]:
+    var violations: List[String] = []
+    mod_path = module_path_of(sources, row.declaration.module)
+    fn_label = function_label(parsed, sources, row)
+
+    fn_name = parsed.names
+        .name_spelling(row.declaration.function_name.id)
+        .get_or("<unknown>")
+
+    subject = "${fn_label} (${label})"
+
+    if graph.const_refs.contains(row.id):
+        violations = violations.append("${subject}: RuntimeFault builtin referenced by a constant")
+
+    if (mod_path != "_native_errors.brp").or(label != "process.fault"):
+        violations = violations.append("${subject}: unexpected RuntimeFault builtin")
+
+    if is_public_visibility(row.declaration.visibility).or(fn_name != "native_fault"):
+        violations = violations.append(
+            "${subject}: RuntimeFault builtin must be private `native_fault`"
+        )
+
+    in_internal_lib: Bool = match module_row_of(parsed, row.declaration.module):
+        Some(m): m.role == InternalLibraryModule
+        None: False
+
+    if in_internal_lib.not():
+        violations = violations.append(
+            "${subject}: RuntimeFault builtin must live in an internal library module"
+        )
+
+    for caller_id in graph.callers_of.get_or(row.id.function_number(), []):
+        if graph.const_refs.contains(caller_id):
+            caller_label = match rows.get(caller_id.function_number()):
+                Some(r): function_label(parsed, sources, r)
+                None: "<unknown>"
+
+            violations = violations.append(
+                "${subject}: RuntimeFault caller ${caller_label} referenced by a constant"
+            )
+
+    violations
+
+
+private pure func is_allowed_duplicate_requires(
+    label: String,
+    first_path: String,
+    second_path: String
+) -> Bool:
+    -- `files/temporary_directory.brp` declares private `fs.remove_directory_tree`
+    -- strictly to clean up the temp dir it just created under `temporary_directory`,
+    -- while `files/remove_tree.brp` owns the public gateway.
+    (label == "fs.remove_directory_tree")
+        .and(first_path != second_path)
+        .and(
+            (first_path == "files/temporary_directory.brp").or(
+                first_path == "files/remove_tree.brp"
+            )
+        )
+        .and(
+            (second_path == "files/temporary_directory.brp").or(
+                second_path == "files/remove_tree.brp"
+            )
+        )
+
+
+private pure func audit_builtin_permissions(
+    parsed: ParsedContents,
+    analysis: Analysis,
+    sources: SourceInputs,
+    check_exact_totals: Bool
+) -> List[String]:
+    rows = parsed.declarations.inventory_functions()
+    checked_fns = analysis.analyzed_functions()
+    graph = build_audit_graph(parsed, analysis)
+    var violations: List[String] = []
+    var seen_requires: List[SeenRequiresOp] = []
+    var seen_lent: List[String] = []
+    var seen_scheduler: List[String] = []
+    var lent_handles: List[UnionId] = []
+    var requires_count = 0
+    var fault_count = 0
+
+    for row in rows:
+        in_scope: Bool = match module_row_of(parsed, row.declaration.module):
+            Some(m): is_audited_module(m.role)
+            None: False
+
+        if in_scope:
+            match row.declaration.body:
+                ParsedBuiltinBody(builtin_body):
+                    label = parsed_runtime_operation_label(builtin_body.operation).get_or(
+                        "<unknown>"
+                    )
+
+                    mod_path = module_path_of(sources, row.declaration.module)
+
+                    match parsed_runtime_effect(builtin_body.operation):
+                        PureEffect:
+                            void
+                        ImpureEffect(Requires(required)):
+                            requires_count = requires_count + 1
+
+                            for prev in seen_requires:
+                                if (prev.label == label).and(
+                                    is_allowed_duplicate_requires(label, prev.module_path, mod_path).not()
+                                ):
+                                    violations = violations.append(
+                                        "${function_label(parsed, sources, row)} (${label}): duplicate Requires builtin already declared in ${prev.module_path}"
+                                    )
+
+                            seen_requires = seen_requires.append({
+                                label = label,
+                                module_path = mod_path
+                            })
+
+                            violations = violations.concat(
+                                audit_requires_builtin(
+                                    parsed,
+                                    sources,
+                                    rows,
+                                    graph,
+                                    row,
+                                    label,
+                                    required
+                                )
+                            )
+                        ImpureEffect(LentResource):
+                            if seen_lent.contains(label):
+                                violations = violations.append(
+                                    "${function_label(parsed, sources, row)} (${label}): duplicate LentResource builtin declaration"
+                                )
+                            else:
+                                seen_lent = seen_lent.append(label)
+
+                            result = audit_lent_resource_builtin(
+                                parsed,
+                                sources,
+                                rows,
+                                checked_fns,
+                                graph,
+                                row,
+                                label
+                            )
+
+                            violations = violations.concat(result.violations)
+
+                            for u_id in result.handles:
+                                lent_handles = lent_handles.append_unique_union(u_id)
+                        ImpureEffect(RuntimeScheduler):
+                            if seen_scheduler.contains(label):
+                                violations = violations.append(
+                                    "${function_label(parsed, sources, row)} (${label}): duplicate RuntimeScheduler builtin declaration"
+                                )
+                            else:
+                                seen_scheduler = seen_scheduler.append(label)
+
+                            violations = violations.concat(
+                                audit_scheduler_builtin(
+                                    parsed,
+                                    sources,
+                                    rows,
+                                    checked_fns,
+                                    graph,
+                                    row,
+                                    label
+                                )
+                            )
+                        ImpureEffect(RuntimeFault):
+                            fault_count = fault_count + 1
+
+                            if fault_count > 1:
+                                violations = violations.append(
+                                    "${function_label(parsed, sources, row)} (${label}): duplicate RuntimeFault builtin declaration"
+                                )
+
+                            violations = violations.concat(
+                                audit_fault_builtin(parsed, sources, rows, graph, row, label)
+                            )
+                _:
+                    void
+
+    violations = violations.concat(
+        audit_handle_minting(parsed, sources, rows, checked_fns, graph, lent_handles)
+    )
+
+    if check_exact_totals:
+        if requires_count != EXPECTED_REQUIRES_DECLARATIONS:
+            violations = violations.append(
+                "expected ${EXPECTED_REQUIRES_DECLARATIONS} Requires builtin declarations, got ${requires_count}"
+            )
+
+        for expected_lent in PINNED_LENT_RESOURCE_LABELS:
+            if (
+                seen_lent
+                    .contains(expected_lent)
+                    .not()
+            ):
+                violations = violations.append(
+                    "pinned LentResource builtin `${expected_lent}` was not found"
+                )
+
+        for expected_sched in PINNED_SCHEDULER_LABELS:
+            if (
+                seen_scheduler
+                    .contains(expected_sched)
+                    .not()
+            ):
+                violations = violations.append(
+                    "pinned RuntimeScheduler builtin `${expected_sched}` was not found"
+                )
+
+        if fault_count != 1:
+            violations = violations.append(
+                "expected 1 RuntimeFault builtin declaration, got ${fault_count}"
+            )
+
+    violations
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private PROBE_ROOT: String = "blorp/build/builtin_permissions_audit/main.brp"
+
+
+private test func audit_synthetic_program(
+    source: String,
+    extra_files: List[SourceFile]
+) -> Result[List[String], String]:
+    var fs = empty_fs().add_standard_library_at(LIBRARY_ROOT)
+
+    for file in extra_files:
+        fs = fs.add_file(file.path, file.contents)
+
+    loaded ?= load_program_with_sources_in_fs(
+        fs,
+        PROBE_ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = PROBE_ROOT, contents = source }].concat(extra_files),
+        None
+    ).map_err(pure func(failure: SourceLoadFailure) -> String:
+        match failure:
+            LoadingFailed(load_failure):
+                load_failure.sources.render_diagnostics(
+                    load_failure.diagnostic.singleton_diagnostic()
+                )
+            _:
+                "source load rejected"
+    )
+
+    analysis ?= analyze_whole_library(loaded.program).map_err(pure func(failure) -> String:
+        loaded.sources.render_diagnostics(failure.render_failure())
+    )
+
+    Ok(audit_builtin_permissions(loaded.program.parsed_contents(), analysis, loaded.sources, False))
+
+
+private test func assert_violations(
+    source: String,
+    extra_files: List[SourceFile],
+    expected_needles: List[String]
+) -> Result[Void, TestFailure]:
+    violations ?= audit_synthetic_program(source, extra_files)
+    var missing: List[String] = []
+
+    for needle in expected_needles:
+        if (
+            violations
+                .any_match(pure func(line: String) -> Bool:
+                    line.contains(needle)
+                )
+                .not()
+        ):
+            missing = missing.append(needle)
+
+    if missing.is_empty():
+        Ok(void)
+    else:
+        testing.fail(
+            "missing expected audit violations [${missing.join(", ")}]; got:\n${violations.join("\n")}"
+        )
+
+
+test func whole_library_builtins_match_contract() -> Result[Void, TestFailure]:
+    loaded ?= load_whole_library()
+
+    analysis ?= analyze_whole_library(loaded.program).map_err(pure func(failure) -> String:
+        loaded.sources.render_diagnostics(failure.render_failure())
+    )
+
+    violations = audit_builtin_permissions(
+        loaded.program.parsed_contents(),
+        analysis,
+        loaded.sources,
+        True
+    )
+
+    if violations.is_empty():
+        Ok(void)
+    else:
+        testing.fail("builtin permission audit failed:\n${violations.join("\n")}")
+
+
+test func audit_catches_structural_bypasses() -> Result[Void, TestFailure]:
+    -- 1. Sneaky internal module declaring a Requires builtin bypassed via a separate module's gateway.
+    sneaky_internal =
+        |import:
+        |    _base: Int, Result
+        |func sneaky_seed() -> Result[Int, Int]:
+        |    builtin("system.random_seed")
+        |
+
+    sneaky_wrapper =
+        |import:
+        |    _base: Int, Result(Ok, Err)
+        |    _sneaky_rand: sneaky_seed
+        |func grab() -> Int:
+        |    guarded by Random
+        |    match sneaky_seed():
+        |        Ok(n): n
+        |        Err(_): 0
+        |
+
+    _ ?= assert_violations(
+        "import:\n    sneaky_wrapper: grab\nfunc main() -> Int:\n    allow Random:\n        grab()\n",
+        [
+            { path = "${LIBRARY_ROOT}/_sneaky_rand.brp", contents = sneaky_internal },
+            { path = "${LIBRARY_ROOT}/sneaky_wrapper.brp", contents = sneaky_wrapper }
+        ],
+        [
+            "Requires builtin declared in internal module",
+            "reached across module boundary by sneaky_wrapper.brp:grab"
+        ]
+    )
+
+    -- 2. Duplicate Requires builtin declared in a second public module.
+    dup_random =
+        |import:
+        |    _base: Int, Result(Ok, Err)
+        |private func native_dup_seed() -> Result[Int, Int]:
+        |    builtin("system.random_seed")
+        |func dup_seed() -> Int:
+        |    guarded by Random
+        |    match native_dup_seed():
+        |        Ok(n): n
+        |        Err(_): 0
+        |
+
+    _ ?= assert_violations(
+        "import:\n    random: random_seed\n    dup_random: dup_seed\nfunc main() -> Int:\n    allow Random:\n        random_seed() + dup_seed()\n",
+        [{ path = "${LIBRARY_ROOT}/dup_random.brp", contents = dup_random }],
+        ["duplicate Requires builtin already declared in"]
+    )
+
+    -- 3. Orphaned / uncalled Requires builtin with no public gateway.
+    orphan_mod =
+        |import:
+        |    _base: Int, Result
+        |private func native_orphan() -> Result[Int, Int]:
+        |    builtin("system.random_seed")
+        |pure func helper() -> Int:
+        |    1
+        |
+
+    _ ?= assert_violations(
+        "import:\n    orphan_mod: helper\nfunc main() -> Int:\n    helper()\n",
+        [{ path = "${LIBRARY_ROOT}/orphan_mod.brp", contents = orphan_mod }],
+        ["Requires builtin has no public guarded gateway caller"]
+    )
+
+    -- 4. Wrong gateway domain on a Requires builtin (via private helper so it compiles past 3b
+    -- only if guarded by the wrong domain; here `Clock` guards `system.random_seed` beside a valid Random gateway).
+    -- Note: 3b rejects unguarded `Random` on a `Clock` gateway, so test dead recursive private cycle instead.
+    cycle_mod =
+        |import:
+        |    _base: Int, Result(Ok, Err)
+        |private func native_cyc_seed() -> Result[Int, Int]:
+        |    builtin("system.random_seed")
+        |private func dead_loop(n: Int) -> Result[Int, Int]:
+        |    if n > 0:
+        |        dead_loop(n - 1)
+        |    else:
+        |        native_cyc_seed()
+        |func ok_seed() -> Int:
+        |    guarded by Random
+        |    match native_cyc_seed():
+        |        Ok(n): n
+        |        Err(_): 0
+        |
+
+    _ ?= assert_violations(
+        "import:\n    cycle_mod: ok_seed\nfunc main() -> Int:\n    allow Random:\n        ok_seed()\n",
+        [{ path = "${LIBRARY_ROOT}/cycle_mod.brp", contents = cycle_mod }],
+        [
+            "private helper cycle through cycle_mod.brp:dead_loop cannot reach any authorized boundary"
+        ]
+    )
+
+    -- 5. LentResource exposed directly as public, or via a public caller taking no unforgeable handle
+    -- (single analysis pass asserting both needles).
+    bad_resource =
+        |import:
+        |    _base: Int, Void, Result
+        |func raw_close(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.close")
+        |private func native_close_raw(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.close")
+        |func close_by_int(fd: Int) -> Result[Void, Int]:
+        |    native_close_raw(fd)
+        |
+
+    _ ?= assert_violations(
+        "import:\n    bad_resource: raw_close, close_by_int\nfunc main() -> Int:\n    ignored1 = raw_close(0)\n    ignored2 = close_by_int(0)\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/bad_resource.brp", contents = bad_resource }],
+        [
+            "LentResource builtin must not be directly public",
+            "neither declares `guarded by` nor takes an unforgeable handle"
+        ]
+    )
+
+    -- 6. Constant leaks: InitializerRoot lambda, private-helper reference, pure factory, and ReadConstant.
+    const_leaks =
+        |import:
+        |    _base: Int, Void, Result(Ok, Err)
+        |private func native_seed() -> Result[Int, Int]:
+        |    builtin("system.random_seed")
+        |private func wrap_seed() -> Result[Int, Int]:
+        |    native_seed()
+        |private pure func make_leaker() -> () -> Result[Int, Int]:
+        |    native_seed
+        |func ok_seed() -> Int:
+        |    guarded by Random
+        |    ignored = make_leaker()
+        |    match wrap_seed():
+        |        Ok(n): n
+        |        Err(_): 0
+        |LEAK_LAM: () -> Result[Int, Int] = func() -> Result[Int, Int]: native_seed()
+        |LEAK_HELPER: () -> Result[Int, Int] = wrap_seed
+        |LEAK_FACTORY: () -> Result[Int, Int] = make_leaker()
+        |private func native_const_close(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.close")
+        |private HIDDEN_CLOSE: (Int) -> Result[Void, Int] = func(fd: Int) -> Result[Void, Int]: native_const_close(fd)
+        |func sneak_via_const(fd: Int) -> Result[Void, Int]:
+        |    HIDDEN_CLOSE(fd)
+        |
+
+    _ ?= assert_violations(
+        "import:\n    const_leaks: ok_seed, LEAK_LAM, LEAK_HELPER, LEAK_FACTORY, sneak_via_const\nfunc main() -> Int:\n    allow Random:\n        ignored1 = LEAK_LAM()\n        ignored2 = LEAK_HELPER()\n        ignored3 = LEAK_FACTORY()\n        ignored4 = sneak_via_const(0)\n        ok_seed()\n",
+        [{ path = "${LIBRARY_ROOT}/const_leaks.brp", contents = const_leaks }],
+        [
+            "Requires builtin referenced by a constant",
+            "private helper const_leaks.brp:wrap_seed referenced by a constant",
+            "private helper const_leaks.brp:make_leaker referenced by a constant",
+            "LentResource builtin referenced by a constant",
+            "externally callable const_leaks.brp:sneak_via_const neither declares `guarded by` nor takes an unforgeable handle"
+        ]
+    )
+
+    -- 7. Private union handle forgery AND unguarded handle-union minting.
+    forged_handles =
+        |import:
+        |    _base: Int, Void, Result
+        |private union FakePriv:
+        |    Tag
+        |union ForgedCap:
+        |    private Token
+        |private func native_c1(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.close")
+        |private func native_c2(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.finish_sending")
+        |private func close_with_priv(_: FakePriv, fd: Int) -> Result[Void, Int]:
+        |    native_c1(fd)
+        |func evil_priv(fd: Int) -> Result[Void, Int]:
+        |    close_with_priv(FakePriv.Tag, fd)
+        |pure func mint_forged() -> ForgedCap:
+        |    ForgedCap.Token
+        |func evil_forged(_: ForgedCap, fd: Int) -> Result[Void, Int]:
+        |    native_c2(fd)
+        |
+
+    _ ?= assert_violations(
+        "import:\n    forged_handles: evil_priv, mint_forged, evil_forged\nfunc main() -> Int:\n    ignored1 = evil_priv(0)\n    ignored2 = evil_forged(mint_forged(), 0)\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/forged_handles.brp", contents = forged_handles }],
+        [
+            "externally callable forged_handles.brp:evil_priv neither declares `guarded by` nor takes an unforgeable handle",
+            "forged_handles.brp:ForgedCap: handle union minting is not well-founded in `guarded by` openers"
+        ]
+    )
+
+    -- 8. Public `service` calling LentResource and Requires builtins alongside legitimate gateways/callers.
+    service_bypass =
+        |import:
+        |    _base: Int, Void, Result(Ok, Err)
+        |    service: ActionStep(Reply)
+        |private func native_svc_close(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.close")
+        |private func native_svc_seed() -> Result[Int, Int]:
+        |    builtin("system.random_seed")
+        |func ok_seed() -> Int:
+        |    guarded by Random
+        |    ignored = native_svc_close(0)
+        |    match native_svc_seed():
+        |        Ok(n): n
+        |        Err(_): 0
+        |service EvilClose():
+        |    workers = 1
+        |    init = func() -> Int:
+        |        0
+        |    on action = func(st: Int, fd: Int) -> ActionStep[Int, Int]:
+        |        ignored1 = native_svc_close(fd)
+        |        ignored2 = native_svc_seed()
+        |        Reply(st, st)
+        |
+
+    _ ?= assert_violations(
+        "import:\n    service_bypass: EvilClose, ok_seed\nfunc main() -> Int:\n    allow Random:\n        ignored = ok_seed()\n        EvilClose.start(func(_: EvilClose) -> Int: 0)\n",
+        [{ path = "${LIBRARY_ROOT}/service_bypass.brp", contents = service_bypass }],
+        [
+            "externally callable service_bypass.brp:EvilClose neither declares `guarded by` nor takes an unforgeable handle",
+            "reached by unguarded externally callable service_bypass.brp:EvilClose"
+        ]
+    )
+
+    -- 9. `private implements` of a public trait calling a LentResource builtin without an unforgeable handle.
+    trait_bypass =
+        |import:
+        |    _base: Int, Void, Result
+        |trait Closer:
+        |    func close_fd(value: Self) -> Result[Void, Int]
+        |fixed record RawFd {
+        |    fd: Int
+        |}
+        |private func native_trait_close(fd: Int) -> Result[Void, Int]:
+        |    builtin("tcp.close")
+        |private implements Closer for RawFd:
+        |    func close_fd(value: Self) -> Result[Void, Int]:
+        |        native_trait_close(value.fd)
+        |func run_close(r: RawFd) -> Result[Void, Int]:
+        |    r.close_fd()
+        |
+
+    _ ?= assert_violations(
+        "import:\n    trait_bypass: RawFd, run_close\nfunc main() -> Int:\n    ignored = run_close({ fd = 0 })\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/trait_bypass.brp", contents = trait_bypass }],
+        [
+            "externally callable trait_bypass.brp:close_fd neither declares `guarded by` nor takes an unforgeable handle"
+        ]
+    )
+
+    -- 10. Misplaced RuntimeFault in a public module, and raw-handle RuntimeScheduler exposed directly.
+    bad_fault_sched =
+        |import:
+        |    _base: Int, String, Void, Result
+        |func public_fault(msg: String) -> Result[Void, Int]:
+        |    builtin("process.fault")
+        |func public_accept(fd: Int, limit: Int, handler: (Int) -> Void) -> Void:
+        |    builtin("tcp.accept_each")
+        |
+
+    _ ?= assert_violations(
+        "import:\n    bad_fault_sched: public_fault, public_accept\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/bad_fault_sched.brp", contents = bad_fault_sched }],
+        [
+            "unexpected RuntimeFault builtin",
+            "RuntimeFault builtin must be private `native_fault`",
+            "RuntimeFault builtin must live in an internal library module",
+            "raw/wrapped RuntimeScheduler builtin must not be directly public"
+        ]
+    )
+
+    -- 11. What ends a path up from a raw-handle RuntimeScheduler builtin: a resource union of
+    -- its own module, a private one included, but no plain private union, no other module's
+    -- resource, and no number.
+    progress_handles =
+        |import:
+        |    _base: Int, UInt8, List, Void, Result
+        |    network/tcp: Connection
+        |private resource union OwnState:
+        |    Held(Int)
+        |private union PlainState:
+        |    Kept(Int)
+        |private func native_count(handle: Int, index: Int) -> Result[Int, Int]:
+        |    builtin("progress.count")
+        |private func count_of(state: OwnState) -> Result[Int, Int]:
+        |    match state:
+        |        Held(number): native_count(number, 0)
+        |func by_own_resource(number: Int) -> Result[Int, Int]:
+        |    count_of(OwnState.Held(number))
+        |private func native_set_count(handle: Int, index: Int, value: Int) -> Result[Void, Int]:
+        |    builtin("progress.set_count")
+        |private func set_plain(state: PlainState) -> Result[Void, Int]:
+        |    match state:
+        |        Kept(number): native_set_count(number, 0, 0)
+        |func by_plain_union(number: Int) -> Result[Void, Int]:
+        |    set_plain(PlainState.Kept(number))
+        |private func native_take(handle: Int) -> Result[List[UInt8], Int]:
+        |    builtin("progress.take_unread")
+        |func by_foreign_resource(_: Connection, number: Int) -> Result[List[UInt8], Int]:
+        |    native_take(number)
+        |private func native_close(handle: Int) -> Result[Void, Int]:
+        |    builtin("progress.close")
+        |func by_number(number: Int) -> Result[Void, Int]:
+        |    native_close(number)
+        |
+
+    violations ?= audit_synthetic_program(
+        "import:\n    progress_handles: by_own_resource, by_plain_union, by_number\nfunc main() -> Int:\n    ignored1 = by_own_resource(0)\n    ignored2 = by_plain_union(0)\n    ignored3 = by_number(0)\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/progress_handles.brp", contents = progress_handles }]
+    )
+
+    refused = pure func(subject: String, caller: String) -> String:
+        "progress_handles.brp:${subject}: externally callable progress_handles.brp:${caller} calls raw-handle scheduler builtin without an unforgeable handle"
+
+    assert (
+        violations
+        == [
+            refused("native_set_count (progress.set_count)", "by_plain_union"),
+            "progress_handles.brp:native_set_count (progress.set_count): private helper cycle through progress_handles.brp:set_plain cannot reach any authorized boundary",
+            refused("native_take (progress.take_unread)", "by_foreign_resource"),
+            refused("native_close (progress.close)", "by_number")
+        ]
+    ), violations.join("\n")
+
+    Ok(void)
+
+
+test "every non-pure builtin in the standard library satisfies its OperationAuthority permission contract":
+    assert whole_library_builtins_match_contract()
+
+
+test "builtin permission audit catches internal, duplicate, orphaned, cycle, constant, handle, service, trait, fault, and scheduler bypasses":
+    assert audit_catches_structural_bypasses()

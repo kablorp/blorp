@@ -1,0 +1,447 @@
+---
+A deadline, a `first:` block's `timeout(...)` or a service's `on interval`, needs
+`Clock(time.sleep)`. Programs load only what they import, so their deadline is
+all that reaches `time.sleep`. Each rejection is the whole rendered report.
+---
+import:
+    bool: and
+    files/create_directory: create_directories
+    files/temporary_directory: temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        load_manifest_program_at_with_cache,
+        load_test_program_with_sources
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+
+
+private ROOT: String = "build/deadline-permissions/root.brp"
+private TEST_ROOT: String = "blorp/build/deadline-permissions/mock_cases.test.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private PREFIX: String =
+    |import:
+    |    first: First(Finished, Timeout), simulate
+    |    service: ActionStep(Reply), EventStep(Continue)
+    |    time: Duration, milliseconds
+    |
+    |union Act:
+    |    Ping
+    |
+    |service Ticking():
+    |    workers = 1
+    |    init = func(): 0
+    |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+    |        Reply(s, s)
+    |    on interval(Some(milliseconds(10))) = func(s: Int) -> EventStep[Int]:
+    |        Continue(s)
+    |
+    |func work() -> Int:
+    |    1
+    |
+    |func pause() -> Void:
+    |    done = first:
+    |        work()
+    |        timeout(milliseconds(1))
+    |    match done:
+    |        Finished(_): void
+    |        Timeout: void
+    |
+    |
+
+
+-- "" for a program that checks.
+private test func report(source: String, extra: List[SourceFile]) -> String:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        [{ path = ROOT, contents = source }].concat(extra),
+        None
+    ):
+        Err(_):
+            "the test's sources did not load"
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_): ""
+                Err(failure): loaded.sources.render_diagnostics(failure.render_failure())
+
+
+-- A program whose `main` runs `statement` under `header`, or under no grant.
+private pure func program(header: Option[String], statement: String) -> String:
+    body = match header:
+        Some(grant): "    ${grant}:\n        ${statement}\n"
+        None: "    ${statement}\n"
+
+    "${PREFIX}func main() -> Void:\n${body}"
+
+
+private START: String = "Ticking.start(func(ticking: Ticking) -> Void: void)"
+
+
+private pure func refused_wait(position: String, callee: String) -> String:
+    (
+        "${ROOT}:${position}: error: ${callee} requires permission `Clock(time.sleep)`, which is not allowed here\n"
+        + "help: wrap this call in `allow Clock(time.sleep):`, or `allow Clock:` for every Clock operation"
+    )
+
+
+test "an on interval needs time.sleep and nothing else of Clock":
+    assert report(program(Some("allow Clock(time.sleep)"), START), []) == ""
+    assert report(program(Some("allow Clock"), START), []) == ""
+
+    assert (
+        report(program(None, START), [])
+        == (
+            refused_wait("29:5", "`Ticking.start`")
+            + "\n${ROOT}:14:8: note: `on interval` of service `Ticking` waits like `time.sleep`"
+        )
+    )
+
+    assert (
+        report(program(Some("allow Clock(time.now)"), START), [])
+        == (
+            "${ROOT}:30:9: error: `Ticking.start` requires permission `Clock(time.sleep)`, which is not allowed here\n"
+            + "help: list `time.sleep` in the enclosing `allow Clock(...)`, or move this call outside it\n"
+            + "${ROOT}:29:5: note: enclosing `allow Clock(time.now)` starts here\n"
+            + "${ROOT}:14:8: note: `on interval` of service `Ticking` waits like `time.sleep`"
+        )
+    )
+
+
+test "a first: deadline needs time.sleep and nothing else of Clock":
+    marked: String =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |
+        |func work() -> Int:
+        |    1
+        |
+        |func main() -> Void:
+        |    allow Clock(time.sleep):
+        |        done = first:
+        |            work()
+        |            timeout(milliseconds(10))
+        |        void
+        |
+
+    assert report(marked, []) == ""
+    assert report(marked.replace("Clock(time.sleep)", "Clock"), []) == ""
+
+    assert (
+        report(marked.replace("Clock(time.sleep)", "Clock(time.now)"), [])
+        == (
+            "${ROOT}:12:13: error: `timeout(...)` requires permission `Clock(time.sleep)`, which is not allowed here\n"
+            + "help: list `time.sleep` in the enclosing `allow Clock(...)`, or move this first: block outside it\n"
+            + "${ROOT}:9:5: note: enclosing `allow Clock(time.now)` starts here"
+        )
+    )
+
+    assert (
+        report(marked.replace("Clock(time.sleep)", "Console"), [])
+        == (
+            "${ROOT}:12:13: error: `timeout(...)` requires permission `Clock(time.sleep)`, which is not allowed here\n"
+            + "help: add `Clock(time.sleep)` to the enclosing `allow`, or move this first: block outside it\n"
+            + "${ROOT}:9:5: note: enclosing `allow Console` starts here"
+        )
+    )
+
+    ungranted: String =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |
+        |func work() -> Int:
+        |    1
+        |
+        |func main() -> Void:
+        |    done = first:
+        |        work()
+        |        timeout(milliseconds(10))
+        |    void
+        |
+
+    assert (
+        report(ungranted, [])
+        == (
+            "${ROOT}:11:9: error: `timeout(...)` requires permission `Clock(time.sleep)`, which is not allowed here\n"
+            + "help: wrap this first: block in `allow Clock(time.sleep):`, or `allow Clock:` for every Clock operation"
+        )
+    )
+
+
+test "a deadline in a lambda, function value, helper or simulate needs time.sleep":
+    direct = "pause()"
+    lambda = "run = func() -> Void: pause()\n        run()"
+    value = "kept = pause\n        kept()"
+    simulated = "simulate(7, func() -> Void: pause())"
+
+    assert report(program(Some("allow Clock(time.sleep)"), direct), []) == ""
+    assert report(program(Some("allow Clock(time.sleep)"), lambda), []) == ""
+    assert report(program(Some("allow Clock(time.sleep)"), value), []) == ""
+    assert report(program(Some("allow Clock(time.sleep)"), simulated), []) == ""
+
+    assert report(program(None, direct), []) == refused_wait("29:5", "`pause`")
+
+    assert (
+        report(program(None, "run = func() -> Void: pause()\n    run()"), [])
+        == refused_wait("30:5", "callback")
+    )
+
+    assert report(program(None, "kept = pause\n    kept()"), []) == refused_wait("30:5", "callback")
+    assert report(program(None, simulated), []) == refused_wait("29:5", "`simulate`")
+
+
+-- The same for a test file, whose `test func`s may mock.
+private func test_report(source: String) -> String:
+    allow FileRead, Environment:
+        match load_test_program_with_sources(TEST_ROOT, [], LibraryDirectory(LIBRARY), [
+            { path = TEST_ROOT, contents = source }
+        ]):
+            Err(_):
+                "the test's sources did not load"
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_): ""
+                    Err(failure): loaded.sources.render_diagnostics(failure.render_failure())
+
+
+test "a mock of time.sleep leaves a deadline its need of time.sleep":
+    source: String =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: Duration, milliseconds, sleep
+        |
+        |func work() -> Int:
+        |    1
+        |
+        |test func waits() -> Void:
+        |    mock (sleep = pure func(duration: Duration) -> Void:
+        |        void
+        |    ):
+        |        done = first:
+        |            work()
+        |            timeout(milliseconds(10))
+        |        void
+        |
+        |test "t":
+        |    waits()
+        |    assert True
+        |
+
+    assert (
+        test_report(source)
+        == (
+            "${TEST_ROOT}:18:5: error: `waits` requires permission `Clock(time.sleep)`, which is not allowed here\n"
+            + "help: wrap this call in `allow Clock(time.sleep):`, or `allow Clock:` for every Clock operation"
+        )
+    )
+
+
+test "a Clock gateway may not hold a deadline":
+    pacing: String =
+        |import:
+        |    _base: Int, Void
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |
+        |private func work() -> Int:
+        |    1
+        |
+        |func settle() -> Void:
+        |    guarded by Clock
+        |
+        |    done = first:
+        |        work()
+        |        timeout(milliseconds(1))
+        |    void
+        |
+
+    main: String =
+        |import:
+        |    pacing: settle
+        |
+        |func main() -> Void:
+        |    allow Clock:
+        |        settle()
+        |
+
+    library: List[SourceFile] = [{ path = "${LIBRARY}/pacing.brp", contents = pacing }]
+
+    assert (
+        report(main, library)
+        == (
+            "/work/project/${LIBRARY}/pacing.brp:10:5: error: gateway `pacing.settle` cannot call another `Clock` gateway `time.sleep`\n"
+            + "help: call private helpers instead of another public `Clock` gateway, or make `pacing.settle` a thin wrapper without a `guarded by` clause"
+        )
+    )
+
+
+test "a gateway of another domain passes its deadline to its callers as time.sleep":
+    feed: String =
+        |import:
+        |    _base: Int, Void
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |
+        |private func work() -> Int:
+        |    1
+        |
+        |func subscribe() -> Void:
+        |    guarded by Network
+        |
+        |    done = first:
+        |        work()
+        |        timeout(milliseconds(1))
+        |    void
+        |
+
+    main: String =
+        |import:
+        |    feed: subscribe
+        |
+        |func main() -> Void:
+        |    allow Network(feed.subscribe), Clock(time.sleep):
+        |        subscribe()
+        |
+
+    library: List[SourceFile] = [{ path = "${LIBRARY}/feed.brp", contents = feed }]
+
+    assert report(main, library) == ""
+
+    assert (
+        report(main.replace(", Clock(time.sleep)", ""), library)
+        == (
+            "${ROOT}:6:9: error: `subscribe` requires permission `Clock(time.sleep)`, which is not allowed here\n"
+            + "help: add `Clock(time.sleep)` to the enclosing `allow`, or move this call outside it\n"
+            + "${ROOT}:5:5: note: enclosing `allow Network(feed.subscribe)` starts here"
+        )
+    )
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent = segments
+                .take(segments.length() - 1)
+                .join("/")
+
+            made = match parent.to_path():
+                Ok(directory):
+                    root
+                        .join(directory)
+                        .create_directories()
+                        .is_ok()
+                Err(_):
+                    True
+
+            made.and(
+                full
+                    .write_text(contents)
+                    .is_ok()
+            )
+
+
+-- "" for a program that compiles.
+private func manifest_report(dir: Path) -> String:
+    match load_manifest_program_at_with_cache(
+        "${dir}/blorp.toml",
+        "app",
+        LibraryDirectory(LIBRARY),
+        None
+    ):
+        Err(failure):
+            failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+        Ok(loaded):
+            match generate_c(loaded.program):
+                Ok(_): ""
+                Err(errors): loaded.sources.render_diagnostics(errors)
+
+
+private func ceiling_report(dir: Path, ceiling: String) -> String:
+    manifest = "[dependencies]\nwaiter = { path = \"waiter\", restrict_to = [\"${ceiling}\"] }\n\n[programs.app]\nmain = \"src/main.brp\"\nrestrict_to = [\"Clock\"]\ndependencies = [\"waiter\"]\n"
+
+    library: String =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    time: milliseconds
+        |
+        |private func work() -> Int:
+        |    1
+        |
+        |func wait() -> Void:
+        |    done = first:
+        |        work()
+        |        timeout(milliseconds(1))
+        |    void
+        |
+
+    main: String =
+        |import:
+        |    waiter: wait
+        |
+        |func main() -> Void:
+        |    allow Clock(time.sleep):
+        |        wait()
+        |
+
+    written = write_fixture(dir, "blorp.toml", manifest)
+        .and(write_fixture(dir, "waiter/src/waiter.brp", library))
+        .and(write_fixture(dir, "src/main.brp", main))
+
+    if written:
+        manifest_report(dir)
+    else:
+        "the fixture was not written"
+
+
+test "a dependency ceiling admits a deadline only when it names time.sleep":
+    allow Console, FileRead, FileWrite, Environment:
+        reports: Option[(String, String, String)] = match "/tmp".to_path():
+            Err(_):
+                None
+            Ok(parent):
+                match temporary_directory(
+                    parent,
+                    "blorp-deadline-",
+                    pure func(_): "temp dir failed",
+                    func(dir: Path) -> Result[(String, String, String), String]:
+                        Ok(
+                            (
+                                ceiling_report(dir, "Clock(time.sleep)"),
+                                ceiling_report(dir, "Clock(time.now)"),
+                                "${dir}"
+                            )
+                        )
+                ):
+                    Ok(passed): Some(passed)
+                    Err(_): None
+
+        match reports:
+            None:
+                assert False
+            Some((admitted, refused, dir)):
+                assert admitted == ""
+
+                assert (
+                    refused
+                    == (
+                        "<dep:waiter>/src/waiter.brp:8:6: error: dependency `waiter` requires permission `Clock(time.sleep)`, which is not allowed in `blorp.toml`\n"
+                        + "help: audit this dependency update; if intended, add `Clock(time.sleep)` to [dependencies].waiter.restrict_to\n"
+                        + "${dir}/blorp.toml:2:1: note: `waiter` is restricted to [Clock(time.now)]"
+                    )
+                )

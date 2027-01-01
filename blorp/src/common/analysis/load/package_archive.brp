@@ -1,0 +1,1115 @@
+---
+Canonical `BLORPKG 1` package archive codec, strict `.brp`/`.md` content policy,
+1 MiB / 256-file / depth-8 limits, SemVer and archive filename parsing, and
+bounded filesystem collection for third-party dependencies.
+---
+import:
+    bytes: Bytes, String methods, from_list
+    dict: Dict, empty
+    files/entry: EntryKind(Directory, File, Other, Symlink), entry_kind
+    files/list: list_directory
+    files/read: Reader, read_chunk, reader
+    path as path_ops: Path, join, to_path
+    sha256: Sha256Digest, sha256
+    uint8: to_int
+    ../../syntax/lex: word_kind
+    ../../utils/text: is_package_identifier
+
+
+---
+Maximum byte length of an encoded `BLORPKG 1` package archive (1 MiB).
+---
+MAX_PACKAGE_ARCHIVE_BYTES: Int = 1_048_576
+
+
+---
+Maximum number of files allowed inside a package archive.
+---
+MAX_PACKAGE_FILES: Int = 256
+
+
+---
+Maximum path segment count for a file inside a package archive (for example
+`src/a/b/c/d/e/f/g.brp` has 8 segments).
+---
+MAX_PACKAGE_DEPTH: Int = 8
+
+
+---
+Filename suffix required on packed package archives.
+---
+ARCHIVE_SUFFIX: String = ".blorpkg"
+
+private ARCHIVE_MAGIC_PREFIX: String = "BLORPKG 1\n"
+private SRC_PREFIX: String = "src/"
+private SRC_SEGMENT: String = "src"
+private BRP_SUFFIX: String = ".brp"
+private TEST_BRP_SUFFIX: String = ".test.brp"
+private MD_SUFFIX: String = ".md"
+
+private SHA256_HEX_LENGTH: Int = 64
+private NUL_BYTE: UInt8 = 0
+private LF_BYTE: UInt8 = 10
+private HYPHEN_BYTE: UInt8 = 45
+private DOT_BYTE: UInt8 = 46
+private ZERO_BYTE: UInt8 = 48
+private NINE_BYTE: UInt8 = 57
+private UPPER_A_BYTE: UInt8 = 65
+private UPPER_Z_BYTE: UInt8 = 90
+private UNDERSCORE_BYTE: UInt8 = 95
+private LOWER_A_BYTE: UInt8 = 97
+private LOWER_F_BYTE: UInt8 = 102
+private LOWER_Z_BYTE: UInt8 = 122
+
+-- Bounded decimal limits preventing Int64 wraparound during parsing.
+private MAX_FILE_COUNT_DIGITS: Int = 3
+private MAX_BYTE_LENGTH_DIGITS: Int = 7
+private MAX_SEMVER_PART_DIGITS: Int = 9
+private MAX_SEMVER_PART: Int = 999_999_999
+private MIN_ARCHIVE_HEADER_BYTES: Int = 12
+
+
+---
+Why collecting a package directory from disk failed: either a filesystem I/O
+error (exit status 3 / `CacheReadFailed`) or a package content-policy violation
+(exit status 1 / `CacheCorrupted`).
+---
+union PackageCollectError:
+    PackageIoError(String)
+    PackagePolicyError(String)
+
+
+---
+Returns the human-readable message of a `PackageCollectError`.
+---
+pure func collect_error_message(error: PackageCollectError) -> String:
+    match error:
+        PackageIoError(msg) | PackagePolicyError(msg): msg
+
+
+---
+Returns `True` when `name` is a valid non-keyword Blorp package/entry
+identifier.
+---
+pure func is_valid_package_name(name: String) -> Bool:
+    is_package_identifier(name).and(word_kind(name).is_none())
+
+
+---
+Returns `True` when `text` is exactly 64 lowercase ASCII hexadecimal digits.
+---
+pure func is_lower_hex_64(text: String) -> Bool:
+    if text.byte_length() != SHA256_HEX_LENGTH:
+        False
+    else:
+        var valid: Bool = True
+
+        for index in 0..SHA256_HEX_LENGTH:
+            match text.byte_at(index):
+                Some(b):
+                    is_digit = (b >= ZERO_BYTE).and(b <= NINE_BYTE)
+                    is_hex = (b >= LOWER_A_BYTE).and(b <= LOWER_F_BYTE)
+
+                    if (
+                        is_digit
+                            .or(is_hex)
+                            .not()
+                    ):
+                        valid = False
+                        break
+                None:
+                    valid = False
+                    break
+
+        valid
+
+
+private pure func is_src_brp(relpath: String) -> Bool:
+    relpath
+        .starts_with(SRC_PREFIX)
+        .and(relpath.ends_with(BRP_SUFFIX))
+
+
+private pure func entry_encoded_bytes(relpath: String, payload_bytes: Int) -> Int:
+    relpath.byte_length() + 1 + "${payload_bytes}".byte_length() + 1 + payload_bytes + 1
+
+
+---
+One validated UTF-8 source or documentation file inside a package archive.
+---
+record PackageFile {
+    relpath: String,
+    text: String
+}
+
+
+---
+A validated canonical `BLORPKG 1` archive with its sorted files, exact encoded
+bytes, and lowercase SHA-256 hex digest.
+---
+record PackageArchive {
+    files: List[PackageFile],
+    encoded: Bytes,
+    sha256_hex: String
+}
+
+
+---
+Parsed `<name>-<version>.blorpkg` archive filename.
+---
+record ArchiveFilename {
+    name: String,
+    version: String
+}
+
+
+private record CollectState {
+    files: List[PackageFile],
+    running_bytes: Int
+}
+
+
+private pure func parse_bounded_decimal_text(
+    text: String,
+    max_digits: Int,
+    min_value: Int,
+    max_value: Int,
+    label: String
+) -> Result[Int, String]:
+    len = text.byte_length()
+
+    if len == 0:
+        Err("invalid ${label} `${text}`: expected digits")
+    else if len > max_digits:
+        Err("invalid ${label} `${text}`: value is too large")
+    else if (len > 1).and(text.byte_at(0) == Some(ZERO_BYTE)):
+        Err("invalid ${label} `${text}`: leading zeros are not allowed")
+    else:
+        var acc: Int = 0
+        var failure: Option[String] = None
+
+        for i in 0..len:
+            match text.byte_at(i):
+                Some(b):
+                    if (b < ZERO_BYTE).or(b > NINE_BYTE):
+                        failure = Some("invalid ${label} `${text}`: expected ASCII digits")
+                        break
+                    else:
+                        acc = acc * 10 + (b.to_int() - ZERO_BYTE.to_int())
+                None:
+                    failure = Some("invalid ${label} `${text}`")
+                    break
+
+        match failure:
+            Some(err):
+                Err(err)
+            None:
+                if (acc < min_value).or(acc > max_value):
+                    Err("invalid ${label} `${text}`: out of range (${min_value}..${max_value})")
+                else:
+                    Ok(acc)
+
+
+private pure func parse_semver_part(part: String) -> Result[Int, String]:
+    parse_bounded_decimal_text(
+        part,
+        MAX_SEMVER_PART_DIGITS,
+        0,
+        MAX_SEMVER_PART,
+        "version MAJOR.MINOR.PATCH component"
+    )
+
+
+---
+Validates a strict canonical semantic version `MAJOR.MINOR.PATCH` (three
+non-negative integers without leading zeros, signs, or suffixes).
+---
+pure func parse_semver(text: String) -> Result[String, String]:
+    triple: (String, String, String) ?= match text.split("."):
+        [major, minor, patch]: Ok((major, minor, patch))
+        _: Err("invalid version `${text}`: expected strict MAJOR.MINOR.PATCH (for example `0.1.0`)")
+
+    (major, minor, patch) = triple
+    _ ?= parse_semver_part(major)
+    _ ?= parse_semver_part(minor)
+    _ ?= parse_semver_part(patch)
+    Ok(text)
+
+
+---
+Parses a standard `<name>-<version>.blorpkg` filename, validating that `<name>`
+is a non-keyword Blorp package identifier and `<version>` is strict SemVer.
+---
+pure func parse_archive_filename(filename: String) -> Result[ArchiveFilename, String]:
+    stem ?= filename
+        .strip_suffix(ARCHIVE_SUFFIX)
+        .to_result(
+            "invalid package archive filename `${filename}`: expected `<name>-<version>.blorpkg`"
+        )
+
+    split_pair ?= stem
+        .split_once("-")
+        .to_result(
+            "invalid package archive filename `${filename}`: expected `<name>-<version>.blorpkg`"
+        )
+
+    (name, version_text) = split_pair
+
+    _: Void ?= if is_valid_package_name(name).not():
+        Err(
+            "invalid package name `${name}` in `${filename}`: use lowercase letters, digits, and underscores starting with a letter (not a keyword)"
+        )
+    else:
+        Ok(void)
+
+    version ?= parse_semver(version_text)
+    Ok({ name = name, version = version })
+
+
+private pure func is_safe_path_segment(segment: String) -> Result[Void, String]:
+    len = segment.byte_length()
+
+    if len == 0:
+        Err("invalid path segment: empty segment")
+    else if (segment == ".").or(segment == ".."):
+        Err("invalid path segment `${segment}`: relative traversal is not allowed")
+    else if segment.starts_with("."):
+        Err("hidden file or directory `${segment}` is not allowed in a package")
+    else:
+        var failure: Option[String] = None
+
+        for i in 0..len:
+            match segment.byte_at(i):
+                Some(b):
+                    is_digit = (b >= ZERO_BYTE).and(b <= NINE_BYTE)
+                    is_lower = (b >= LOWER_A_BYTE).and(b <= LOWER_Z_BYTE)
+                    is_upper = (b >= UPPER_A_BYTE).and(b <= UPPER_Z_BYTE)
+
+                    is_punct = (b == DOT_BYTE)
+                        .or(b == UNDERSCORE_BYTE)
+                        .or(b == HYPHEN_BYTE)
+
+                    if (
+                        is_digit
+                            .or(is_lower)
+                            .or(is_upper)
+                            .or(is_punct)
+                            .not()
+                    ):
+                        failure = Some(
+                            "path segment `${segment}` contains disallowed characters; use printable ASCII letters, digits, `.`, `_`, or `-`"
+                        )
+
+                        break
+                None:
+                    failure = Some("invalid path segment `${segment}`")
+                    break
+
+        match failure:
+            Some(err): Err(err)
+            None: Ok(void)
+
+
+---
+Validates one relative file path inside a package archive against the strict
+ASCII, depth, hidden-file, and `.brp`/`.md` allowlist rules.
+---
+pure func validate_package_path(relpath: String) -> Result[Void, String]:
+    if relpath.is_empty():
+        Err("package file path cannot be empty")
+    else if relpath.starts_with("/"):
+        Err("package file path `${relpath}` must be relative, not absolute")
+    else if relpath.ends_with("/"):
+        Err("invalid path `${relpath}`: trailing `/` is not allowed")
+    else if relpath.contains("\\"):
+        Err("invalid path `${relpath}`: backslashes are not allowed; use `/`")
+    else:
+        segments = relpath.split("/")
+
+        if segments.length() > MAX_PACKAGE_DEPTH:
+            Err(
+                "package file path `${relpath}` exceeds maximum depth of ${MAX_PACKAGE_DEPTH} segments"
+            )
+        else:
+            var seg_failure: Option[String] = None
+
+            for seg in segments:
+                match is_safe_path_segment(seg):
+                    Err(err):
+                        seg_failure = Some(err)
+                        break
+                    Ok(_):
+                        void
+
+            match seg_failure:
+                Some(err):
+                    Err(err)
+                None:
+                    if segments.length() == 1:
+                        if relpath.ends_with(MD_SUFFIX):
+                            Ok(void)
+                        else if relpath.ends_with(BRP_SUFFIX):
+                            Err(
+                                "Blorp source file `${relpath}` must live under `src/`, not at the package root"
+                            )
+                        else:
+                            Err(
+                                "unsupported file `${relpath}`: packages may contain only .brp and .md files"
+                            )
+                    else:
+                        first = segments.get_or(0, "")
+                        last = segments.get_or(segments.length() - 1, "")
+
+                        if first != SRC_SEGMENT:
+                            Err(
+                                "file `${relpath}` must live under `src/` (only top-level `.md` files may sit at the package root)"
+                            )
+                        else if (
+                            last
+                                .to_ascii_lowercase()
+                                .ends_with(TEST_BRP_SUFFIX)
+                        ):
+                            Err("test file `${relpath}` cannot be included in a package archive")
+                        else if (
+                            last
+                                .ends_with(BRP_SUFFIX)
+                                .or(last.ends_with(MD_SUFFIX))
+                        ):
+                            Ok(void)
+                        else:
+                            Err(
+                                "unsupported file `${relpath}`: packages may contain only .brp and .md files"
+                            )
+
+
+private pure func record_dir_prefixes(
+    relpath: String,
+    seen_dirs: Dict[String, String]
+) -> Result[Dict[String, String], String]:
+    segments = relpath.split("/")
+    var dirs = seen_dirs
+    var prefix: String = ""
+    var failure: Option[String] = None
+
+    for idx in 0..(segments.length() - 1):
+        seg = segments.get_or(idx, "")
+
+        prefix = if idx == 0:
+            seg
+        else:
+            "${prefix}/${seg}"
+
+        lower_dir = prefix.to_ascii_lowercase()
+
+        match dirs.get(lower_dir):
+            Some(existing_dir):
+                if existing_dir != prefix:
+                    failure = Some(
+                        "case-insensitive directory collision between `${existing_dir}` and `${prefix}`"
+                    )
+
+                    break
+            None:
+                dirs = dirs.set(lower_dir, prefix)
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(dirs)
+
+
+private pure func check_file_dir_clashes(
+    files: List[PackageFile],
+    seen_dirs: Dict[String, String]
+) -> Result[Void, String]:
+    var clash: Option[String] = None
+
+    for file in files:
+        match seen_dirs.get(file.relpath.to_ascii_lowercase()):
+            Some(dir_orig):
+                clash = Some(
+                    "package file `${file.relpath}` collides with directory prefix `${dir_orig}/`"
+                )
+
+                break
+            None:
+                void
+
+        if is_src_brp(file.relpath):
+            match file.relpath.strip_suffix(BRP_SUFFIX):
+                Some(stem):
+                    match seen_dirs.get(stem.to_ascii_lowercase()):
+                        Some(dir_orig):
+                            clash = Some(
+                                "`${file.relpath}` sits beside directory `${dir_orig}/`, making module imports ambiguous"
+                            )
+
+                            break
+                        None:
+                            void
+                None:
+                    void
+
+    match clash:
+        Some(err): Err(err)
+        None: Ok(void)
+
+
+private pure func validate_package_file_set(files: List[PackageFile]) -> Result[Void, String]:
+    _: Void ?= if files.is_empty():
+        Err("package archive must contain at least one .brp source file under `src/`")
+    else if files.length() > MAX_PACKAGE_FILES:
+        Err(
+            "package contains ${files.length()} files, exceeding the limit of ${MAX_PACKAGE_FILES} files"
+        )
+    else:
+        Ok(void)
+
+    var has_brp: Bool = False
+    var seen_files: Dict[String, String] = empty()
+    var seen_dirs: Dict[String, String] = empty()
+    var failure: Option[String] = None
+
+    for file in files:
+        match validate_package_path(file.relpath):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok(_):
+                if (
+                    file.text
+                        .to_bytes()
+                        .index_of_byte(NUL_BYTE, 0)
+                        .is_some()
+                ):
+                    failure = Some("package file `${file.relpath}` contains a NUL byte")
+                    break
+
+                if is_src_brp(file.relpath):
+                    has_brp = True
+
+                lower_path = file.relpath.to_ascii_lowercase()
+
+                match seen_files.get(lower_path):
+                    Some(existing):
+                        failure = if existing == file.relpath:
+                            Some("duplicate package file path `${file.relpath}`")
+                        else:
+                            Some(
+                                "case-insensitive path collision between `${existing}` and `${file.relpath}`"
+                            )
+
+                        break
+                    None:
+                        seen_files = seen_files.set(lower_path, file.relpath)
+
+                match record_dir_prefixes(file.relpath, seen_dirs):
+                    Err(err):
+                        failure = Some(err)
+                        break
+                    Ok(next_dirs):
+                        seen_dirs = next_dirs
+
+    _: Void ?= match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+    _: Void ?= if has_brp.not():
+        Err("package archive must contain at least one .brp source file under `src/`")
+    else:
+        Ok(void)
+
+    check_file_dir_clashes(files, seen_dirs)
+
+
+---
+Validates, sorts, and serializes `files` into a canonical `BLORPKG 1` archive,
+enforcing the 1 MiB byte cap and computing its SHA-256 digest.
+---
+pure func encode_package_archive(files: List[PackageFile]) -> Result[PackageArchive, String]:
+    _ ?= validate_package_file_set(files)
+
+    sorted = files.sort_by(pure func(file: PackageFile) -> String:
+        file.relpath
+    )
+
+    var total_bytes: Int = ARCHIVE_MAGIC_PREFIX.byte_length() + "${sorted.length()}\n".byte_length()
+
+    for file in sorted:
+        total_bytes = total_bytes + entry_encoded_bytes(file.relpath, file.text.byte_length())
+
+    if total_bytes > MAX_PACKAGE_ARCHIVE_BYTES:
+        Err(
+            "package archive size (${total_bytes} bytes) exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+        )
+    else:
+        var out: Bytes = "${ARCHIVE_MAGIC_PREFIX}${sorted.length()}\n".to_bytes()
+
+        for file in sorted:
+            len = file.text.byte_length()
+
+            out = (
+                out
+                + "${file.relpath}\n${len}\n".to_bytes()
+                + file.text.to_bytes()
+                + "\n".to_bytes()
+            )
+
+        Ok({
+            files = sorted,
+            encoded = out,
+            sha256_hex = out
+                .sha256()
+                .to_hex()
+        })
+
+
+private pure func read_line_text(
+    raw: Bytes,
+    offset: Int,
+    label: String
+) -> Result[(String, Int), String]:
+    nl ?= raw
+        .index_of_byte(LF_BYTE, offset)
+        .to_result("truncated `BLORPKG 1` archive while reading ${label}")
+
+    text ?= raw
+        .slice(offset, nl)
+        .to_text()
+        .to_result("invalid UTF-8 in `BLORPKG 1` archive while reading ${label}")
+
+    Ok((text, nl + 1))
+
+
+private pure func decode_archive_entry(
+    raw: Bytes,
+    offset: Int,
+    prev_path: Option[String]
+) -> Result[(PackageFile, Int), String]:
+    path_line ?= read_line_text(raw, offset, "file path")
+    (relpath, after_path) = path_line
+
+    _: Void ?= match prev_path:
+        Some(prev):
+            if relpath <= prev:
+                Err(
+                    "package archive entries are not strictly sorted: `${relpath}` follows `${prev}`"
+                )
+            else:
+                Ok(void)
+        None:
+            Ok(void)
+
+    len_line ?= read_line_text(raw, after_path, "byte length of `${relpath}`")
+    (len_text, after_len) = len_line
+
+    byte_len ?= parse_bounded_decimal_text(
+        len_text,
+        MAX_BYTE_LENGTH_DIGITS,
+        0,
+        MAX_PACKAGE_ARCHIVE_BYTES,
+        "byte length for `${relpath}`"
+    )
+
+    end_offset = after_len + byte_len
+
+    _: Void ?= if end_offset + 1 > raw.length():
+        Err("truncated `BLORPKG 1` archive inside `${relpath}`")
+    else if raw.get(end_offset) != Some(LF_BYTE):
+        Err("missing entry delimiter after `${relpath}` in `BLORPKG 1` archive")
+    else:
+        Ok(void)
+
+    payload = raw.slice(after_len, end_offset)
+
+    text ?= payload
+        .to_text()
+        .to_result("package file `${relpath}` is not valid UTF-8")
+
+    Ok(({ relpath = relpath, text = text }, end_offset + 1))
+
+
+---
+Parses and strictly validates a canonical `BLORPKG 1` byte stream, checking the
+1 MiB cap, sort order, canonical integers, UTF-8 / no-NUL payloads, and path
+collision rules.
+---
+pure func decode_package_archive(raw: Bytes) -> Result[PackageArchive, String]:
+    _: Void ?= if raw.length() > MAX_PACKAGE_ARCHIVE_BYTES:
+        Err(
+            "package archive size (${raw.length()} bytes) exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+        )
+    else if (
+        raw
+            .occurs_at(ARCHIVE_MAGIC_PREFIX.to_bytes(), 0)
+            .not()
+    ):
+        Err("invalid package archive: expected `BLORPKG 1` header")
+    else:
+        Ok(void)
+
+    count_line ?= read_line_text(raw, ARCHIVE_MAGIC_PREFIX.byte_length(), "file count")
+    (count_text, after_count) = count_line
+
+    file_count ?= parse_bounded_decimal_text(
+        count_text,
+        MAX_FILE_COUNT_DIGITS,
+        1,
+        MAX_PACKAGE_FILES,
+        "archive file count"
+    )
+
+    var offset = after_count
+    var prev_path: Option[String] = None
+    var files: List[PackageFile] = []
+    var failure: Option[String] = None
+
+    for _ in 0..file_count:
+        match decode_archive_entry(raw, offset, prev_path):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok((file, next_offset)):
+                prev_path = Some(file.relpath)
+                files = files.append(file)
+                offset = next_offset
+
+    _: Void ?= match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+    _: Void ?= if offset != raw.length():
+        Err("unexpected trailing bytes after `BLORPKG 1` archive entries")
+    else:
+        Ok(void)
+
+    _ ?= validate_package_file_set(files)
+
+    Ok({
+        files = files,
+        encoded = raw,
+        sha256_hex = raw
+            .sha256()
+            .to_hex()
+    })
+
+
+---
+Returns `True` when `files` contains the package entry module
+`src/<entry_name>.brp`.
+---
+pure func package_has_entry(files: List[PackageFile], entry_name: String) -> Bool:
+    target = "${SRC_PREFIX}${entry_name}${BRP_SUFFIX}"
+
+    files.any_match(pure func(file: PackageFile) -> Bool:
+        file.relpath == target
+    )
+
+
+---
+Returns the public top-level module names under `src/` (excluding internal
+`_`-prefixed modules), sorted in archive order, for error diagnostics.
+---
+pure func package_root_modules(files: List[PackageFile]) -> List[String]:
+    var modules: List[String] = []
+
+    for file in files:
+        match file.relpath.strip_prefix(SRC_PREFIX):
+            Some(rest):
+                if (
+                    rest
+                        .contains("/")
+                        .not()
+                        .and(
+                            rest
+                                .starts_with("_")
+                                .not()
+                        )
+                ):
+                    match rest.strip_suffix(BRP_SUFFIX):
+                        Some(stem):
+                            if is_valid_package_name(stem):
+                                modules = modules.append(stem)
+                        None:
+                            void
+            None:
+                void
+
+    modules
+
+
+---
+Filters a validated package's files to only its `.brp` Blorp source modules.
+---
+pure func source_files_only(files: List[PackageFile]) -> List[PackageFile]:
+    files.filter(pure func(file: PackageFile) -> Bool:
+        is_src_brp(file.relpath)
+    )
+
+
+private func read_bounded_from_reader(
+    path: Path,
+    input: Reader,
+    max_bytes: Int
+) -> Result[Bytes, PackageCollectError]:
+    var out: Bytes = from_list([])
+    var failure: Option[PackageCollectError] = None
+    var done: Bool = False
+
+    while done.not():
+        match input.read_chunk():
+            Err(err):
+                failure = Some(PackageIoError("could not read `${path}`: ${err}"))
+                done = True
+            Ok(None):
+                done = True
+            Ok(Some(chunk)):
+                if out.length() + chunk.length() > max_bytes:
+                    failure = Some(
+                        PackagePolicyError(
+                            "file `${path}` exceeds the package size limit of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+                        )
+                    )
+
+                    done = True
+                else:
+                    out = out + chunk
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(out)
+
+
+---
+Reads regular file `path` using bounded 64 KiB chunks, rejecting symlinks,
+directories, special files, and files larger than `max_bytes` before buffering
+past the limit.
+---
+func read_bounded_file(path: Path, max_bytes: Int) -> Result[Bytes, PackageCollectError]:
+    _: Void ?= match path.entry_kind():
+        Ok(Some(File)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(PackagePolicyError("`${path}` is a symbolic link, which packages do not allow"))
+        Ok(Some(Directory)):
+            Err(PackagePolicyError("`${path}` is a directory, not a regular file"))
+        Ok(Some(Other)):
+            Err(PackagePolicyError("`${path}` is not a regular file"))
+        Ok(None):
+            Err(PackageIoError("file `${path}` does not exist"))
+        Err(err):
+            Err(PackageIoError("could not inspect `${path}`: ${err}"))
+
+    if max_bytes < 0:
+        Err(
+            PackagePolicyError(
+                "file `${path}` exceeds the package size limit of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+            )
+        )
+    else:
+        reader(
+            path,
+            pure func(err) -> PackageCollectError:
+                PackageIoError("could not open `${path}`: ${err}")
+            ,
+            func(input: Reader) -> Result[Bytes, PackageCollectError]:
+                read_bounded_from_reader(path, input, max_bytes)
+        )
+
+
+private func read_package_entry(
+    child: Path,
+    relpath: String,
+    state: CollectState
+) -> Result[CollectState, PackageCollectError]:
+    _: Void ?= if state.files.length() >= MAX_PACKAGE_FILES:
+        Err(PackagePolicyError("package exceeds the limit of ${MAX_PACKAGE_FILES} files"))
+    else:
+        Ok(void)
+
+    _ ?= validate_package_path(relpath).map_err(pure func(err: String) -> PackageCollectError:
+        PackagePolicyError(err)
+    )
+
+    -- Minimum framing overhead for one entry: `<relpath>\n<1-digit-len>\n...\n`.
+    min_entry_overhead = relpath.byte_length() + 4
+    remaining = MAX_PACKAGE_ARCHIVE_BYTES - state.running_bytes - min_entry_overhead
+
+    raw ?= read_bounded_file(child, remaining)
+
+    _: Void ?= if (
+        raw
+            .index_of_byte(NUL_BYTE, 0)
+            .is_some()
+    ):
+        Err(PackagePolicyError("package file `${relpath}` contains a NUL byte"))
+    else:
+        Ok(void)
+
+    text ?= raw
+        .to_text()
+        .to_result(
+            PackageCollectError.PackagePolicyError("package file `${relpath}` is not valid UTF-8")
+        )
+
+    next_running = state.running_bytes + entry_encoded_bytes(relpath, raw.length())
+
+    if next_running > MAX_PACKAGE_ARCHIVE_BYTES:
+        Err(
+            PackagePolicyError(
+                "package archive size exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+            )
+        )
+    else:
+        Ok({
+            files = state.files.append({ relpath = relpath, text = text }),
+            running_bytes = next_running
+        })
+
+
+private func collect_src_directory(
+    dir: Path,
+    rel_prefix: String,
+    depth: Int,
+    strict: Bool,
+    state: CollectState
+) -> Result[CollectState, PackageCollectError]:
+    _: Void ?= if depth > MAX_PACKAGE_DEPTH:
+        Err(
+            PackagePolicyError(
+                "directory `${rel_prefix}` is too deep: files inside it would exceed the maximum depth of ${MAX_PACKAGE_DEPTH} segments"
+            )
+        )
+    else:
+        Ok(void)
+
+    entries ?= dir
+        .list_directory()
+        .map_err(pure func(err) -> PackageCollectError:
+            PackageIoError("could not list directory `${dir}`: ${err}")
+        )
+
+    if strict.and(entries.is_empty()):
+        Err(PackagePolicyError("unexpected empty directory `${rel_prefix}` in package"))
+    else:
+        var acc = state
+        var failure: Option[PackageCollectError] = None
+
+        for entry in entries:
+            child_rel = "${rel_prefix}/${entry.name}"
+
+            if (
+                strict
+                    .not()
+                    .and(entry.name.starts_with("."))
+            ):
+                void
+            else:
+                match entry.name.to_path():
+                    Err(err):
+                        failure = Some(
+                            PackagePolicyError("invalid path segment `${entry.name}`: ${err}")
+                        )
+
+                        break
+                    Ok(seg):
+                        child = path_ops.join(dir, seg)
+
+                        match entry.kind:
+                            File:
+                                if (
+                                    strict
+                                        .not()
+                                        .and(
+                                            entry.name
+                                                .to_ascii_lowercase()
+                                                .ends_with(TEST_BRP_SUFFIX)
+                                        )
+                                ):
+                                    void
+                                else:
+                                    match read_package_entry(child, child_rel, acc):
+                                        Err(err):
+                                            failure = Some(err)
+                                            break
+                                        Ok(next):
+                                            acc = next
+                            Directory:
+                                match is_safe_path_segment(entry.name):
+                                    Err(err):
+                                        failure = Some(PackagePolicyError(err))
+                                        break
+                                    Ok(_):
+                                        match collect_src_directory(
+                                            child,
+                                            child_rel,
+                                            depth + 1,
+                                            strict,
+                                            acc
+                                        ):
+                                            Err(err):
+                                                failure = Some(err)
+                                                break
+                                            Ok(next):
+                                                acc = next
+                            Symlink:
+                                failure = Some(
+                                    PackagePolicyError(
+                                        "symbolic link `${child_rel}` is not allowed inside a package"
+                                    )
+                                )
+
+                                break
+                            Other:
+                                failure = Some(
+                                    PackagePolicyError(
+                                        "unsupported non-file entry `${child_rel}` inside a package"
+                                    )
+                                )
+
+                                break
+
+        match failure:
+            Some(err): Err(err)
+            None: Ok(acc)
+
+
+private func collect_root_entry(
+    root: Path,
+    name: String,
+    kind: EntryKind,
+    strict: Bool,
+    acc: CollectState
+) -> Result[CollectState, PackageCollectError]:
+    if name == SRC_SEGMENT:
+        Ok(acc)
+    else if (
+        strict
+            .not()
+            .and(
+                name
+                    .starts_with(".")
+                    .or(
+                        name
+                            .ends_with(MD_SUFFIX)
+                            .not()
+                    )
+            )
+    ):
+        Ok(acc)
+    else:
+        match name.to_path():
+            Err(err):
+                Err(PackagePolicyError("invalid path segment `${name}`: ${err}"))
+            Ok(seg):
+                child = path_ops.join(root, seg)
+
+                match kind:
+                    File:
+                        read_package_entry(child, name, acc)
+                    Symlink:
+                        Err(
+                            PackagePolicyError(
+                                "symbolic link `${name}` is not allowed inside a package"
+                            )
+                        )
+                    Directory:
+                        if strict:
+                            Err(
+                                PackagePolicyError(
+                                    "unexpected directory `${name}` in cached package (only `src/` is allowed)"
+                                )
+                            )
+                        else:
+                            Ok(acc)
+                    Other:
+                        if strict:
+                            Err(PackagePolicyError("unsupported entry `${name}` inside a package"))
+                        else:
+                            Ok(acc)
+
+
+private func collect_package_dir(
+    root: Path,
+    strict: Bool
+) -> Result[PackageArchive, PackageCollectError]:
+    _: Void ?= match root.entry_kind():
+        Ok(Some(Directory)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(PackagePolicyError("package root `${root}` cannot be a symbolic link"))
+        Ok(Some(File | Other)):
+            Err(PackagePolicyError("package root `${root}` is not a directory"))
+        Ok(None):
+            Err(PackageIoError("package directory `${root}` does not exist"))
+        Err(err):
+            Err(PackageIoError("could not inspect package directory `${root}`: ${err}"))
+
+    src_seg ?= SRC_SEGMENT
+        .to_path()
+        .map_err(pure func(err) -> PackageCollectError:
+            PackagePolicyError("invalid `src` path: ${err}")
+        )
+
+    src_dir = path_ops.join(root, src_seg)
+
+    _: Void ?= match src_dir.entry_kind():
+        Ok(Some(Directory)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(
+                PackagePolicyError(
+                    "package `src/` directory `${src_dir}` cannot be a symbolic link"
+                )
+            )
+        Ok(Some(File | Other)):
+            Err(PackagePolicyError("package `${src_dir}` is not a directory"))
+        Ok(None):
+            Err(PackagePolicyError("package at `${root}` is missing its `src/` directory"))
+        Err(err):
+            Err(PackageIoError("could not inspect `${src_dir}`: ${err}"))
+
+    root_entries ?= root
+        .list_directory()
+        .map_err(pure func(err) -> PackageCollectError:
+            PackageIoError("could not list directory `${root}`: ${err}")
+        )
+
+    var acc: CollectState = { files = [], running_bytes = MIN_ARCHIVE_HEADER_BYTES }
+    var failure: Option[PackageCollectError] = None
+
+    for entry in root_entries:
+        match collect_root_entry(root, entry.name, entry.kind, strict, acc):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok(next):
+                acc = next
+
+    _: Void ?= match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+    final_state ?= collect_src_directory(src_dir, SRC_SEGMENT, 2, strict, acc)
+
+    encode_package_archive(final_state.files).map_err(pure func(err: String) -> PackageCollectError:
+        PackagePolicyError(err)
+    )
+
+
+---
+Collects a local package directory into a canonical `BLORPKG 1` archive,
+including `src/**/*.brp` (skipping `*.test.brp` and dotfiles), `src/**/*.md`,
+and top-level regular non-hidden `*.md` files while rejecting symlinks and stray
+files under `src/`.
+---
+func collect_local_package(root: Path) -> Result[PackageArchive, PackageCollectError]:
+    collect_package_dir(root, False)
+
+
+---
+Strictly validates a cached or vendored package directory into a canonical
+`BLORPKG 1` archive, rejecting any dotfile, `*.test.brp`, symlink, empty
+directory, or file outside the strict allowlist.
+---
+func collect_strict_package_dir(root: Path) -> Result[PackageArchive, PackageCollectError]:
+    collect_package_dir(root, True)

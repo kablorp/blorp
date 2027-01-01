@@ -1,0 +1,216 @@
+---
+JSON Web Tokens (RFC 7519) signed with HMAC-SHA-256, `HS256`, and no other algorithm:
+`to_jwt` issues one that expires, and `to_verified_claims` checks one, both under a `JwtKey`
+that `to_jwt_key` makes once, when the server starts.
+
+A token is signed, not encrypted: whoever holds it can read its claims. It is good until its
+`exp`, so a sign-out that must take effect sooner needs a list on the server.
+
+The claims are not checked beyond `exp` and `nbf`. Where one key serves several kinds of
+token or several services, check `iss`, `aud` or a claim of your own.
+
+Not here: other algorithms, encrypted tokens (JWE), key sets (JWKS) and leeway for a clock
+that differs from the issuer's.
+
+Import it as `jwt: to_jwt_key, to_jwt, to_verified_claims`.
+---
+import:
+    _base: Int, String, Option(Some, None), Result(Ok, Err), Stringable
+    base64: to_base64_url, from_base64_url
+    bytes: Bytes, String methods, to_text
+    dict: Dict
+    json: Json(Object, Number), get_text, integer, number_int, parse, render
+    sha256: hmac_sha256, to_bytes, verify_hmac_sha256
+    string: String methods
+    time: Instant, to_unix_seconds
+
+
+---
+A key that signs and checks tokens: at least 32 bytes, kept secret.
+---
+union JwtKey:
+    private Underlying(Bytes)
+
+
+---
+Why `to_verified_claims` refused a token. Refuse the request whichever it is; `Expired`
+is the one a client can mend by itself, by signing in again.
+---
+fixed union JwtError:
+    -- Not three base64url segments without `=`, a header or payload that is not a JSON
+    -- object with each name once, or an `nbf` that is not a whole number. Send the token
+    -- alone, without `Bearer `.
+    Malformed
+    -- The tag is this key's HS256, but the header's `alg` is not exactly `HS256`, or it
+    -- has `crit`. Have the issuer sign with HS256 and no critical extensions.
+    UnsupportedAlgorithm
+    -- The token was signed under another key or signed with another algorithm, or changed
+    -- since. Check that the issuer signs with HS256 under this secret, byte for byte.
+    BadSignature
+    -- No `exp` that is a whole number of seconds since 1970, written in digits only:
+    -- `2e6` and `2.0` are not read. Have the issuer set one.
+    MissingExpiry
+    -- `exp` is now or past. Issue a new token.
+    Expired
+    -- `nbf` is in the future. Wait, or check the clocks of both machines.
+    NotYetValid
+
+
+implements Stringable for JwtError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Malformed:
+                "the token is not a well-formed JWT: send three base64url parts with no = and a dot between each, without Bearer; the first two are JSON objects that write each name once and do not nest too deeply, and nbf, if present, is a whole number written in digits only"
+            UnsupportedAlgorithm:
+                "the token's header does not ask for plain HS256: sign with alg HS256 and no crit"
+            BadSignature:
+                "the token's signature does not match: it was signed with another key or with another algorithm, or changed since"
+            MissingExpiry:
+                "the token has no expiry: exp must be a whole number of seconds since 1970, written in digits only"
+            Expired:
+                "the token has expired: issue a new one"
+            NotYetValid:
+                "the token is not valid yet: its nbf is in the future; check both machines' clocks"
+
+
+-- RFC 7518, section 3.2: a key for HS256 is at least as long as its 256-bit tag.
+private MINIMUM_KEY_BYTES: Int = 32
+private ALGORITHM: String = "HS256"
+
+
+-- The first segment of every token made here.
+private ENCODED_HEADER: String = "{\"alg\":\"${ALGORITHM}\",\"typ\":\"JWT\"}"
+    .to_bytes()
+    .to_base64_url()
+
+
+---
+The key `secret` is. None when it is shorter than 32 bytes.
+
+Make one with `random_bytes(32)` and keep it in the server's configuration. A password is
+not a key.
+---
+pure func to_jwt_key(secret: Bytes) -> Option[JwtKey]:
+    if secret.length() >= MINIMUM_KEY_BYTES:
+        Some(Underlying(secret))
+    else:
+        None
+
+
+---
+A token that carries `claims` until `expires`, signed under `key`. Its `exp` claim is
+`expires` in whole seconds, rounded down, and replaces one in `claims`.
+
+`to_verified_claims` refuses the token if `claims` has an `nbf` that is not a whole number,
+or nests deeper than `json.parse` reads.
+---
+pure func to_jwt(claims: Dict[String, Json], expires: Instant, key: JwtKey) -> String:
+    match key:
+        Underlying(secret):
+            payload = Object(claims.set("exp", integer(expires.to_unix_seconds())))
+                .render()
+                .to_bytes()
+                .to_base64_url()
+
+            signing_input = "${ENCODED_HEADER}.${payload}"
+
+            tag = secret
+                .hmac_sha256(signing_input.to_bytes())
+                .to_bytes()
+
+            "${signing_input}.${tag.to_base64_url()}"
+
+
+-- The members of the JSON object that `data` spells. `json.parse` refuses a name written
+-- twice, so no two readers of a token can take different values for one name.
+private pure func to_object(data: Bytes) -> Option[Dict[String, Json]]:
+    match data.to_text():
+        None:
+            None
+        Some(text):
+            match parse(text):
+                Ok(Object(members)): Some(members)
+                _: None
+
+
+-- A NumericDate (RFC 7519, section 2) that is a whole number; a fraction or an exponent
+-- is not read.
+private pure func to_whole_seconds(claim: Json) -> Option[Int]:
+    match claim:
+        Number(lexeme): lexeme.number_int()
+        _: None
+
+
+-- The claims of a payload whose tag and header have been checked, if `now` is within their times.
+private pure func claims_at(payload: Bytes, now: Instant) -> Result[Json, JwtError]:
+    match to_object(payload):
+        None:
+            Err(Malformed)
+        Some(claims):
+            current = now.to_unix_seconds()
+
+            match (
+                claims
+                    .get("exp")
+                    .and_then(to_whole_seconds)
+            ):
+                None:
+                    Err(MissingExpiry)
+                Some(expiry):
+                    if current >= expiry:
+                        Err(Expired)
+                    else:
+                        match claims.get("nbf"):
+                            None:
+                                Ok(Object(claims))
+                            Some(claim):
+                                match to_whole_seconds(claim):
+                                    None:
+                                        Err(Malformed)
+                                    Some(start):
+                                        if current < start:
+                                            Err(NotYetValid)
+                                        else:
+                                            Ok(Object(claims))
+
+
+---
+The claims of `token`, a JSON object, when it is an HS256 token signed under `key` that has
+not expired at `now`; otherwise why it is refused. `token` is the token alone, without
+`Bearer `.
+
+The header's algorithm is required to be `HS256` and never chooses how the token is
+checked. The header and payload are parsed only once the signature matches. A token
+expires at the start of its `exp` second.
+---
+pure func to_verified_claims(token: String, key: JwtKey, now: Instant) -> Result[Json, JwtError]:
+    match token.split("."):
+        [header, payload, tag]:
+            match (key, from_base64_url(header), from_base64_url(payload), from_base64_url(tag)):
+                (Underlying(secret), Ok(header_bytes), Ok(payload_bytes), Ok(tag_bytes)):
+                    if (
+                        secret
+                            .verify_hmac_sha256("${header}.${payload}".to_bytes(), tag_bytes)
+                            .not()
+                    ):
+                        Err(BadSignature)
+                    else:
+                        match to_object(header_bytes):
+                            None:
+                                Err(Malformed)
+                            Some(parameters):
+                                -- `crit` (RFC 7515, section 4.1.11) names extensions that
+                                -- a reader must understand, and none is understood here.
+                                if (
+                                    parameters
+                                        .get("alg")
+                                        .and_then(get_text)
+                                    != Some(ALGORITHM)
+                                ).or(parameters.contains("crit")):
+                                    Err(UnsupportedAlgorithm)
+                                else:
+                                    claims_at(payload_bytes, now)
+                _:
+                    Err(Malformed)
+        _:
+            Err(Malformed)

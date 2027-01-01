@@ -1,0 +1,2901 @@
+---
+Comprehensive permission checking soundness and diagnostic tests (Landing C3):
+- builtin effects from the compiler's table & LD9 impure user builtin ban
+- default-deny for each active permission but AudioOutput (the audio e2e suite's)
+  & multi-permission errors
+- allow in all 6 positions & C4 ?= non-leaking continuation
+- disallow narrowing, nesting, outside allow, inactive, ScopedTo(EMPTY) vs Unscoped
+- syntactic nested allow (direct, if, loop, disallow, after ?=)
+- Option 2 non-escalation & located call-chain notes
+- dataflow: pure-returning-impure, list.map, curried factories, stored HOF,
+  generic id[T] & var x: T, ReadCapture, ReadConstant, RunFor, Match,
+  ConstructRecord/ReadRecordField/UpdateRecord + mixed-callback record note,
+  concurrent: RunTask/JoinTasks, lent resources, RuntimeFault,
+  param invoked inside allow, --test-suite callbacks, @tail_recursive RecurWith,
+  reassigned carried loop, scoped resource inside allow
+- traits & generics: ConsoleSink vs FileSink, MethodCallable, returned lambdas,
+  List[T] receiver, scoped trait calls + GenericTraitReceiverNote, TraitDefault,
+  mutual recursion
+- placement bans: library modules, pure func, pure lambda, concurrent: task
+---
+import:
+    list as lists
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT: String = "blorp/build/permission_tests/main.brp"
+
+private HELPER_PATH: String = "blorp/build/permission_tests/helper.brp"
+
+
+private test func check_with_overrides(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, String]:
+    overrides = [{ path = ROOT, contents = source }].concat(extra)
+
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        overrides,
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Err(_):
+            Err("source load rejected")
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_): Ok(void)
+                Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private test func accepts_with(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, TestFailure]:
+    match check_with_overrides(source, extra):
+        Ok(_): Ok(void)
+        Err(rendered): testing.fail("unexpectedly rejected:\n${rendered}")
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    accepts_with(source, [])
+
+
+private test func rejects_containing(
+    source: String,
+    extra: List[SourceFile],
+    expected_parts: List[String]
+) -> Result[Void, TestFailure]:
+    match check_with_overrides(source, extra):
+        Ok(_):
+            testing.fail("unexpectedly accepted:\n${source}")
+        Err(rendered):
+            missing = expected_parts.filter(pure func(part: String) -> Bool:
+                find_text(rendered, part, 0).is_none()
+            )
+
+            if missing.is_empty():
+                Ok(void)
+            else:
+                testing.fail(
+                    missing
+                        .map(pure func(part: String) -> String:
+                            "missing [${part}] in:\n${rendered}"
+                        )
+                        .join("\n")
+                )
+
+
+private test func rejects(
+    source: String,
+    expected_parts: List[String]
+) -> Result[Void, TestFailure]:
+    rejects_containing(source, [], expected_parts)
+
+
+-- 1. Builtin effects & LD9 impure user builtin ban
+
+
+-- 2. Default-deny for each active permission & multi-permission error
+
+
+-- 3. All 6 allow positions & C4 ?= non-leaking continuation
+
+
+-- 4. Disallow & nesting rules
+
+
+-- 5. Option 2 non-escalation & located call-chain notes
+
+
+-- 6. Dataflow soundness (factories, list.map, HOFs, captures, constants, loops, records)
+
+
+-- 7. Lent resources & RuntimeFault
+
+
+-- 8. Traits, generics, TraitDefault, MethodCallable, mutual recursion, @tail_recursive
+
+
+-- 9. Placement bans (library, pure func, pure lambda, concurrent: task) & --test-suite
+
+
+-- 10. Soundness regression tests (review blockers B1-B7 & UpdateRecord / mixed record)
+
+
+test "an impure stdlib builtin takes its effect from the compiler's table":
+    lib_source = "import:\n    _base: Int, Result, String\nfunc bad(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\")\n"
+    -- Test via a non-underscore library module so the loader allows importing it.
+    root_allowed = "import:\n    test_table_effect: bad\nfunc main() -> Int:\n    allow FileRead:\n        ignored = bad(\"a\")\n    0\n"
+
+    -- A library's public function needs a clause to be granted.
+    guarded_source = lib_source.replace("    builtin(", "    guarded by FileRead\n\n    builtin(")
+
+    assert accepts_with(root_allowed, [
+        { path = "${LIBRARY_ROOT}/test_table_effect.brp", contents = guarded_source }
+    ])
+
+    assert rejects_containing(
+        "import:\n    test_table_effect: bad\nfunc main() -> Int:\n    ignored = bad(\"a\")\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_table_effect.brp", contents = lib_source }],
+        ["`bad` requires permission `FileRead`, which is not allowed here"]
+    )
+
+
+test "user module cannot declare impure builtin":
+    fs_user = "func bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\")\nfunc main() -> Int:\n    0\n"
+    print_user = "func bad(s: String) -> Void:\n    builtin(\"string.print\")\nfunc main() -> Int:\n    0\n"
+    fault_user = "func bad(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\")\nfunc main() -> Int:\n    0\n"
+    simulate_user = "func bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\")\nfunc main() -> Int:\n    0\n"
+
+    assert rejects(fs_user, [
+        "error: builtin \"fs.read_text\" can only be declared in the standard library",
+        "help: call the standard library function that provides it"
+    ])
+
+    assert rejects(print_user, [
+        "error: builtin \"string.print\" can only be declared in the standard library"
+    ])
+
+    assert rejects(fault_user, [
+        "error: builtin \"process.fault\" can only be declared in the standard library"
+    ])
+
+    assert rejects(simulate_user, [
+        "2:13: error: builtin \"concurrency.simulate\" can only be declared in the standard library"
+    ])
+
+
+-- The accepting side of LD9: a library module declares a pure builtin.
+test "library module may declare a pure builtin":
+    pure_library = "import:\n    _base: Int, String\npure func my_length(text: String) -> Int:\n    builtin(\"string.codepoint_length\")\n"
+
+    assert accepts_with(
+        "import:\n    test_pure_ok: my_length\nfunc main() -> Int:\n    my_length(\"abc\")\n",
+        [{ path = "${LIBRARY_ROOT}/test_pure_ok.brp", contents = pure_library }]
+    )
+
+
+test "default-deny covers each active permission but AudioOutput, whose e2e suite covers it":
+    console_bad = "func main() -> Int:\n    print(\"hi\")\n    0\n"
+    console_ok = "func main() -> Int:\n    allow Console:\n        print(\"hi\")\n    0\n"
+    term_bad = "import:\n    terminal/input: terminal_size\nfunc main() -> Int:\n    ignored = terminal_size()\n    0\n"
+    term_ok = "import:\n    terminal/input: terminal_size\nfunc main() -> Int:\n    allow Terminal:\n        ignored = terminal_size()\n    0\n"
+    read_bad = "import:\n    files/entry: entry_kind\n    path: to_path\nfunc main() -> Int:\n    match \"/tmp\".to_path():\n        Ok(p):\n            ignored = entry_kind(p)\n            0\n        Err(_): 1\n"
+    read_ok = "import:\n    files/entry: entry_kind\n    path: to_path\nfunc main() -> Int:\n    allow FileRead(files/entry.entry_kind):\n        match \"/tmp\".to_path():\n            Ok(p):\n                ignored = entry_kind(p)\n                0\n            Err(_): 1\n"
+    write_bad = "import:\n    files/remove_file: remove_file\n    path: to_path\nfunc main() -> Int:\n    match \"/tmp/nope\".to_path():\n        Ok(p):\n            ignored = remove_file(p)\n            0\n        Err(_): 1\n"
+    write_ok = "import:\n    files/remove_file: remove_file\n    path: to_path\nfunc main() -> Int:\n    allow FileWrite(files/remove_file.remove_file):\n        match \"/tmp/nope\".to_path():\n            Ok(p):\n                ignored = remove_file(p)\n                0\n            Err(_): 1\n"
+    proc_bad = "import:\n    process: find_program\nfunc main() -> Int:\n    ignored = find_program(\"sh\")\n    0\n"
+    proc_ok = "import:\n    process: find_program\nfunc main() -> Int:\n    allow Process(process.find_program):\n        ignored = find_program(\"sh\")\n    0\n"
+    env_bad = "import:\n    environment/current_directory: get_current_directory\nfunc main() -> Int:\n    ignored = get_current_directory()\n    0\n"
+    env_ok = "import:\n    environment/current_directory: get_current_directory\nfunc main() -> Int:\n    allow Environment:\n        ignored = get_current_directory()\n    0\n"
+    clock_bad = "import:\n    time: elapsed\nfunc main() -> Int:\n    ignored = elapsed()\n    0\n"
+    clock_ok = "import:\n    time: elapsed\nfunc main() -> Int:\n    allow Clock:\n        ignored = elapsed()\n    0\n"
+    rand_bad = "import:\n    random: random_seed\nfunc main() -> Int:\n    ignored = random_seed()\n    0\n"
+    rand_ok = "import:\n    random: random_seed\nfunc main() -> Int:\n    allow Random:\n        ignored = random_seed()\n    0\n"
+    net_imports = "import:\n    network/ip_address: LOOPBACK_IPV4\n    network/tcp: ConnectError, Connection, connection\n    time: seconds\n"
+    net_call = "connection(LOOPBACK_IPV4, 8080, seconds(1), pure func(error: ConnectError) -> Int: 1, func(conn: Connection) -> Result[Int, Int]: Ok(0))"
+    net_bad = net_imports + "func main() -> Int:\n    ignored = ${net_call}\n    0\n"
+
+    net_ok = (
+        net_imports
+        + "func main() -> Int:\n    allow Network(network/tcp.connection):\n        ignored = ${net_call}\n    0\n"
+    )
+
+    assert rejects(console_bad, [
+        "2:5: error: `print` requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+    assert accepts(console_ok)
+
+    assert rejects(term_bad, [
+        "error: `terminal_size` requires permission `Terminal(terminal/input.terminal_size)`, which is not allowed here",
+        "help: wrap this call in `allow Terminal(terminal/input.terminal_size):`, or `allow Terminal:` for every Terminal operation"
+    ])
+
+    assert accepts(term_ok)
+
+    assert rejects(read_bad, [
+        "error: `entry_kind` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
+        "help: wrap this call in `allow FileRead(files/entry.entry_kind):`, or `allow FileRead:` for every FileRead operation"
+    ])
+
+    assert accepts(read_ok)
+
+    assert rejects(write_bad, [
+        "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is not allowed here",
+        "help: wrap this call in `allow FileWrite(files/remove_file.remove_file):`, or `allow FileWrite:` for every FileWrite operation"
+    ])
+
+    assert accepts(write_ok)
+
+    assert rejects(proc_bad, [
+        "error: `find_program` requires permission `Process(process.find_program)`, which is not allowed here",
+        "help: wrap this call in `allow Process(process.find_program):`, or `allow Process:` for every Process operation"
+    ])
+
+    assert accepts(proc_ok)
+
+    assert rejects(env_bad, [
+        "error: `get_current_directory` requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here",
+        "help: wrap this call in `allow Environment(environment/current_directory.get_current_directory):`, or `allow Environment:` for every Environment operation"
+    ])
+
+    assert accepts(env_ok)
+
+    assert rejects(clock_bad, [
+        "error: `elapsed` requires permission `Clock(time.elapsed)`, which is not allowed here",
+        "help: wrap this call in `allow Clock(time.elapsed):`, or `allow Clock:` for every Clock operation"
+    ])
+
+    assert accepts(clock_ok)
+
+    assert rejects(rand_bad, [
+        "error: `random_seed` requires permission `Random(random.random_seed)`, which is not allowed here",
+        "help: wrap this call in `allow Random(random.random_seed):`, or `allow Random:` for every Random operation"
+    ])
+
+    assert accepts(rand_ok)
+
+    assert rejects(net_bad, [
+        "6:15: error: `connection` requires permission `Network(network/tcp.connection)`, which is not allowed here",
+        "help: wrap this call in `allow Network(network/tcp.connection):`, or `allow Network:` for every Network operation"
+    ])
+
+    assert accepts(net_ok)
+
+
+-- A gateway's canonical `module/path.func` name is the `blorp.toml` spelling and
+-- an `allow` item names a gateway the same way, so the help prints an item that
+-- compiles when pasted, in a scope that imports the gateway's module or not.
+test "the help for a missing gateway permission lists the gateway, which allow accepts":
+    suggestion = "allow FileWrite(files/write.write_text):"
+
+    direct_bad =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ignored = write_text(path, "hi")
+        |            0
+        |        Err(_): 1
+        |
+
+    direct_ok =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ${suggestion}
+        |                ignored = write_text(path, "hi")
+        |                0
+        |        Err(_): 1
+        |
+
+    helper_source =
+        |import:
+        |    files/write: WriteError, write_text
+        |    path: Path
+        |
+        |func save(path: Path) -> Result[Void, WriteError]:
+        |    write_text(path, "hi")
+        |
+
+    helper: SourceFile = { path = HELPER_PATH, contents = helper_source }
+
+    through_helper_bad =
+        |import:
+        |    ./helper: save
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ignored = save(path)
+        |            0
+        |        Err(_): 1
+        |
+
+    through_helper_ok =
+        |import:
+        |    ./helper: save
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ${suggestion}
+        |                ignored = save(path)
+        |                0
+        |        Err(_): 1
+        |
+
+    -- A bare function name is no gateway name, in or out of scope.
+    through_helper_named = through_helper_ok.replace(suggestion, "allow FileWrite(write_text):")
+
+    assert rejects(direct_bad, [
+        "8:23: error: `write_text` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: wrap this call in `${suggestion}`, or `allow FileWrite:` for every FileWrite operation"
+    ])
+
+    assert accepts(direct_ok)
+
+    assert rejects_containing(through_helper_bad, [helper], [
+        "8:23: error: `save` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: wrap this call in `${suggestion}`, or `allow FileWrite:` for every FileWrite operation"
+    ])
+
+    assert accepts_with(through_helper_ok, [helper])
+
+    assert rejects_containing(through_helper_named, [helper], [
+        "error: `write_text` does not name a gateway of a loaded module",
+        "help: list a gateway by the module path of a standard library module and its function, such as `network/tcp.connection`; a module is loaded when the program, or a library it uses, imports it"
+    ])
+
+
+-- An `allow` item is a gateway's module path and function, the spelling
+-- `restrict_to` in `blorp.toml` uses. It is not a name the program imports, so
+-- a program lists a gateway it reaches through a library wrapper without
+-- importing the gateway's module.
+test "an allow item names a gateway by its module path, imported or not":
+    resolve_helper =
+        |import:
+        |    network/dns: lookup
+        |    time: seconds
+        |
+        |func resolve() -> Int:
+        |    match lookup("example.com", seconds(1)):
+        |        Ok(_): 1
+        |        Err(_): 0
+        |
+
+    helper: SourceFile = { path = HELPER_PATH, contents = resolve_helper }
+
+    through_wrapper =
+        |import:
+        |    ./helper: resolve
+        |
+        |func main() -> Int:
+        |    allow Network(network/dns.lookup if pure func(host) -> Bool: True):
+        |        resolve()
+        |
+
+    assert accepts_with(through_wrapper, [helper])
+
+    assert accepts_with(through_wrapper.replace("(pure func(host) -> Bool: True)", ""), [helper])
+
+
+test "an allow item spelled through an import teaches the module path to write":
+    by_alias =
+        |import:
+        |    network/tcp as tcp
+        |
+        |func main() -> Int:
+        |    allow Clock, Network(tcp.connection):
+        |        0
+        |
+
+    by_name =
+        |import:
+        |    files/write: write_text
+        |
+        |func main() -> Int:
+        |    allow FileWrite(write_text):
+        |        0
+        |
+
+    assert rejects(by_alias, [
+        "5:26: error: `allow` lists a gateway by its module path, not by an imported name",
+        "help: write `network/tcp.connection`"
+    ])
+
+    assert accepts(by_alias.replace("tcp.connection", "network/tcp.connection"))
+
+    assert rejects(by_name, [
+        "error: `allow` lists a gateway by its module path, not by an imported name",
+        "help: write `files/write.write_text`"
+    ])
+
+    assert accepts(by_name.replace("(write_text)", "(files/write.write_text)"))
+
+
+-- The teaching error tells the user a path that compiles, or says nothing of one:
+-- a function of the program's own modules and a function a module lacks are no
+-- gateways, so no path is printed for them.
+test "an allow item that names no gateway prints no path to write":
+    user_module =
+        |func send() -> Int:
+        |    0
+        |
+
+    helper: SourceFile = { path = HELPER_PATH, contents = user_module }
+
+    unresolved_help = "help: list a gateway by the module path of a standard library module and its function, such as `network/tcp.connection`; a module is loaded when the program, or a library it uses, imports it"
+
+    through_user_alias =
+        |import:
+        |    ./helper as help
+        |
+        |func main() -> Int:
+        |    allow Network(help.send):
+        |        0
+        |
+
+    own_function =
+        |func main() -> Int:
+        |    allow Network(main):
+        |        0
+        |
+
+    missing_function =
+        |import:
+        |    network/http_client as http
+        |
+        |func main() -> Int:
+        |    allow Network(http.no_such_function):
+        |        0
+        |
+
+    misspelled_module =
+        |func main() -> Int:
+        |    allow Network(netwrk/http_client.send):
+        |        0
+        |
+
+    assert rejects_containing(through_user_alias, [helper], [
+        "error: `help.send` does not name a gateway of a loaded module",
+        unresolved_help
+    ])
+
+    assert rejects(own_function, [
+        "error: `main` does not name a gateway of a loaded module",
+        unresolved_help
+    ])
+
+    assert rejects(missing_function, [
+        "error: `http.no_such_function` does not name a gateway of a loaded module",
+        unresolved_help
+    ])
+
+    assert rejects(misspelled_module, [
+        "error: `netwrk/http_client.send` does not name a gateway of a loaded module",
+        unresolved_help
+    ])
+
+
+-- The module path to write is printed only for an item that names a gateway of
+-- its domain: a function that is no gateway, a wrapper of gateways and a gateway
+-- of another domain get the error that says what is wrong, not a path to write
+-- that would be refused in turn.
+test "an allow item spelled through an import that names no gateway of its domain gets the gateway error":
+    not_a_gateway =
+        |import:
+        |    string: trim
+        |
+        |func main() -> Int:
+        |    allow Network(trim):
+        |        0
+        |
+
+    wrapper =
+        |import:
+        |    files/read: fold_lines
+        |
+        |func main() -> Int:
+        |    allow FileRead(fold_lines):
+        |        0
+        |
+
+    wrong_domain =
+        |import:
+        |    files/read: read_text
+        |
+        |func main() -> Int:
+        |    allow Network(read_text):
+        |        0
+        |
+
+    assert rejects(not_a_gateway, [
+        "5:19: error: `string.trim` is not a checkable permission gateway",
+        "help: list a standard library gateway function for `Network`, or write `Network` for the whole domain"
+    ])
+
+    assert rejects(wrapper, [
+        "5:20: error: `files/read.fold_lines` is not a permission gateway; it calls `files/read.reader`",
+        "help: list the gateways it calls, `FileRead(files/read.reader)`, or write `FileRead` for the whole domain"
+    ])
+
+    assert rejects(wrong_domain, [
+        "5:19: error: `files/read.read_text` is a `FileRead` gateway, not a `Network` gateway",
+        "help: list `files/read.read_text` under `FileRead(...)` instead"
+    ])
+
+
+test "the help for a gateway permission an enclosing allow lacks lists the gateway":
+    escalated_helper =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func save_report() -> Void:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            allow FileWrite(files/write.write_text):
+        |                ignored = write_text(path, "hi")
+        |                void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    allow Console:
+        |        save_report()
+        |    0
+        |
+
+    nested =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    allow Console:
+        |        match "out.txt".to_path():
+        |            Ok(path):
+        |                allow FileWrite(files/write.write_text):
+        |                    ignored = write_text(path, "hi")
+        |                    0
+        |            Err(_): 1
+        |
+
+    widened = "allow Console, FileWrite(files/write.write_text):"
+
+    assert rejects(escalated_helper, [
+        "error: `save_report` uses `allow FileWrite(files/write.write_text)`, which is not allowed inside `allow Console`",
+        "help: move this call outside `allow Console`, or add `FileWrite(files/write.write_text)` to the enclosing `allow`"
+    ])
+
+    assert accepts(escalated_helper.replace("allow Console:", widened))
+
+    assert rejects(nested, [
+        "error: nested `allow` cannot add `FileWrite(files/write.write_text)` outside the enclosing `allow Console`",
+        "help: add `FileWrite(files/write.write_text)` to the enclosing `allow` or remove it from the nested `allow`"
+    ])
+
+    assert accepts(nested.replace("allow Console:", widened))
+
+
+-- `allow` rejects `FileWrite` beside `FileWrite(files/rename.rename)` as
+-- overlapping, so when the enclosing `allow` already lists operations of a
+-- missing domain, the help lists the missing operation in that item, or
+-- replaces the operations with the domain when the whole domain is missing.
+test "the help for a domain the enclosing allow lists operations of extends or replaces them":
+    narrow = "allow FileWrite(files/rename.rename):"
+    whole = "allow FileWrite:"
+    listed = "allow FileWrite(files/rename.rename, files/write.write_text):"
+
+    direct =
+        |import:
+        |    files/rename: rename
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match ("a".to_path(), "b".to_path()):
+        |        (Ok(a), Ok(b)):
+        |            ${narrow}
+        |                ignored1 = rename(a, b)
+        |                ignored2 = write_text(a, "hi")
+        |                0
+        |        _: 1
+        |
+
+    through_helper =
+        |import:
+        |    files/rename: rename
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func save_report() -> Void:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            allow FileWrite(files/write.write_text):
+        |                ignored = write_text(path, "hi")
+        |                void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    match ("a".to_path(), "b".to_path()):
+        |        (Ok(a), Ok(b)):
+        |            ${narrow}
+        |                ignored = rename(a, b)
+        |                save_report()
+        |                0
+        |        _: 1
+        |
+
+    nested =
+        |import:
+        |    files/rename: rename
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match ("a".to_path(), "b".to_path()):
+        |        (Ok(a), Ok(b)):
+        |            ${narrow}
+        |                ignored1 = rename(a, b)
+        |                allow FileWrite(files/write.write_text):
+        |                    ignored2 = write_text(a, "hi")
+        |                    0
+        |        _: 1
+        |
+
+    -- `survey` also needs `FileRead`, which the enclosing `allow` does not list.
+    mixed =
+        |import:
+        |    files/entry: entry_kind
+        |    files/rename: rename
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func survey() -> Void:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            kind = entry_kind(path)
+        |            ignored = write_text(path, "hi")
+        |            void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    match ("a".to_path(), "b".to_path()):
+        |        (Ok(a), Ok(b)):
+        |            ${narrow}
+        |                ignored = rename(a, b)
+        |                survey()
+        |                0
+        |        _: 1
+        |
+
+    -- `save_all` needs the whole `FileWrite` domain, which operations cannot extend to.
+    whole_helper =
+        |import:
+        |    files/rename: rename
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func save_all() -> Void:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            allow FileWrite:
+        |                ignored = write_text(path, "hi")
+        |                void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    match ("a".to_path(), "b".to_path()):
+        |        (Ok(a), Ok(b)):
+        |            ${narrow}
+        |                ignored = rename(a, b)
+        |                save_all()
+        |                0
+        |        _: 1
+        |
+
+    replacement = "replace the `FileWrite` operations in the enclosing `allow` with `FileWrite`"
+    extension = "list `files/write.write_text` in the enclosing `allow FileWrite(...)`"
+
+    assert rejects(direct, [
+        "11:28: error: `write_text` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: ${extension}, or move this call outside it",
+        "9:13: note: enclosing `allow FileWrite(files/rename.rename)` starts here"
+    ])
+
+    assert accepts(direct.replace(narrow, listed))
+
+    assert accepts(direct.replace(narrow, whole))
+
+    assert rejects(through_helper, [
+        "error: `save_report` uses `allow FileWrite(files/write.write_text)`, which is not allowed inside `allow FileWrite(files/rename.rename)`",
+        "help: move this call outside `allow FileWrite(files/rename.rename)`, or ${extension}"
+    ])
+
+    assert accepts(through_helper.replace(narrow, listed))
+
+    assert accepts(through_helper.replace(narrow, whole))
+
+    assert rejects(whole_helper, [
+        "error: `save_all` uses `allow FileWrite`, which is not allowed inside `allow FileWrite(files/rename.rename)`",
+        "help: move this call outside `allow FileWrite(files/rename.rename)`, or ${replacement}"
+    ])
+
+    assert accepts(whole_helper.replace(narrow, whole))
+
+    assert rejects(nested, [
+        "error: nested `allow` cannot add `FileWrite(files/write.write_text)` outside the enclosing `allow FileWrite(files/rename.rename)`",
+        "help: ${extension} or remove it from the nested `allow`"
+    ])
+
+    assert accepts(nested.replace(narrow, listed))
+
+    assert accepts(nested.replace(narrow, whole))
+
+    assert rejects(mixed, [
+        "error: `survey` requires permissions `FileRead(files/entry.entry_kind)`, `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: add `FileRead(files/entry.entry_kind)` to the enclosing `allow` and ${extension}, or move this call outside it"
+    ])
+
+    assert accepts(
+        mixed.replace(
+            narrow,
+            "allow FileRead(files/entry.entry_kind), FileWrite(files/rename.rename, files/write.write_text):"
+        )
+    )
+
+    assert accepts(mixed.replace(narrow, "allow FileRead, FileWrite:"))
+
+
+test "multi-permission error lists all missing permissions":
+    source =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |    files/entry: entry_kind
+        |    path: to_path
+        |
+        |func serve() -> Void:
+        |    print("serve")
+        |    ignored = get_current_directory()
+        |    match "/tmp".to_path():
+        |        Ok(p):
+        |            ignored2 = entry_kind(p)
+        |            void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    serve()
+        |    0
+        |
+
+    assert rejects(source, [
+        "16:5: error: `serve` requires permissions `Console(console/output.print)`, `FileRead(files/entry.entry_kind)`, `Environment(environment/current_directory.get_current_directory)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print), FileRead(files/entry.entry_kind), Environment(environment/current_directory.get_current_directory):`, or `allow Console, FileRead, Environment:` for every Console, FileRead and Environment operation"
+    ])
+
+    -- With operations of three domains, the domain form names each.
+    three_domains =
+        |import:
+        |    files/entry: entry_kind
+        |    files/remove_file: remove_file
+        |    path: Path, to_path
+        |    process: find_program
+        |
+        |func tidy(p: Path) -> Void:
+        |    ignored = entry_kind(p)
+        |    ignored2 = remove_file(p)
+        |    ignored3 = find_program("rm")
+        |    void
+        |
+        |func main() -> Int:
+        |    match "/tmp/x".to_path():
+        |        Ok(p):
+        |            tidy(p)
+        |            0
+        |        Err(_): 1
+        |
+
+    assert rejects(three_domains, [
+        "16:13: error: `tidy` requires permissions `FileRead(files/entry.entry_kind)`, `FileWrite(files/remove_file.remove_file)`, `Process(process.find_program)`, which is not allowed here",
+        "help: wrap this call in `allow FileRead(files/entry.entry_kind), FileWrite(files/remove_file.remove_file), Process(process.find_program):`, or `allow FileRead, FileWrite, Process:` for every FileRead, FileWrite and Process operation"
+    ])
+
+
+test "allow works as a statement, around bindings, in an arm and as a tail, and C4 ?= does not leak":
+    positions =
+        |func step() -> Result[Int, String]:
+        |    print("step")
+        |    Ok(1)
+        |
+        |func run_all() -> Result[Int, String]:
+        |    allow Console:
+        |        print("stmt")
+        |    allow Console:
+        |        print("bind")
+        |        a = 2
+        |    allow Console:
+        |        print("tuple")
+        |        (b, c) = (3, 4)
+        |    allow Console:
+        |        print("prop_rhs")
+        |        d ?= step()
+        |    if True:
+        |        allow Console:
+        |            print("if_arm")
+        |    allow Console:
+        |        x ?= step()
+        |        print("tail")
+        |        Ok(a + b + c + d + x)
+        |
+        |func main() -> Int:
+        |    match run_all():
+        |        Ok(_): 0
+        |        Err(_): 1
+        |
+
+    leaks_after_c4 =
+        |func step() -> Result[Int, String]:
+        |    print("step")
+        |    Ok(1)
+        |
+        |func run_leaky() -> Result[Int, String]:
+        |    allow Console:
+        |        x ?= step()
+        |        print("inside")
+        |    print("outside")
+        |    Ok(0)
+        |
+        |func main() -> Int:
+        |    match run_leaky():
+        |        Ok(_): 0
+        |        Err(_): 1
+        |
+
+    assert accepts(positions)
+
+    assert rejects(leaks_after_c4, [
+        "error: `run_leaky` requires permission `Console(console/output.print)`, which is not allowed here",
+        "9:5: note: `run_leaky` calls builtin \"string.print\" (requires `Console`)"
+    ])
+
+
+test "names a permission block binds stay visible after it":
+    assert accepts(
+        |record Pair {
+        |    left: Int,
+        |    right: String
+        |}
+        |
+        |pure func step(x: Int) -> Result[Int, String]:
+        |    Ok(x)
+        |
+        |func work(flag: Bool) -> Result[Int, String]:
+        |    allow Console:
+        |        plain = "a"
+        |        var total = 1
+        |        (first, second) = (2, "b")
+        |        taken ?= step(3)
+        |        disallow Clock:
+        |            nested ?= step(taken)
+        |            deeper = nested + 1
+        |    total = total + first + taken + nested + deeper
+        |    allow Console:
+        |        print(plain + second)
+        |        again = total
+        |    disallow Console:
+        |        last = again
+        |    if flag:
+        |        allow Console:
+        |            inside = last
+        |        total = inside
+        |    for n in [1, 2]:
+        |        allow Console:
+        |            doubled = n * 2
+        |        total = total + doubled
+        |    concurrent:
+        |        allow Console:
+        |            task = total_of(last)
+        |            print("task")
+        |        other = last
+        |    Ok(total + task + other)
+        |
+        |func total_of(n: Int) -> Int:
+        |    n
+        |
+        |func main() -> Int:
+        |    match work(True):
+        |        Ok(value): value
+        |        Err(_): 1
+        |
+    )
+
+
+private AFTER_BLOCK_HELP: String = "help: call it inside the block, or make the function before the block"
+
+
+private BLOCK_VALUE_HELP: String = "help: a function that needs a permission stays inside the block; return the data it needs and call it there, or make the function outside the block"
+
+
+-- The types whose values an impure function can be got from, each with a
+-- value in a scope where `say` is one.
+private IMPURE_HOLDERS: List[(String, String)] = [
+    ("(String) -> Void", "say"),
+    ("Hook", "{ run = say }"),
+    ("Outer", "{ hook = { run = say } }"),
+    ("Choice", "Run(say)"),
+    ("Sealed", "seal(say)"),
+    ("Box[(String) -> Void]", "{ value = say }"),
+    ("List[(String) -> Void]", "[say]"),
+    ("Dict[String, (String) -> Void]", "{\"a\" => say}"),
+    ("Option[(String) -> Void]", "Some(say)"),
+    ("Result[Int, (String) -> Void]", "Err(say)"),
+    ("(Int, (String) -> Void)", "(1, say)"),
+    ("pure () -> (String) -> Void", "pure func() -> (String) -> Void: say"),
+    ("pure () -> List[Hook]", "pure func() -> List[Hook]: [{ run = say }]"),
+    ("Maker", "{ make = pure func() -> (String) -> Void: say }")
+]
+
+
+private HOLDER_TYPES: String =
+    |record Hook {
+    |    run: (String) -> Void
+    |}
+    |
+    |record Outer {
+    |    hook: Hook
+    |}
+    |
+    |record Box[t] {
+    |    value: t
+    |}
+    |
+    |record Maker {
+    |    make: pure () -> (String) -> Void
+    |}
+    |
+    |record Folder {
+    |    fold: pure ((String) -> Void) -> Int
+    |}
+    |
+    |union Choice:
+    |    Run((String) -> Void)
+    |    Skip
+    |
+    |union Sealed:
+    |    private Underlying((String) -> Void)
+    |
+    |pure func seal(run: (String) -> Void) -> Sealed:
+    |    Sealed.Underlying(run)
+    |
+    |pure func count_of(value: t) -> Int:
+    |    1
+    |
+
+
+test "a value an impure function can be got from is not visible after its permission block":
+    for (holder, value) in IMPURE_HOLDERS:
+        for word in ["allow", "disallow"]:
+            body =
+                |func main() -> Int:
+                |    ${word} FileRead:
+                |        say = func(text: String) -> Void: void
+                |        held: ${holder} = ${value}
+                |        inside = count_of(held)
+                |
+
+            assert accepts(HOLDER_TYPES + body + "    inside\n")
+
+            assert rejects(HOLDER_TYPES + body + "    count_of(held)\n", [
+                "error: `held` holds a function that needs a permission, so it is not visible after its `${word}` block",
+                AFTER_BLOCK_HELP
+            ])
+
+
+test "a permission block's value cannot be one an impure function can be got from":
+    for (holder, value) in IMPURE_HOLDERS:
+        for word in ["allow", "disallow"]:
+            assert rejects(
+                (
+                    HOLDER_TYPES
+                    + "func give() -> ${holder}:\n    ${word} FileRead:\n        say = func(text: String) -> Void: void\n        ${value}\nfunc main() -> Int:\n    count_of(give())\n"
+                ),
+                [
+                    "error: this `${word}` block's value holds a function that needs a permission",
+                    BLOCK_VALUE_HELP
+                ]
+            )
+
+
+test "a tail permission block cannot give an impure function through an arm, a nested block or a lambda":
+    say = "func(text: String) -> Void: void"
+
+    for body in [
+        "    if True:\n        allow Clock:\n            ${say}\n    else:\n        ${say}\n",
+        "    match 1:\n        _:\n            allow Clock:\n                ${say}\n",
+        "    allow Clock, Console:\n        allow Clock:\n            ${say}\n",
+        "    make = func() -> (String) -> Void:\n        allow Clock:\n            ${say}\n    make()\n"
+    ]:
+        assert rejects("func give() -> (String) -> Void:\n${body}func main() -> Int:\n    0\n", [
+            "error: this `allow` block's value holds a function that needs a permission",
+            BLOCK_VALUE_HELP
+        ])
+
+
+test "a function made outside and handed back by a permission block is refused too":
+    assert rejects(
+        "func give(run: () -> Void) -> () -> Void:\n    allow Clock:\n        run\nfunc main() -> Int:\n    0\n",
+        ["error: this `allow` block's value holds a function that needs a permission"]
+    )
+
+
+test "`?=` cannot return an impure function from a permission block":
+    failing =
+        |func fail(run: () -> Void) -> Result[Int, () -> Void]:
+        |    Err(run)
+        |
+        |func give(run: () -> Void) -> Result[Int, () -> Void]:
+        |    disallow Console:
+        |        allow Clock:
+        |            count ?= fail(run)
+        |    Ok(count)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(failing, [
+        "7:22: error: this `?=` can return an error that holds a function that needs a permission from its `allow` block",
+        "help: a function that needs a permission stays inside the block; use an error that holds data, or `match` on the value in the block"
+    ])
+
+    -- The same `?=` outside a permission block is an ordinary one.
+    assert accepts(
+        |func fail(run: () -> Void) -> Result[Int, () -> Void]:
+        |    Err(run)
+        |
+        |func give(run: () -> Void) -> Result[Int, () -> Void]:
+        |    count ?= fail(run)
+        |    Ok(count)
+        |
+        |func main() -> Int:
+        |    0
+        |
+    )
+
+
+-- The `?=` gives its error to the `with` block's value, so what takes that value
+-- in the permission block is what must not carry it out.
+test "`?=` in a `with` body cannot carry an impure function out of a permission block":
+    opened = "with opened() as n:\n            count ?= fail(run)\n            Ok(count + n)\n"
+    fallible = "with tried() as n else pure func(text: String) -> () -> Void: func() -> Void: void:\n            count ?= fail(run)\n            Ok(count + n)\n"
+
+    for block in [opened, fallible]:
+        for (body, message) in [
+            (
+                "        ${block}",
+                "error: this `allow` block's value holds a function that needs a permission"
+            ),
+            (
+                "        held = ${block}    held\n",
+                "error: `held` holds a function that needs a permission, so it is not visible after its `allow` block"
+            ),
+            (
+                "        got ?= ${block}    Ok(got)\n",
+                "error: this `?=` can return an error that holds a function that needs a permission from its `allow` block"
+            )
+        ]:
+            assert rejects(
+                "@with_compatible\nfunc opened(body: scoped (Int) -> t) -> t:\n    body(1)\n@with_compatible\nfunc tried(on_error: pure (String) -> e, body: scoped (Int) -> Result[t, e]) -> Result[t, e]:\n    body(1)\nfunc fail(run: () -> Void) -> Result[Int, () -> Void]:\n    Err(run)\nfunc give(run: () -> Void) -> Result[Int, () -> Void]:\n    allow Clock:\n${body}func main() -> Int:\n    0\n",
+                [message]
+            )
+
+
+test "a use after a permission block names it, however the block is checked":
+    message = "error: `speak` holds a function that needs a permission, so it is not visible after its `allow` block"
+
+    for body in [
+        "    allow Console:\n        speak = func() -> Void: void\n    speak()\n    Ok(1)\n",
+        "    allow Console:\n        (speak, n) = (func() -> Void: void, 1)\n    allow Console:\n        speak()\n    Ok(n)\n",
+        "    allow Console:\n        n ?= step()\n        speak = func() -> Void: void\n        m ?= step()\n    speak()\n    Ok(n + m)\n",
+        "    allow Clock, Console:\n        allow Console:\n            speak = func() -> Void: void\n        n ?= step()\n        speak()\n    Ok(n)\n",
+        "    allow Clock, Console:\n        n ?= step()\n        allow Console:\n            speak = func() -> Int: 1\n        Ok(n + speak())\n",
+        "    allow Clock, Console:\n        allow Console:\n            speak = func() -> Int: 1\n        Ok(speak())\n",
+        "    if True:\n        allow Console:\n            speak = func() -> Int: 1\n        Ok(speak())\n    else:\n        Ok(1)\n",
+        "    allow Console:\n        speak ?= made()\n        speak()\n    speak()\n    Ok(1)\n",
+        "    allow Clock, Console:\n        allow Console:\n            speak ?= made()\n    speak()\n    Ok(1)\n",
+        "    concurrent:\n        allow Console:\n            speak = func() -> Void: void\n        n = 1\n    speak()\n    Ok(n)\n",
+        "    with step_with() as k:\n        n ?= step()\n        allow Console:\n            speak = func() -> Int: 1\n        Ok(n + k + speak())\n",
+        "    allow Console:\n        speak = func() -> Void: void\n    run = func() -> Void:\n        speak()\n    Ok(1)\n"
+    ]:
+        assert rejects(
+            "func step() -> Result[Int, String]:\n    Ok(1)\nfunc made() -> Result[() -> Void, String]:\n    Ok(func() -> Void: void)\n@with_compatible\nfunc step_with(body: scoped (Int) -> t) -> t:\n    body(1)\nfunc work() -> Result[Int, String]:\n${body}func main() -> Int:\n    0\n",
+            [message, AFTER_BLOCK_HELP]
+        )
+
+
+test "pure functions and data leave a permission block, and an impure function works inside it":
+    leaving =
+        |func give() -> (pure (Int) -> Int, Folder):
+        |    allow Console:
+        |        (pure func(n: Int) -> Int: n + 1, { fold = pure func(run: (String) -> Void) -> Int: 1 })
+        |
+        |func main() -> Int:
+        |    allow Console:
+        |        speak = func(text: String) -> Void: print(text)
+        |        speak("inside")
+        |        [1, 2].map(pure func(n: Int) -> Int: n).length().to_string().speak_with(speak)
+        |        next = pure func(n: Int) -> Int: n + 1
+        |        fold: Folder = { fold = pure func(run: (String) -> Void) -> Int: 2 }
+        |    (first, second) = give()
+        |    next(first(1)) + count_of(fold) + count_of(second)
+        |
+        |func speak_with(text: String, speak: (String) -> Void) -> Void:
+        |    speak(text)
+        |
+
+    assert accepts(HOLDER_TYPES + leaving)
+
+    -- The name is free after the block, so another may take it.
+    assert accepts(
+        "func main() -> Int:\n    allow Console:\n        speak = func() -> Void: void\n    speak = 3\n    speak\n"
+    )
+
+    -- A Void body discards its last line's value.
+    assert accepts("func main() -> Void:\n    allow Console:\n        func() -> Void: void\n")
+
+
+test "disallow narrowing, nesting, outside, inactive, and nested allow":
+    narrow_ok =
+        |func main() -> Int:
+        |    allow Console, FileWrite:
+        |        disallow FileWrite:
+        |            print("ok")
+        |    0
+        |
+
+    narrow_bad =
+        |import:
+        |    files/remove_file: remove_file
+        |    path: to_path
+        |func main() -> Int:
+        |    allow Console, FileWrite:
+        |        disallow FileWrite:
+        |            match "/tmp/x".to_path():
+        |                Ok(p):
+        |                    ignored = remove_file(p)
+        |                    void
+        |                Err(_): void
+        |    0
+        |
+
+    outside =
+        |func main() -> Int:
+        |    disallow Console:
+        |        void
+        |    0
+        |
+
+    inactive =
+        |func main() -> Int:
+        |    allow Console:
+        |        disallow Network:
+        |            void
+        |    0
+        |
+
+    scoped_empty_vs_unscoped =
+        |func helper() -> Void:
+        |    allow Console:
+        |        print("hi")
+        |func main() -> Int:
+        |    allow Console:
+        |        disallow Console:
+        |            helper()
+        |    0
+        |
+
+    nested_direct =
+        |func main() -> Int:
+        |    allow Console:
+        |        allow FileRead:
+        |            print("no")
+        |    0
+        |
+
+    nested_in_if =
+        |func main() -> Int:
+        |    allow Console:
+        |        if True:
+        |            allow FileRead:
+        |                print("no")
+        |    0
+        |
+
+    nested_in_loop =
+        |func main() -> Int:
+        |    allow Console:
+        |        for i in 0..2:
+        |            allow FileRead:
+        |                print("no")
+        |    0
+        |
+
+    narrow_allow_ok =
+        |func main() -> Int:
+        |    allow Console, FileRead:
+        |        allow Console:
+        |            print("ok")
+        |    0
+        |
+
+    narrow_allow_replaces =
+        |import:
+        |    files/read: read_text
+        |    path: to_path
+        |func main() -> Int:
+        |    allow Console, FileRead:
+        |        allow Console:
+        |            match "/tmp/x".to_path():
+        |                Ok(p):
+        |                    ignored = read_text(p)
+        |                    void
+        |                Err(_): void
+        |    0
+        |
+
+    reallow_disallowed =
+        |func main() -> Int:
+        |    allow Console, FileRead:
+        |        disallow FileRead:
+        |            allow FileRead:
+        |                void
+        |    0
+        |
+
+    reallow_standalone_disallowed =
+        |func main() -> Int:
+        |    disallow Network:
+        |        allow Network:
+        |            void
+        |    0
+        |
+
+    -- `FileWrite` is listed whole in the enclosing `allow`, so adding it there
+    -- would change nothing: the `disallow` between holds it back.
+    call_blocked_and_missing =
+        |import:
+        |    files/remove_file: remove_file
+        |    path: to_path
+        |func tidy() -> Void:
+        |    print("tidy")
+        |    match "/tmp/x".to_path():
+        |        Ok(p):
+        |            ignored = remove_file(p)
+        |            void
+        |        Err(_): void
+        |func main() -> Int:
+        |    allow FileWrite:
+        |        disallow FileWrite:
+        |            tidy()
+        |    0
+        |
+
+    -- The callee's own `allow` asks for more than the enclosing one has: the
+    -- `disallow` between holds `FileWrite` back, and `Network` is not listed.
+    internal_blocked_and_missing =
+        |func helper() -> Void:
+        |    allow FileWrite, Network:
+        |        void
+        |func main() -> Int:
+        |    allow FileWrite:
+        |        disallow FileWrite:
+        |            helper()
+        |    0
+        |
+
+    reallow_mixed =
+        |func main() -> Int:
+        |    allow Console, FileRead:
+        |        disallow FileRead:
+        |            allow FileRead, FileWrite:
+        |                void
+        |    0
+        |
+
+    assert accepts(narrow_ok)
+
+    assert rejects(narrow_bad, [
+        "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is disallowed here",
+        "help: remove `FileWrite` from `disallow`, or move this call outside it",
+        "6:9: note: `FileWrite` is disallowed here"
+    ])
+
+    assert accepts(outside)
+    assert accepts(inactive)
+    assert accepts(narrow_allow_ok)
+
+    assert rejects(narrow_allow_replaces, [
+        "error: `read_text` requires permission `FileRead(files/read.read_text)`, which is not allowed here",
+        "6:9: note: enclosing `allow Console` starts here"
+    ])
+
+    assert rejects(reallow_disallowed, [
+        "error: `allow FileRead` requests permission `FileRead`, which is disallowed here",
+        "help: remove `FileRead` from `allow` or move the block outside `disallow FileRead`",
+        "3:9: note: `FileRead` is disallowed here"
+    ])
+
+    assert rejects(reallow_standalone_disallowed, [
+        "error: `allow Network` requests permission `Network`, which is disallowed here",
+        "help: remove `Network` from `allow` or move the block outside `disallow Network`",
+        "2:5: note: `Network` is disallowed here"
+    ])
+
+    assert rejects(reallow_mixed, [
+        "error: nested `allow` cannot add `FileRead`, `FileWrite` outside the enclosing `allow Console, FileRead`",
+        "help: add `FileWrite` to the enclosing `allow` and remove `FileRead` from `disallow` or remove them from the nested `allow`",
+        "2:5: note: enclosing `allow Console, FileRead` starts here",
+        "3:9: note: `FileRead` is disallowed here"
+    ])
+
+    assert rejects(call_blocked_and_missing, [
+        "error: `tidy` requires permissions `Console(console/output.print)`, `FileWrite(files/remove_file.remove_file)`, which is not allowed here",
+        "help: add `Console(console/output.print)` to the enclosing `allow` and remove `FileWrite` from `disallow`, or move this call outside it",
+        "12:5: note: enclosing `allow FileWrite` starts here",
+        "13:9: note: `FileWrite` is disallowed here"
+    ])
+
+    assert rejects(internal_blocked_and_missing, [
+        "error: `helper` uses `allow FileWrite, Network`, which is not allowed inside `allow FileWrite`",
+        "help: move this call outside `allow FileWrite`, or add `Network` to the enclosing `allow` and remove `FileWrite` from `disallow`",
+        "6:9: note: `FileWrite` is disallowed here"
+    ])
+
+    assert rejects(scoped_empty_vs_unscoped, [
+        "error: `helper` uses `allow Console`, which is disallowed here",
+        "help: remove `Console` from `disallow`, or move this call outside it",
+        "6:9: note: `Console` is disallowed here",
+        "2:5: note: `helper` uses `allow Console` here"
+    ])
+
+    assert rejects(nested_direct, [
+        "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`",
+        "help: add `FileRead` to the enclosing `allow` or remove it from the nested `allow`",
+        "2:5: note: enclosing `allow Console` starts here"
+    ])
+
+    assert rejects(nested_in_if, [
+        "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`"
+    ])
+
+    assert rejects(nested_in_loop, [
+        "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`"
+    ])
+
+
+test "Option 2 non-escalation and located call-chain notes":
+    helper_def =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func save_report() -> Void:
+        |    match "/tmp/r".to_path():
+        |        Ok(p):
+        |            ignored = write_text(p, "hi")
+        |            void
+        |        Err(_): void
+        |
+        |func compile_request() -> Void:
+        |    allow FileWrite:
+        |        save_report()
+        |
+
+    ok_unscoped = helper_def + "func main() -> Int:\n    compile_request()\n    0\n"
+
+    ok_superset = (
+        helper_def
+        + "func main() -> Int:\n    allow Console, FileWrite:\n        compile_request()\n    0\n"
+    )
+
+    bad_disjoint = (
+        helper_def
+        + "func main() -> Int:\n    allow Console:\n        compile_request()\n    0\n"
+    )
+
+    bad_chain = (
+        helper_def
+        + "func main() -> Int:\n    allow Console:\n        save_report()\n    0\n"
+    )
+
+    assert accepts(ok_unscoped)
+    assert accepts(ok_superset)
+
+    assert accepts(
+        bad_chain.replace("allow Console:", "allow Console, FileWrite(files/write.write_text):")
+    )
+
+    assert rejects(bad_disjoint, [
+        "error: `compile_request` uses `allow FileWrite`, which is not allowed inside `allow Console`",
+        "help: move this call outside `allow Console`, or add `FileWrite` to the enclosing `allow`",
+        "13:5: note: `compile_request` uses `allow FileWrite` here",
+        "16:5: note: enclosing `allow Console` starts here"
+    ])
+
+    assert rejects(bad_chain, [
+        "error: `save_report` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: add `FileWrite(files/write.write_text)` to the enclosing `allow`, or move this call outside it",
+        "16:5: note: enclosing `allow Console` starts here",
+        "8:23: note: `save_report` calls `write_text`"
+    ])
+
+
+test "dataflow tracks pure factories, list.map, currying, and stored HOFs":
+    pure_factory_bad =
+        |pure func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    f = make_printer()
+        |    f()
+        |    0
+        |
+
+    pure_factory_ok =
+        |pure func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    f = make_printer()
+        |    allow Console:
+        |        f()
+        |    0
+        |
+
+    list_map_bad =
+        |func main() -> Int:
+        |    fns = ["a", "b"].map(pure func(s: String) -> () -> Void: func(): print(s))
+        |    for f in fns:
+        |        f()
+        |    0
+        |
+
+    list_map_ok =
+        |func main() -> Int:
+        |    fns = ["a", "b"].map(pure func(s: String) -> () -> Void: func(): print(s))
+        |    allow Console:
+        |        for f in fns:
+        |            f()
+        |    0
+        |
+
+    curried_hof_bad =
+        |func run_factory(mk: () -> (() -> Void)) -> Void:
+        |    g = mk()
+        |    g()
+        |
+        |func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    run_factory(make_printer)
+        |    0
+        |
+
+    stored_hof_bad =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |func call_in_console(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    h = call_in_console
+        |    h(do_env)
+        |    0
+        |
+
+    assert accepts(pure_factory_ok)
+
+    assert rejects(pure_factory_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert accepts(list_map_ok)
+
+    assert rejects(list_map_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(curried_hof_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(stored_hof_bad, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+
+test "dataflow tracks generic id/var, captures, constants, records, concurrent, and reassigned loops":
+    generic_id_and_var_bad =
+        |pure func id(x: t) -> t:
+        |    var box: t = x
+        |    for i in 0..2:
+        |        box = x
+        |    box
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func main() -> Int:
+        |    f = id(do_print)
+        |    f()
+        |    0
+        |
+
+    capture_scoped_bad =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |func make_scoped(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    g = make_scoped(do_env)
+        |    g()
+        |    0
+        |
+
+    constant_bad =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |ACTION: () -> Void = do_print
+        |
+        |func main() -> Int:
+        |    ACTION()
+        |    0
+        |
+
+    match_and_mixed_record_bad =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |record Hooks {
+        |    log: () -> Void,
+        |    env: () -> Void
+        |}
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    hooks: Option[Hooks] = Some({ log = do_print, env = do_env })
+        |    match hooks:
+        |        Some(h):
+        |            allow Console:
+        |                fn = h.log
+        |                fn()
+        |        None:
+        |            void
+        |    0
+        |
+
+    concurrent_closure_bad =
+        |pure func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    concurrent:
+        |        a = make_printer()
+        |        b = 1
+        |    a()
+        |    b - 1
+        |
+
+    reassigned_generic_var_bad =
+        |func pick_in_loop(first: t, second: t) -> t:
+        |    var box: t = first
+        |    for i in 0..2:
+        |        box = second
+        |    box
+        |
+        |func noop() -> Void:
+        |    void
+        |
+        |func say_hi() -> Void:
+        |    print("hi")
+        |
+        |func main() -> Int:
+        |    f = pick_in_loop(noop, say_hi)
+        |    f()
+        |    0
+        |
+
+    assert rejects(generic_id_and_var_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(capture_scoped_bad, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(constant_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(match_and_mixed_record_bad, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here",
+        "note: permissions of callbacks stored in the same record are combined"
+    ])
+
+    assert rejects(concurrent_closure_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(reassigned_generic_var_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+
+test "lent resources and RuntimeFault permissions":
+    -- read_chunk works without ambient FileRead and even inside disallow FileRead!
+    lent_reader_ok =
+        |import:
+        |    files/read: ReadError, Reader, read_chunk, reader
+        |    path: to_path
+        |
+        |func drain(input: Reader) -> Result[Int, String]:
+        |    match read_chunk(input):
+        |        Ok(_): Ok(0)
+        |        Err(_): Err("e")
+        |
+        |func drain_disallowed(input: Reader) -> Result[Int, String]:
+        |    allow FileRead:
+        |        disallow FileRead:
+        |            drain(input)
+        |
+        |func main() -> Int:
+        |    allow FileRead:
+        |        match "/tmp/x".to_path():
+        |            Ok(p):
+        |                ignored = reader(
+        |                    p,
+        |                    pure func(_: ReadError) -> String: "err",
+        |                    func(r: Reader) -> Result[Int, String]:
+        |                        drain_disallowed(r)
+        |                )
+        |                0
+        |            Err(_): 1
+        |
+
+    -- Lent resource operations remain impure: pure func cannot call read_chunk.
+    lent_in_pure_bad =
+        |import:
+        |    files/read: Reader, read_chunk
+        |
+        |pure func bad(reader: Reader) -> Int:
+        |    ignored = read_chunk(reader)
+        |    0
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    -- RuntimeFault: elapsed needs only Clock and random_seed needs only Random (never Process).
+    fault_no_process_ok =
+        |import:
+        |    random: random_seed
+        |    time: elapsed
+        |
+        |func main() -> Int:
+        |    allow Clock, Random:
+        |        t = elapsed()
+        |        s = random_seed()
+        |        0
+        |
+
+    assert accepts(lent_reader_ok)
+    assert rejects(lent_in_pure_bad, ["pure"])
+    assert accepts(fault_no_process_ok)
+
+
+-- simulate needs no permission of its own, but it runs its body at the call,
+-- so the call needs the body's permissions, as a callable parameter's call
+-- does.
+test "simulate needs its body's permissions at the call and none of its own":
+    pure_body_ok =
+        |import:
+        |    first: simulate
+        |
+        |func main() -> Int:
+        |    simulate(7, pure func() -> Int: 3)
+        |
+
+    sleeping_body_allowed =
+        |import:
+        |    first: simulate
+        |    time: seconds, sleep
+        |
+        |func main() -> Int:
+        |    allow Clock:
+        |        simulate(7, func() -> Int:
+        |            sleep(seconds(5))
+        |            3
+        |        )
+        |
+
+    sleeping_body_bad =
+        |import:
+        |    first: simulate
+        |    time: seconds, sleep
+        |
+        |func main() -> Int:
+        |    simulate(7, func() -> Int:
+        |        sleep(seconds(5))
+        |        3
+        |    )
+        |
+
+    assert accepts(pure_body_ok)
+    assert accepts(sleeping_body_allowed)
+
+    assert rejects(sleeping_body_bad, [
+        "6:5: error: `simulate` requires permission `Clock(time.sleep)`, which is not allowed here",
+        "help: wrap this call in `allow Clock(time.sleep):`, or `allow Clock:` for every Clock operation"
+    ])
+
+
+-- A wrapper must invoke the scheduler body's permissions at its caller, and
+-- returning a callable must carry its permissions without invoking it early.
+test "simulate preserves forwarded and returned callable permissions":
+    header =
+        |import:
+        |    first: simulate
+        |
+        |record Work { run: () -> Void }
+        |
+        |func forward(body: () -> t) -> t:
+        |    simulate(7, body)
+        |
+        |func noisy() -> Int:
+        |    print("hello")
+        |    3
+        |
+        |pure func make_work() -> Work:
+        |    { run = func(): print("later") }
+        |
+
+    named_bad = header + "func main() -> Int:\n    forward(noisy)\n"
+    named_ok = header + "func main() -> Int:\n    allow Console:\n        forward(noisy)\n"
+
+    returned_prefix = (
+        header
+        + "func main() -> Int:\n    work = simulate(7, pure func() -> Work: make_work())\n"
+    )
+
+    result_unused = returned_prefix + "    0\n"
+    result_bad = returned_prefix + "    callback = work.run\n    callback()\n    0\n"
+
+    result_ok = (
+        returned_prefix
+        + "    callback = work.run\n    allow Console:\n        callback()\n    0\n"
+    )
+
+    callback_prefix = (
+        header
+        + "func main() -> Int:\n    callback = simulate(7, pure func() -> () -> Void: func(): print(\"later\"))\n"
+    )
+
+    callback_bad = callback_prefix + "    callback()\n    0\n"
+    callback_ok = callback_prefix + "    allow Console:\n        callback()\n    0\n"
+
+    assert accepts(named_ok)
+    assert accepts(result_unused)
+    assert accepts(result_ok)
+    assert accepts(callback_ok)
+
+    assert rejects(named_bad, [
+        "`forward` requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+    assert rejects(result_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+    assert rejects(callback_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+
+-- serve runs its handler on each connection before it returns, through
+-- tcp.accept_each, whose `scheduler` authority needs nothing of its own. So a
+-- serve_at call needs Network, to listen, and what its handler needs.
+test "serve_at needs its handler's permissions at the call, and Network to listen":
+    reading_handler_allowed =
+        |import:
+        |    files/entry: entry_kind
+        |    network/ip_address: LOOPBACK_IPV4
+        |    network/tcp: Connection, serve_at
+        |    path: to_path
+        |
+        |func answer_with_files(connection: Connection) -> Void:
+        |    match "/tmp".to_path():
+        |        Ok(found):
+        |            kind = entry_kind(found)
+        |            void
+        |        Err(_):
+        |            void
+        |
+        |func main() -> Int:
+        |    allow Network, FileRead:
+        |        match serve_at(LOOPBACK_IPV4, 8080, 4, answer_with_files):
+        |            Ok(_): 0
+        |            Err(_): 1
+        |
+
+    reading_handler_bad = reading_handler_allowed.replace(
+        "allow Network, FileRead:",
+        "allow Network:"
+    )
+
+    assert accepts(reading_handler_allowed)
+
+    assert rejects(reading_handler_bad, [
+        "17:15: error: `serve_at` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
+        "help: add `FileRead(files/entry.entry_kind)` to the enclosing `allow`, or move this call outside it"
+    ])
+
+
+-- wait_for_termination installs a handler for this process's signals as the
+-- program starts, which is Process authority, as running a program is
+-- (NETWORKING_PLAN.md, NW2).
+test "wait_for_termination needs Process":
+    allowed =
+        |import:
+        |    termination: wait_for_termination
+        |
+        |func main() -> Int:
+        |    allow Process:
+        |        wait_for_termination()
+        |        0
+        |
+
+    assert accepts(allowed)
+
+    assert rejects(allowed.replace("allow Process:", "allow Console:"), [
+        "6:9: error: `wait_for_termination` requires permission `Process(termination.wait_for_termination)`, which is not allowed here",
+        "help: add `Process(termination.wait_for_termination)` to the enclosing `allow`, or move this call outside it"
+    ])
+
+
+test "traits, generics, TraitDefault, returned lambdas, scoped trait calls, and recursion":
+    trait_header =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |    func emit_twice(self: Self) -> Void:
+        |        self.emit()
+        |        self.emit()
+        |
+        |record ConsoleSink { tag: Int }
+        |record EnvSink { tag: Int }
+        |
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("ok")
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |implements Sink for [t: Sink]List[t]:
+        |    func emit(self: Self) -> Void:
+        |        for x in self:
+        |            x.emit()
+        |        void
+        |
+        |func run_sink[t: Sink](item: t) -> Void:
+        |    item.emit_twice()
+        |
+        |func run_via_method_callable[t: Sink](item: t) -> Void:
+        |    f: (t) -> Void = emit
+        |    f(item)
+        |
+        |func make_emitter[t: Sink](item: t) -> () -> Void:
+        |    func(): item.emit()
+        |
+        |func run_in_console[t: Sink](item: t) -> Void:
+        |    allow Console:
+        |        item.emit()
+        |
+
+    trait_ok = (
+        trait_header
+        + "func main() -> Int:\n    c: ConsoleSink = { tag = 1 }\n    e: EnvSink = { tag = 2 }\n    allow Console:\n        run_sink(c)\n        run_via_method_callable([c])\n    f = make_emitter(e)\n    allow Environment:\n        f()\n    run_in_console(c)\n    0\n"
+    )
+
+    trait_wrong_perm = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    allow Console:\n        run_sink(e)\n    0\n"
+    )
+
+    trait_method_callable_bad = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    allow Console:\n        run_via_method_callable([e])\n    0\n"
+    )
+
+    trait_returned_lambda_bad = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    f = make_emitter(e)\n    f()\n    0\n"
+    )
+
+    trait_scoped_bad = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    run_in_console(e)\n    0\n"
+    )
+
+    mutual_and_tailrec =
+        |func ping(n: Int) -> Void:
+        |    if n > 0:
+        |        pong(n - 1)
+        |
+        |func pong(n: Int) -> Void:
+        |    if n > 0:
+        |        print("pong")
+        |        ping(n - 1)
+        |
+        |@tail_recursive
+        |func countdown(n: Int) -> Int:
+        |    match n:
+        |        0: 0
+        |        _:
+        |            print("tick")
+        |            countdown(n - 1)
+        |
+        |func main() -> Int:
+        |    ping(2)
+        |    countdown(2)
+        |
+
+    assert accepts(trait_ok)
+
+    assert rejects(trait_wrong_perm, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here"
+    ])
+
+    assert rejects(trait_method_callable_bad, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here"
+    ])
+
+    assert rejects(trait_returned_lambda_bad, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here"
+    ])
+
+    assert rejects(trait_scoped_bad, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`",
+        "for concrete receiver `EnvSink` calling `Sink.emit`"
+    ])
+
+    assert rejects(mutual_and_tailrec, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+
+test "generic trait receiver note spells Float32 accurately":
+    program =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |implements Sink for Float32:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |func run_in_console[t: Sink](item: t) -> Void:
+        |    allow Console:
+        |        item.emit()
+        |
+        |func main() -> Int:
+        |    value: Float32 = 1.0
+        |    run_in_console(value)
+        |    0
+
+    assert rejects(program, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`",
+        "for concrete receiver `Float32` calling `Sink.emit`"
+    ])
+
+
+test "allow/disallow rejected in libraries, pure functions, pure lambdas, and concurrent tasks":
+    lib_allow = "import:\n    _base: Void\nfunc helper() -> Void:\n    allow Console:\n        void\n"
+    root_uses_lib = "import:\n    test_lib_allow: helper\nfunc main() -> Int:\n    helper()\n    0\n"
+    pure_fn = "pure func bad() -> Int:\n    allow Console:\n        0\nfunc main() -> Int:\n    bad()\n"
+    pure_lam = "func main() -> Int:\n    f = pure func() -> Int:\n        allow Console:\n            0\n    f()\n"
+    task_allow = "func main() -> Int:\n    concurrent:\n        allow Console:\n            a = 1\n        b = 2\n    a + b\n"
+    task_disallow = "func main() -> Int:\n    allow Console:\n        concurrent:\n            disallow Console:\n                a = 1\n            b = 2\n        a + b\n"
+
+    assert rejects_containing(
+        root_uses_lib,
+        [{ path = "${LIBRARY_ROOT}/test_lib_allow.brp", contents = lib_allow }],
+        [
+            "error: library modules cannot use `allow`",
+            "help: remove `allow`; callers choose which permissions to allow"
+        ]
+    )
+
+    assert rejects(pure_fn, [
+        "error: `allow` cannot be used in a pure function",
+        "help: remove `pure`, or remove `allow`"
+    ])
+
+    assert rejects(pure_lam, [
+        "error: `allow` cannot be used in a pure lambda",
+        "help: remove `pure`, or remove `allow`"
+    ])
+
+    assert rejects(task_allow, [
+        "error: `allow` cannot be used in a pure `concurrent:` task",
+        "help: move `allow` outside the `concurrent:` block"
+    ])
+
+    assert rejects(task_disallow, [
+        "error: `disallow` cannot be used in a pure `concurrent:` task",
+        "help: move `disallow` outside the `concurrent:` block"
+    ])
+
+
+-- An impure task's lines are lines of its block, so what the task calls is
+-- held to the scope there, and its own `allow` and `disallow` nest in that
+-- scope (FIBERS_PLAN.md, decision 14 B).
+test "impure tasks hold to the block's scope, and their allow and disallow nest in it":
+    shout = "func shout(text: String) -> Int:\n    print(text)\n    1\n\n"
+
+    unscoped =
+        |func main() -> Int:
+        |    concurrent:
+        |        print("a")
+        |        print("b")
+        |    0
+        |
+
+    admitted =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            print("a")
+        |            print("b")
+        |    0
+        |
+
+    nested_allow =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            a = shout("a")
+        |            allow Console:
+        |                b = shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    nested_escalate =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            a = shout("a")
+        |            allow Console, FileRead:
+        |                b = shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    narrowed =
+        |func main() -> Int:
+        |    allow Console, Clock:
+        |        concurrent:
+        |            a = shout("a")
+        |            disallow Clock:
+        |                b = shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    narrowed_bad =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            a = shout("a")
+        |            disallow Console:
+        |                b = shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    generic_sink =
+        |trait Sink:
+        |    func write(sink: Self, text: String) -> Void
+        |
+        |record ConsoleSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for ConsoleSink:
+        |    func write(sink: Self, text: String) -> Void:
+        |        print(text)
+        |
+        |func emit_all[s: Sink](sink: s) -> Void:
+        |    concurrent:
+        |        sink.write("a")
+        |        sink.write("b")
+        |    void
+        |
+        |func main() -> Int:
+        |    sink: ConsoleSink = { tag = 1 }
+        |    emit_all(sink)
+        |    0
+        |
+
+    captured_callable =
+        |func main() -> Int:
+        |    say = func() -> Int:
+        |        print("x")
+        |        1
+        |
+        |    concurrent:
+        |        a = say()
+        |        b = say()
+        |    a + b
+        |
+
+    assert rejects(unscoped, [
+        "3:9: error: `print` requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+    assert accepts(admitted)
+    assert accepts(shout + nested_allow)
+
+    assert rejects(shout + nested_escalate, [
+        "9:13: error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`",
+        "help: add `FileRead` to the enclosing `allow` or remove it from the nested `allow`",
+        "6:5: note: enclosing `allow Console` starts here"
+    ])
+
+    assert accepts(shout + narrowed)
+
+    assert rejects(shout + narrowed_bad, [
+        "10:21: error: `shout` requires permission `Console(console/output.print)`, which is disallowed here",
+        "help: remove `Console` from `disallow`, or move this call outside it",
+        "9:13: note: `Console` is disallowed here"
+    ])
+
+    assert rejects(generic_sink, [
+        "20:5: error: `emit_all` requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+    assert rejects(captured_callable, [
+        "7:13: error: callback requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+
+-- A task calls its function's callable parameter through the value its block
+-- captured, so the call is held to the block's scope, whatever the task binds:
+-- here the loop task's first binding, a pure callable, sits at `f`'s index,
+-- and `f` prints.
+test "a task's call of its function's callable parameter holds to the block's scope":
+    source =
+        |func apply(f: () -> Void, items: List[pure () -> Int]) -> Int:
+        |    concurrent:
+        |        for item in items:
+        |            f()
+        |        b = 2
+        |    b
+        |
+        |func main() -> Int:
+        |    apply(func() -> Void: print("x"), [pure func() -> Int: 1]) - 2
+        |
+
+    assert rejects(source, [
+        "9:5: error: `apply` requires permission `Console(console/output.print)`, which is not allowed here",
+        "help: wrap this call in `allow Console(console/output.print):`, or `allow Console:` for every Console operation"
+    ])
+
+
+test "lazy pure generic lambdas and concurrent tasks activate on demand":
+    -- B1: pure generic lambda and concurrent: task when no initially-active lambda exists.
+    pure_generic_lambda =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func wrap(x: t) -> pure () -> t:
+        |    pure func() -> t:
+        |        x
+        |
+        |func main() -> Int:
+        |    f = wrap(do_print)
+        |    g = f()
+        |    g()
+        |    0
+        |
+
+    pure_generic_concurrent =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func run_par(x: t) -> t:
+        |    concurrent:
+        |        a = x
+        |        b = 1
+        |
+        |    a
+        |
+        |func main() -> Int:
+        |    g = run_par(do_print)
+        |    g()
+        |    0
+        |
+
+    assert rejects(pure_generic_lambda, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(pure_generic_concurrent, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+
+test "pure generic HOFs, closure-wrapped callbacks, and captured scoped HOFs":
+    -- B2: pure generic function taking impure-callable-carrying parameter called with `id`.
+    feed_via_id =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func feed_printer(f: pure (() -> Void) -> r) -> r:
+        |    f(do_print)
+        |
+        |pure func id(x: x) -> x:
+        |    x
+        |
+        |func main() -> Int:
+        |    g = feed_printer(id)
+        |    g()
+        |    0
+        |
+
+    -- B3a: pure factory returning captured callback.
+    factory_returner =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func make_returner(cb: () -> Void) -> pure () -> (() -> Void):
+        |    pure func() -> () -> Void:
+        |        cb
+        |
+        |func main() -> Int:
+        |    mk = make_returner(do_print)
+        |    f = mk()
+        |    f()
+        |    0
+        |
+
+    -- B3b: wrapping callback into pure factory passed to HOF.
+    wrap_factory_hof =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func run_pure_factory(mk: pure () -> (() -> Void)) -> Void:
+        |    g = mk()
+        |    g()
+        |
+        |func wrap_and_run(cb: () -> Void) -> Void:
+        |    run_pure_factory(pure func() -> () -> Void: cb)
+        |
+        |func main() -> Int:
+        |    wrap_and_run(do_print)
+        |    0
+        |
+
+    -- B4: lambda capturing scoped HOF preserves arg_scope.
+    captured_scoped_hof =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func call_in_console(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |
+        |func main() -> Int:
+        |    h = call_in_console
+        |    f = func(cb: () -> Void) -> Void: h(cb)
+        |
+        |    allow Console, Environment:
+        |        f(do_env)
+        |
+        |    0
+        |
+
+    -- R1 (B3 follow-up): indirect pure HOF unwrapping a closure-wrapped callback param.
+    indirect_unwrap_wrapped =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func unwrap(mk: pure () -> (() -> Void)) -> () -> Void:
+        |    mk()
+        |
+        |pure func outer(
+        |    f: pure (pure () -> (() -> Void)) -> (() -> Void),
+        |    cb: () -> Void
+        |) -> () -> Void:
+        |    f(pure func() -> () -> Void: cb)
+        |
+        |func main() -> Int:
+        |    g = outer(unwrap, do_print)
+        |    g()
+        |    0
+        |
+
+    assert rejects(feed_via_id, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(factory_returner, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(wrap_factory_hof, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(indirect_unwrap_wrapped, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(captured_scoped_hof, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+
+test "generic trait callback args, factory returns, and fixpoint scope narrowing":
+    -- B5a: generic trait method invoking callback-carrying value argument (direct + scoped impl).
+    trait_direct_arg =
+        |record Action {
+        |    cb: () -> Void
+        |}
+        |
+        |trait Runner:
+        |    func run_cb(self: Self, action: Action) -> Void
+        |
+        |record Direct {
+        |    tag: Int
+        |}
+        |
+        |implements Runner for Direct:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        fn = action.cb
+        |        fn()
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func invoke_generic[t: Runner](r: t, action: Action) -> Void:
+        |    r.run_cb(action)
+        |
+        |func main() -> Int:
+        |    runner: Direct = { tag = 0 }
+        |    action: Action = { cb = do_print }
+        |    invoke_generic(runner, action)
+        |    0
+        |
+
+    trait_scoped_arg =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |record Action {
+        |    cb: () -> Void
+        |}
+        |
+        |trait Runner:
+        |    func run_cb(self: Self, action: Action) -> Void
+        |
+        |record ConsoleRunner {
+        |    tag: Int
+        |}
+        |
+        |implements Runner for ConsoleRunner:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        allow Console:
+        |            fn = action.cb
+        |            fn()
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func invoke_generic[t: Runner](r: t, action: Action) -> Void:
+        |    r.run_cb(action)
+        |
+        |func main() -> Int:
+        |    runner: ConsoleRunner = { tag = 0 }
+        |    action: Action = { cb = do_env }
+        |
+        |    allow Console, Environment:
+        |        invoke_generic(runner, action)
+        |
+        |    0
+        |
+
+    -- B5b: generic trait method returning its argument or a newly created closure.
+    trait_factory =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Factory:
+        |    pure func make(self: Self) -> () -> Void
+        |
+        |record EnvFactory {
+        |    tag: Int
+        |}
+        |
+        |implements Factory for EnvFactory:
+        |    pure func make(self: Self) -> () -> Void:
+        |        func():
+        |            ignored = get_current_directory()
+        |            void
+        |
+        |func call_made[t: Factory](fac: t) -> Void:
+        |    f = fac.make()
+        |    f()
+        |
+        |func main() -> Int:
+        |    fac: EnvFactory = { tag = 0 }
+        |    call_made(fac)
+        |    0
+        |
+
+    trait_factory_returned =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Factory:
+        |    pure func make(self: Self) -> () -> Void
+        |
+        |record EnvFactory {
+        |    tag: Int
+        |}
+        |
+        |implements Factory for EnvFactory:
+        |    pure func make(self: Self) -> () -> Void:
+        |        func():
+        |            ignored = get_current_directory()
+        |            void
+        |
+        |func get_made[t: Factory](fac: t) -> () -> Void:
+        |    fac.make()
+        |
+        |func main() -> Int:
+        |    fac: EnvFactory = { tag = 0 }
+        |    f = get_made(fac)
+        |    f()
+        |    0
+        |
+
+    -- B6: scope narrowing across Pass 1 iterations updates direct_trait_calls.
+    narrowed_trait_scope =
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record ConsoleSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("hi")
+        |
+        |func run_it[t: Sink](x: t) -> Void:
+        |    helper(func(): x.emit())
+        |
+        |func helper(cb: () -> Void) -> Void:
+        |    allow Console, FileRead:
+        |        cb()
+        |
+        |    sub_helper(cb)
+        |
+        |func sub_helper(cb: () -> Void) -> Void:
+        |    allow FileRead:
+        |        cb()
+        |
+        |func main() -> Int:
+        |    sink: ConsoleSink = { tag = 0 }
+        |    run_it(sink)
+        |    0
+        |
+
+    -- R2 (B5 follow-up): compound generic trait impl (`List[T: Runner]`) forwarding callback arg.
+    compound_trait_scoped_arg =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |record Action {
+        |    cb: () -> Void
+        |}
+        |
+        |trait Runner:
+        |    func run_cb(self: Self, action: Action) -> Void
+        |
+        |record ConsoleRunner {
+        |    tag: Int
+        |}
+        |
+        |implements Runner for ConsoleRunner:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        allow Console:
+        |            fn = action.cb
+        |            fn()
+        |
+        |implements Runner for [t: Runner]List[t]:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        for x in self:
+        |            x.run_cb(action)
+        |
+        |        void
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func invoke_generic[t: Runner](r: t, action: Action) -> Void:
+        |    r.run_cb(action)
+        |
+        |func main() -> Int:
+        |    runner: ConsoleRunner = { tag = 0 }
+        |    action: Action = { cb = do_env }
+        |
+        |    allow Console, Environment:
+        |        invoke_generic([runner], action)
+        |
+        |    0
+        |
+
+    assert rejects(trait_direct_arg, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+    assert rejects(trait_scoped_arg, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(compound_trait_scoped_arg, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(trait_factory, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here"
+    ])
+
+    assert rejects(trait_factory_returned, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed here"
+    ])
+
+    assert rejects(narrowed_trait_scope, [
+        "requires permission `Console(console/output.print)`, which is not allowed inside `allow FileRead`"
+    ])
+
+
+test "scoped verification through choices, indirect args, constants, pure funcs, and record update":
+    -- B7a: eval_choice NamedCallable / MethodCallable scoped trait failure.
+    choice_scoped_trait =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record EnvSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |func run_in_console[t: Sink](x: t) -> Void:
+        |    allow Console:
+        |        x.emit()
+        |
+        |func main() -> Int:
+        |    sink: EnvSink = { tag = 0 }
+        |    f: (EnvSink) -> Void = run_in_console
+        |    f(sink)
+        |    0
+        |
+
+    -- B7b: returned_trait_calls propagates nested scoped_failure on List[T: Sink].
+    returned_trait_scoped =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record EnvSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |implements Sink for [t: Sink]List[t]:
+        |    func emit(self: Self) -> Void:
+        |        allow Console:
+        |            for item in self:
+        |                item.emit()
+        |
+        |pure func make_emitter[t: Sink](x: t) -> () -> Void:
+        |    func():
+        |        x.emit()
+        |
+        |func main() -> Int:
+        |    sink: EnvSink = { tag = 0 }
+        |    f = make_emitter([sink])
+        |    f()
+        |    0
+        |
+
+    -- B7c: check_indirect_args propagates trait_refs under ScopedTo.
+    indirect_trait_scope =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record EnvSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |func call_in_console(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |
+        |func run_indirect[t: Sink](x: t) -> Void:
+        |    h = call_in_console
+        |    h(func(): x.emit())
+        |
+        |func main() -> Int:
+        |    sink: EnvSink = { tag = 0 }
+        |
+        |    allow Console, Environment:
+        |        run_indirect(sink)
+        |
+        |    0
+        |
+
+    -- B7d: Pass 2 verifies pure functions and constants when scoped flows exist.
+    const_scoped_smuggle =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |pure func make_scoped(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |
+        |BAD_ACTION: () -> Void = make_scoped(do_env)
+        |
+        |func main() -> Int:
+        |    BAD_ACTION()
+        |    0
+        |
+
+    pure_scoped_smuggle =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |pure func make_scoped(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |
+        |pure func smuggle() -> () -> Void:
+        |    make_scoped(do_env)
+        |
+        |func main() -> Int:
+        |    f = smuggle()
+        |    f()
+        |    0
+        |
+
+    -- Nit #2 & #5: mixed noop+impure record note & UpdateRecord replaced vs inherited callable.
+    mixed_noop_record =
+        |import:
+        |    environment/current_directory: get_current_directory
+        |
+        |record Hooks {
+        |    noop: () -> Void,
+        |    env: () -> Void
+        |}
+        |
+        |func noop() -> Void:
+        |    void
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    h: Hooks = { noop = noop, env = do_env }
+        |    fn = h.noop
+        |    fn()
+        |    0
+        |
+
+    update_record_replaced_ok =
+        |record Box {
+        |    action: () -> Void,
+        |    label: String
+        |}
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func noop() -> Void:
+        |    void
+        |
+        |func main() -> Int:
+        |    b1: Box = { action = do_print, label = "a" }
+        |    b2 = { b1 | action = noop }
+        |    fn = b2.action
+        |    fn()
+        |    0
+        |
+
+    update_record_inherited_bad =
+        |record Box {
+        |    action: () -> Void,
+        |    label: String
+        |}
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func main() -> Int:
+        |    b1: Box = { action = do_print, label = "a" }
+        |    b2 = { b1 | label = "b" }
+        |    fn = b2.action
+        |    fn()
+        |    0
+        |
+
+    assert rejects(choice_scoped_trait, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(returned_trait_scoped, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(indirect_trait_scope, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(const_scoped_smuggle, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(pure_scoped_smuggle, [
+        "requires permission `Environment(environment/current_directory.get_current_directory)`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(mixed_noop_record, [
+        "note: permissions of callbacks stored in the same record are combined"
+    ])
+
+    assert accepts(update_record_replaced_ok)
+
+    assert rejects(update_record_inherited_bad, [
+        "requires permission `Console(console/output.print)`, which is not allowed here"
+    ])
+
+
+test "deep left-nested call chains check and trace without overflowing":
+    var parts: List[String] = ["\"x\""]
+
+    for _ in 0..2000:
+        parts = parts.append("\"x\"")
+
+    chain = lists.join(parts, " + ")
+
+    ok_source = "func main() -> Void:\n    allow Console:\n        print(${chain})\n"
+
+    trace_source = "func emit() -> String:\n    print(\"hi\")\n    \"x\"\n\nfunc noisy_chain() -> String:\n    emit() + ${chain}\n\nfunc main() -> Void:\n    noisy_chain()\n"
+
+    pure_task_in_chain = "func main() -> Int:\n    allow Console:\n        ignored = ${chain}\n        concurrent:\n            disallow Console:\n                a = 1\n            b = 2\n        a + b\n"
+
+    assert accepts(ok_source)
+
+    assert rejects(trace_source, [
+        "`noisy_chain` requires permission `Console(console/output.print)`, which is not allowed here",
+        "note: `noisy_chain` calls `emit`",
+        "note: `emit` calls builtin \"string.print\" (requires `Console`)"
+    ])
+
+    assert rejects(pure_task_in_chain, [
+        "error: `disallow` cannot be used in a pure `concurrent:` task"
+    ])

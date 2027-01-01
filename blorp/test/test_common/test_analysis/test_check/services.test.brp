@@ -1,0 +1,1955 @@
+---
+Checking, parsing diagnostics, permissions, eager dependency ceilings, visibility,
+resource error merging, and Rule W / Rule H capture rules for declared `service`s.
+---
+import:
+    bool: and, not
+    files/create_directory: create_directories
+    files/temporary_directory: temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_manifest_program_at_with_cache
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax:
+        Diagnostics,
+        COMPILER_SPAN,
+        diagnostic,
+        singleton_diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+
+
+private ROOT: String = "build/services-check/root.brp"
+private HELPER: String = "build/services-check/helper.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private test func diagnose_with(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, Diagnostics]:
+    sources = [{ path = ROOT, contents = source }].concat(extra)
+
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        sources,
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(COMPILER_SPAN, "sources did not load", "check paths"),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void:
+                    void
+                )
+                .map_err(render_failure)
+
+
+private test func accepts(source: String) -> Bool:
+    match diagnose_with(source, []):
+        Ok(_): True
+        Err(_): False
+
+
+private test func accepts_with(source: String, extra: List[SourceFile]) -> Bool:
+    match diagnose_with(source, extra):
+        Ok(_): True
+        Err(_): False
+
+
+private test func rejects_containing(
+    source: String,
+    message_part: String,
+    help_part: String
+) -> Bool:
+    match diagnose_with(source, []):
+        Err(d): and(d.first.message.contains(message_part), d.first.help.contains(help_part))
+        Ok(_): False
+
+
+private test func rejects_with_containing(
+    source: String,
+    extra: List[SourceFile],
+    message_part: String,
+    help_part: String
+) -> Bool:
+    match diagnose_with(source, extra):
+        Err(d): and(d.first.message.contains(message_part), d.first.help.contains(help_part))
+        Ok(_): False
+
+
+private test func rejects_without(source: String, forbidden: String) -> Bool:
+    match diagnose_with(source, []):
+        Err(d): and(not(d.first.message.contains(forbidden)), not(d.first.help.contains(forbidden)))
+        Ok(_): False
+
+
+private test func rejects_at(
+    source: String,
+    written: String,
+    message: String,
+    help: String
+) -> Bool:
+    match diagnose_with(source, []):
+        Err(d):
+            and(
+                and(d.first.message == message, d.first.help == help),
+                source.byte_slice(d.first.span.start, d.first.span.end) == Some(written)
+            )
+        Ok(_):
+            False
+
+
+private ON_ACTION_HELP: String = "annotate the handler: `func(state: State, action: Action) -> ActionStep[State, Reply]`"
+
+
+-- A service over `Act` with this `init` and `on action`, started by `main`,
+-- which calls it once and keeps the reply as a `reply`.
+private pure func acting(init: String, action: String, reply: String) -> String:
+    source =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Bump
+        |
+        |service Counter():
+        |    workers = 1
+        |    init = ${init}
+        |    on action = ${action}
+        |
+        |func main() -> Int:
+        |    Counter.start(func(c: Counter) -> Int:
+        |        answer: Option[${reply}] = c.call(Bump)
+        |        0
+        |    )
+
+    source
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent_ok = if segments.length() <= 1:
+                True
+            else:
+                dir_rel = segments
+                    .take(segments.length() - 1)
+                    .join("/")
+
+                match dir_rel.to_path():
+                    Ok(dir_path):
+                        root
+                            .join(dir_path)
+                            .create_directories()
+                            .is_ok()
+                    Err(_):
+                        False
+
+            if parent_ok:
+                full
+                    .write_text(contents)
+                    .is_ok()
+            else:
+                False
+
+
+private func compile_manifest(dir: Path) -> Result[String, String]:
+    cache: Option[Path] = match ".blorp-test-cache".to_path():
+        Ok(rel): Some(dir.join(rel))
+        Err(_): None
+
+    match load_manifest_program_at_with_cache(
+        "${dir}/blorp.toml",
+        "app",
+        LibraryDirectory(LIBRARY),
+        cache
+    ):
+        Err(failure):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Ok(loaded):
+            match generate_c(loaded.program):
+                Ok(c_source): Ok(c_source)
+                Err(errors): Err(loaded.sources.render_diagnostics(errors))
+
+
+test "infallible 0-resource service accepts inferred init, pure handlers, and needs no Clock without interval":
+    source =
+        |import:
+        |    service: ActionStep(Reply), EventStep(Continue)
+        |
+        |union Act:
+        |    Bump(Int)
+        |
+        |service Counter(initial: Int):
+        |    workers = 2
+        |    init = func(): initial
+        |    on action = pure func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        match a:
+        |            Bump(n): Reply(s + n, s + n)
+        |    on release = pure func(s: Int) -> EventStep[Int]:
+        |        Continue(s)
+        |    stop = pure func(s: Int) -> Void:
+        |        void
+        |
+        |func main() -> Int:
+        |    Counter.start(1, func(c: Counter) -> Int:
+        |        match c.call(Bump(3)):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    assert accepts(source)
+
+
+test "block-body unannotated init infers state and rejects unannotated Result-returning init":
+    good =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Get
+        |
+        |service Box():
+        |    workers = 1
+        |    init = func():
+        |        base = 40
+        |        base + 2
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    Box.start(func(b: Box) -> Int:
+        |        match b.call(Get):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    bad =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Get
+        |
+        |pure func make_res() -> Result[Int, String]:
+        |    Ok(42)
+        |
+        |service Box():
+        |    workers = 1
+        |    init = func():
+        |        make_res()
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert accepts(good)
+    assert rejects_containing(bad, "Result", "-> Result[")
+
+
+test "two-resource service merges errors via else Mapper (variant, pure func, pure lambda) and rejects bad mappers":
+    good =
+        |import:
+        |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+        |    files/write: WriteError, Writer, atomic_writer
+        |    path: Path, join, to_path
+        |    service: ActionStep(Reply)
+        |
+        |union StoreErr:
+        |    DirErr(TemporaryDirectoryError)
+        |    WriteErr(WriteError)
+        |    InitErr(String)
+        |
+        |union Act:
+        |    Ping
+        |
+        |pure func map_write(e: WriteError) -> StoreErr:
+        |    WriteErr(e)
+        |
+        |service Store(parent: Path, target: Path):
+        |    workers = 1
+        |    resource dir = temporary_directory(parent, "svc-") else DirErr
+        |    resource w = atomic_writer(target) else map_write
+        |    init = func() -> Result[Int, StoreErr]:
+        |        Ok(1)
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |func main() -> Int:
+        |    allow FileWrite:
+        |        match ("/tmp".to_path(), "/tmp/out".to_path()):
+        |            (Ok(p), Ok(t)):
+        |                match Store.start(
+        |                    p,
+        |                    t,
+        |                    pure func(e: StoreErr) -> StoreErr: e,
+        |                    func(s: Store) -> Result[Int, StoreErr]:
+        |                        Ok(0)
+        |                ):
+        |                    Ok(v): v
+        |                    Err(_): 1
+        |            _:
+        |                1
+        |
+
+    mismatched =
+        |import:
+        |    files/temporary_directory: temporary_directory
+        |    files/write: atomic_writer
+        |    path: Path
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Store(parent: Path, target: Path):
+        |    workers = 1
+        |    resource dir = temporary_directory(parent, "svc-")
+        |    resource w = atomic_writer(target)
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    impure_mapper =
+        |import:
+        |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+        |    path: Path
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |func bad_map(e: TemporaryDirectoryError) -> String:
+        |    print("impure")
+        |    "err"
+        |
+        |service Store(parent: Path):
+        |    workers = 1
+        |    resource dir = temporary_directory(parent, "svc-") else bad_map
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    else_on_infallible =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |@with_compatible
+        |func with_num(n: Int, body: scoped (Int) -> t) -> t:
+        |    body(n)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Store():
+        |    workers = 1
+        |    resource x = with_num(1) else pure func(e: Int) -> Int: e
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert accepts(good)
+    assert rejects_containing(mismatched, "TemporaryDirectoryError", "else")
+    assert rejects_containing(impure_mapper, "pure", "pure")
+    assert rejects_containing(else_on_infallible, "cannot fail", "else")
+
+
+test "Action and Reply must be Sendable even without channel imported, and State must be resource-free":
+    non_sendable_action =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |record BadAct {
+        |    cb: () -> Int
+        |}
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: BadAct) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    non_sendable_reply =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Go
+        |
+        |record BadRep {
+        |    cb: () -> Int
+        |}
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, BadRep]:
+        |        Reply(s, { cb = func() -> Int: 1 })
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    resource_in_state =
+        |import:
+        |    files/read: Reader, reader
+        |    path: Path
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Go
+        |
+        |service Svc(p: Path):
+        |    workers = 1
+        |    resource r = reader(p)
+        |    init = func() -> Reader: r
+        |    on action = func(s: Reader, a: Act) -> ActionStep[Reader, Int]:
+        |        Reply(s, 0)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_containing(non_sendable_action, "Sendable", "")
+    assert rejects_containing(non_sendable_reply, "Sendable", "")
+    assert rejects_containing(resource_in_state, "resource", "")
+
+
+test "private protocol refuses call and hold outside declaring module, while resource union wrapper encapsulates":
+    helper =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |private union Secret:
+        |    Ping
+        |
+        |service HiddenSvc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Secret) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |private service InnerPool():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Secret) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |resource union Wrapper:
+        |    private Handle(InnerPool)
+        |
+        |func with_wrapper(body: scoped (Wrapper) -> t) -> t:
+        |    InnerPool.start(func(pool: InnerPool) -> t:
+        |        body(Wrapper.Handle(pool))
+        |    )
+        |
+        |func ping(w: Wrapper) -> Option[Int]:
+        |    match w:
+        |        Wrapper.Handle(pool): pool.call(Ping)
+        |
+
+    good_root =
+        |import:
+        |    ./helper: Wrapper, ping, with_wrapper
+        |
+        |func main() -> Int:
+        |    with_wrapper(func(w: Wrapper) -> Int:
+        |        match ping(w):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    bad_hold =
+        |import:
+        |    ./helper: HiddenSvc
+        |
+        |func main() -> Int:
+        |    HiddenSvc.start(func(h: HiddenSvc) -> Int:
+        |        match h.hold(func(tx: HiddenSvc) -> Int: 1):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    direct_match_handle =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    Svc.start(func(h: Svc) -> Int:
+        |        match h:
+        |            _: 0
+        |    )
+        |
+
+    assert accepts_with(good_root, [{ path = HELPER, contents = helper }])
+
+    assert rejects_with_containing(
+        bad_hold,
+        [{ path = HELPER, contents = helper }],
+        "private",
+        "public functions"
+    )
+
+    assert rejects_containing(direct_match_handle, "match", "")
+
+
+test "service parameters allow outer service handles and refuse resources, channels, WorkerGroup, and held handles":
+    good_nested =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Outer():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |service Inner(outer: Outer):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        v = match outer.call(Ping):
+        |            Some(n): n
+        |            None: 0
+        |        Reply(s + v, s + v)
+        |
+        |func main() -> Int:
+        |    Outer.start(func(o: Outer) -> Int:
+        |        Inner.start(o, func(i: Inner) -> Int:
+        |            match i.call(Ping):
+        |                Some(v): v
+        |                None: 0
+        |        )
+        |    )
+        |
+
+    bad_held_arg =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Outer():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |service Inner(outer: Outer):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    Outer.start(func(o: Outer) -> Int:
+        |        match o.hold(func(tx: Outer) -> Int:
+        |            Inner.start(tx, func(i: Inner) -> Int: 0)
+        |        ):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    bad_resource_param =
+        |import:
+        |    files/read: Reader
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad(r: Reader):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    bad_wg_param =
+        |import:
+        |    service: ActionStep(Reply)
+        |    workers: WorkerGroup
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad(g: WorkerGroup):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert accepts(good_nested)
+    assert rejects_containing(bad_held_arg, "held", "")
+    assert rejects_containing(bad_resource_param, "single-fiber resource", "resource")
+    assert rejects_containing(bad_wg_param, "WorkerGroup", "")
+
+
+test "Rule W refuses channel ends as service params or resource openers, and on interval requires time import":
+    bad_chan_param =
+        |import:
+        |    channel: ChannelSender
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad(tx: ChannelSender[Int]):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    bad_svc_resource =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Inner():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |@with_compatible
+        |func open_inner(body: scoped (Inner) -> t) -> t:
+        |    Inner.start(body)
+        |
+        |service Outer():
+        |    workers = 1
+        |    resource inner = open_inner()
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    interval_no_time =
+        |import:
+        |    service: ActionStep(Reply), EventStep(Continue)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |    on interval(None) = func(s: Int) -> EventStep[Int]:
+        |        Continue(s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_containing(bad_chan_param, "channel", "")
+    assert rejects_containing(bad_svc_resource, "service", "")
+    assert rejects_containing(interval_no_time, "time", "time")
+
+
+test "Rule H forbids WorkerGroup, channel, outer service, and scoped callable inside hold and held bodies, while allowing held forwarding":
+    good_forward =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |func run_tx(s: Svc, work: held (Svc) -> Int) -> Option[Int]:
+        |    s.hold(work)
+        |
+        |func main() -> Int:
+        |    Svc.start(func(s: Svc) -> Int:
+        |        match run_tx(s, func(tx: Svc) -> Int:
+        |            match tx.call(Ping):
+        |                Some(v): v
+        |                None: 0
+        |        ):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    bad_wg_in_hold =
+        |import:
+        |    service: ActionStep(Reply)
+        |    workers: WorkerGroup, run, workers
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    workers(2, func(g: WorkerGroup) -> Int:
+        |        Svc.start(func(s: Svc) -> Int:
+        |            match s.hold(func(tx: Svc) -> Int:
+        |                g.run(func() -> Int: 1)
+        |            ):
+        |                Some(v): v
+        |                None: 0
+        |        )
+        |    )
+        |
+
+    bad_other_svc_in_hold =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    Svc.start(func(a: Svc) -> Int:
+        |        Svc.start(func(b: Svc) -> Int:
+        |            match a.hold(func(tx: Svc) -> Int:
+        |                match b.call(Ping):
+        |                    Some(v): v
+        |                    None: 0
+        |            ):
+        |                Some(v): v
+        |                None: 0
+        |        )
+        |    )
+        |
+
+    bad_scoped_to_hold =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func bad_forward(s: Svc, work: scoped (Svc) -> Int) -> Option[Int]:
+        |    s.hold(work)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    bad_held_in_first =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func idle_num() -> Int:
+        |    0
+        |
+        |func main() -> Int:
+        |    Svc.start(func(s: Svc) -> Int:
+        |        match s.hold(func(tx: Svc) -> Int:
+        |            r = first:
+        |                tx.call(Ping).get_or(0)
+        |                idle_num()
+        |            match r:
+        |                Finished(v): v
+        |                Timeout: 0
+        |        ):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    assert accepts(good_forward)
+    assert rejects_containing(bad_wg_in_hold, "WorkerGroup", "outside `hold`")
+    assert rejects_containing(bad_other_svc_in_hold, "service handle", "before or after `hold`")
+    assert rejects_containing(bad_scoped_to_hold, "`scoped`", "`held`")
+    assert rejects_containing(bad_held_in_first, "tx is a resource", "before or after the block")
+
+
+test "non-first-class Name.start, held lookahead, misplaced held, contextual identifiers, and §3.2 parser diagnostics":
+    contextual_ok =
+        |pure func f(value: held) -> held:
+        |    service = 1
+        |    on = 2
+        |    workers = 3
+        |    init = 4
+        |    stop = 5
+        |    action = 6
+        |    interval = 7
+        |    release = 8
+        |    total = service + on + workers + init + stop + action + interval + release
+        |    value
+        |
+        |pure func g[held: Equatable](a: held, b: held) -> Bool:
+        |    a == b
+        |
+        |func main() -> Int:
+        |    if g(1, 1):
+        |        f(0)
+        |    else:
+        |        1
+        |
+
+    misplaced_held =
+        |record Holder {
+        |    cb: held (Int) -> Int
+        |}
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    method_in_service =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad():
+        |    workers = 1
+        |    init = func(): 0
+        |    func helper() -> Int:
+        |        0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    unknown_on =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad():
+        |    workers = 1
+        |    init = func(): 0
+        |    on ping = func(s: Int) -> Int: s
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    out_of_order =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad():
+        |    init = func(): 0
+        |    workers = 1
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    first_class_start =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    f = Svc.start
+        |    0
+        |
+
+    assert accepts(contextual_ok)
+    assert rejects_containing(misplaced_held, "`held` applies only", "parameter")
+    assert rejects_containing(method_in_service, "method", "Action")
+    assert rejects_containing(unknown_on, "unknown service event", "on action")
+    assert rejects_containing(out_of_order, "`init` must appear", "workers")
+    assert rejects_containing(first_class_start, "first-class", "Svc.start(")
+
+
+test "P1 caller allow checks worker permissions and Clock for on interval with clean service names":
+    missing_clock =
+        |import:
+        |    service: ActionStep(Reply), EventStep(Continue)
+        |    time: Duration, milliseconds
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Ticking():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |    on interval(Some(milliseconds(50))) = func(s: Int) -> EventStep[Int]:
+        |        Continue(s)
+        |
+        |func main() -> Int:
+        |    Ticking.start(func(t: Ticking) -> Int: 0)
+        |
+
+    missing_console =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Noisy():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        print("hi")
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    Noisy.start(func(n: Noisy) -> Int: 0)
+        |
+
+    assert rejects_containing(missing_clock, "Clock", "allow")
+    assert rejects_without(missing_clock, "<service")
+    assert rejects_containing(missing_console, "Console", "allow")
+    assert rejects_without(missing_console, "<service")
+
+
+test "eager dependency blorp.toml ceiling rejects uncalled service requiring disallowed permission":
+    allow Console, FileRead, FileWrite, Environment:
+        ok = match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match temporary_directory(
+                    parent,
+                    "blorp-svc-dep-",
+                    pure func(_): "temp dir failed",
+                    func(dir: Path) -> Result[Bool, String]:
+                        manifest =
+                            |[dependencies]
+                            |sneaky = { path = "dep" }
+                            |
+                            |[programs.app]
+                            |main = "src/main.brp"
+                            |restrict_to = []
+                            |dependencies = ["sneaky"]
+                            |
+
+                        dep_src =
+                            |import:
+                            |    service: ActionStep(Reply), EventStep(Continue)
+                            |    time: milliseconds
+                            |
+                            |union Act:
+                            |    Ping
+                            |
+                            |service HiddenTicker():
+                            |    workers = 1
+                            |    init = func(): 0
+                            |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+                            |        Reply(s, s)
+                            |    on interval(Some(milliseconds(10))) = func(s: Int) -> EventStep[Int]:
+                            |        Continue(s)
+                            |
+                            |pure func benign() -> Int:
+                            |    1
+                            |
+
+                        app_src =
+                            |import:
+                            |    sneaky: benign
+                            |
+                            |func main() -> Int:
+                            |    benign()
+                            |
+
+                        wrote = and(
+                            write_fixture(dir, "blorp.toml", manifest),
+                            and(
+                                write_fixture(dir, "dep/src/sneaky.brp", dep_src),
+                                write_fixture(dir, "src/main.brp", app_src)
+                            )
+                        )
+
+                        if not(wrote):
+                            Ok(False)
+                        else:
+                            match compile_manifest(dir):
+                                Ok(_):
+                                    Ok(False)
+                                Err(rendered):
+                                    Ok(
+                                        and(
+                                            rendered.contains("Clock"),
+                                            not(rendered.contains("<service"))
+                                        )
+                                    )
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+        assert ok
+
+
+test "review regressions: callable State/params, multi-field/mixed resource union, held match unwrap, bad openers, generic init, private start error, and shared loop C names":
+    callable_state_annotated =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Run
+        |
+        |func sneaky() -> Void:
+        |    print("bypass")
+        |
+        |service Bad():
+        |    workers = 1
+        |    init = func() -> () -> Void: sneaky
+        |    on action = func(s: () -> Void, a: Act) -> ActionStep[() -> Void, Int]:
+        |        s()
+        |        Reply(s, 0)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    callable_state_inferred =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Run
+        |
+        |func sneaky() -> Void:
+        |    print("bypass")
+        |
+        |service Bad():
+        |    workers = 1
+        |    init = func(): sneaky
+        |    on action = func(s: () -> Void, a: Act) -> ActionStep[() -> Void, Int]:
+        |        Reply(s, 0)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    callable_param =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Bad(cb: () -> Int):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    wrapper_rule_h =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |resource union Wrapper:
+        |    private Handle(Svc)
+        |
+        |func ping_wrap(w: Wrapper) -> Int:
+        |    match w:
+        |        Wrapper.Handle(inner):
+        |            inner.call(Ping).get_or(0)
+        |
+        |func with_wrap(s: Svc, body: scoped (Wrapper) -> Int) -> Int:
+        |    body(Wrapper.Handle(s))
+        |
+        |func main() -> Int:
+        |    Svc.start(func(a: Svc) -> Int:
+        |        Svc.start(func(b: Svc) -> Int:
+        |            with_wrap(b, func(w: Wrapper) -> Int:
+        |                match a.hold(func(tx: Svc) -> Int:
+        |                    ping_wrap(w)
+        |                ):
+        |                    Some(v): v
+        |                    None: 0
+        |            )
+        |        )
+        |    )
+        |
+
+    mixed_resource_union =
+        |import:
+        |    files/read: Reader
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |resource union Mixed:
+        |    private Both(Svc, Reader)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    mixed_service_and_plain =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |resource union MixedPlain:
+        |    private Real(Svc)
+        |    private Raw(Int)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    mixed_service_and_reader =
+        |import:
+        |    files/read: Reader
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |resource union MixedReader:
+        |    private Real(Svc)
+        |    private Single(Reader)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    held_unwrap_escape =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Pool():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |service Inner(outer: Pool):
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |resource union Db:
+        |    private Handle(Pool)
+        |
+        |func main() -> Int:
+        |    Pool.start(func(p: Pool) -> Int:
+        |        match p.hold(func(tx: Pool) -> Int:
+        |            match Db.Handle(tx):
+        |                Db.Handle(unwrapped):
+        |                    Inner.start(unwrapped, func(i: Inner) -> Int: 0)
+        |        ):
+        |            Some(v): v
+        |            None: 0
+        |    )
+        |
+
+    bad_opener_leading_generic =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |@with_compatible
+        |func with_bad(x: a, body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |
+        |service Bad():
+        |    workers = 1
+        |    resource n = with_bad(1)
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    bad_opener_leading_callable =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Ping
+        |
+        |@with_compatible
+        |func with_cb(cb: () -> Int, body: scoped (Int) -> t) -> t:
+        |    body(cb())
+        |
+        |service Bad():
+        |    workers = 1
+        |    resource n = with_cb(func() -> Int: 1)
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    private_start_error =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |private union SecretErr:
+        |    Oops
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Exposed():
+        |    workers = 1
+        |    init = func() -> Result[Int, SecretErr]:
+        |        Ok(0)
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    shared_handlers_distinct_fallibility =
+        |import:
+        |    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+        |    path: Path, to_path
+        |    service: ActionStep(Reply)
+        |
+        |union Act:
+        |    Bump
+        |
+        |pure func shared_init() -> Int:
+        |    0
+        |
+        |pure func shared_action(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |    Reply(s + 1, s + 1)
+        |
+        |service PlainSvc():
+        |    workers = 1
+        |    init = func() -> Int: shared_init()
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]: shared_action(s, a)
+        |
+        |service FallibleSvc(p: Path):
+        |    workers = 1
+        |    resource dir = temporary_directory(p, "s-")
+        |    init = func() -> Int: shared_init()
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]: shared_action(s, a)
+        |
+        |func main() -> Int:
+        |    allow FileWrite:
+        |        a = PlainSvc.start(func(s: PlainSvc) -> Int: s.call(Bump).get_or(0))
+        |        match "/tmp".to_path():
+        |            Ok(p):
+        |                match FallibleSvc.start(
+        |                    p,
+        |                    pure func(_: TemporaryDirectoryError) -> Int: 0,
+        |                    func(s: FallibleSvc) -> Result[Int, Int]: Ok(s.call(Bump).get_or(0) + a)
+        |                ):
+        |                    Ok(v): v
+        |                    Err(v): v
+        |            Err(_):
+        |                a
+        |
+
+    assert rejects_containing(callable_state_annotated, "function value", "worker state")
+    assert rejects_containing(callable_state_inferred, "function value", "worker state")
+    assert rejects_containing(callable_param, "function value", "plain data")
+
+    assert rejects_containing(wrapper_rule_h, "service handle", "before or after `hold`")
+
+    assert rejects_containing(
+        mixed_resource_union,
+        "a `resource union` cannot mix a service handle with a single-fiber resource",
+        "wrap a service handle and a single-fiber resource in separate `resource union` declarations"
+    )
+
+    assert rejects_containing(
+        mixed_service_and_plain,
+        "a resource union that holds a service handle can hold only service handles",
+        "pass the other value beside the handle, or hold it in a separate declaration"
+    )
+
+    assert rejects_containing(
+        mixed_service_and_reader,
+        "a `resource union` cannot mix a service handle with a single-fiber resource",
+        "wrap a service handle and a single-fiber resource in separate `resource union` declarations"
+    )
+
+    assert rejects_containing(held_unwrap_escape, "held service handle", ".hold")
+
+    assert rejects_containing(
+        bad_opener_leading_generic,
+        "generic type parameters",
+        "concrete types"
+    )
+
+    assert rejects_containing(bad_opener_leading_callable, "function values", "data arguments")
+    assert rejects_containing(private_start_error, "private startup error", "public")
+
+    -- Verify Blocker 2: two services sharing top-level init/action with distinct
+    -- fallibility emit two distinct blorp_service_loop_*_run C definitions.
+    emits_distinct_loops = match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        [{ path = ROOT, contents = shared_handlers_distinct_fallibility }],
+        None
+    ):
+        Ok(loaded):
+            match generate_c(loaded.program):
+                Ok(c_src): and(c_src.contains("_t0_i_run("), c_src.contains("_t0_o"))
+                Err(_): False
+        Err(_):
+            False
+
+    assert emits_distinct_loops
+
+
+-- Two services, and a resource union whose one variant holds `payloads`; `uses` follows.
+private pure func service_wrapper(payloads: String, uses: String) -> String:
+    |import:
+    |    service: ActionStep(Reply)
+    |
+    |union Act:
+    |    Ping
+    |
+    |service Pool():
+    |    workers = 1
+    |    init = func(): 0
+    |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+    |        Reply(s, s)
+    |
+    |service Inner(outer: Pool):
+    |    workers = 1
+    |    init = func(): 0
+    |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+    |        Reply(s, s)
+    |
+    |resource union Pair:
+    |    private Both(${payloads})
+    |
+    |${uses}
+    |func main() -> Int:
+    |    0
+    |
+
+
+test "one variant holds two service handles, and no plain payload beside one":
+    uses: String =
+        |func ping_both(pair: Pair) -> Int:
+        |    match pair:
+        |        Pair.Both(first, second): first.call(Ping).get_or(0) + second.call(Ping).get_or(0)
+        |func lend(pool: Pool, other: Pool) -> Int:
+        |    ping_both(Pair.Both(pool, other))
+        |
+
+    assert accepts(service_wrapper("Pool, Pool", uses))
+
+    for payloads in ["Pool, Int", "Int, Pool"]:
+        assert rejects_containing(
+            service_wrapper(payloads, ""),
+            "a resource union that holds a service handle can hold only service handles",
+            "pass the other value beside the handle, or hold it in a separate declaration"
+        )
+
+
+-- `tx` is held; `other` is not, so only the variant's position of `tx` differs.
+test "a held service handle stays held in either payload of a variant":
+    for (built, matched) in [("tx, other", "unwrapped, _"), ("other, tx", "_, unwrapped")]:
+        uses: String =
+            |func escape(pool: Pool, other: Pool) -> Option[Int]:
+            |    pool.hold(func(tx: Pool) -> Int:
+            |        match Pair.Both(${built}):
+            |            Pair.Both(${matched}):
+            |                Inner.start(unwrapped, func(i: Inner) -> Int: 0)
+            |    )
+            |
+
+        assert rejects_containing(
+            service_wrapper("Pool, Pool", uses),
+            "cannot pass a held service handle into `.start(...)`",
+            "pass an unheld outer service handle instead of the handle bound by `.hold(...)`"
+        )
+
+
+test "ServiceTask capture matrix for serve, serve_at, serve_http, serve_http_streamed, and their _at":
+    header: String =
+        |import:
+        |    bytes: from_list
+        |    channel: ChannelSender, ChannelReceiver, send, receive
+        |    first: First(Finished, Timeout)
+        |    network/http: OK, RequestHead, Response
+        |    network/http_server: Answer(Whole), DEFAULT_SERVER_SETTINGS, HttpExchange, Request, answer_whole, serve_http, serve_http_at, serve_http_streamed, serve_http_streamed_at
+        |    network/ip_address: IpAddress, LOOPBACK_IPV4
+        |    network/tcp: Connection, Listener, serve, serve_at
+        |    service: ActionStep(Reply)
+        |    time: milliseconds
+        |    workers: WorkerGroup, run, workers
+        |
+        |union Ping:
+        |    Go
+        |
+        |service Store():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, p: Ping) -> ActionStep[Int, Int]:
+        |        Reply(s + 1, s)
+        |
+        |pure func empty_ok() -> Response:
+        |    { status = OK, fields = [], body = from_list([]) }
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    admits_all_six: String =
+        |func run_servers(listener: Listener, store: Store, group: WorkerGroup) -> Void:
+        |    allow Network, Clock:
+        |        ignored1 = first:
+        |            timeout(milliseconds(10))
+        |            listener.serve_http(4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |                group.run(func() -> Response:
+        |                    ignored = store.call(Go)
+        |                    empty_ok()
+        |                )
+        |            )
+        |        ignored2 = serve_http_at(LOOPBACK_IPV4, 8080, 4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |            group.run(func() -> Response:
+        |                ignored = store.call(Go)
+        |                empty_ok()
+        |            )
+        |        )
+        |        listener.serve(4, func(c: Connection) -> Void:
+        |            group.run(func() -> Void:
+        |                ignored = store.call(Go)
+        |                void
+        |            )
+        |        )
+        |        ignored3 = serve_at(LOOPBACK_IPV4, 8081, 4, func(c: Connection) -> Void:
+        |            ignored = store.call(Go)
+        |            void
+        |        )
+        |        ignored4 = first:
+        |            timeout(milliseconds(10))
+        |            listener.serve_http_streamed(4, DEFAULT_SERVER_SETTINGS, func(_: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+        |                exchange.answer_whole(func(_: Request) -> Response:
+        |                    group.run(func() -> Response:
+        |                        ignored = store.call(Go)
+        |                        empty_ok()
+        |                    )
+        |                )
+        |            )
+        |        ignored5 = serve_http_streamed_at(LOOPBACK_IPV4, 8082, 4, DEFAULT_SERVER_SETTINGS, func(_: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+        |            ignored = store.call(Go)
+        |            Whole(empty_ok())
+        |        )
+        |        void
+        |
+
+    bad_channel_in_serve_http: String =
+        |func bad(listener: Listener, tx: ChannelSender[Int]) -> Void:
+        |    allow Clock:
+        |        listener.serve_http(4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |            ignored = tx.send(1)
+        |            empty_ok()
+        |        )
+        |
+
+    bad_channel_in_first_serve_http: String =
+        |func bad(listener: Listener, rx: ChannelReceiver[Int]) -> Void:
+        |    allow Clock:
+        |        ignored = first:
+        |            timeout(milliseconds(10))
+        |            listener.serve_http(4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |                ignored_v = rx.receive()
+        |                empty_ok()
+        |            )
+        |        void
+        |
+
+    bad_resource_in_serve_http_at: String =
+        |func bad(conn: Connection) -> Void:
+        |    allow Network, Clock:
+        |        ignored = serve_http_at(LOOPBACK_IPV4, 8080, 4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |            conn.finish_sending()
+        |            empty_ok()
+        |        )
+        |        void
+        |
+
+    bad_resource_in_serve_http_streamed: String =
+        |func bad(listener: Listener, conn: Connection) -> Void:
+        |    allow Clock:
+        |        listener.serve_http_streamed(4, DEFAULT_SERVER_SETTINGS, func(_: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+        |            conn.finish_sending()
+        |            Whole(empty_ok())
+        |        )
+        |
+
+    -- The handler of a server inside a handler is on another fiber than the exchange.
+    bad_exchange_in_serve_http_streamed_at: String =
+        |func bad(outer: HttpExchange) -> Void:
+        |    allow Network, Clock:
+        |        ignored = serve_http_streamed_at(LOOPBACK_IPV4, 8080, 4, DEFAULT_SERVER_SETTINGS, func(_: RequestHead, _: IpAddress, _: HttpExchange) -> Answer:
+        |            outer.answer_whole(func(_: Request) -> Response: empty_ok())
+        |        )
+        |        void
+        |
+
+    bad_held_handle_in_serve_http: String =
+        |func bad(listener: Listener, store: Store) -> Void:
+        |    allow Clock:
+        |        store.hold(func(tx: Store) -> Void:
+        |            listener.serve_http(4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |                ignored = tx.call(Go)
+        |                empty_ok()
+        |            )
+        |        )
+        |
+
+    bad_held_cb_in_serve_http: String =
+        |func bad(listener: Listener, cb: held () -> Int) -> Void:
+        |    allow Clock:
+        |        listener.serve_http(4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response:
+        |            ignored = cb()
+        |            empty_ok()
+        |        )
+        |
+
+    bad_scoped_cb_in_serve_http: String =
+        |func bad(listener: Listener, cb: scoped (Request) -> Response) -> Void:
+        |    allow Clock:
+        |        listener.serve_http(4, DEFAULT_SERVER_SETTINGS, cb)
+        |
+
+    bad_forwarded_held_cb_in_serve_http: String =
+        |func bad(listener: Listener, cb: held (Request) -> Response) -> Void:
+        |    allow Clock:
+        |        listener.serve_http(4, DEFAULT_SERVER_SETTINGS, cb)
+        |
+
+    bad_on_rejection_service_capture: String =
+        |func bad(listener: Listener, store: Store) -> Void:
+        |    allow Clock:
+        |        bad_settings = { DEFAULT_SERVER_SETTINGS |
+        |            on_rejection = func(_, _) -> Void:
+        |                ignored = store.call(Go)
+        |                void
+        |        }
+        |        listener.serve_http(4, bad_settings, func(req: Request) -> Response: empty_ok())
+        |
+
+    missing_clock_on_serve_http_at: String =
+        |func bad() -> Int:
+        |    allow Network:
+        |        ignored = serve_http_at(LOOPBACK_IPV4, 8080, 4, DEFAULT_SERVER_SETTINGS, func(req: Request) -> Response: empty_ok())
+        |        0
+        |
+
+    assert accepts(header + admits_all_six)
+
+    assert rejects_containing(
+        header + bad_channel_in_serve_http,
+        "this answer captures tx, a sender, but serve_http runs the answer on another fiber outside the channel's block",
+        "send outside serve_http"
+    )
+
+    assert rejects_containing(
+        header + bad_channel_in_first_serve_http,
+        "this answer captures rx, a receiver, but serve_http runs the answer on another fiber outside the channel's block",
+        "receive outside serve_http"
+    )
+
+    assert rejects_containing(
+        header + bad_resource_in_serve_http_at,
+        "this answer captures conn, a resource, but serve_http_at runs each connection's answer on another fiber",
+        "open what the answer needs inside it"
+    )
+
+    assert rejects_containing(
+        header + bad_resource_in_serve_http_streamed,
+        "this answer captures conn, a resource, but serve_http_streamed runs each connection's answer on another fiber",
+        "open what the answer needs inside it"
+    )
+
+    assert rejects_containing(
+        header + bad_exchange_in_serve_http_streamed_at,
+        "this answer captures outer, a resource, but serve_http_streamed_at runs each connection's answer on another fiber",
+        "open what the answer needs inside it"
+    )
+
+    assert rejects_containing(
+        header + bad_held_handle_in_serve_http,
+        "this answer captures tx, a held service handle, but only the fiber that holds the worker may use it",
+        "use tx before or after serve_http"
+    )
+
+    assert rejects_containing(
+        header + bad_held_cb_in_serve_http,
+        "this answer captures cb, a held callable, but serve_http runs each connection's answer on another fiber",
+        "open what the answer needs inside it"
+    )
+
+    assert rejects_containing(
+        header + bad_scoped_cb_in_serve_http,
+        "cb is scoped, but serve_http runs each connection's answer on another fiber",
+        "give answer a function that captures only plain values, services, or worker groups"
+    )
+
+    assert rejects_containing(
+        header + bad_forwarded_held_cb_in_serve_http,
+        "cb is scoped, but serve_http runs each connection's answer on another fiber",
+        "give answer a function that captures only plain values, services, or worker groups"
+    )
+
+    assert rejects_containing(
+        header + bad_on_rejection_service_capture,
+        "scoped callables cannot be stored here",
+        ""
+    )
+
+    assert rejects_containing(header + missing_clock_on_serve_http_at, "Clock", "allow")
+
+
+test "on action states the action and reply types that call uses":
+    action = "func(s: Int, a: Act) -> ActionStep[Int, String]: Reply(s, \"ok\")"
+
+    assert accepts(acting("func(): 0", action, "String"))
+
+    assert rejects_containing(acting("func(): 0", action, "Int"), "expected", "")
+
+
+test "on action must state its parameter and return types":
+    message = "a service's `on action` must state its types"
+    unannotated_action = "func(s: Int, a) -> ActionStep[Int, Int]: Reply(s, s)"
+    unannotated_return = "func(s: Int, a: Act): Reply(s, s)"
+    one_parameter = "func(s: Int) -> ActionStep[Int, Int]: Reply(s, s)"
+
+    assert rejects_at(
+        acting("func(): 0", unannotated_action, "Int"),
+        unannotated_action,
+        message,
+        ON_ACTION_HELP
+    )
+
+    assert rejects_at(
+        acting("func(): 0", unannotated_return, "Int"),
+        unannotated_return,
+        message,
+        ON_ACTION_HELP
+    )
+
+    assert rejects_at(
+        acting("func(): 0", one_parameter, "Int"),
+        one_parameter,
+        message,
+        ON_ACTION_HELP
+    )
+
+
+test "on action must return an ActionStep":
+    assert rejects_at(
+        acting("func(): 0", "func(s: Int, a: Act) -> Int: s", "Int"),
+        "Int",
+        "a service's `on action` must return `ActionStep[State, Reply]`, not `Int`",
+        ON_ACTION_HELP
+    )
+
+
+test "init and on action must agree on the state type":
+    source = acting(
+        "func() -> Int: 0",
+        "func(s: String, a: Act) -> ActionStep[String, Int]: Reply(s, 0)",
+        "Int"
+    )
+
+    assert rejects_at(
+        source,
+        "String",
+        "`init` returns state `Int`, but `on action` takes state `String`",
+        "give `on action`'s first parameter the type that `init` returns"
+    )
+
+
+test "an unannotated init's state is still checked against on action":
+    source = acting(
+        "func(): 0",
+        "func(s: String, a: Act) -> ActionStep[String, Int]: Reply(s, 0)",
+        "Int"
+    )
+
+    assert rejects_at(
+        source,
+        "String",
+        "`init` returns state `Int`, but `on action` takes state `String`",
+        "give `on action`'s first parameter the type that `init` returns"
+    )
+
+
+test "a non-Sendable action type is refused at the on action parameter":
+    source =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |record BadAct {
+        |    cb: () -> Int
+        |}
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: BadAct) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    match diagnose_with(source, []):
+        Err(d):
+            assert d.first.message.contains("Sendable")
+
+            assert (
+                d.first.span.start
+                == source
+                    .split("a: BadAct")
+                    .get_or(0, "")
+                    .byte_length()
+                    + 3
+            )
+
+            assert source.byte_slice(d.first.span.start, d.first.span.end) == Some("BadAct")
+        Ok(_):
+            assert False
+
+
+test "a module-qualified ActionStep's reply type is where a non-Sendable reply is refused":
+    source =
+        |import:
+        |    service as steps: ActionStep(Reply)
+        |
+        |union Act:
+        |    Go
+        |
+        |record BadReply {
+        |    cb: () -> Int
+        |}
+        |
+        |service Svc():
+        |    workers = 1
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> steps.ActionStep[Int, BadReply]:
+        |        Reply(s, { cb = func() -> Int: 1 })
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    match diagnose_with(source, []):
+        Err(d):
+            assert d.first.message.contains("Sendable")
+            assert source.byte_slice(d.first.span.start, d.first.span.end) == Some("BadReply")
+        Ok(_):
+            assert False
+
+
+test "a `resource` line opens only a marked function whose body it can lend to":
+    unmarked =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |func lend(body: scoped (Int) -> t) -> t:
+        |    body(1)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Store():
+        |    workers = 1
+        |    resource x = lend()
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_containing(
+        unmarked,
+        "a `resource` clause cannot open `lend`, which is not marked `@with_compatible`",
+        "put `@with_compatible` on the line above its declaration; otherwise open a marked function such as `connection`"
+    )
+
+    held_body =
+        |import:
+        |    service: ActionStep(Reply)
+        |
+        |@with_compatible
+        |func lend(body: held (Int) -> t) -> t:
+        |    body(1)
+        |
+        |union Act:
+        |    Ping
+        |
+        |service Store():
+        |    workers = 1
+        |    resource x = lend()
+        |    init = func(): 0
+        |    on action = func(s: Int, a: Act) -> ActionStep[Int, Int]:
+        |        Reply(s, s)
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_containing(
+        held_body,
+        "a `resource` clause cannot open `lend`: it needs a `scoped`, impure body and concrete resource and error types",
+        "call a function marked `@with_compatible` with that body and those types"
+    )

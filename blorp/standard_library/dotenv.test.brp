@@ -1,0 +1,259 @@
+import:
+    dict: entries
+    dotenv:
+        ParseError,
+        ParseErrorKind(
+            MissingEquals,
+            InvalidName,
+            UnclosedQuote,
+            DataAfterClosingQuote,
+            UnknownEscape,
+            BareDollar,
+            UnquotedHash,
+            Backtick,
+            BareCarriageReturn,
+            NulByte,
+            DuplicateName
+        ),
+        LoadError(Unreadable, Malformed),
+        load,
+        parse,
+        to_string
+    files/read: ReadError(NotFound, IsADirectory), read_text
+    path: Path, to_path
+
+
+-- The names and values `parse` gives, in the file's order.
+private pure func read(text: String) -> Result[List[(String, String)], ParseError]:
+    match parse(text):
+        Ok(variables): Ok(variables.entries())
+        Err(error): Err(error)
+
+
+private pure func found(
+    pairs: List[(String, String)]
+) -> Result[List[(String, String)], ParseError]:
+    Ok(pairs)
+
+
+private pure func refused(
+    line: Int,
+    kind: ParseErrorKind
+) -> Result[List[(String, String)], ParseError]:
+    Err({ line = line, kind = kind })
+
+
+test "names and values come back in the file's order":
+    assert read("B=2\nA=1\n") == found([("B", "2"), ("A", "1")])
+    assert read("A=1") == found([("A", "1")])
+    assert read("A=1\r\nB=2\r\n") == found([("A", "1"), ("B", "2")])
+    assert read("") == found([])
+
+
+test "blank lines and comment lines are skipped":
+    assert read("\n# a comment\n   \n  # indented\nA=1\n") == found([("A", "1")])
+
+
+test "an export prefix and spaces around the equals sign are allowed":
+    assert (
+        read("export A=1\n  export   B = 2\nC =3\n")
+        == found([("A", "1"), ("B", "2"), ("C", "3")])
+    )
+
+
+test "a tab may follow export, and export alone is a name":
+    assert read("export\tA=1\n") == found([("A", "1")])
+    assert read("exportA=1\nexport=2\n") == found([("exportA", "1"), ("export", "2")])
+    assert read("export = 3\n") == found([("export", "3")])
+    assert read("export # not a comment\n") == refused(1, MissingEquals)
+    assert read("export 1A=x\n") == refused(1, InvalidName)
+
+
+test "a byte order mark at the start is skipped":
+    assert read("\u{FEFF}A=1\n") == found([("A", "1")])
+    assert read("\u{FEFF}# first\nA=1\n") == found([("A", "1")])
+
+
+test "a hash with no space before it is refused in an unquoted value":
+    assert read("A=one#two\n") == refused(1, UnquotedHash)
+    assert read("A=#two\n") == refused(1, UnquotedHash)
+    assert read("A=one\t# two\n") == refused(1, UnquotedHash)
+    assert read("A='one#two'\n") == found([("A", "one#two")])
+
+
+test "a value that starts with a backtick is refused":
+    assert read("A=`one`\n") == refused(1, Backtick)
+
+
+test "a carriage return inside a line is refused":
+    assert read("A=1\rB=2\r") == refused(1, BareCarriageReturn)
+    assert read("# note\rB=2\nA=1\n") == refused(1, BareCarriageReturn)
+    assert read("A=\"x\ry\"\n") == refused(1, BareCarriageReturn)
+
+
+test "a NUL byte is refused":
+    assert read("A=a\u{0}b\n") == refused(1, NulByte)
+
+
+test "an unquoted value loses the spaces around it and a comment after a space":
+    assert read("A=  one two  \n") == found([("A", "one two")])
+    assert read("A=one # the first\n") == found([("A", "one")])
+    assert read("A= # fill me in\n") == found([("A", "")])
+    assert read("A=one # costs $5\n") == found([("A", "one")])
+    assert read("A=\n") == found([("A", "")])
+    url = "postgres://app@db:5432/shop?sslmode=require"
+    assert read("URL=${url}\n") == found([("URL", url)])
+
+
+test "single quotes keep everything between them":
+    assert read("A='a $b \\n # c'\n") == found([("A", "a $b \\n # c")])
+    assert read("A='' # empty\n") == found([("A", "")])
+    assert read("A='  padded  '\n") == found([("A", "  padded  ")])
+
+
+test "double quotes read their escapes":
+    assert read("A=\"line one\\nline two\"\n") == found([("A", "line one\nline two")])
+    escaped = "A=\"tab\\there \\\"quoted\\\" back\\\\slash \\$5\\r\"\n"
+    assert read(escaped) == found([("A", "tab\there \"quoted\" back\\slash $5\r")])
+    assert read("A=\"é # not a comment\" # a comment\n") == found([("A", "é # not a comment")])
+
+
+test "a line without an equals sign is refused":
+    assert read("A=1\nnot a variable\n") == refused(2, MissingEquals)
+
+
+test "a name with other characters is refused":
+    assert read("1A=x\n") == refused(1, InvalidName)
+    assert read("A-B=x\n") == refused(1, InvalidName)
+    assert read("=x\n") == refused(1, InvalidName)
+    assert read("A B=x\n") == refused(1, InvalidName)
+    assert read("_a9=x\n") == found([("_a9", "x")])
+
+
+test "a quote left open is refused":
+    assert read("A='one\ntwo'\n") == refused(1, UnclosedQuote)
+    assert read("\n\nA=\"one\n") == refused(3, UnclosedQuote)
+    assert read("A=\"one\\\"\n") == refused(1, UnclosedQuote)
+    assert read("A=\"one\\") == refused(1, UnclosedQuote)
+
+
+test "text after a closing quote is refused":
+    assert read("A='one' two\n") == refused(1, DataAfterClosingQuote)
+    assert read("A=\"one\"two\n") == refused(1, DataAfterClosingQuote)
+    assert read("A='one'#two\n") == refused(1, DataAfterClosingQuote)
+    assert read("A=\"one\"\t# two\n") == refused(1, DataAfterClosingQuote)
+    assert read("A='one'   # two\n") == found([("A", "one")])
+
+
+test "an unknown escape is refused":
+    assert read("A=\"a\\qb\"\n") == refused(1, UnknownEscape)
+    assert read("A=\"a\\é\"\n") == refused(1, UnknownEscape)
+
+
+test "a dollar another reader would expand is refused":
+    assert read("A=$\{HOME}/bin\n") == refused(1, BareDollar)
+    assert read("A=pa$$word\n") == refused(1, BareDollar)
+    assert read("A=\"cost $5\"\n") == refused(1, BareDollar)
+
+
+test "a name set twice is refused at the second line":
+    assert read("A=1\nB=2\nA=3\n") == refused(3, DuplicateName)
+
+
+private pure func wording(kind: ParseErrorKind) -> String:
+    error: ParseError = { line = 3, kind = kind }
+    error.to_string()
+
+
+test "an error names its line and says what to write":
+    assert wording(MissingEquals) == "line 3: expected NAME=value; start a comment line with #"
+
+    assert (
+        wording(InvalidName)
+        == "line 3: a name is letters, digits and _ and does not start with a digit"
+    )
+
+    assert (
+        wording(UnclosedQuote)
+        == "line 3: the value has no closing quote on its line; write a line break as \\n inside double quotes"
+    )
+
+    assert (
+        wording(DataAfterClosingQuote)
+        == "line 3: only a space and a # comment may follow the closing quote; quote the whole value, in double quotes if it contains '"
+    )
+
+    assert (
+        wording(UnknownEscape)
+        == "line 3: unknown escape; inside double quotes a backslash goes before n, r, t, \\, \" or $; single quotes keep a backslash, as in a Windows path"
+    )
+
+    assert (
+        wording(BareDollar)
+        == "line 3: a $ is not expanded; to keep it, put the value in single quotes or write \\$ inside double quotes; otherwise write the full value here"
+    )
+
+    assert (
+        wording(UnquotedHash)
+        == "line 3: a # with no space before it is a comment to some readers and data to others; quote the value to keep the #, or put a space before a comment"
+    )
+
+    assert (
+        wording(Backtick)
+        == "line 3: a value cannot start with a backtick; put it in single quotes"
+    )
+
+    assert (
+        wording(BareCarriageReturn)
+        == "line 3: carriage return without a line feed; end each line with a line feed, and write \\r inside double quotes"
+    )
+
+    assert wording(NulByte) == "line 3: a NUL byte; no environment variable can hold one"
+
+    assert (
+        wording(DuplicateName)
+        == "line 3: this name is already set on an earlier line; remove one of the two"
+    )
+
+
+-- What `load` gives for a file whose read gives `contents`, or None if the
+-- test's own path is refused.
+private test func loaded(
+    contents: Result[String, ReadError]
+) -> Option[Result[List[(String, String)], LoadError]]:
+    match to_path(".env"):
+        Err(_):
+            None
+        Ok(file):
+            mock (
+                read_text = pure func(_: Path) -> Result[String, ReadError]:
+                    contents
+            ):
+                match load(file):
+                    Ok(variables): Some(Ok(variables.entries()))
+                    Err(error): Some(Err(error))
+
+
+test "load gives the variables of the file it reads":
+    assert loaded(Ok("A=1\nB='two'\n")) == Some(Ok([("A", "1"), ("B", "two")]))
+    assert loaded(Ok("")) == Some(Ok([]))
+
+
+test "load keeps why the file could not be read":
+    assert loaded(Err(NotFound)) == Some(Err(Unreadable(NotFound)))
+    assert loaded(Err(IsADirectory)) == Some(Err(Unreadable(IsADirectory)))
+
+
+test "load keeps the line a file was refused at":
+    assert loaded(Ok("A=1\nA=2\n")) == Some(Err(Malformed({ line = 2, kind = DuplicateName })))
+
+
+test "a load error reads as the error inside it":
+    unreadable: LoadError = Unreadable(NotFound)
+    malformed: LoadError = Malformed({ line = 2, kind = DuplicateName })
+    assert "${unreadable}" == "no such file"
+
+    assert (
+        "${malformed}"
+        == "line 2: this name is already set on an earlier line; remove one of the two"
+    )

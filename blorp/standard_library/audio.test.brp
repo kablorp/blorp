@@ -1,0 +1,118 @@
+---
+Pure unit tests for `standard_library/audio`: configuration, duration-to-frame
+conversion, error formatting, and wire error code decoding. Never touches OS
+audio hardware.
+---
+import:
+    audio:
+        AudioConfig,
+        AudioError(NoDevice, PermissionDenied, UnsupportedConfig, DeviceBusy, BackendError),
+        DEFAULT_AUDIO_CONFIG,
+        decode_audio_error,
+        frames_for_duration
+    bool: and
+    int64: INT_MAX, INT_MIN
+    time: milliseconds, nanoseconds, seconds
+
+
+pure test "DEFAULT_AUDIO_CONFIG and AudioConfig.to_string match contract":
+    custom: AudioConfig = { sample_rate = 44100, channels = 1, buffer_frames = 512 }
+
+    assert and(
+        DEFAULT_AUDIO_CONFIG == { sample_rate = 48000, channels = 2, buffer_frames = 2048 },
+        and(
+            "${DEFAULT_AUDIO_CONFIG}" == "48000 Hz, 2 ch, 2048 frames",
+            custom.to_string() == "44100 Hz, 1 ch, 512 frames"
+        )
+    )
+
+
+pure test "AudioConfig implements Equatable and Hashable as Dict key":
+    mono: AudioConfig = { DEFAULT_AUDIO_CONFIG | channels = 1 }
+    stereo_copy: AudioConfig = { sample_rate = 48000, channels = 2, buffer_frames = 2048 }
+    high_rate: AudioConfig = { DEFAULT_AUDIO_CONFIG | sample_rate = 96000 }
+    var labels: Dict[AudioConfig, String] = {}
+    labels = labels.set(DEFAULT_AUDIO_CONFIG, "default")
+    labels = labels.set(mono, "mono")
+    labels = labels.set(stereo_copy, "updated-default")
+
+    assert and(
+        and(DEFAULT_AUDIO_CONFIG == stereo_copy, DEFAULT_AUDIO_CONFIG.hash() == stereo_copy.hash()),
+        and(
+            and(
+                DEFAULT_AUDIO_CONFIG != mono,
+                labels.get(DEFAULT_AUDIO_CONFIG) == Some("updated-default")
+            ),
+            and(labels.get(mono) == Some("mono"), labels.get(high_rate) == None)
+        )
+    )
+
+
+pure test "frames_for_duration handles normal, zero, negative, and overflow-safe durations":
+    cd: AudioConfig = { DEFAULT_AUDIO_CONFIG | sample_rate = 44100 }
+    zero_rate: AudioConfig = { DEFAULT_AUDIO_CONFIG | sample_rate = 0 }
+    negative_rate: AudioConfig = { DEFAULT_AUDIO_CONFIG | sample_rate = -48000 }
+    max_rate: AudioConfig = { DEFAULT_AUDIO_CONFIG | sample_rate = INT_MAX }
+
+    checks: List[Bool] = [
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(milliseconds(0)) == 0,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(milliseconds(500)) == 24000,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(seconds(1)) == 48000,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(seconds(2) + milliseconds(250)) == 108000,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(nanoseconds(20833)) == 0,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(nanoseconds(20834)) == 1,
+        cd.frames_for_duration(milliseconds(100)) == 4410,
+        cd.frames_for_duration(seconds(1)) == 44100,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(seconds(-5)) == 0,
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(nanoseconds(-1)) == 0,
+        zero_rate.frames_for_duration(seconds(1)) == 0,
+        negative_rate.frames_for_duration(seconds(1)) == 0,
+        -- Naive nanoseconds * sample_rate (10^15 * 48000 = 4.8 * 10^19) would wrap Int64.
+        DEFAULT_AUDIO_CONFIG.frames_for_duration(seconds(1000000)) == 48000000000,
+        cd.frames_for_duration(nanoseconds(INT_MAX)) == 406750706825295,
+        max_rate.frames_for_duration(seconds(2)) == INT_MAX,
+        max_rate.frames_for_duration(milliseconds(500)) == 4611686018427387903,
+        max_rate.frames_for_duration(seconds(1) + nanoseconds(1)) == INT_MAX
+    ]
+
+    assert checks.all_match(pure func(passed: Bool): passed)
+
+
+pure test "AudioError.to_string matches exact contract for all 5 variants":
+    cases: List[(AudioError, String)] = [
+        (NoDevice, "no audio device available"),
+        (PermissionDenied, "audio device permission denied"),
+        (
+            UnsupportedConfig,
+            "unsupported audio configuration (sample rate 8000..384000, channels 1..8, buffer frames 1..1048576)"
+        ),
+        (DeviceBusy, "audio device is busy"),
+        (BackendError(-50), "audio backend error (-50)"),
+        (BackendError(1718449215), "audio backend error (1718449215)")
+    ]
+
+    assert cases.all_match(pure func(pair: (AudioError, String)) -> Bool:
+        (error, expected) = pair
+        error.to_string() == expected
+    )
+
+
+pure test "protocol error code decoding maps 1..4 and preserves raw backend codes":
+    cases: List[(Int, AudioError)] = [
+        (1, NoDevice),
+        (2, PermissionDenied),
+        (3, UnsupportedConfig),
+        (4, DeviceBusy),
+        (0, BackendError(0)),
+        (-1, BackendError(-1)),
+        (-50, BackendError(-50)),
+        (5, BackendError(5)),
+        (1718449215, BackendError(1718449215)),
+        (INT_MIN, BackendError(INT_MIN)),
+        (INT_MAX, BackendError(INT_MAX))
+    ]
+
+    assert cases.all_match(pure func(pair: (Int, AudioError)) -> Bool:
+        (code, expected) = pair
+        decode_audio_error(code) == expected
+    )

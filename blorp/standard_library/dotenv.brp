@@ -1,0 +1,424 @@
+---
+Dotenv files, the `NAME=value` lines a project keeps in `.env`: `parse` reads
+the text of one into its variables, and `load` reads the file itself.
+
+Nothing here changes the process environment. The variables are a `Dict` the
+program holds, and `environment/variables: get_variable_with_fallback` reads
+a name from the environment first and from such a `Dict` second.
+
+Reading is strict. The tools that read these files differ on a `$`, on a `#`
+with no space before it and on escapes, and a name set twice is nearly always
+a mistake, so those fail with the line they are on. An error never carries a
+value, so that a secret does not reach a log.
+---
+import:
+    _base: Int, UInt8, String, Bool(True, False), Option(Some, None), Result(Ok, Err), Stringable
+    dict: Dict, empty
+    files/read: ReadError, read_text
+    int64: Int methods
+    option: Option methods
+    path: Path
+    string: String methods
+    uint8: UInt8 methods
+
+
+---
+Why a line of a dotenv file was refused. Its `to_string` owns the wording;
+callers match on the kind.
+---
+fixed union ParseErrorKind:
+    -- A line that is not blank, a comment or `NAME=value`.
+    MissingEquals
+    -- A name that is empty or has a character other than a letter, a digit or
+    -- `_`, or that starts with a digit.
+    InvalidName
+    -- A value that opens with a quote and has no closing one on its line.
+    UnclosedQuote
+    -- After a closing quote, something other than spaces or a comment.
+    DataAfterClosingQuote
+    -- In double quotes, a backslash before anything but `n`, `r`, `t`, `\`, `"` or `$`.
+    UnknownEscape
+    -- A `$` outside single quotes that is not written `\$` in double quotes.
+    BareDollar
+    -- In an unquoted value, a `#` that does not follow a space.
+    UnquotedHash
+    -- A value that starts with a backtick.
+    Backtick
+    -- A carriage return that is not the end of a line.
+    BareCarriageReturn
+    -- A NUL byte anywhere in a line.
+    NulByte
+    -- A name an earlier line already set.
+    DuplicateName
+
+
+---
+A dotenv parse failure: the `line` it is on, counting from 1, and its `kind`.
+---
+fixed record ParseError {
+    line: Int,
+    kind: ParseErrorKind
+}
+
+
+---
+Why `load` gave no variables: the file could not be read, or a line of it was
+refused.
+---
+fixed union LoadError:
+    Unreadable(ReadError)
+    Malformed(ParseError)
+
+
+implements Stringable for ParseErrorKind:
+    pure func to_string(value: Self) -> String:
+        match value:
+            MissingEquals:
+                "expected NAME=value; start a comment line with #"
+            InvalidName:
+                "a name is letters, digits and _ and does not start with a digit"
+            UnclosedQuote:
+                "the value has no closing quote on its line; write a line break as \\n inside double quotes"
+            DataAfterClosingQuote:
+                "only a space and a # comment may follow the closing quote; quote the whole value, in double quotes if it contains '"
+            UnknownEscape:
+                "unknown escape; inside double quotes a backslash goes before n, r, t, \\, \" or $; single quotes keep a backslash, as in a Windows path"
+            BareDollar:
+                "a $ is not expanded; to keep it, put the value in single quotes or write \\$ inside double quotes; otherwise write the full value here"
+            UnquotedHash:
+                "a # with no space before it is a comment to some readers and data to others; quote the value to keep the #, or put a space before a comment"
+            Backtick:
+                "a value cannot start with a backtick; put it in single quotes"
+            BareCarriageReturn:
+                "carriage return without a line feed; end each line with a line feed, and write \\r inside double quotes"
+            NulByte:
+                "a NUL byte; no environment variable can hold one"
+            DuplicateName:
+                "this name is already set on an earlier line; remove one of the two"
+
+
+implements Stringable for ParseError:
+    pure func to_string(value: Self) -> String:
+        "line ${value.line}: ${value.kind}"
+
+
+implements Stringable for LoadError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Unreadable(error): error.to_string()
+            Malformed(error): error.to_string()
+
+
+-- The ASCII bytes dotenv syntax is made of. A name in a pattern is a capture,
+-- so these cannot be `match` arms; byte comparisons are `if` chains instead.
+private DOUBLE_QUOTE: UInt8 = 34
+private DOLLAR: UInt8 = 36
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+private BACKSLASH: UInt8 = 92
+private UNDERSCORE: UInt8 = 95
+private LOWER_A: UInt8 = 97
+private LOWER_N: UInt8 = 110
+private LOWER_R: UInt8 = 114
+private LOWER_T: UInt8 = 116
+private LOWER_Z: UInt8 = 122
+-- What a shell script puts before a name; a file may be written for both.
+private EXPORT_WORD: String = "export"
+private COMMENT_START: String = "#"
+-- U+FEFF, which some editors write at the start of a file.
+private BYTE_ORDER_MARK: String = "\u{FEFF}"
+private CARRIAGE_RETURN: String = "\r"
+private NUL: String = "\u{0}"
+
+
+private pure func is_digit(byte: UInt8) -> Bool:
+    (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE)
+
+
+private pure func is_name_start(byte: UInt8) -> Bool:
+    (byte >= UPPER_A)
+        .and(byte <= UPPER_Z)
+        .or((byte >= LOWER_A).and(byte <= LOWER_Z))
+        .or(byte == UNDERSCORE)
+
+
+-- The names every shell and every dotenv reader accepts.
+private pure func is_name(name: String) -> Bool:
+    var valid = name
+        .byte_at(0)
+        .map(is_name_start)
+        .get_or(False)
+
+    for position in 1..name.byte_length():
+        byte = name
+            .byte_at(position)
+            .get_or(0)
+
+        valid = valid.and(is_name_start(byte).or(is_digit(byte)))
+
+    valid
+
+
+-- Every caller cuts at an ASCII byte it has read or at the String's
+-- endpoints, hence at scalar boundaries. The None arm is unreachable for
+-- these private ranges.
+private pure func segment(text: String, start: Int, end: Int) -> String:
+    text
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- What may follow a closing quote: nothing, spaces, or a comment whose `#`
+-- comes straight after a space, as in an unquoted value. A shell reads
+-- `'x'#c` as the value `x#c`.
+private pure func is_trailer(rest: String) -> Bool:
+    match rest.split_once(COMMENT_START):
+        None:
+            rest.is_blank()
+        Some((before, _)):
+            before
+                .is_blank()
+                .and(before.ends_with(" "))
+
+
+-- `raw` opens with `'`. Nothing between the quotes is special.
+private pure func single_quoted(raw: String) -> Result[String, ParseErrorKind]:
+    match segment(raw, 1, raw.byte_length()).split_once("'"):
+        None:
+            Err(UnclosedQuote)
+        Some((inside, rest)):
+            if is_trailer(rest):
+                Ok(inside)
+            else:
+                Err(DataAfterClosingQuote)
+
+
+-- The text a backslash and the byte `escaped` stand for inside double quotes.
+private pure func unescaped(escaped: UInt8) -> Result[String, ParseErrorKind]:
+    if escaped == LOWER_N:
+        Ok("\n")
+    else if escaped == LOWER_R:
+        Ok("\r")
+    else if escaped == LOWER_T:
+        Ok("\t")
+    else if escaped == BACKSLASH:
+        Ok("\\")
+    else if escaped == DOUBLE_QUOTE:
+        Ok("\"")
+    else if escaped == DOLLAR:
+        Ok("$")
+    else:
+        Err(UnknownEscape)
+
+
+-- `raw` opens with `"`. A backslash escapes the next byte, and a bare `$`
+-- is refused, since some readers expand it and others keep it.
+private pure func double_quoted(raw: String) -> Result[String, ParseErrorKind]:
+    var position = 1
+    var literal_start = position
+    var decoded = ""
+    var outcome: Option[Result[String, ParseErrorKind]] = None
+
+    while outcome.is_none():
+        match raw.byte_at(position):
+            None:
+                outcome = Some(Err(UnclosedQuote))
+            Some(current):
+                if current == DOUBLE_QUOTE:
+                    decoded = decoded + segment(raw, literal_start, position)
+
+                    outcome = if is_trailer(segment(raw, position + 1, raw.byte_length())):
+                        Some(Ok(decoded))
+                    else:
+                        Some(Err(DataAfterClosingQuote))
+                else if current == DOLLAR:
+                    outcome = Some(Err(BareDollar))
+                else if current == BACKSLASH:
+                    match (
+                        raw
+                            .byte_at(position + 1)
+                            .map(unescaped)
+                    ):
+                        None:
+                            outcome = Some(Err(UnclosedQuote))
+                        Some(Err(kind)):
+                            outcome = Some(Err(kind))
+                        Some(Ok(text)):
+                            decoded = decoded + segment(raw, literal_start, position) + text
+                            position = position + 2
+                            literal_start = position
+                else:
+                    position = position + 1
+
+    outcome.get_or(Err(UnclosedQuote))
+
+
+private pure func without_dollar(value: String) -> Result[String, ParseErrorKind]:
+    if value.contains("$"):
+        Err(BareDollar)
+    else:
+        Ok(value)
+
+
+-- A value with no quotes runs to the end of the line or to a comment, and
+-- loses the spaces around it. A `#` starts a comment only straight after a
+-- space: readers disagree about any other, so it is refused. A `$` in the
+-- comment is not in the value.
+private pure func unquoted(after: String) -> Result[String, ParseErrorKind]:
+    match after.split_once(COMMENT_START):
+        None:
+            without_dollar(after.trim())
+        Some((before, _)):
+            if before.ends_with(" "):
+                without_dollar(before.trim())
+            else:
+                Err(UnquotedHash)
+
+
+-- `after` is what follows the `=`, with the spaces before the value.
+private pure func value_of(after: String) -> Result[String, ParseErrorKind]:
+    raw = after.trim_start()
+
+    if raw.starts_with("'"):
+        single_quoted(raw)
+    else if raw.starts_with("\""):
+        double_quoted(raw)
+    else if raw.starts_with("`"):
+        Err(Backtick)
+    else:
+        unquoted(after)
+
+
+-- `statement` without a leading `export`, where a space or tab and then a
+-- name follow it. `export = 1` sets the name `export`, and `export # x` is
+-- not a comment.
+private pure func without_export(statement: String) -> String:
+    match statement.strip_prefix(EXPORT_WORD):
+        None:
+            statement
+        Some(rest):
+            exported = rest.trim_start()
+
+            names_a_variable = exported
+                .byte_at(0)
+                .map(is_name_start)
+                .get_or(False)
+
+            if (exported.byte_length() < rest.byte_length()).and(names_a_variable):
+                exported
+            else:
+                statement
+
+
+-- A name and what follows its `=`, read into a variable.
+private pure func variable_of(
+    before: String,
+    after: String
+) -> Result[Option[(String, String)], ParseErrorKind]:
+    name = before.trim_end()
+
+    if is_name(name):
+        match value_of(after):
+            Ok(value): Ok(Some((name, value)))
+            Err(kind): Err(kind)
+    else:
+        Err(InvalidName)
+
+
+-- One line's name and value, or None for a blank line or a comment. `lines`
+-- has taken the CR of a CRLF, so one that is left would hide the rest of its
+-- line from a reader that ends lines at CR.
+private pure func entry_of(line: String) -> Result[Option[(String, String)], ParseErrorKind]:
+    statement = without_export(line.trim())
+
+    if line.contains(CARRIAGE_RETURN):
+        Err(BareCarriageReturn)
+    else if line.contains(NUL):
+        Err(NulByte)
+    else if (
+        statement
+            .is_empty()
+            .or(statement.starts_with(COMMENT_START))
+    ):
+        Ok(None)
+    else:
+        match statement.split_once("="):
+            None: Err(MissingEquals)
+            Some((before, after)): variable_of(before, after)
+
+
+---
+Reads the text of a dotenv file into its variables, in the file's order.
+
+A line is blank, a comment that starts with `#`, or `NAME=value` with an
+optional `export ` before it and spaces allowed around the `=`. A name is
+letters, digits and `_` and does not start with a digit. A value is one of:
+
+- unquoted: the rest of the line without the spaces around it, up to a `#`
+  that follows a space;
+- in single quotes: exactly what is between them;
+- in double quotes: what is between them, where `\n`, `\r`, `\t`, `\\`, `\"`
+  and `\$` are escapes, so `"C:\new"` holds a line break.
+
+A value stays on its line, and lines end with LF or CRLF. A `$` outside
+single quotes fails with `BareDollar` unless it is `\$` in double quotes, a
+`#` in an unquoted value that does not follow a space fails with
+`UnquotedHash`, and a name set twice fails with `DuplicateName` at the second
+line. A byte order mark at the start of the text is skipped.
+---
+pure func parse(text: String) -> Result[Dict[String, String], ParseError]:
+    var variables: Dict[String, String] = empty()
+    var failure: Option[ParseError] = None
+    var number = 0
+
+    for line in (
+        text
+            .strip_prefix(BYTE_ORDER_MARK)
+            .get_or(text)
+            .lines()
+    ):
+        number = number + 1
+
+        match entry_of(line):
+            Err(kind):
+                failure = Some({ line = number, kind = kind })
+                break
+            Ok(None):
+                void
+            Ok(Some((name, value))):
+                if variables.contains(name):
+                    failure = Some({ line = number, kind = DuplicateName })
+                    break
+
+                variables = variables.set(name, value)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(variables)
+
+
+---
+Reads the dotenv file at `file` into its variables, as `parse` does.
+
+It does not change the environment: `get_variable` will not see the file.
+Read a name with `environment/variables: get_variable_with_fallback(name,
+variables)`, which looks in the environment first.
+
+A file that is not there is `Unreadable(NotFound)`. A program that treats the
+file as optional matches on it:
+
+    match load(file):
+        Ok(variables): Ok(variables)
+        Err(Unreadable(NotFound)): Ok({})
+        Err(error): Err(error)
+---
+func load(file: Path) -> Result[Dict[String, String], LoadError]:
+    match read_text(file):
+        Err(error):
+            Err(Unreadable(error))
+        Ok(text):
+            match parse(text):
+                Ok(variables): Ok(variables)
+                Err(error): Err(Malformed(error))

@@ -1,0 +1,1113 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/emit/emit:
+        INTEGER_ADD_RUNTIME,
+        INTEGER_ARITHMETIC_RUNTIME,
+        INTEGER_BITS_RUNTIME
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/codegen/runtime/certificates: CERT_LINK_HEADER
+    ../../../../src/common/codegen/runtime/connection_ceiling:
+        OtherThreads,
+        connection_ceiling_runtime
+    ../../../../src/common/codegen/runtime/float:
+        FLOAT_PARSE_RUNTIME,
+        FLOAT_RUNTIME,
+        FLOAT_STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/poller: POLLER_HEADER_RUNTIME, POLLER_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
+    ../../../../src/common/codegen/runtime/string:
+        STRING_EQUALS_RUNTIME,
+        STRING_PARSE_INT_RUNTIME,
+        STRING_PRINT_RUNTIME,
+        STRING_RUNTIME,
+        STRING_SLICE_RUNTIME,
+        STRING_PRINT_ERROR_RUNTIME
+    ../../../../src/common/codegen/runtime/system: SYSTEM_CURRENT_DIRECTORY_RUNTIME
+    ../../../../src/common/codegen/runtime/tcp: TCP_ACCEPT_RUNTIME
+    ../../../../src/common/codegen/runtime/termination:
+        TERMINATION_RUNTIME,
+        termination_ending_runtime
+    ../../../../src/common/codegen/runtime/thread: THREAD_STACK_RUNTIME, THREAD_START_RUNTIME
+    ../../../../src/common/syntax/syntax: Diagnostics
+    ../../../support/compilation: compile_modules, compile_modules_with
+    ../../../support/fs_native_inputs: library_program
+    ../../../support/module_input: TestOperations, test_base
+    ../../../support/text_search: find_text, has_text, occurrences
+
+
+-- One C fragment per helper family the emitter selects, taken from the
+-- functions and constants that supply it.
+record RuntimeHelper {
+    label: String,
+    fragment: String
+}
+
+
+private pure func runtime_helpers() -> List[RuntimeHelper]:
+    [
+        { label = "POSIX prelude", fragment = PROCESS_POSIX_PRELUDE },
+        { label = "string prelude", fragment = STRING_RUNTIME },
+        { label = "float prelude", fragment = FLOAT_RUNTIME },
+        { label = "float formatting", fragment = FLOAT_STRING_RUNTIME },
+        { label = "float parsing", fragment = FLOAT_PARSE_RUNTIME },
+        { label = "integer addition", fragment = INTEGER_ADD_RUNTIME },
+        { label = "integer arithmetic", fragment = INTEGER_ARITHMETIC_RUNTIME },
+        { label = "integer bits", fragment = INTEGER_BITS_RUNTIME },
+        { label = "SIGPIPE guard", fragment = SIGPIPE_GUARD_RUNTIME },
+        { label = "stdout exit", fragment = STDOUT_EXIT_RUNTIME },
+        { label = "string output", fragment = STRING_PRINT_RUNTIME },
+        { label = "string error output", fragment = STRING_PRINT_ERROR_RUNTIME },
+        { label = "integer parsing", fragment = STRING_PARSE_INT_RUNTIME },
+        { label = "string equality", fragment = STRING_EQUALS_RUNTIME },
+        { label = "string slicing", fragment = STRING_SLICE_RUNTIME },
+        { label = "current directory", fragment = SYSTEM_CURRENT_DIRECTORY_RUNTIME }
+    ]
+
+
+-- The helper families present in the C emitted for one program, in table order.
+private pure func helpers_in(compiled: Result[String, Diagnostics]) -> Result[List[String], String]:
+    match compiled:
+        Err(_):
+            Err("program did not compile")
+        Ok(output):
+            var present: List[String] = []
+
+            for helper in runtime_helpers():
+                if has_text(output, helper.fragment):
+                    present = present.append(helper.label)
+
+            Ok(present)
+
+
+private pure func selects_exactly(source: String, expected: List[String]) -> Bool:
+    match helpers_in(compile_modules([{ source = source, targets = [] }], test_base())):
+        Ok(present): present == expected
+        Err(_): False
+
+
+-- The same, where the root also names `operations`.
+private pure func selects_exactly_with(
+    source: String,
+    operations: TestOperations,
+    expected: List[String]
+) -> Bool:
+    match helpers_in(
+        compile_modules_with([{ source = source, targets = [] }], test_base(), operations)
+    ):
+        Ok(present): present == expected
+        Err(_): False
+
+
+private pure func compile_library(source: String) -> Result[String, String]:
+    match library_program(source):
+        Err(_):
+            Err("program did not parse")
+        Ok(parsed):
+            match generate_c(parsed):
+                Err(_): Err("program did not compile")
+                Ok(output): Ok(output)
+
+
+private pure func selects_library_exactly(source: String, expected: List[String]) -> Bool:
+    match compile_library(source):
+        Err(_):
+            False
+        Ok(output):
+            var present: List[String] = []
+
+            for helper in runtime_helpers():
+                if has_text(output, helper.fragment):
+                    present = present.append(helper.label)
+
+            present == expected
+
+
+-- serve's native brings the accept runtime with its job. A callback that
+-- borrows nothing has no job struct, since C11 has no empty one, and its run
+-- function passes the native NULL.
+pure test func an_accept_job_that_borrows_nothing_passes_null() -> Result[Void, TestFailure]:
+    source: String =
+        |func ignore(descriptor: Int) -> Void:
+        |    void
+        |func native_accept_each(listener: Int, limit: Int, each: (Int) -> Void) -> Void:
+        |    builtin("tcp.accept_each")
+        |func main() -> Int:
+        |    native_accept_each(3, 1, ignore)
+        |    0
+        |
+
+    output ?= compile_library(source)
+
+    assert output.has_text(TCP_ACCEPT_RUNTIME)
+    assert output.has_text("_handle(void *argument,int64_t descriptor){(void)argument;")
+    assert output.has_text("_handle,NULL);return 0;}")
+    assert output.has_text("struct blorp_accept_each_") == False
+    Ok(void)
+
+
+-- print and print_error lock their stream with flockfile, which glibc declares
+-- only under the POSIX feature macros, so the prelude starts the file, before
+-- its first #include.
+pure test func print_requests_posix_declarations_before_any_header() -> Result[Void, TestFailure]:
+    source: String =
+        |func print(value: String) -> Void:
+        |    builtin("string.print")
+        |func main() -> Int:
+        |    print("text")
+        |    0
+        |
+
+    error_source = ERROR_DECLARATION + "func main() -> Int:\n    print_error(\"text\")\n    0\n"
+
+    print_output ?= compile_library(source)
+    error_output ?= compile_library(error_source)
+
+    assert print_output.starts_with(PROCESS_POSIX_PRELUDE)
+    assert error_output.starts_with(PROCESS_POSIX_PRELUDE)
+    Ok(void)
+
+
+private ERROR_DECLARATION: String =
+    |func print_error(message: String) -> Void:
+    |    builtin("string.print_error")
+    |
+
+
+private pure func string_unit_source(call: String) -> String:
+    "func main() -> Int:\n    saved = ${call}\n    0\n"
+
+
+private CLOCK_START_CALL: String = "blorp_memory_start();blorp_clock_start();"
+
+
+private CLOCK_ELAPSED_DECLARATION: String =
+    |func elapsed() -> Result[Int, Int]:
+    |    builtin("clock.elapsed")
+    |
+
+
+private CLOCK_SLEEP_DECLARATION: String =
+    |func sleep(count: Int) -> Result[Void, Int]:
+    |    builtin("clock.sleep")
+    |
+
+
+private pure func starts_with_the_clock_origin(source: String) -> Result[Bool, String]:
+    match compile_library(source):
+        Ok(output): Ok(has_text(output, CLOCK_START_CALL))
+        Err(message): Err(message)
+
+
+-- elapsed() counts from program start, so main takes the origin before any of
+-- the program's code runs; a program that only sleeps or reads no clock needs none.
+pure test func main_takes_the_clock_origin_only_when_the_program_reads_the_clock() -> Result[Void, TestFailure]:
+    reads = CLOCK_ELAPSED_DECLARATION + "func main() -> Int:\n    saved = elapsed()\n    0\n"
+    sleeps = CLOCK_SLEEP_DECLARATION + "func main() -> Int:\n    saved = sleep(1)\n    0\n"
+    neither = CLOCK_ELAPSED_DECLARATION + "func main() -> Int:\n    0\n"
+
+    reads_origin ?= starts_with_the_clock_origin(reads)
+    sleeps_origin ?= starts_with_the_clock_origin(sleeps)
+    neither_origin ?= starts_with_the_clock_origin(neither)
+
+    assert reads_origin
+    assert sleeps_origin == False
+    assert neither_origin == False
+    Ok(void)
+
+
+private TERMINATION_DECLARATIONS: String =
+    |func wait() -> Result[Void, Int]:
+    |    builtin("termination.wait")
+    |func enter() -> Result[Void, Int]:
+    |    builtin("terminal.enter_raw_mode")
+    |
+
+
+-- A program that waits for termination installs its handler before any of its
+-- own code runs, so a signal before the wait counts, and emits the ending the
+-- handler calls before the wait's fragment: the terminal's when a scope can
+-- hold the terminal, and its own otherwise. One that only declares the wait
+-- emits none of it.
+pure test func main_installs_the_termination_handler_only_when_the_program_waits() -> Result[Void, TestFailure]:
+    waits = TERMINATION_DECLARATIONS + "func main() -> Int:\n    saved = wait()\n    0\n"
+
+    enters = (
+        TERMINATION_DECLARATIONS
+        + "func main() -> Int:\n    saved = wait()\n    held = enter()\n    0\n"
+    )
+
+    neither = TERMINATION_DECLARATIONS + "func main() -> Int:\n    0\n"
+    through_terminal = termination_ending_runtime(True)
+    by_default = termination_ending_runtime(False)
+
+    alone ?= compile_library(waits)
+    held ?= compile_library(enters)
+    none ?= compile_library(neither)
+
+    assert alone.has_text("blorp_memory_start();blorp_termination_start();")
+    assert alone.has_text(by_default + TERMINATION_RUNTIME)
+    assert held.has_text(through_terminal)
+    assert held.has_text(by_default) == False
+    assert none.has_text("blorp_termination") == False
+    Ok(void)
+
+
+private LOOKUP_DECLARATION: String =
+    |func resolve(name: String, nanoseconds: Int) -> Result[List[String], Int]:
+    |    builtin("dns.lookup")
+    |
+
+
+-- A program that looks a name up emits the lookup, the stack rule and the start of
+-- its thread, and none of the pause that only the pool and the fibers spin with.
+-- One that only declares the lookup emits neither, so a program without one is
+-- byte for byte what it was.
+pure test func a_lookup_selects_its_thread_stack_rule_and_nothing_else() -> Result[Void, TestFailure]:
+    looks = (
+        LOOKUP_DECLARATION
+        + "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n    0\n"
+    )
+
+    neither = LOOKUP_DECLARATION + "func main() -> Int:\n    0\n"
+
+    with_lookup ?= compile_library(looks)
+    without ?= compile_library(neither)
+
+    assert with_lookup.has_text("blorp_dns_lookup_body")
+    assert with_lookup.has_text(THREAD_STACK_RUNTIME + THREAD_START_RUNTIME)
+    assert with_lookup.has_text("static void blorp_thread_pause(void)") == False
+    assert without.has_text("blorp_dns") == False
+    assert without.has_text(THREAD_STACK_RUNTIME) == False
+    assert without.has_text("blorp_thread_start") == False
+    Ok(void)
+
+
+private RANDOM_BYTES_DECLARATION: String =
+    |func random_bytes_native(count: Int) -> Result[List[UInt8], Int]:
+    |    builtin("system.random_bytes")
+    |
+
+
+private LOAD_TRUST_DECLARATION: String =
+    |func load_trust_native() -> Result[List[UInt8], Int]:
+    |    builtin("certificates.load_trust")
+    |
+
+
+private VERIFY_SERVER_DECLARATION: String =
+    |func verify_server_native(
+    |    host: String,
+    |    chain: List[UInt8],
+    |    scheme: Int,
+    |    signature: List[UInt8],
+    |    content: List[UInt8],
+    |    nanoseconds: Int
+    |) -> Result[Void, Int]:
+    |    builtin("certificates.verify_server")
+    |
+
+
+pure test func random_bytes_and_load_trust_compile_standalone_without_security_frameworks() -> Result[Void, TestFailure]:
+    only_random ?= compile_library(
+        (
+            RANDOM_BYTES_DECLARATION
+            + "func main() -> Int:\n    got = random_bytes_native(16)\n    0\n"
+        )
+    )
+
+    only_load ?= compile_library(
+        LOAD_TRUST_DECLARATION + "func main() -> Int:\n    got = load_trust_native()\n    0\n"
+    )
+
+    only_verify ?= compile_library(
+        (
+            VERIFY_SERVER_DECLARATION
+            + "func main() -> Int:\n    got = verify_server_native(\"localhost\", [], 0, [], [], 0)\n    0\n"
+        )
+    )
+
+    serves_with_verify ?= compile_library(
+        (
+            VERIFY_SERVER_DECLARATION
+            + SERVE_DECLARATION
+            + "func main() -> Int:\n    got = verify_server_native(\"localhost\", [], 0, [], [], 0)\n    native_accept_each(3, 1, ignore)\n    0\n"
+        )
+    )
+
+    assert only_random.has_text("blorp_system_random_bytes")
+    assert only_random.has_text("blorp-link-macos") == False
+    assert only_random.has_text("blorp_certificates_") == False
+    assert only_random.has_text("blorp_thread_start") == False
+
+    assert only_load.has_text("blorp_certificates_load_trust")
+    assert only_load.has_text("blorp-link-macos") == False
+    assert only_load.has_text("blorp_certificates_verify_server") == False
+    assert only_load.has_text("blorp_thread_start") == False
+
+    assert only_verify.starts_with(CERT_LINK_HEADER)
+    assert only_verify.has_text("blorp_certificates_verify_server_body")
+    assert only_verify.has_text("(void)blorp_thread_start;")
+    assert only_verify.has_text(THREAD_STACK_RUNTIME + THREAD_START_RUNTIME)
+
+    without_verify ?= compile_library(VERIFY_SERVER_DECLARATION + "func main() -> Int:\n    0\n")
+
+    assert without_verify.has_text("blorp_certificates_") == False
+    assert without_verify.has_text("blorp-link-macos") == False
+    assert without_verify.has_text("blorp_thread_start") == False
+
+    assert serves_with_verify.emits_ceiling({
+        lookups = False,
+        certificate_checks = True,
+        pure_pool = False,
+        fibers = True
+    })
+
+    Ok(void)
+
+
+private SERVE_DECLARATION: String =
+    |func ignore(descriptor: Int) -> Void:
+    |    void
+    |func native_accept_each(listener: Int, limit: Int, each: (Int) -> Void) -> Void:
+    |    builtin("tcp.accept_each")
+    |
+
+
+private CEILING_DECLARATION: String =
+    |func native_connection_ceiling() -> Result[Int, Int]:
+    |    builtin("tcp.connection_ceiling")
+    |
+
+
+-- Whether `output` emits the connection ceiling for `others` once, before
+-- serve's native when the program serves.
+private pure func emits_ceiling(output: String, others: OtherThreads) -> Bool:
+    ceiling = connection_ceiling_runtime(others)
+
+    match (output.find_text(ceiling, 0), output.find_text(TCP_ACCEPT_RUNTIME, 0)):
+        (Some(at), Some(accept_at)): (output.occurrences(ceiling) == 1).and(at < accept_at)
+        (Some(_), None): output.occurrences(ceiling) == 1
+        _: False
+
+
+-- A program that serves takes its ceiling before serve's native, and sets aside
+-- a share for exactly the capped helpers it can start: none, a lookup's, both
+-- kinds', and with a pure pool it starts the pool first.
+pure test func a_serving_program_sets_aside_its_capped_helpers_share() -> Result[Void, TestFailure]:
+    serves = "func main() -> Int:\n    native_accept_each(3, 1, ignore)\n    0\n"
+
+    serves_and_looks = (
+        "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n"
+        + "    native_accept_each(3, 1, ignore)\n    0\n"
+    )
+
+    serves_looks_and_judges = (
+        "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n"
+        + "    judged = verify_server_native(\"localhost\", [], 0, [], [], 0)\n"
+        + "    native_accept_each(3, 1, ignore)\n    0\n"
+    )
+
+    serves_beside_pool = (
+        "pure func keep(value: Int) -> Int:\n    value\n"
+        + "func main() -> Int:\n    concurrent:\n        a = keep(1)\n        b = keep(2)\n"
+        + "    native_accept_each(3, 1, ignore)\n    a\n"
+    )
+
+    alone ?= compile_library(SERVE_DECLARATION + serves)
+    looking ?= compile_library(LOOKUP_DECLARATION + SERVE_DECLARATION + serves_and_looks)
+
+    judging ?= compile_library(
+        (
+            LOOKUP_DECLARATION
+            + VERIFY_SERVER_DECLARATION
+            + SERVE_DECLARATION
+            + serves_looks_and_judges
+        )
+    )
+
+    pooled ?= compile_library(SERVE_DECLARATION + serves_beside_pool)
+
+    assert alone.emits_ceiling({
+        lookups = False,
+        certificate_checks = False,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert alone.has_text("blorp_ceiling_share_of(0,0,blorp_thread_count_configured()-1)")
+    assert alone.has_text("(void)blorp_thread_count_configured();")
+
+    assert looking.emits_ceiling({
+        lookups = True,
+        certificate_checks = False,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert looking.has_text("blorp_ceiling_share_of(1,0,blorp_thread_count_configured()-1)")
+
+    assert judging.emits_ceiling({
+        lookups = True,
+        certificate_checks = True,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert judging.has_text("blorp_ceiling_share_of(1,1,blorp_thread_count_configured()-1)")
+
+    assert pooled.emits_ceiling({
+        lookups = False,
+        certificate_checks = False,
+        pure_pool = True,
+        fibers = True
+    })
+
+    assert pooled.has_text(
+        "pthread_once(&blorp_join_once,blorp_join_start);\nblorp_connection_ceiling_taken="
+    )
+
+    Ok(void)
+
+
+-- connection_ceiling() alone takes the ceiling, and starts as a program with
+-- fibers does, so its descriptors are counted after the raise. A program that
+-- neither serves nor asks, such as one that looks a name up, emits no ceiling.
+pure test func asking_for_the_ceiling_emits_it_and_a_lookup_alone_does_not() -> Result[Void, TestFailure]:
+    asks = (
+        CEILING_DECLARATION
+        + "func main() -> Int:\n    ceiling = native_connection_ceiling()\n    0\n"
+    )
+
+    looks = (
+        LOOKUP_DECLARATION
+        + "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n    0\n"
+    )
+
+    asking ?= compile_library(asks)
+    looking ?= compile_library(looks)
+
+    assert asking.emits_ceiling({
+        lookups = False,
+        certificate_checks = False,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert asking.has_text("blorp_ceiling_share_of(0,0,blorp_thread_count_configured()-1)")
+    assert asking.has_text("uint8_t blorp_tcp_connection_ceiling(int64_t *ceiling,int64_t *error)")
+    assert asking.has_text("blorp_blocking_start();")
+    assert looking.has_text("blorp_connection_ceiling") == False
+    Ok(void)
+
+
+-- `announce` prints, so a fiber that runs it calls a blocking native.
+private ANNOUNCE_DECLARATION: String =
+    |func print(value: String) -> Void:
+    |    builtin("string.print")
+    |func announce(name: String) -> Int:
+    |    print(name)
+    |    1
+    |
+
+
+-- Runs `announce` on two fibers.
+private FIBER_MAIN: String =
+    |func main() -> Int:
+    |    concurrent:
+    |        first = announce("first")
+    |        second = announce("second")
+    |
+    |    first
+    |
+
+
+-- Runs `announce` with no fiber.
+private PLAIN_MAIN: String =
+    |func main() -> Int:
+    |    announce("only")
+    |
+
+
+-- In a program with fiber blocks, a blocking native's call names its job's
+-- `_call`, and the program emits that job: its definition and the call.
+pure test func a_fiber_program_calls_a_blocking_native_through_its_job() -> Result[Void, TestFailure]:
+    output ?= compile_library(ANNOUNCE_DECLARATION + FIBER_MAIN)
+
+    assert output.has_text("struct blorp_string_print_job{")
+    assert output.occurrences("blorp_string_print_call(") >= 2
+    Ok(void)
+
+
+-- A program without fiber blocks keeps its C: no native's `_call`, no job and
+-- no question of which task is current.
+pure test func a_program_without_fibers_emits_no_job() -> Result[Void, TestFailure]:
+    output ?= compile_library(ANNOUNCE_DECLARATION + PLAIN_MAIN)
+
+    assert output.has_text("_call(") == False
+    assert output.has_text("_job{") == False
+    assert output.has_text("blorp_task_current") == False
+    assert output.has_text(POLLER_HEADER_RUNTIME) == False
+    assert output.has_text(POLLER_RUNTIME) == False
+    Ok(void)
+
+
+-- A fiber program without TCP omits POLLER_RUNTIME, a non-fiber TCP program
+-- omits POLLER_RUNTIME, and a fiber program with serve or waiting TCP ops
+-- sandwiches SCHEDULER_RUNTIME between POLLER_HEADER_RUNTIME and POLLER_RUNTIME
+-- without emitting blocking-pool jobs for TCP ops.
+pure test func poller_runtime_is_emitted_only_for_fiber_programs_with_tcp_waits() -> Result[Void, TestFailure]:
+    tcp_receive_decl: String =
+        |func native_receive(descriptor: Int, nanoseconds: Int) -> Result[List[UInt8], Int]:
+        |    builtin("tcp.receive")
+        |
+
+    tcp_connect_decl: String =
+        |func native_connect(address: String, port: Int, nanoseconds: Int) -> Result[Int, Int]:
+        |    builtin("tcp.connect")
+        |
+
+    tcp_send_decl: String =
+        |func native_send(descriptor: Int, data: List[UInt8], nanoseconds: Int) -> Result[Void, Int]:
+        |    builtin("tcp.send")
+        |
+
+    tcp_discard_decl: String =
+        |func native_discard_input(descriptor: Int, nanoseconds: Int) -> Result[Void, Int]:
+        |    builtin("tcp.discard_input")
+        |
+
+    plain_tcp = tcp_receive_decl + "func main() -> Int:\n    saved = native_receive(3, 1)\n    0\n"
+
+    fiber_receive = (
+        tcp_receive_decl
+        + "func poll_one() -> Int:\n    saved = native_receive(3, 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = poll_one()\n        b = poll_one()\n    a\n"
+    )
+
+    fiber_connect = (
+        tcp_connect_decl
+        + "func dial_one() -> Int:\n    saved = native_connect(\"127.0.0.1\", 80, 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = dial_one()\n        b = dial_one()\n    a\n"
+    )
+
+    fiber_send = (
+        tcp_send_decl
+        + "func send_one() -> Int:\n    saved = native_send(3, [], 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = send_one()\n        b = send_one()\n    a\n"
+    )
+
+    fiber_discard = (
+        tcp_discard_decl
+        + "func discard_one() -> Int:\n    saved = native_discard_input(3, 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = discard_one()\n        b = discard_one()\n    a\n"
+    )
+
+    fibers_only ?= compile_library(ANNOUNCE_DECLARATION + FIBER_MAIN)
+    non_fiber_tcp ?= compile_library(plain_tcp)
+    fiber_with_receive ?= compile_library(fiber_receive)
+    fiber_with_connect ?= compile_library(fiber_connect)
+    fiber_with_send ?= compile_library(fiber_send)
+    fiber_with_discard ?= compile_library(fiber_discard)
+
+    serving ?= compile_library(
+        SERVE_DECLARATION + "func main() -> Int:\n    native_accept_each(3, 1, ignore)\n    0\n"
+    )
+
+    assert fibers_only.has_text(POLLER_HEADER_RUNTIME) == False
+    assert fibers_only.has_text(POLLER_RUNTIME) == False
+    assert non_fiber_tcp.has_text(POLLER_HEADER_RUNTIME) == False
+    assert non_fiber_tcp.has_text(POLLER_RUNTIME) == False
+    assert fiber_with_receive.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_receive.has_text(POLLER_RUNTIME)
+    assert fiber_with_receive.has_text("blorp_tcp_receive_wait_poller")
+    assert fiber_with_receive.has_text("struct blorp_tcp_receive_job") == False
+    assert fiber_with_connect.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_connect.has_text(POLLER_RUNTIME)
+    assert fiber_with_connect.has_text("blorp_tcp_connect_wait_poller")
+    assert fiber_with_connect.has_text("struct blorp_tcp_connect_job") == False
+    assert fiber_with_send.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_send.has_text(POLLER_RUNTIME)
+    assert fiber_with_send.has_text("blorp_tcp_send_wait_poller")
+    assert fiber_with_send.has_text("struct blorp_tcp_send_job") == False
+    assert fiber_with_discard.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_discard.has_text(POLLER_RUNTIME)
+    assert fiber_with_discard.has_text("blorp_tcp_discard_wait_poller")
+    assert fiber_with_discard.has_text("struct blorp_tcp_discard_input_job") == False
+    assert serving.has_text(POLLER_HEADER_RUNTIME)
+    assert serving.has_text(POLLER_RUNTIME)
+    Ok(void)
+
+
+-- A pure pool program omits the fiber-pool root queue and scheduler bridge, a
+-- fibers-only program omits the pool bridge, and a mixed concurrent block emits
+-- blorp_scope_start_pool and both bridges.
+pure test func pool_and_mixed_block_select_only_their_runtime_bridges() -> Result[Void, TestFailure]:
+    pure_pool: String =
+        |pure func keep(value: Int) -> Int:
+        |    value
+        |func main() -> Int:
+        |    concurrent:
+        |        a = keep(1)
+        |        b = keep(2)
+        |    a
+        |
+
+    mixed_body: String =
+        |pure func keep(value: Int) -> Int:
+        |    value
+        |func main() -> Int:
+        |    concurrent:
+        |        a = announce("x")
+        |        b = keep(2)
+        |    a
+        |
+
+    pool_c ?= compile_library(pure_pool)
+    fibers_only_c ?= compile_library(ANNOUNCE_DECLARATION + FIBER_MAIN)
+    mixed_c ?= compile_library(ANNOUNCE_DECLARATION + mixed_body)
+
+    assert pool_c.has_text("blorp_join_has_roots(void){return 0;}")
+    assert pool_c.has_text("blorp_task_park_pool") == False
+    assert pool_c.has_text("blorp_scope_start_pool") == False
+    assert fibers_only_c.has_text("blorp_scope_start_pool") == False
+    assert fibers_only_c.has_text("blorp_task_park_pool") == False
+    assert fibers_only_c.has_text("blorp_join(") == False
+    assert mixed_c.has_text("blorp_scope_start_pool(")
+    assert mixed_c.has_text("blorp_task_park_pool(")
+    assert mixed_c.has_text("blorp_scope_run_started") == False
+    Ok(void)
+
+
+-- WorkerGroup fan-out workers claim indices atomically and transfer permits so
+-- multi-carrier execution cannot race on the cursor or hold-and-wait deadlock.
+pure test func workers_emits_atomic_worker_index() -> Result[Void, TestFailure]:
+    source: String =
+        |func print(value: String) -> Void:
+        |    builtin("string.print")
+        |func open_workers(limit: Int, body: scoped (Int) -> t) -> t:
+        |    builtin("workers.with_workers")
+        |func worker_map(values: List[a], handle: Int, transform: (a) -> b) -> List[b]:
+        |    builtin("workers.map")
+        |func touch(x: Int) -> Int:
+        |    print("hi")
+        |    x
+        |func main() -> Int:
+        |    out = open_workers(2, func(handle: Int) -> List[Int]: worker_map([1, 2], handle, touch))
+        |    0
+        |
+
+    output ?= compile_library(source)
+
+    assert output.has_text("_Atomic int64_t next;")
+    assert output.has_text("atomic_fetch_add_explicit(&slots->next,1,memory_order_relaxed)")
+    assert output.has_text("atomic_init(&job.next,0);")
+    assert output.has_text("blorp_workers_acquire(group,0)")
+    assert output.has_text("blorp_workers_release(slots->group);")
+    Ok(void)
+
+
+pure test "main takes the clock origin only when the program reads the clock":
+    assert main_takes_the_clock_origin_only_when_the_program_reads_the_clock()
+
+
+pure test "main installs the termination handler only when the program waits, ending through the terminal when it can hold one":
+    assert main_installs_the_termination_handler_only_when_the_program_waits()
+
+
+pure test "a lookup selects its thread's stack rule and not the pause, and a program without one neither":
+    assert a_lookup_selects_its_thread_stack_rule_and_nothing_else()
+
+
+pure test "random_bytes and load_trust emit standalone without Security frameworks, and verify_server selects threads and ceiling":
+    assert random_bytes_and_load_trust_compile_standalone_without_security_frameworks()
+
+
+-- Either slice brings the slicing helpers; byte_slice and codepoint_slice
+-- share one fragment.
+pure test "each slice selects the slicing helpers":
+    byte_slice: TestOperations = {
+        declarations = "pure func cut(text: String, start: Int, end: Int) -> Option[String]:\n    builtin(\"string.byte_slice\")\n",
+        selection = ["cut"]
+    }
+
+    codepoint_slice: TestOperations = {
+        declarations = "pure func cut(text: String, start: Int, end: Int) -> String:\n    builtin(\"string.codepoint_slice\")\n",
+        selection = ["cut"]
+    }
+
+    source = string_unit_source("cut(\"text\", 0, 1)")
+    helpers = ["string prelude", "string slicing"]
+
+    assert selects_exactly_with(source, byte_slice, helpers).and(
+        selects_exactly_with(source, codepoint_slice, helpers)
+    )
+
+
+-- The lengths and codepoint_at live in the String prelude, beside byte_at.
+pure test "lengths and codepoint_at need only the String prelude":
+    byte_length: TestOperations = {
+        declarations = "pure func size(text: String) -> Int:\n    builtin(\"string.byte_length\")\n",
+        selection = ["size"]
+    }
+
+    codepoint_length: TestOperations = {
+        declarations = "pure func size(text: String) -> Int:\n    builtin(\"string.codepoint_length\")\n",
+        selection = ["size"]
+    }
+
+    codepoint_at: TestOperations = {
+        declarations = "pure func at(text: String, index: Int) -> Option[Int]:\n    builtin(\"string.codepoint_at\")\n",
+        selection = ["at"]
+    }
+
+    sized = string_unit_source("size(\"text\")")
+    read = string_unit_source("at(\"text\", 0)")
+    helpers = ["string prelude"]
+
+    assert selects_exactly_with(sized, byte_length, helpers)
+        .and(selects_exactly_with(sized, codepoint_length, helpers))
+        .and(selects_exactly_with(read, codepoint_at, helpers))
+
+
+pure test "stderr selects only its fragment":
+    assert selects_library_exactly(
+        ERROR_DECLARATION + "func main() -> Int:\n    print_error(\"text\")\n    0\n",
+        ["POSIX prelude", "string prelude", "SIGPIPE guard", "string error output"]
+    )
+
+
+pure test "unused stderr selects nothing":
+    assert selects_library_exactly(ERROR_DECLARATION + "func main() -> Int:\n    0\n", [])
+
+
+pure test "both outputs select both fragments":
+    source: String =
+        |func print(value: String) -> Void:
+        |    builtin("string.print")
+        |func main() -> Int:
+        |    print("out")
+        |    print_error("err")
+        |    0
+        |
+
+    assert selects_library_exactly(ERROR_DECLARATION + source, [
+        "POSIX prelude",
+        "string prelude",
+        "SIGPIPE guard",
+        "stdout exit",
+        "string output",
+        "string error output"
+    ])
+
+
+pure test "a fiber program calls a blocking native through its job":
+    assert a_fiber_program_calls_a_blocking_native_through_its_job()
+
+
+pure test "a program without fibers emits no job":
+    assert a_program_without_fibers_emits_no_job()
+
+
+pure test "the readiness poller is emitted only for fiber programs with waiting TCP operations":
+    assert poller_runtime_is_emitted_only_for_fiber_programs_with_tcp_waits()
+
+
+pure test "pool and mixed blocks select only the fiber-pool bridge they need":
+    assert pool_and_mixed_block_select_only_their_runtime_bridges()
+
+
+pure test "WorkerGroup fan-out workers claim indices atomically":
+    assert workers_emits_atomic_worker_index()
+
+
+pure test "an accept job whose callback borrows nothing has no struct and passes NULL":
+    assert an_accept_job_that_borrows_nothing_passes_null()
+
+
+pure test "a serving program takes the ceiling before serve's native, with a share for exactly the capped helpers it can start and its pure pool started first":
+    assert a_serving_program_sets_aside_its_capped_helpers_share()
+
+
+pure test "asking for the connection ceiling emits it with fibers, and a program that only looks a name up emits none":
+    assert asking_for_the_ceiling_emits_it_and_a_lookup_alone_does_not()
+
+
+pure test "addition selects only the addition helper":
+    declarations: String =
+        |pure func add(left: Int, right: Int) -> Int:
+        |    builtin("int.add")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    add(1, 2)
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["add"] }, [
+        "integer addition"
+    ])
+
+
+pure test "subtraction selects the integer arithmetic helpers":
+    declarations: String =
+        |pure func subtract(left: Int, right: Int) -> Int:
+        |    builtin("int.subtract")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    subtract(3, 1)
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["subtract"] }, [
+        "integer arithmetic"
+    ])
+
+
+pure test "multiplication selects the integer arithmetic helpers":
+    declarations: String =
+        |pure func multiply(left: Int, right: Int) -> Int:
+        |    builtin("int.multiply")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    multiply(3, 2)
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["multiply"] }, [
+        "integer arithmetic"
+    ])
+
+
+pure test "division selects the integer arithmetic helpers":
+    declarations: String =
+        |pure func divide(left: Int, right: Int) -> Int:
+        |    builtin("int.divide")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    divide(6, 2)
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["divide"] }, [
+        "integer arithmetic"
+    ])
+
+
+pure test "remainder selects the integer arithmetic helpers":
+    declarations: String =
+        |pure func remainder(left: Int, right: Int) -> Int:
+        |    builtin("int.remainder")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    remainder(7, 4)
+        |
+
+    assert selects_exactly_with(
+        source,
+        { declarations = declarations, selection = ["remainder"] },
+        ["integer arithmetic"]
+    )
+
+
+-- The shifts convert their unsigned bits back with blorp_int_signed, an arithmetic helper.
+pure test "a bitwise operation selects the bits and arithmetic helpers":
+    declarations: String =
+        |pure func bit_xor(left: Int, right: Int) -> Int:
+        |    builtin("int.bit_xor")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    bit_xor(6, 3)
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["bit_xor"] }, [
+        "integer arithmetic",
+        "integer bits"
+    ])
+
+
+pure test "print selects the POSIX and String preludes and the output helper":
+    source: String =
+        |func print(value: String) -> Void:
+        |    builtin("string.print")
+        |func main() -> Int:
+        |    print("text")
+        |    0
+        |
+
+    assert selects_library_exactly(source, [
+        "POSIX prelude",
+        "string prelude",
+        "SIGPIPE guard",
+        "stdout exit",
+        "string output"
+    ])
+
+
+pure test "print requests the POSIX declarations before any header":
+    assert print_requests_posix_declarations_before_any_header()
+
+
+pure test "integer parsing selects the String prelude and the parser":
+    declarations: String =
+        |pure func parse(text: String) -> Option[Int]:
+        |    builtin("string.parse_int")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    saved = parse("1")
+        |    0
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["parse"] }, [
+        "string prelude",
+        "integer parsing"
+    ])
+
+
+pure test "string equality selects the String prelude and the comparison":
+    declarations: String =
+        |pure func equal(left: String, right: String) -> Bool:
+        |    builtin("string.equals")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    saved = equal("a", "b")
+        |    0
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["equal"] }, [
+        "string prelude",
+        "string equality"
+    ])
+
+
+pure test "float arithmetic selects only the Float prelude":
+    declarations: String =
+        |pure func add(first: Float, second: Float) -> Float:
+        |    builtin("float.add")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    saved = add(1.25, 2.0)
+        |    0
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["add"] }, [
+        "float prelude"
+    ])
+
+
+pure test "float formatting selects both preludes and the formatter":
+    declarations: String =
+        |pure func format(value: Float) -> String:
+        |    builtin("float.to_string")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    saved = format(1.25)
+        |    0
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["format"] }, [
+        "string prelude",
+        "float prelude",
+        "float formatting"
+    ])
+
+
+pure test "float parsing selects both preludes and the parser":
+    declarations: String =
+        |pure func parse(text: String) -> Option[Float]:
+        |    builtin("string.parse_float")
+        |
+
+    source: String =
+        |func main() -> Int:
+        |    saved = parse("1.25")
+        |    0
+        |
+
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["parse"] }, [
+        "string prelude",
+        "float prelude",
+        "float parsing"
+    ])
+
+
+-- A phantom type argument keeps its record although no value of it is built, so
+-- the record's String field alone selects the prelude.
+pure test "a phantom record's String field selects the String prelude":
+    source: String =
+        |union Token[t]:
+        |    Present
+        |record Entry { text: String }
+        |record Tokens { entry_token: Token[Entry] }
+        |pure func make_tokens() -> Tokens:
+        |    { entry_token = Present }
+        |pure func score(value: Token[t]) -> Int:
+        |    match value:
+        |        Present: 7
+        |func main() -> Int:
+        |    score(make_tokens().entry_token)
+        |
+
+    assert selects_exactly(source, ["string prelude"])
+
+
+pure test "a phantom record's Float field selects the Float prelude":
+    source: String =
+        |union Token[t]:
+        |    Present
+        |record Reading { value: Float }
+        |record Tokens { reading_token: Token[Reading] }
+        |pure func make_tokens() -> Tokens:
+        |    { reading_token = Present }
+        |pure func score(value: Token[t]) -> Int:
+        |    match value:
+        |        Present: 7
+        |func main() -> Int:
+        |    score(make_tokens().reading_token)
+        |
+
+    assert selects_exactly(source, ["float prelude"])
+
+
+pure test "a union's String payload selects the String prelude":
+    source: String =
+        |union Message:
+        |    Text(String)
+        |    Empty
+        |pure func idle() -> Message:
+        |    Empty
+        |pure func size(message: Message) -> Int:
+        |    match message:
+        |        Text(_): 1
+        |        Empty: 0
+        |func main() -> Int:
+        |    size(idle())
+        |
+
+    assert selects_exactly(source, ["string prelude"])
+
+
+-- Lowering defines every parameter as a value of its type, so no signature scan
+-- is needed: an entrypoint's unused String arguments alone select the prelude.
+pure test "an unused String parameter selects the String prelude":
+    source: String =
+        |func main(arguments: List[String]) -> Int:
+        |    0
+        |
+
+    assert selects_exactly(source, ["string prelude"])

@@ -1,0 +1,336 @@
+import:
+    bool: and
+    int64 as int_ops
+    path: PathError(Empty), to_path
+    testing: TestFailure
+    ../../../src/common/syntax/source:
+        COMPILER_SOURCE,
+        MANIFEST_SOURCE,
+        declared_label,
+        is_dependency_module,
+        is_library_module,
+        is_readonly_module,
+        is_standard_library,
+        is_user_code,
+        label_text,
+        ModuleKind(
+            DependencyModule,
+            FoundationMethodsModule,
+            FoundationPreludeModule,
+            FoundationTypesModule,
+            InternalDependencyModule,
+            InternalLibraryModule,
+            LibraryModule,
+            TestModule,
+            UserModule
+        ),
+        ModuleStem,
+        file_stem,
+        SourceRole(CompilerRole, ManifestRole, ModuleRole),
+        module_id,
+        module_number,
+        module_source,
+        opens_private_of,
+        ROOT_MODULE_ID,
+        source_module,
+        source_role
+    ../../../src/common/syntax/syntax: Span
+
+
+pure test "reserved roles have no module identity":
+    role = source_role(COMPILER_SOURCE)
+
+    match role:
+        CompilerRole: assert testing.expect_none(source_module(COMPILER_SOURCE))
+        _: assert False, "expected the compiler role, not ${debug.to_string(role)}"
+
+
+pure test "repeated compiler source preserves reserved identity":
+    first = COMPILER_SOURCE
+    second = COMPILER_SOURCE
+
+    match (source_role(first), source_role(second)):
+        (CompilerRole, CompilerRole):
+            assert first == second
+            assert testing.expect_none(source_module(first))
+            assert testing.expect_none(source_module(second))
+            assert first != module_source(ROOT_MODULE_ID)
+        (first_role, second_role):
+            assert False, "expected the compiler role twice, not ${debug.to_string(first_role)} and ${debug.to_string(second_role)}"
+
+
+pure test func module_source_roundtrip_preserves_inventory_identity() -> Result[Void, TestFailure]:
+    root = ROOT_MODULE_ID
+    dependency ?= module_id(module_number(root) + 1)
+
+    assert root != dependency
+
+    for id in [root, dependency]:
+        origin = module_source(id)
+        role = source_role(origin)
+
+        match role:
+            ModuleRole: assert origin != COMPILER_SOURCE
+            _: assert False, "expected a module role, not ${debug.to_string(role)}"
+
+        match source_module(origin):
+            Some(actual): assert actual == id
+            None: assert False, "expected the module of ${debug.to_string(origin)}, not none"
+
+    assert module_source(root) != module_source(dependency)
+    Ok(void)
+
+
+pure test func reissued_inventory_ordinal_has_the_same_identity() -> Result[Void, TestFailure]:
+    root = ROOT_MODULE_ID
+    reissued ?= module_id(module_number(root))
+
+    assert root == reissued
+    assert module_source(root) == module_source(reissued)
+    Ok(void)
+
+
+pure test func largest_module_ordinal_roundtrips_without_overflow() -> Result[Void, TestFailure]:
+    -- The compiler and manifest diagnostic sources occupy reserved source IDs 1 and 2.
+    largest = int_ops.INT_MAX - 3
+
+    id ?= module_id(largest)
+    origin = module_source(id)
+    actual ?= source_module(origin)
+    role = source_role(origin)
+
+    match role:
+        ModuleRole:
+            assert id == actual
+            assert module_number(actual) == largest
+        _:
+            assert False, "expected a module role, not ${debug.to_string(role)}"
+
+    Ok(void)
+
+
+pure test func span_equality_distinguishes_module_origins() -> Result[Void, TestFailure]:
+    dependency ?= module_id(module_number(ROOT_MODULE_ID) + 1)
+    span: Span = { source = module_source(ROOT_MODULE_ID), start = 4, end = 8 }
+
+    assert span != { span | source = module_source(dependency) }
+    Ok(void)
+
+
+-- The label a function `f` in the module at `path` would carry. A text that is
+-- no path fails the case: it is not an input of these tests.
+private pure func labelled(path: String, expected: String) -> Bool:
+    match path.to_path():
+        Ok(file):
+            (
+                file_stem(file).map(pure func(stem: ModuleStem) -> String:
+                    label_text(declared_label(stem, "f"))
+                )
+                == Some(expected)
+            )
+        Err(_):
+            False
+
+
+private pure func unlabelled(path: String) -> Bool:
+    match path.to_path():
+        Ok(file): file_stem(file).is_none()
+        Err(_): False
+
+
+pure test "module source roundtrip preserves inventory identity":
+    assert module_source_roundtrip_preserves_inventory_identity()
+
+
+pure test "reissued inventory ordinal has the same identity":
+    assert reissued_inventory_ordinal_has_the_same_identity()
+
+
+pure test "invalid module ordinals cannot alias reserved sources":
+    assert and(
+        module_id(-1).is_none(),
+        and(
+            module_id(int_ops.INT_MAX).is_none(),
+            and(module_id(int_ops.INT_MAX - 1).is_none(), module_id(int_ops.INT_MAX - 2).is_none())
+        )
+    )
+
+
+pure test "manifest source has ManifestRole and no module identity":
+    assert and(
+        source_role(MANIFEST_SOURCE) == ManifestRole,
+        and(source_module(MANIFEST_SOURCE).is_none(), MANIFEST_SOURCE != COMPILER_SOURCE)
+    )
+
+
+pure test "largest module ordinal roundtrips without overflow":
+    assert largest_module_ordinal_roundtrips_without_overflow()
+
+
+pure test "span equality preserves source and both offsets":
+    span: Span = { source = module_source(ROOT_MODULE_ID), start = 4, end = 8 }
+
+    assert and(
+        span == span,
+        and(
+            span != { span | source = COMPILER_SOURCE },
+            and(span != { span | start = 5 }, span != { span | end = 9 })
+        )
+    )
+
+
+pure test "span equality distinguishes module origins":
+    assert span_equality_distinguishes_module_origins()
+
+
+pure test "stem is the file name without directories or extension":
+    assert and(labelled("a/b/c.brp", "c.f"), labelled("./m.brp", "m.f"))
+
+
+pure test "stem of a bare name is the name":
+    assert labelled("c", "c.f")
+
+
+pure test "stem drops only the last extension":
+    assert and(labelled("x.test.brp", "x.test.f"), labelled("a.", "a.f"))
+
+
+pure test "stem keeps a leading dot as part of the name":
+    assert and(labelled(".hidden.brp", ".hidden.f"), labelled("dir/.hidden", ".hidden.f"))
+
+
+-- A `*` in a name or directory never meets a `/` in the label, because the label
+-- holds no directory.
+pure test "stem with stars never forms a comment end":
+    assert and(labelled("a*b.brp", "a*b.f"), labelled("a*/b*.brp", "b*.f"))
+
+
+pure test "path without a file name has no stem":
+    assert and(unlabelled("/"), and(unlabelled("dir/."), unlabelled("a/..")))
+
+
+-- The empty text never reaches `file_stem`: it is no path.
+pure test "the empty text is no path":
+    assert "".to_path() == Err(Empty)
+
+
+-- Path ignores trailing separators, so a folder's spelling names its last part.
+pure test "trailing separators do not hide the file name":
+    assert and(labelled("dir/", "dir.f"), labelled("a/b//", "b.f"))
+
+
+pure test "module kind predicates partition library and user roles":
+    standard_library_ok = FoundationTypesModule
+        .is_standard_library()
+        .and(FoundationPreludeModule.is_standard_library())
+        .and(FoundationMethodsModule.is_standard_library())
+        .and(LibraryModule.is_standard_library())
+        .and(InternalLibraryModule.is_standard_library())
+        .and(
+            UserModule
+                .is_standard_library()
+                .not()
+        )
+
+    library_module_ok = LibraryModule
+        .is_library_module()
+        .and(InternalLibraryModule.is_library_module())
+        .and(
+            FoundationTypesModule
+                .is_library_module()
+                .not()
+        )
+        .and(
+            FoundationPreludeModule
+                .is_library_module()
+                .not()
+        )
+        .and(
+            FoundationMethodsModule
+                .is_library_module()
+                .not()
+        )
+        .and(
+            UserModule
+                .is_library_module()
+                .not()
+        )
+
+    readonly_ok = FoundationTypesModule
+        .is_readonly_module()
+        .and(FoundationPreludeModule.is_readonly_module())
+        .and(FoundationMethodsModule.is_readonly_module())
+        .and(LibraryModule.is_readonly_module())
+        .and(InternalLibraryModule.is_readonly_module())
+        .and(
+            UserModule
+                .is_readonly_module()
+                .not()
+        )
+
+    user_code_ok = UserModule
+        .is_user_code()
+        .and(
+            [
+                FoundationTypesModule,
+                FoundationPreludeModule,
+                FoundationMethodsModule,
+                LibraryModule,
+                InternalLibraryModule
+            ]
+                .any_match(is_user_code)
+                .not()
+        )
+
+    assert standard_library_ok
+        .and(library_module_ok)
+        .and(readonly_ok)
+        .and(user_code_ok)
+
+
+pure test "dependency module role predicates and privacy rules":
+    dep_ok = DependencyModule
+        .is_dependency_module()
+        .and(InternalDependencyModule.is_dependency_module())
+        .and(DependencyModule.is_readonly_module())
+        .and(InternalDependencyModule.is_readonly_module())
+        .and(
+            DependencyModule
+                .is_user_code()
+                .not()
+        )
+        .and(
+            InternalDependencyModule
+                .is_user_code()
+                .not()
+        )
+        .and(
+            DependencyModule
+                .is_standard_library()
+                .not()
+        )
+        .and(
+            UserModule
+                .is_dependency_module()
+                .not()
+        )
+        .and(
+            LibraryModule
+                .is_dependency_module()
+                .not()
+        )
+
+    privacy_ok = TestModule
+        .opens_private_of(UserModule)
+        .and(
+            TestModule
+                .opens_private_of(DependencyModule)
+                .not()
+        )
+        .and(
+            TestModule
+                .opens_private_of(InternalDependencyModule)
+                .not()
+        )
+
+    assert dep_ok.and(privacy_ok)

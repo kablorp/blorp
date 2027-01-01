@@ -1,0 +1,134 @@
+-- One rejection checked exactly, for suites whose sources mark the span of
+-- their one diagnostic with `[[` and `]]`.
+import:
+    bool: and
+    testing: TestFailure, fail
+    ../../src/common/syntax/source: ModuleId, module_source, ROOT_MODULE_ID
+    ../../src/common/syntax/syntax: Diagnostics
+    ./text_search: find_text
+
+
+private record MarkedSource {
+    source: String,
+    start: Int,
+    end: Int
+}
+
+
+private pure func split_marked(marked: String) -> MarkedSource:
+    open = find_text(marked, "[[", 0).get_or(0)
+    first_close = find_text(marked, "]]", open).get_or(0)
+
+    -- A span that ends in `]`, as in `[[List[Int]]]`, closes at the last of the three.
+    close = if marked.byte_slice(first_close + 2, first_close + 3) == Some("]"):
+        first_close + 1
+    else:
+        first_close
+
+    prefix = marked
+        .byte_slice(0, open)
+        .get_or("")
+
+    span_text = marked
+        .byte_slice(open + 2, close)
+        .get_or("")
+
+    source = (
+        prefix
+        + span_text
+        + marked
+            .byte_slice(close + 2, marked.byte_length())
+            .get_or("")
+    )
+
+    {
+        source = source,
+        start = prefix.byte_length(),
+        end = prefix.byte_length() + span_text.byte_length()
+    }
+
+
+private pure func verify_marked(
+    expected: MarkedSource,
+    module: ModuleId,
+    message: String,
+    help: String,
+    outcome: Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    match outcome:
+        Ok(_):
+            fail("checked without a diagnostic")
+        Err(diagnostics):
+            first = diagnostics.first
+
+            exact = and(
+                and(
+                    first.span.source == module_source(module),
+                    and(first.span.start == expected.start, first.span.end == expected.end)
+                ),
+                and(
+                    and(diagnostics.remaining.is_empty(), first.message == message),
+                    first.help == help
+                )
+            )
+
+            if exact:
+                Ok(void)
+            else:
+                extra = if diagnostics.remaining.is_empty():
+                    ""
+                else:
+                    " (+${diagnostics.remaining.length()} more)"
+
+                wrong_source = if first.span.source == module_source(module):
+                    ""
+                else:
+                    " (wrong module)"
+
+                Err({
+                    message = "diagnostic did not match marked expectation",
+                    detail = Some(
+                        (
+                            "expected: ${expected.start}..${expected.end} ${message} / ${help}\n"
+                            + "reported: ${first.span.start}..${first.span.end} ${first.message} / ${first.help}${wrong_source}${extra}"
+                        )
+                    ),
+                    location = None
+                })
+
+
+-- `marked` writes a root with its expected span between `[[` and `]]`, which
+-- `diagnose` receives without them. Its one diagnostic spans exactly that text,
+-- with this message and help.
+pure func rejects_marked(
+    marked: String,
+    message: String,
+    help: String,
+    diagnose: pure (String) -> Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    rejects_marked_in(marked, ROOT_MODULE_ID, message, help, diagnose)
+
+
+-- The same for a source that `diagnose` loads as `module`, such as a library
+-- file the test supplies in place of the one on disk.
+pure func rejects_marked_in(
+    marked: String,
+    module: ModuleId,
+    message: String,
+    help: String,
+    diagnose: pure (String) -> Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    expected = split_marked(marked)
+    verify_marked(expected, module, message, help, diagnose(expected.source))
+
+
+-- The same when `diagnose` is impure (such as a `test func` loading a program
+-- through the mock file system).
+func rejects_marked_impure(
+    marked: String,
+    message: String,
+    help: String,
+    diagnose: (String) -> Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    expected = split_marked(marked)
+    verify_marked(expected, ROOT_MODULE_ID, message, help, diagnose(expected.source))

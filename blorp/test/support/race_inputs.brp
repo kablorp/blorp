@@ -1,0 +1,109 @@
+import:
+    ../../src/common/analysis/check/check: CheckedProgram, check
+    ../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../src/common/syntax/syntax: Diagnostic, COMPILER_SPAN, internal_error
+    ./input: setup_diagnostic
+    ./mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+
+
+-- Both a capturing race and a deadline-only operand list. The caller keeps
+-- text alive across the loop; each loop iteration consumes its First value.
+private SOURCE: String =
+    |import:
+    |    first: First(Finished, Timeout)
+    |    time: seconds
+    |func work(text: String) -> String:
+    |    text
+    |func raced(text: String) -> First[String]:
+    |    first:
+    |        work(text)
+    |        timeout(seconds(1))
+    |        work(text)
+    |func unbound() -> First[String]:
+    |    first:
+    |        timeout(seconds(1))
+    |        work("kept")
+    |func main() -> Int:
+    |    text = "kept"
+    |    var index = 0
+    |    allow Clock:
+    |        unused = unbound()
+    |        while index < 1:
+    |            answer = raced(text)
+    |            index = match answer:
+    |                Finished(value): value.length()
+    |                Timeout: 1
+    |    text.length()
+    |
+
+
+-- One race of commits and work: a wrapped receive, a deadline written after
+-- it, a wrapped send of a computed value and a work branch that captures
+-- `text`.
+COMMIT_SOURCE: String =
+    |import:
+    |    channel: Channel, ChannelReceiver, ChannelSender, send, receive
+    |    first: First(Finished, Timeout)
+    |    time: seconds
+    |union Event:
+    |    Got(Option[String])
+    |    Sent(Bool)
+    |func later(text: String) -> Event:
+    |    Got(Some(text))
+    |func label(text: String) -> String:
+    |    text
+    |func committed(values: ChannelReceiver[String], out: ChannelSender[String], text: String) -> First[Event]:
+    |    first:
+    |        Got(values.receive())
+    |        timeout(seconds(1))
+    |        Sent(out.send(label(text)))
+    |        later(text)
+    |func write(out: ChannelSender[String]) -> Void:
+    |    sent = out.send("kept")
+    |    void
+    |func relay(values: ChannelReceiver[String], out: ChannelSender[String]) -> Void:
+    |    raced = committed(values, out, "kept")
+    |    void
+    |func count(values: ChannelReceiver[String]) -> Int:
+    |    0
+    |func main() -> Int:
+    |    var total = 0
+    |    allow Clock:
+    |        pipeline inputs: Channel[String](1), outputs: Channel[String](1):
+    |            write(inputs.sender)
+    |            relay(inputs, outputs.sender)
+    |            counted = count(outputs)
+    |        total = counted
+    |    total
+    |
+
+
+-- Only loading/checking supplies typed input; each suite invokes and inspects
+-- its own phase without emitting or running the fixture.
+test func checked_races() -> Result[CheckedProgram, Diagnostic]:
+    checked_source(SOURCE)
+
+
+test func checked_commit_races() -> Result[CheckedProgram, Diagnostic]:
+    checked_source(COMMIT_SOURCE)
+
+
+private test func checked_source(source: String) -> Result[CheckedProgram, Diagnostic]:
+    root = "build/race-phases/root.brp"
+    library_root = "blorp/standard_library"
+
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(library_root),
+        root,
+        LibraryDirectory(library_root),
+        [{ path = root, contents = source }],
+        None
+    ).map_err(pure func(failure) -> Diagnostic:
+        match failure:
+            LoadingFailed(error): error.diagnostic
+            _: internal_error(COMPILER_SPAN, "invalid race fixture source path")
+    )
+
+    check(loaded.program).map_err(setup_diagnostic)

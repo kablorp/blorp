@@ -1,0 +1,273 @@
+---
+The values a Postgres statement binds and its rows hold, and the readers that
+take a `Row` apart. A reader is found through `Row`, so `row.uuid(..)` needs no
+import: a program imports one only to pass it by name, as `optional` takes it.
+---
+import:
+    bytes: Bytes
+    json: Json, ParseError, ParseErrorKind(DuplicateName), parse
+    uuid: Uuid
+
+
+---
+A value as a column holds it, and as a hole binds it.
+---
+union PgValue:
+    Null
+    Integer(Int)
+    Real(Float)
+    Text(String)
+    Boolean(Bool)
+    Binary(Bytes)
+    Uuid(Uuid)
+    -- A `json` or `jsonb` value's text. A hole renders its Json here, and
+    -- `json` parses a column's text when the column is read.
+    Json(String)
+
+
+---
+One parameter of a statement. It says what type the statement declares for it:
+a `Uuid`, a `Json`, their NULLs and a `uuid[]` are declared, and the server
+infers the type of every other value from the statement.
+---
+union PgParameter:
+    Value(PgValue)
+    -- NULL declared as `uuid`, from a `None` that would have held a Uuid.
+    NullUuid
+    -- NULL declared as `jsonb`, from a `None` that would have held a Json.
+    NullJson
+    -- One `uuid[]` parameter, for `id = ANY(${ids})`.
+    UuidArray(List[Uuid])
+
+
+---
+One column of a result row: its name and its value.
+---
+record Column {
+    name: String,
+    value: PgValue
+}
+
+
+---
+One row of a statement's result, in the server's column order. The session
+builds it from the names and values the result carries, and a program reads it
+with `int`, `text`, `uuid` and the other readers.
+---
+record Row {
+    columns: List[Column]
+}
+
+
+---
+Why a column could not be read. Each case names the column.
+---
+union DecodeError:
+    -- No column has this name.
+    MissingColumn(String)
+    -- Two columns have this name, as `SELECT a.id, b.id` gives.
+    DuplicateColumn(String)
+    -- The column is NULL, and the read did not use `optional`.
+    NullColumn(String)
+    -- The column holds the first type, and the read wants the second.
+    WrongType(String, ColumnType, ColumnType)
+    -- The column holds JSON that `json.parse` refuses, such as an object with
+    -- a repeated name, which a `json` column keeps as it was stored.
+    UnreadableJson(String, ParseError)
+
+
+---
+The type of a column's value, one case for each `PgValue` but `Null`.
+---
+union ColumnType:
+    IntegerColumn
+    RealColumn
+    TextColumn
+    BooleanColumn
+    BinaryColumn
+    UuidColumn
+    JsonColumn
+
+
+implements Stringable for ColumnType:
+    pure func to_string(value: Self) -> String:
+        match value:
+            IntegerColumn: "Integer"
+            RealColumn: "Real"
+            TextColumn: "Text"
+            BooleanColumn: "Boolean"
+            BinaryColumn: "Binary"
+            UuidColumn: "Uuid"
+            JsonColumn: "Json"
+
+
+implements Stringable for DecodeError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            MissingColumn(name):
+                "the row has no column \"${name}\"\nhelp: check the name against the query's SELECT list, where `SELECT total AS total_cents` names it `total_cents`"
+            DuplicateColumn(name):
+                "the row has two columns named \"${name}\"\nhelp: alias one of them in the query, as in `SELECT a.id AS a_id, b.id`"
+            NullColumn(name):
+                "column \"${name}\" is NULL\nhelp: read a column that can be NULL with `optional`, as in `row.optional(\"${name}\", text)`"
+            WrongType(name, held, wanted):
+                "column \"${name}\" holds ${held}, but ${wanted.reader_name()} reads ${wanted}\nhelp: read a ${held} column with `${held.reader_name()}`"
+            UnreadableJson(name, error):
+                help = match error.kind:
+                    DuplicateName:
+                        "select `${name}::jsonb`, which keeps the last of each repeated name, or `${name}::text` to read it as written"
+                    _:
+                        "select `${name}::text` and read it with `text`"
+
+                "column \"${name}\" holds JSON that json.parse refuses: ${error}\nhelp: ${help}"
+
+
+---
+The Int in column `name`.
+---
+pure func int(row: Row, name: String) -> Result[Int, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Integer(number): Ok(number)
+        _: Err(value.mismatch(name, IntegerColumn))
+
+
+---
+The Float in column `name`.
+---
+pure func float(row: Row, name: String) -> Result[Float, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Real(number): Ok(number)
+        _: Err(value.mismatch(name, RealColumn))
+
+
+---
+The String in column `name`. Dates, decimals and arrays are read here too.
+---
+pure func text(row: Row, name: String) -> Result[String, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Text(content): Ok(content)
+        _: Err(value.mismatch(name, TextColumn))
+
+
+---
+The Bool in column `name`.
+---
+pure func boolean(row: Row, name: String) -> Result[Bool, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Boolean(flag): Ok(flag)
+        _: Err(value.mismatch(name, BooleanColumn))
+
+
+---
+The Bytes in column `name`.
+---
+pure func bytes(row: Row, name: String) -> Result[Bytes, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Binary(content): Ok(content)
+        _: Err(value.mismatch(name, BinaryColumn))
+
+
+---
+The Uuid in column `name`.
+---
+pure func uuid(row: Row, name: String) -> Result[Uuid, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Uuid(id): Ok(id)
+        _: Err(value.mismatch(name, UuidColumn))
+
+
+---
+The Json in column `name`, which a `json` or `jsonb` column holds. The text
+is parsed here, so stored JSON that `json.parse` refuses is this read's error
+and not the session's.
+---
+pure func json(row: Row, name: String) -> Result[Json, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Json(stored):
+            stored
+                .parse()
+                .map_err(pure func(error: ParseError) -> DecodeError:
+                    UnreadableJson(name, error)
+                )
+        _:
+            Err(value.mismatch(name, JsonColumn))
+
+
+---
+Reads column `name` with `reader`, or gives None when it is NULL. A missing or
+duplicated column is still an error.
+---
+pure func optional(
+    row: Row,
+    name: String,
+    reader: pure (Row, String) -> Result[t, DecodeError]
+) -> Result[Option[t], DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Null:
+            Ok(None)
+        _:
+            match reader(row, name):
+                Ok(read): Ok(Some(read))
+                Err(error): Err(error)
+
+
+-- The value of the one column called `name`.
+private pure func value_of(row: Row, name: String) -> Result[PgValue, DecodeError]:
+    var found: Option[PgValue] = None
+    var duplicated = False
+
+    for column in row.columns:
+        if column.name == name:
+            duplicated = found.is_some()
+            found = Some(column.value)
+
+    match found:
+        None:
+            Err(MissingColumn(name))
+        Some(value):
+            if duplicated:
+                Err(DuplicateColumn(name))
+            else:
+                Ok(value)
+
+
+-- Why a reader that wants `wanted` refused `value`. A reader never calls
+-- this with its own type.
+private pure func mismatch(value: PgValue, name: String, wanted: ColumnType) -> DecodeError:
+    match value:
+        Null: NullColumn(name)
+        Integer(_): WrongType(name, IntegerColumn, wanted)
+        Real(_): WrongType(name, RealColumn, wanted)
+        Text(_): WrongType(name, TextColumn, wanted)
+        Boolean(_): WrongType(name, BooleanColumn, wanted)
+        Binary(_): WrongType(name, BinaryColumn, wanted)
+        Uuid(_): WrongType(name, UuidColumn, wanted)
+        Json(_): WrongType(name, JsonColumn, wanted)
+
+
+-- The reader function for a column type.
+private pure func reader_name(column_type: ColumnType) -> String:
+    match column_type:
+        IntegerColumn: "int"
+        RealColumn: "float"
+        TextColumn: "text"
+        BooleanColumn: "boolean"
+        BinaryColumn: "bytes"
+        UuidColumn: "uuid"
+        JsonColumn: "json"

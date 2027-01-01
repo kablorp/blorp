@@ -1,0 +1,148 @@
+import:
+    ../../src/common/analysis/check/check: CheckedProgram, check
+    ../../src/common/analysis/namespace/builtins as builtins
+    ../../src/common/codegen/lower/lower as lower
+    ../../src/common/codegen/specialize/specialize as specialized
+    ../../src/common/syntax/source: COMPILER_SOURCE
+    ../../src/common/syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem),
+        entry_function,
+        SystemOperation(CurrentDirectory)
+    ./fs_native_inputs: library_and_root_program_with_foundation
+    ./input: setup_diagnostic
+    ./module_input: TestFoundation
+
+
+private CURRENT_DIRECTORY_LIBRARY: String =
+    |func current_directory() -> Result[String, Int]:
+    |    builtin("system.current_directory")
+    |
+
+
+-- `query` calls the builtin directly, as every program now does: a call of a
+-- builtin function runs its operation, with no instance of the builtin's own.
+CURRENT_DIRECTORY_SOURCE: String =
+    |import:
+    |    native: current_directory
+    |func query() -> Result[String, Int]:
+    |    current_directory()
+    |func escape() -> String:
+    |    match query():
+    |        Ok(path): path
+    |        Err(_): ""
+    |func main() -> Int:
+    |    allow Environment:
+    |        unused = query()
+    |        escaped = escape()
+    |    0
+    |
+
+
+record CurrentDirectorySeed {
+    lowered: lower.LoweredProgram,
+    query: lower.LoweredFunction,
+    escape: specialized.FunctionInstanceId,
+    constructors: builtins.DesignatedResult[specialized.VariantInstanceId]
+}
+
+
+pure func checked_current_directory(
+    foundation: TestFoundation
+) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= library_and_root_program_with_foundation(
+        CURRENT_DIRECTORY_LIBRARY,
+        CURRENT_DIRECTORY_SOURCE,
+        foundation
+    )
+
+    check(parsed).map_err(setup_diagnostic)
+
+
+pure func current_directory_seed(
+    foundation: TestFoundation
+) -> Result[CurrentDirectorySeed, Diagnostic]:
+    current_directory_seed_from_source(CURRENT_DIRECTORY_SOURCE, foundation)
+
+
+-- Both callers supply the same query/escape prefix; verifier alone adds a foreign union.
+pure func current_directory_seed_from_source(
+    source: String,
+    foundation: TestFoundation
+) -> Result[CurrentDirectorySeed, Diagnostic]:
+    parsed ?= library_and_root_program_with_foundation(
+        CURRENT_DIRECTORY_LIBRARY,
+        source,
+        foundation
+    )
+
+    checked ?= check(parsed).map_err(setup_diagnostic)
+    concrete ?= specialized.specialize(checked)
+    lowered ?= lower.lower(concrete)
+    contents = lower.lowered_functions(lowered)
+
+    main ?= contents.functions
+        .get(specialized.function_number(entry_function(contents.entrypoint)))
+        .to_result(invalid_seed())
+
+    match main.steps:
+        [lower.Define(query_call), lower.Define(escape_call), ...remaining]:
+            current_directory_seed_from_calls(lowered, contents, query_call, escape_call)
+        _:
+            Err(invalid_seed())
+
+
+-- The checker's nesting limit and the ban on `?=` inside match arms mean each arm that needs a Result binding lives in its own function.
+private pure func current_directory_seed_from_calls(
+    lowered: lower.LoweredProgram,
+    contents: lower.LoweredFunctions,
+    query_call: lower.ValueDefinition,
+    escape_call: lower.ValueDefinition
+) -> Result[CurrentDirectorySeed, Diagnostic]:
+    query_id ?= called_function(query_call)
+    escape_id ?= called_function(escape_call)
+
+    query ?= contents.functions
+        .get(specialized.function_number(query_id))
+        .to_result(invalid_seed())
+
+    match query.steps:
+        [lower.Define(result)]:
+            match result.operation:
+                lower.CallValue(call, []):
+                    match call:
+                        specialized.RuntimeFunction(builtins.SystemCall(CurrentDirectory, constructors)):
+                            Ok({
+                                lowered = lowered,
+                                query = query,
+                                escape = escape_id,
+                                constructors = constructors
+                            })
+                        _:
+                            Err(invalid_seed())
+                _:
+                    Err(invalid_seed())
+        _:
+            Err(invalid_seed())
+
+
+pure func called_function(
+    definition: lower.ValueDefinition
+) -> Result[specialized.FunctionInstanceId, Diagnostic]:
+    match definition.operation:
+        lower.CallValue(call, []):
+            match call:
+                specialized.UserFunction(id): Ok(id)
+                _: Err(invalid_seed())
+        _:
+            Err(invalid_seed())
+
+
+private pure func invalid_seed() -> Diagnostic:
+    {
+        span = { source = COMPILER_SOURCE, start = 0, end = 0 },
+        kind = ProgramProblem,
+        note = None,
+        message = "invalid current-directory test seed",
+        help = "keep the explicit query and main fixture"
+    }

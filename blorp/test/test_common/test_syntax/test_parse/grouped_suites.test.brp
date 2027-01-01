@@ -1,0 +1,451 @@
+import:
+    bool: and
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble:
+        ModuleImport,
+        ParsedAssembly,
+        ParsedContents,
+        SealFailure(MalformedBundle, ImportCycle),
+        append_module,
+        append_tests,
+        designate_homes,
+        EMPTY_ASSEMBLY,
+        holds_test_code,
+        parse_next_module,
+        parsed_contents,
+        prepare_test_entry,
+        seal_program
+    ../../../../src/common/analysis/ids: function_number, inventory_functions
+    ../../../../src/common/syntax/names: NameId, NameTable, name_spelling
+    ../../../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(
+            UserModule,
+            TestModule,
+            LibraryModule,
+            InternalLibraryModule,
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule
+        ),
+        SourceId,
+        FOUNDATION_METHODS_MODULE_ID,
+        FOUNDATION_PRELUDE_MODULE_ID,
+        FOUNDATION_TYPES_MODULE_ID,
+        module_id,
+        module_source,
+        ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        ExpressionBase(
+            NameExpression,
+            QualifiedName,
+            QualifiedApplication,
+            ListExpression,
+            TupleExpression
+        ),
+        ParsedBody(ParsedValueBody),
+        Span,
+        ValueExpression,
+        source_bundle_error
+    ../../../support/loader_rows: first_discovered_module_number
+
+
+private NO_TESTS: String = "this file has no tests"
+
+
+private NO_TESTS_HELP: String = "name it fixture.test.brp and write tests in it, such as test \"adds two numbers\":"
+
+
+-- A test file with one test, whose function is `<test 0>` in its module.
+private ONE_TEST: String = "test \"one\":\n    assert True\n"
+
+
+-- The loader's order: the first root, the foundation inputs at their own
+-- numbers, then the later root, the test library and testing.brp after them.
+private pure func later_root_ordinal() -> Int:
+    first_discovered_module_number()
+
+
+private pure func library_ordinal() -> Int:
+    later_root_ordinal() + 1
+
+
+private pure func testing_ordinal() -> Int:
+    library_ordinal() + 1
+
+
+-- The first root, the foundation inputs, the later root and the two libraries.
+private pure func bundle_modules() -> Int:
+    testing_ordinal() + 1
+
+
+-- Past the bundle's last row, so no row has this ordinal.
+private pure func absent_ordinal() -> Int:
+    bundle_modules() + 3
+
+
+private pure func ordinal_module(ordinal: Int) -> ModuleId:
+    module_id(ordinal).get_or(ROOT_MODULE_ID)
+
+
+private pure func append_source(
+    assembly: ParsedAssembly,
+    source: String,
+    id: ModuleId,
+    targets: List[ModuleId],
+    role: ModuleKind
+) -> Result[ParsedAssembly, Diagnostic]:
+    pending ?= assembly.parse_next_module(id, source, None)
+    appended ?= append_module(pending, targets, role, None, "fixture.brp")
+
+    if pending.parsed.holds_test_code(role):
+        appended.append_tests(pending.parsed, "fixture.test.brp", source)
+    else:
+        Ok(appended)
+
+
+-- `root` imports `targets`; `later` is a root of the run only when `grouped` names
+-- it. Each has the role given, so that a test file is told from any other module. The
+-- test library is internal and testing.brp, which a test file needs, is not: only
+-- their identities and roles matter here.
+private pure func prepared(
+    root: String,
+    root_role: ModuleKind,
+    targets: List[ModuleId],
+    later: String,
+    later_role: ModuleKind,
+    grouped: List[ModuleId]
+) -> Result[ParsedContents, Diagnostic]:
+    first ?= append_source(EMPTY_ASSEMBLY, root, ROOT_MODULE_ID, targets, root_role)
+    second ?= append_source(first, "", FOUNDATION_TYPES_MODULE_ID, [], FoundationTypesModule)
+    third ?= append_source(second, "", FOUNDATION_PRELUDE_MODULE_ID, [], FoundationPreludeModule)
+    methods ?= append_source(third, "", FOUNDATION_METHODS_MODULE_ID, [], FoundationMethodsModule)
+    fourth ?= append_source(methods, later, ordinal_module(later_root_ordinal()), [], later_role)
+    fifth ?= append_source(fourth, "", ordinal_module(library_ordinal()), [], InternalLibraryModule)
+    sixth ?= append_source(fifth, "", ordinal_module(testing_ordinal()), [], LibraryModule)
+
+    homed ?= designate_homes(
+        sixth,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(ordinal_module(testing_ordinal()))
+    )
+
+    ready ?= prepare_test_entry(
+        homed,
+        grouped,
+        ordinal_module(library_ordinal()),
+        FOUNDATION_TYPES_MODULE_ID
+    )
+
+    match seal_program(ready):
+        Ok(program): Ok(parsed_contents(program))
+        Err(MalformedBundle(error)): Err(error)
+        Err(ImportCycle(_, _)): Err(source_bundle_error("unexpected import cycle"))
+
+
+private pure func spelled(names: NameTable, id: NameId, expected: String) -> Bool:
+    name_spelling(names, id) == Some(expected)
+
+
+private pure func aliased(request: ModuleImport, expected: NameId) -> Bool:
+    match request.module_alias:
+        Some(written): written.id == expected
+        None: False
+
+
+-- The value body of the synthesized entry, the function the program enters.
+private pure func entry_body(parsed: ParsedContents) -> Option[ValueExpression]:
+    var body: Option[ValueExpression] = None
+
+    for row in inventory_functions(parsed.declarations):
+        if row.declaration.function_name.id == parsed.entrypoint:
+            match row.declaration.body:
+                ParsedValueBody(value): body = Some(value)
+                _: body = None
+
+    body
+
+
+-- The roots' tests in `<runner>.run_tests(<arguments>, [...], func(<event>): ...)`,
+-- the entry's body.
+private pure func roots_of_the_run(parsed: ParsedContents) -> Option[List[ValueExpression]]:
+    match entry_body(parsed):
+        Some(body):
+            match body.base:
+                QualifiedApplication(runner, [_, roots, _]):
+                    match roots.base:
+                        ListExpression(each):
+                            if spelled(parsed.names, runner.name.id, "run_tests"):
+                                Some(each)
+                            else:
+                                None
+                        _:
+                            None
+                _:
+                    None
+        None:
+            None
+
+
+-- The function of the one test in a root's list of `(number, shown, function)`,
+-- where the function operand is located at `end` of the root `origin`; yields that
+-- operand's base.
+private pure func test_function(
+    run: ValueExpression,
+    origin: SourceId,
+    end: Int
+) -> Option[ExpressionBase]:
+    match run.base:
+        ListExpression([test]):
+            match test.base:
+                TupleExpression([_, _, function]):
+                    if and(
+                        function.span.source == origin,
+                        and(function.span.start == end, function.span.end == end)
+                    ):
+                        Some(function.base)
+                    else:
+                        None
+                _:
+                    None
+        _:
+            None
+
+
+-- Root 0's test runs first through its own name, then the later root's through an
+-- import under an alias no source can write, each located at its own root's end.
+pure test func two_roots_run_both_in_order() -> Result[Void, TestFailure]:
+    later = ONE_TEST + "\n"
+
+    parsed ?= prepared(ONE_TEST, TestModule, [], later, TestModule, [
+        ordinal_module(later_root_ordinal())
+    ])
+
+    roots ?= roots_of_the_run(parsed)
+    root_row ?= parsed.modules.get(0)
+
+    match roots:
+        [own, grouped]:
+            own_function = test_function(own, module_source(ROOT_MODULE_ID), ONE_TEST.byte_length())
+
+            grouped_function = test_function(
+                grouped,
+                module_source(ordinal_module(later_root_ordinal())),
+                later.byte_length()
+            )
+
+            match (own_function, grouped_function):
+                (Some(NameExpression(own_name)), Some(QualifiedName(qualified))):
+                    assert name_spelling(parsed.names, own_name.id) == Some("<test 0>")
+                    assert name_spelling(parsed.names, qualified.module.id) == Some("<suite 1>")
+                    assert name_spelling(parsed.names, qualified.name.id) == Some("<test 0>")
+
+                    assert root_row.imports.any_match(
+                        pure func(request): and(
+                            request.target == ordinal_module(later_root_ordinal()),
+                            aliased(request, qualified.module.id)
+                        )
+                    )
+                _:
+                    assert False, "expected a name and a qualified name, not ${debug.to_string((own_function, grouped_function))}"
+        _:
+            assert False, "expected 2 roots, not ${roots.length()}"
+
+    Ok(void)
+
+
+-- A single input is a list of one, so there is one code path.
+pure test func one_root_runs_a_list_of_one() -> Result[Void, TestFailure]:
+    parsed ?= prepared(ONE_TEST, TestModule, [], "", UserModule, [])
+    roots ?= roots_of_the_run(parsed)
+
+    assert roots.length() == 1
+
+    own ?= roots.get(0)
+    _ ?= test_function(own, module_source(ROOT_MODULE_ID), ONE_TEST.byte_length())
+    Ok(void)
+
+
+-- The root's own import of a later root keeps its alias, so the module is
+-- imported once and the entry names it as the root wrote it.
+pure test func an_imported_later_root_keeps_the_root_alias() -> Result[Void, TestFailure]:
+    root = "import:\n    ./fixture as other\n" + ONE_TEST
+
+    parsed ?= prepared(
+        root,
+        TestModule,
+        [ordinal_module(later_root_ordinal())],
+        ONE_TEST,
+        TestModule,
+        [ordinal_module(later_root_ordinal())]
+    )
+
+    root_row ?= parsed.modules.get(0)
+
+    later_imports = root_row.imports.filter(
+        pure func(request): request.target == ordinal_module(later_root_ordinal())
+    )
+
+    roots ?= roots_of_the_run(parsed)
+
+    assert roots.length() == 2
+    assert later_imports.length() == 1
+
+    grouped ?= roots.get(1)
+    request ?= later_imports.get(0)
+
+    function ?= test_function(
+        grouped,
+        module_source(ordinal_module(later_root_ordinal())),
+        ONE_TEST.byte_length()
+    )
+
+    match function:
+        QualifiedName(qualified):
+            assert name_spelling(parsed.names, qualified.module.id) == Some("other")
+            assert aliased(request, qualified.module.id)
+        _:
+            assert False, "expected a qualified name, not ${debug.to_string(function)}"
+
+    Ok(void)
+
+
+private pure func rejects(
+    root: String,
+    root_role: ModuleKind,
+    targets: List[ModuleId],
+    later: String,
+    later_role: ModuleKind,
+    origin: SourceId,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match prepared(root, root_role, targets, later, later_role, [
+        ordinal_module(later_root_ordinal())
+    ]):
+        Ok(_):
+            False
+        Err(error):
+            and(
+                and(
+                    error.span.source == origin,
+                    and(error.span.start == start, error.span.end == end)
+                ),
+                and(and(error.message == message, error.help == help), error.note.is_none())
+            )
+
+
+-- A grouped root without a row is an internal fault; it must not replace the
+-- user-facing discovery error already found at the first root.
+pure test func a_root_discovery_error_survives_a_missing_later_root() -> Result[Void, TestFailure]:
+    root = "pure func helper() -> Int:\n    1\n"
+
+    error ?= testing.expect_err(
+        prepared(root, UserModule, [], "", UserModule, [ordinal_module(absent_ordinal())]).map(
+            pure func(_) -> Void:
+                void
+        )
+    )
+
+    assert error.message == NO_TESTS
+    assert error.help == NO_TESTS_HELP
+    assert error.span.source == module_source(ROOT_MODULE_ID)
+    assert error.span.start == root.byte_length()
+    Ok(void)
+
+
+-- The entry is an ordinary root function issued after the root's own, with
+-- the next function identity, and it becomes the program's entrypoint; the
+-- user's `main` keeps its name.
+pure test func the_entry_follows_the_root_functions_and_is_the_entrypoint() -> Result[Void, TestFailure]:
+    parsed ?= prepared(
+        ONE_TEST + "\nfunc main() -> Int:\n    7\n",
+        TestModule,
+        [],
+        "",
+        UserModule,
+        []
+    )
+
+    functions = inventory_functions(parsed.declarations)
+
+    match functions:
+        [main, test, entry]:
+            assert function_number(main.id) == 0
+            assert function_number(test.id) == 1
+            assert function_number(entry.id) == 2
+            assert name_spelling(parsed.names, main.declaration.function_name.id) == Some("main")
+            assert parsed.entrypoint == entry.declaration.function_name.id
+            assert entry.declaration.module == ROOT_MODULE_ID
+            assert parsed.modules.length() == bundle_modules()
+        _:
+            assert False, "expected 3 functions, not ${functions.length()}"
+
+    Ok(void)
+
+
+pure test "two roots run both in order":
+    assert two_roots_run_both_in_order()
+
+
+pure test "one root runs a list of one":
+    assert one_root_runs_a_list_of_one()
+
+
+pure test "an imported later root keeps the root alias":
+    assert an_imported_later_root_keeps_the_root_alias()
+
+
+pure test "a later root that is no test file is rejected at its end":
+    later = "pure func helper() -> Int:\n    1\n"
+
+    assert rejects(
+        ONE_TEST,
+        TestModule,
+        [],
+        later,
+        UserModule,
+        module_source(ordinal_module(later_root_ordinal())),
+        later.byte_length(),
+        later.byte_length(),
+        NO_TESTS,
+        NO_TESTS_HELP
+    )
+
+
+-- A `TESTS` constant is not a suite any longer: a file that is no test file has no
+-- tests, whatever it declares.
+pure test "a root that declares tests is not a test file":
+    root = "TESTS: Int = 1\n"
+
+    assert rejects(
+        root,
+        UserModule,
+        [],
+        "",
+        UserModule,
+        module_source(ROOT_MODULE_ID),
+        root.byte_length(),
+        root.byte_length(),
+        NO_TESTS,
+        NO_TESTS_HELP
+    )
+
+
+pure test "a root discovery error survives a missing later root":
+    assert a_root_discovery_error_survives_a_missing_later_root()
+
+
+pure test "the entry follows the root functions and is the entrypoint":
+    assert the_entry_follows_the_root_functions_and_is_the_entrypoint()

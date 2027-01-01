@@ -1,0 +1,196 @@
+-- Consolidated `first:` race tests: result slots and borrowed captures (including
+-- Void), deadline evaluation order and sleeper cancellation, `sleep_until`
+-- cancellation without spinning, nested race cancellation, tied-deadline replay
+-- across seeds, real-clock races and already-due deadlines, and cooperative
+-- cancellation loops.
+import:
+    bool: and, not
+    console/output: print
+    first: First(Finished, Timeout), cancelled, simulate
+    list: get_or
+    time: Duration, elapsed, milliseconds, seconds, sleep, sleep_until, to_nanoseconds
+
+
+-- 1. Results: borrowed captures, releasing losing owned values, and Void.
+func after(delay: Duration, value: t) -> t:
+    sleep(delay)
+    value
+
+
+func captured_race(values: List[String]) -> First[List[String]]:
+    first:
+        after(milliseconds(1), values)
+        after(milliseconds(20), values.append("loser"))
+
+
+func results_outcomes() -> String:
+    values = ["kept", "alive"]
+    result = captured_race(values)
+
+    winner = match result:
+        Finished(items): "${items.length()}:${items.get_or(0, "missing")}:${values.length()}"
+        Timeout: "unexpected timeout"
+
+    empty = first:
+        after(milliseconds(1), void)
+        after(milliseconds(20), void)
+
+    match empty:
+        Finished(_): "${winner}:void"
+        Timeout: "unexpected void timeout"
+
+
+-- 2. Deadline evaluation order and sleeper cancellation.
+func deadline_duration() -> Duration:
+    print("deadline")
+    milliseconds(1)
+
+
+func deadline_work() -> String:
+    print("branch")
+    sleep(milliseconds(100))
+    "too late"
+
+
+func deadline_run() -> String:
+    answer = first:
+        deadline_work()
+        timeout(deadline_duration())
+
+    match answer:
+        Finished(value): value
+        Timeout: "timeout at ${elapsed().to_nanoseconds()}"
+
+
+-- 3. `sleep_until` wakes on cancellation without spinning.
+func wait_long() -> String:
+    sleep_until(elapsed() + seconds(60))
+    "too late"
+
+
+func sleep_until_run() -> String:
+    answer = first:
+        timeout(milliseconds(10))
+        wait_long()
+
+    match answer:
+        Finished(value): value
+        Timeout: "timeout at ${elapsed().to_nanoseconds()}"
+
+
+-- 4. Nested races join cancellation and start cancelled.
+func later(delay: Duration) -> String:
+    sleep(delay)
+    "winner"
+
+
+func nested_branch() -> String:
+    inner = first:
+        later(milliseconds(100))
+        later(milliseconds(200))
+
+    match inner:
+        Finished(_): print("unexpected inner winner")
+        Timeout: print("inner cancelled: ${cancelled()}")
+
+    started = first:
+        later(milliseconds(100))
+
+    match started:
+        Finished(_): print("unexpected started winner")
+        Timeout: print("started cancelled: ${cancelled()}")
+
+    "loser"
+
+
+func nested_cancel_run() -> First[String]:
+    first:
+        nested_branch()
+        later(milliseconds(1))
+
+
+-- 5. Tied deadlines replay per seed and explore both outcomes across seeds.
+func tied_work() -> Int:
+    sleep(milliseconds(1))
+    1
+
+
+func tied_race() -> First[Int]:
+    first:
+        timeout(milliseconds(1))
+        tied_work()
+
+
+func tied_outcome(seed: Int) -> Int:
+    match simulate(seed, tied_race):
+        Finished(value): value
+        Timeout: 0
+
+
+-- 6. Real clock races and already-due deadlines.
+func real_work(delay: Duration) -> Int:
+    sleep(delay)
+    7
+
+
+-- 7. Cooperative cancellation loop finishes cleanup before returning.
+func cooperative_ticker() -> Void:
+    while not(cancelled()):
+        sleep(milliseconds(1))
+
+    print("loop stopped")
+
+
+func cooperative_run() -> First[Void]:
+    first:
+        timeout(milliseconds(3))
+        cooperative_ticker()
+
+
+func main() -> Int:
+    allow Clock, Console:
+        print("outside: ${cancelled()}")
+        print(simulate(7, results_outcomes))
+        print(simulate(9, deadline_run))
+        print(simulate(7, sleep_until_run))
+
+        match simulate(3, nested_cancel_run):
+            Finished(value): print(value)
+            Timeout: print("unexpected outer timeout")
+
+        var replayed = True
+        var finished = 0
+        var timed_out = 0
+
+        for seed in 0..50:
+            value = tied_outcome(seed)
+            replayed = and(replayed, value == tied_outcome(seed))
+
+            if value == 1:
+                finished = finished + 1
+            else:
+                timed_out = timed_out + 1
+
+        print("${replayed} ${finished > 0} ${timed_out > 0}")
+
+        real_value = first:
+            real_work(milliseconds(0))
+            real_work(milliseconds(5))
+
+        match real_value:
+            Finished(answer): print("${answer}")
+            Timeout: print("unexpected timeout")
+
+        due = first:
+            timeout(milliseconds(0))
+            real_work(milliseconds(5))
+
+        match due:
+            Finished(_): print("unexpected winner")
+            Timeout: print("zero deadline")
+
+        match simulate(17, cooperative_run):
+            Finished(_): print("unexpected winner")
+            Timeout: print("timeout")
+
+    0

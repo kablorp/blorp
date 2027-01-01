@@ -1,0 +1,280 @@
+---
+CORS: what a response to another origin carries, and the answer to a preflight, under each
+kind of policy, with the origins that must be refused.
+
+Expected fields come from the Fetch standard's CORS protocol (section 3.2), and `vary` from
+its "CORS protocol and HTTP caches" section, never from this module.
+---
+import:
+    bytes: Bytes, String methods
+    list: List methods
+    network/cors:
+        Callers(AnyOrigin, Origins, OriginsWithCredentials),
+        CorsPolicy,
+        DEFAULT_CORS_POLICY,
+        cors_fields,
+        preflight_response
+    network/http:
+        DEFAULT_LIMITS,
+        DELETE,
+        Field,
+        PUT,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        RequestHead,
+        read_request_head
+    time: minutes, milliseconds, seconds
+
+
+private POLICY: CorsPolicy = {
+    callers = Origins(["https://app.example", "https://admin.example:8443"]),
+    methods = [PUT, DELETE],
+    request_fields = ["content-type", "authorization"],
+    exposed_fields = [],
+    max_age = Some(minutes(10))
+}
+
+
+private CREDENTIALED: CorsPolicy = { POLICY |
+    callers = OriginsWithCredentials(["https://app.example"])
+}
+
+
+private PUBLIC: CorsPolicy = { POLICY | callers = AnyOrigin }
+
+
+private APP: String = "Origin: https://app.example\r\n"
+private ASKS_PUT: String = "Access-Control-Request-Method: PUT\r\n"
+
+
+private VARY: (String, String) = ("vary", "origin")
+private ALLOWS_APP: (String, String) = ("access-control-allow-origin", "https://app.example")
+private ALLOWS_ANY: (String, String) = ("access-control-allow-origin", "*")
+private CREDENTIALS: (String, String) = ("access-control-allow-credentials", "true")
+private METHODS: (String, String) = ("access-control-allow-methods", "PUT, DELETE")
+
+
+private REQUEST_FIELDS: (String, String) = (
+    "access-control-allow-headers",
+    "content-type, authorization"
+)
+
+
+private MAX_AGE: (String, String) = ("access-control-max-age", "600")
+
+
+-- The head of a request with these field lines, each ending in CRLF; None when the reader
+-- refuses it.
+private pure func head_of(method: String, lines: String) -> Option[RequestHead]:
+    received = "${method} /items HTTP/1.1\r\nHost: h\r\n${lines}\r\n".to_bytes()
+
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _): Some(head)
+        Incomplete: None
+        Rejected(_): None
+
+
+private pure func pairs_of(fields: List[Field]) -> List[(String, String)]:
+    fields.map(pure func(field: Field) -> (String, String):
+        (field.name, field.value)
+    )
+
+
+-- The fields for an actual `GET` request with these field lines.
+private pure func added(policy: CorsPolicy, lines: String) -> Option[List[(String, String)]]:
+    head ?= head_of("GET", lines)
+    Some(pairs_of(policy.cors_fields(head)))
+
+
+-- The fields of the preflight answer, whose status is 204 and content empty; None when the
+-- request is not a preflight.
+private pure func preflighted(
+    policy: CorsPolicy,
+    method: String,
+    lines: String
+) -> Option[List[(String, String)]]:
+    head ?= head_of(method, lines)
+    response ?= policy.preflight_response(head)
+
+    if (response.status.code == 204).and(response.body.is_empty()):
+        Some(pairs_of(response.fields))
+    else:
+        Some([("status", "${response.status.code}")])
+
+
+pure test "a request with no origin gets no access-control field":
+    assert added(POLICY, "") == Some([VARY])
+    assert added(CREDENTIALED, "") == Some([VARY])
+    assert added(PUBLIC, "") == Some([VARY])
+
+
+pure test "an allowed origin is echoed, and the answer varies on it":
+    assert added(POLICY, APP) == Some([VARY, ALLOWS_APP])
+
+    assert (
+        added(POLICY, "origin: https://admin.example:8443\r\n")
+        == Some([VARY, ("access-control-allow-origin", "https://admin.example:8443")])
+    )
+
+
+pure test "a disallowed origin gets no access-control field":
+    assert added(POLICY, "Origin: https://evil.example\r\n") == Some([VARY])
+    assert added(CREDENTIALED, "Origin: https://evil.example\r\n") == Some([VARY])
+    assert added(DEFAULT_CORS_POLICY, APP) == Some([VARY])
+
+
+pure test "an origin that differs in port, scheme, case or an affix is refused":
+    assert added(POLICY, "Origin: https://app.example:8443\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: https://app.example:443\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: http://app.example\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: https://APP.example\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: https://app.example.evil.example\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: https://app.exampl\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: app.example\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: https://admin.example\r\n") == Some([VARY])
+
+
+pure test "a final slash or a path is not ignored, on either side":
+    slashed: CorsPolicy = { POLICY | callers = Origins(["https://app.example/"]) }
+    pathed: CorsPolicy = { POLICY | callers = Origins(["https://app.example/api"]) }
+
+    assert added(slashed, APP) == Some([VARY])
+    assert added(pathed, APP) == Some([VARY])
+    assert added(POLICY, "Origin: https://app.example/\r\n") == Some([VARY])
+    assert added(POLICY, "Origin: https://app.example/api\r\n") == Some([VARY])
+
+
+pure test "the null origin and a star are refused even when listed":
+    listed: CorsPolicy = { POLICY | callers = OriginsWithCredentials(["null", "*"]) }
+    plain: CorsPolicy = { POLICY | callers = Origins(["null", "*"]) }
+
+    assert added(listed, "Origin: null\r\n") == Some([VARY])
+    assert added(listed, "Origin: *\r\n") == Some([VARY])
+    assert added(plain, "Origin: null\r\n") == Some([VARY])
+    assert added(plain, "Origin: *\r\n") == Some([VARY])
+
+
+pure test "any origin is answered with a star and never with credentials":
+    assert added(PUBLIC, "Origin: https://evil.example\r\n") == Some([VARY, ALLOWS_ANY])
+    assert added(PUBLIC, "Origin: null\r\n") == Some([VARY, ALLOWS_ANY])
+
+    assert (
+        preflighted(PUBLIC, "OPTIONS", APP + ASKS_PUT)
+        == Some([VARY, ALLOWS_ANY, METHODS, REQUEST_FIELDS, MAX_AGE])
+    )
+
+
+pure test "credentials are allowed only with an echoed origin":
+    assert added(CREDENTIALED, APP) == Some([VARY, ALLOWS_APP, CREDENTIALS])
+
+    assert (
+        preflighted(CREDENTIALED, "OPTIONS", APP + ASKS_PUT)
+        == Some([VARY, ALLOWS_APP, CREDENTIALS, METHODS, REQUEST_FIELDS, MAX_AGE])
+    )
+
+
+pure test "exposed fields go on an actual response to an allowed origin only":
+    exposing: CorsPolicy = { POLICY | exposed_fields = ["etag", "x-total"] }
+    exposed = ("access-control-expose-headers", "etag, x-total")
+
+    assert added(exposing, APP) == Some([VARY, ALLOWS_APP, exposed])
+    assert added(exposing, "Origin: https://evil.example\r\n") == Some([VARY])
+
+    assert (
+        preflighted(exposing, "OPTIONS", APP + ASKS_PUT)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS, MAX_AGE])
+    )
+
+
+pure test "a preflight is told the policy":
+    lines = APP + ASKS_PUT + "Access-Control-Request-Headers: content-type\r\n"
+
+    assert (
+        preflighted(POLICY, "OPTIONS", lines)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS, MAX_AGE])
+    )
+
+
+pure test "a preflight outside the policy is told the policy, which the browser applies":
+    lines = (
+        APP
+        + "Access-Control-Request-Method: PATCH\r\n"
+        + "Access-Control-Request-Headers: x-secret\r\n"
+    )
+
+    assert (
+        preflighted(POLICY, "OPTIONS", lines)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS, MAX_AGE])
+    )
+
+
+pure test "a preflight from a disallowed origin gets no access-control field":
+    lines = "Origin: https://evil.example\r\n" + ASKS_PUT
+
+    assert preflighted(POLICY, "OPTIONS", lines) == Some([VARY])
+    assert preflighted(CREDENTIALED, "OPTIONS", lines) == Some([VARY])
+
+
+pure test "only OPTIONS with an origin and a requested method is a preflight":
+    assert preflighted(POLICY, "OPTIONS", APP) == None
+    assert preflighted(POLICY, "OPTIONS", ASKS_PUT) == None
+    assert preflighted(POLICY, "GET", APP + ASKS_PUT) == None
+
+
+pure test "a max age is written in whole seconds, and left out when there is none":
+    forgetful: CorsPolicy = { POLICY | max_age = None }
+    brief: CorsPolicy = { POLICY | max_age = Some(milliseconds(1500)) }
+    never: CorsPolicy = { POLICY | max_age = Some(seconds(0)) }
+    asks = APP + ASKS_PUT
+
+    assert (
+        preflighted(forgetful, "OPTIONS", asks)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS])
+    )
+
+    assert (
+        preflighted(brief, "OPTIONS", asks)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS, ("access-control-max-age", "1")])
+    )
+
+    instant: CorsPolicy = { POLICY | max_age = Some(milliseconds(1)) }
+
+    assert (
+        preflighted(instant, "OPTIONS", asks)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS, ("access-control-max-age", "1")])
+    )
+
+    assert (
+        preflighted(never, "OPTIONS", asks)
+        == Some([VARY, ALLOWS_APP, METHODS, REQUEST_FIELDS, ("access-control-max-age", "0")])
+    )
+
+
+pure test "empty lists are left out of a preflight":
+    bare: CorsPolicy = { DEFAULT_CORS_POLICY | callers = Origins(["https://app.example"]) }
+
+    assert preflighted(bare, "OPTIONS", APP + ASKS_PUT) == Some([VARY, ALLOWS_APP])
+
+
+pure test "a request cannot put a second origin or a line into a field":
+    assert added(POLICY, "Origin: https://app.example, https://evil.example\r\n") == Some([VARY])
+    assert added(CREDENTIALED, "Origin: https://app.example,*\r\n") == Some([VARY])
+
+    -- The reader refuses a control byte before any policy sees it.
+    assert added(POLICY, "Origin: https://app.example\0\r\n") == None
+    assert added(POLICY, "Origin: https://app.example\rx-evil: 1\r\n") == None
+
+
+pure test "a list no field value can carry loses its field and keeps the rest":
+    bad = ["x\r\nset-cookie: a=b"]
+    exposing: CorsPolicy = { CREDENTIALED | exposed_fields = ["étag"] }
+    injecting: CorsPolicy = { POLICY | exposed_fields = bad }
+    accepting: CorsPolicy = { POLICY | request_fields = bad }
+
+    assert added(exposing, APP) == Some([VARY, ALLOWS_APP, CREDENTIALS])
+    assert added(exposing, "Origin: https://evil.example\r\n") == Some([VARY])
+    assert added(injecting, APP) == Some([VARY, ALLOWS_APP])
+
+    assert (
+        preflighted(accepting, "OPTIONS", APP + ASKS_PUT)
+        == Some([VARY, ALLOWS_APP, METHODS, MAX_AGE])
+    )

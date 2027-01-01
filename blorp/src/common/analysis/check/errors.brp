@@ -1,0 +1,1506 @@
+---
+The checker's failure vocabulary: every rejection's semantic facts and span.
+Rendering lives in render.brp; nothing here depends on wording.
+---
+import:
+    ../../syntax/names: NameId
+    ../../syntax/parse: ModulePath
+    ../../syntax/permissions: CapabilitySet, GatewayId, Permission, PermissionSet
+    ../../syntax/source: ModuleId
+    ../../syntax/syntax:
+        AudioOperation,
+        IntegerFormat,
+        FloatFormat,
+        FloatLiteralValue,
+        ParameterPromise,
+        ParsedBinder,
+        ParsedReceiverHead,
+        ParsedRuntimeOperation,
+        PermissionScopeKind,
+        Span,
+        WrittenName,
+        ChannelDirection,
+        Purity
+    ../ids:
+        ServiceId,
+        TemplateId,
+        TraitId,
+        TraitMethodId,
+        ConstantId,
+        FunctionId,
+        RecordId,
+        UnionId,
+        VariantId
+    ../namespace/builtins: BuiltinTypeError, LiteralMisfit(ValueOutOfRange, PatternTooWide)
+    ../namespace/namespace: ClaimedValue, TypeHead, NamespaceProblem, Unoffered
+    ./completion_facts: CompletionFacts
+    ./model:
+        EqualityMember,
+        SendableUnavailable,
+        BodyOwner,
+        ScopedBindingId,
+        BindingOrigin,
+        CallableParameterId,
+        CallIdentity,
+        FieldId,
+        AggregateId,
+        TypeParameterId,
+        TypeRef,
+        TypeUse
+
+
+fixed record BindingSite {
+    binding: ScopedBindingId,
+    name: NameId,
+    span: Span
+}
+
+
+fixed union MockTargetLabelKind:
+    FunctionTargetLabel(FunctionId)
+    MethodTargetLabel(TraitMethodId)
+    ServiceTargetLabel(ServiceId)
+
+
+-- Two owning fields (List + Option[TypeRef]) guarantee CountedRecord (8-byte
+-- pointer), keeping CallError, ValueError, and MockError from widening.
+record MockTargetLabel {
+    kind: MockTargetLabelKind,
+    type_arguments: List[TypeRef],
+    receiver: Option[TypeRef]
+}
+
+
+-- Where an expected type came from in `ExpressionMismatch`. `FirstArmValue` is
+-- a later arm of a match whose type its first arm decided; only checking an
+-- arm's value produces it.
+-- Kept free of owning fields so `CheckedAgainst(TypeRef, ExpectedTypeSite)`
+-- stays a single-owner value with zero heap allocation in `expressions.check_value`.
+fixed union ExpectedTypeSite:
+    SourceAnnotation(Span)
+    InferredBindingDeclaration(BindingSite)
+    FirstArmValue
+    FirstRaceBranchValue
+    FirstIfBranchValue
+    ForRangeBound
+    -- The capacity of a channel a block's header declares.
+    ChannelCapacity
+    MockReplacement
+    -- The predicate an `allow` gives the gateway.
+    GuardPredicate(FunctionId)
+
+
+record ExpressionMismatch {
+    expected: TypeRef,
+    actual: TypeUse,
+    expected_site: ExpectedTypeSite
+}
+
+
+-- A local declared without an annotation from a lone literal, which gave it
+-- its kind's default: annotating it would give it another format.
+fixed record LiteralBinding {
+    name: NameId,
+    mutable: Bool,
+    literal: DeclaredLiteral
+}
+
+
+-- The lone literal an unannotated local was declared from: an integer's
+-- value, or a Float literal's nearest value in each format, since its Float is
+-- not always its nearest Float32. Not the literal's spelling: a String here
+-- would heap-allocate the record of every literal-declared local.
+fixed union DeclaredLiteral:
+    DeclaredInteger(Int)
+    DeclaredFloat(FloatLiteralValue)
+
+
+-- `previous_literal` and `current_literal` are the arguments' locals of that
+-- kind, when an argument reads one directly.
+record GenericConflict {
+    expected: TypeRef,
+    actual: TypeRef,
+    previous_literal: Option[LiteralBinding],
+    current_literal: Option[LiteralBinding]
+}
+
+
+record ArityMismatch {
+    callee: NameId,
+    expected: Int,
+    actual: Int,
+    receiver_call: Bool,
+    target: CallIdentity
+}
+
+
+-- Source locations explain candidates; availability remains scope-owned.
+record MethodCandidateSite {
+    function: FunctionId,
+    declaration: Span,
+    import_site: Option[Span]
+}
+
+
+-- A receiver call whose name reaches no function that takes its receiver: the
+-- receiver's type, the functions the name does reach, the loaded modules whose
+-- methods import of the receiver's type would bring in one that does, those
+-- that declare one private to them that the caller may import by name, and the
+-- receiver's methods currently in scope.
+record MissingMethod {
+    name: NameId,
+    receiver: TypeRef,
+    candidates: List[MethodCandidateSite],
+    providers: List[ModuleId],
+    private_providers: List[ModuleId],
+    available: List[NameId]
+}
+
+
+record ReceiverOverlap {
+    introduced: MethodCandidateSite,
+    introduced_receiver: TypeRef,
+    other: MethodCandidateSite,
+    other_receiver: TypeRef
+}
+
+
+-- Syntax the parser reads ahead of its semantics. Each form is rejected
+-- once, by the first checking module that sees it; the milestone that gives
+-- the form its meaning deletes that rejection.
+fixed union UnsupportedForm:
+    RangeValue
+    IfValue
+    -- A match nested inside a larger expression; bound and statement
+    -- matches are joins.
+    MatchInExpression
+    PermissionInExpression
+    FirstInExpression
+    -- C1: an ensemble block stands where a race does.
+    ChannelInExpression
+    MockInExpression
+    WithInExpression
+    CharPattern
+
+
+-- How a variant written outside its module was used, which decides the help
+-- when the variant is private: build a value with it or
+-- match it.
+fixed union VariantUse:
+    Built
+    Matched
+
+
+-- `Alias.name` resolves through the importing module's alias row to the
+-- target module's own exported declarations; nothing is recovered from a
+-- spelling. Each failure names the alias and the module's written path.
+union QualifiedError:
+    UnknownModuleAlias(NameId)
+    BareModuleAlias(NameId)
+    QualifiedNotOffered(NameId, NameId, ModulePath, Unoffered)
+    -- `alias.Variant` in a pattern. The use decides the help
+    -- only when the reason is private.
+    QualifiedVariantNotOffered(NameId, NameId, ModulePath, Unoffered, VariantUse)
+
+
+-- Every rejection, grouped by the checking concern that reports it.
+union CheckErrorKind:
+    ResourceRejection(ResourceError)
+    TraitRejection(TraitError)
+    UnsupportedSyntax(UnsupportedForm)
+    QualifiedRejection(QualifiedError)
+    NamespaceRejection(NamespaceProblem)
+    TypeDeclarationRejection(TypeDeclarationError)
+    TypeTermRejection(TypeTermError)
+    SignatureRejection(SignatureError)
+    BuiltinRejection(BuiltinError)
+    CallRejection(CallError)
+    ConstantRejection(ConstantError)
+    MethodRejection(MethodError)
+    ConstructorRejection(ConstructorError)
+    RecordRejection(RecordError)
+    ValueRejection(ValueError)
+    BindingRejection(BindingError)
+    StatementRejection(StatementError)
+    MatchRejection(MatchError)
+    RecursionRejection(RecursionError)
+    ConcurrencyRejection(ConcurrencyError)
+    PermissionRejection(PermissionError, List[GatewayLabel])
+    MockRejection(MockError)
+    TemplateRejection(TemplateError)
+    ServiceRejection(ServiceError)
+    WithRejection(WithError)
+    InternalInvariant(CheckerInvariant)
+    -- Not a rejection: checking stops at a completion hole with what it knows
+    -- there. Only `analyze_completion` unwraps it, and only a probe has a hole.
+    CompletionHoleReached(CompletionFacts)
+
+
+-- A service-specific semantic rejection.
+union ServiceError:
+    -- A user-facing message and help.
+    ServiceMessage(String, String)
+    -- What `on action` says it returns, when that is not an `ActionStep`.
+    ServiceActionReturn(TypeRef)
+    -- The state `init` returns and the one `on action` takes.
+    ServiceStateMismatch(TypeRef, TypeRef)
+
+
+-- A `with` block semantic rejection.
+union WithError:
+    WithMessage(String, String)
+    WithMismatchedErrors(TypeRef, TypeRef)
+    WithBodyMustReturnResult(TypeRef, TypeRef, Bool)
+    WithUnfitOpener(UnfitOpener)
+
+
+-- A callback parameter of a `@with_compatible` function, as declared.
+record OpenerCallback {
+    binder: ParsedBinder,
+    promise: ParameterPromise,
+    purity: Purity,
+    takes: List[TypeRef],
+    returns: TypeRef
+}
+
+
+-- Why the parameter before a marked function's body is not its error mapper.
+fixed union MapperFault:
+    ImpureMapper
+    PromisedMapper
+    MapperArity
+    MapperResult
+
+
+-- The first condition of `@with_compatible` that a declaration breaks.
+union UnfitOpener:
+    OpenerHasNoParameters(NameId)
+    -- The last parameter.
+    OpenerNotCallback(ParsedBinder)
+    -- The body, and the last parameter, which it should follow.
+    OpenerBodyNotLast(ParsedBinder, ParsedBinder)
+    -- A body without `scoped` or `held`, and its type.
+    OpenerBodyUnpromised(ParsedBinder, TypeRef)
+    OpenerBodyArity(OpenerCallback)
+    -- A body whose result the `with` block could not choose, and whether that
+    -- result is a `Result`.
+    OpenerBodyResultFixed(OpenerCallback, Bool)
+    -- The body, and the error type a mapper must produce.
+    OpenerMapperMissing(ParsedBinder, TypeRef)
+    OpenerMapperUnfit(MapperFault, OpenerCallback, TypeRef)
+    -- What the body returns, and what the function returns.
+    OpenerReturnMismatch(TypeRef, TypeRef)
+    -- A parameter that uses the body's result type, or its error type.
+    OpenerResultReused(ParsedBinder, TypeRef)
+    OpenerErrorReused(ParsedBinder, TypeRef)
+    -- The mapper or the body, and a type parameter it takes that no argument a
+    -- `with` item writes fixes.
+    OpenerTypeUnfixed(ParsedBinder, TypeRef)
+
+
+-- What makes a type lent: a declared resource, an end of a channel, a
+-- WorkerGroup handle, or a declared service handle (or wrapper over one).
+union LentType:
+    DeclaredResource(AggregateId)
+    ChannelEnd(ChannelDirection, TypeRef)
+    WorkerGroupHandle(AggregateId)
+    ServiceHandle(AggregateId)
+
+
+-- A place a lent type cannot be; the rejection names the lent type found there.
+union ResourceUse:
+    ResourceResult
+    ResourceStorage
+    -- A payload of a `resource union`. Each payload may be a declared resource, and
+    -- none may contain one; the message is the storage message.
+    ResourceUnionPayload
+    ResourceTypeArgument
+    ResourcePureParameter
+    ResourcePureCapture
+    ResourceTaskCapture
+    -- A `concurrent:` task, or a `first:` branch, whose value is the lent type.
+    ResourceTaskValue
+    ResourceBranchValue
+    -- A type the user did not write, inferred for a generic call or a construction.
+    ResourceInferredType(TypeRef)
+
+
+-- What a closure holds that an unscoped parameter may not receive.
+fixed union CapturedKind:
+    CapturedResource
+    CapturedScopedCallable
+    CapturedChannelEnd(ChannelDirection)
+    CapturedWorkerGroup
+    CapturedServiceHandle
+    CapturedHeldCallable
+    CapturedHeldHandle
+
+
+-- A resource or scoped callable that a closure captures, by the name it is captured as.
+fixed record CapturedBinding {
+    name: NameId,
+    kind: CapturedKind
+}
+
+
+-- What an argument holds that its callee's unscoped parameter may keep.
+fixed union KeptHolding:
+    HoldsCapture(CapturedBinding)
+    -- A scoped parameter forwarded, by its written name.
+    HoldsNamedScopedArgument(NameId)
+    -- A stored scoped callable, whose own capture is not known where it is passed.
+    HoldsScopedArgument
+
+
+-- Which runner rejected an argument to an unscoped parameter, carried from
+-- resource_scopes so render does not guess from module or callee spelling.
+fixed union KeptRunner:
+    KeptByCallee
+    KeptByPermitRun
+    KeptByWorkerTask
+    KeptByServiceTask
+    KeptByHeldBody
+
+
+-- An argument for the unscoped `parameter` of a callee, with what it holds.
+fixed record KeptCapture {
+    parameter: CallableParameterId,
+    runner: KeptRunner,
+    holding: KeptHolding
+}
+
+
+-- A place a scoped callable cannot be.
+fixed union ScopedUse:
+    ScopedResult
+    ScopedStorage
+    -- As a resource union's payload, which a `match` binds as an ordinary value.
+    ScopedPayload
+    ScopedArgument
+    -- A closure that captures, or a callable that is, a resource or scoped callable, passed
+    -- to an unscoped parameter. Rendering tells a callee the user can edit from one they cannot.
+    KeptArgument(KeptCapture)
+
+
+-- What Self did once read as a resource.
+union LentMisuse:
+    LentResource(ResourceUse)
+    LentScoped(ScopedUse)
+
+
+-- A method of `implemented`, or of a trait above it, whose signature puts
+-- the resource where `use` forbids; `at` is in that trait.
+record LentContract {
+    resource_type: AggregateId,
+    implemented: TraitId,
+    method: TraitMethodId,
+    use: ResourceUse,
+    at: Span
+}
+
+
+-- An inherited default that misuses the resource; `at` is in the default.
+record LentDefault {
+    resource_type: AggregateId,
+    method: TraitMethodId,
+    misuse: LentMisuse,
+    at: Span
+}
+
+
+-- A `resource union` that holds a resource union which itself holds a resource.
+record WrapperOverWrapper {
+    outer: UnionId,
+    wrapper: AggregateId,
+    held: LentType
+}
+
+
+-- Loan restrictions are Check-only; accepted programs need no lifetime facts.
+union ResourceError:
+    MisusedResource(LentType, ResourceUse)
+    -- A `match` on a resource union in a module other than its declaring one.
+    ResourceMatchedOutsideModule(UnionId)
+    ResourceWrapsWrapper(WrapperOverWrapper)
+    -- A resource union that holds itself, directly or through the one named.
+    ResourceHoldsItself(UnionId, Option[UnionId])
+    MisusedScoped(ScopedUse)
+    ResourceContract(LentContract)
+    InheritedDefault(LentDefault)
+    ScopedNonCallable
+    ScopedTraitParameter
+
+
+-- The seven canonical arithmetic traits, each selected for one operator.
+fixed union ArithmeticTrait:
+    AddableTrait
+    SubtractableTrait
+    MultipliableTrait
+    DivisibleTrait
+    ModulableTrait
+    NegatableTrait
+    ExponentiableTrait
+
+
+-- The comparison traits; only these reserve default members beside their
+-- abstract one.
+fixed union ComparisonTrait:
+    EquatableTrait
+    OrderableTrait
+
+
+-- The operators or interpolation whose prelude-selected trait a diagnostic concerns.
+fixed union CanonicalFamily:
+    ComparisonFamily(ComparisonTrait)
+    ArithmeticFamily(ArithmeticTrait)
+    StringableFamily
+
+
+-- The earlier side of a clash between a free function and a trait method
+-- family: a declaration or import the module wrote, or a family or function its
+-- implicit import brought, which the user never wrote and so cannot alias. An
+-- inherited function carries its own declaration, which the note shows.
+fixed union EarlierConflict:
+    WrittenEarlier(Span)
+    InheritedFamily
+    InheritedFunction(Span)
+
+
+union TraitError:
+    DuplicateRequirementParameter(TraitMethodId, WrittenName)
+    DifferentMethodFamilies(TraitMethodId, TraitMethodId, Span)
+    FamilyFunctionConflict(TraitMethodId, EarlierConflict)
+    GenericRequirement(TraitMethodId)
+    FirstParameterMustBeSelf(TraitMethodId)
+    CallableFormalDeferred(TraitMethodId)
+    IndependentImplementationParameters
+    InvalidTraitBound
+    DuplicateReceiverParameter(WrittenName)
+    UnboundedImplementationTypeParameter(NameId)
+    UnusedImplementationTypeParameter(NameId)
+    ReceiverParameterCount(Int, Int)
+    MissingTraitBound(TraitId, TypeRef)
+    EqualityMemberUnsupported(TraitId, TypeRef, EqualityMember)
+    OrphanImplementation(TraitId, TypeHead)
+    DuplicateImplementation(TraitId, TypeHead, Span)
+    MissingImplementationMethod(TraitMethodId)
+    UnknownImplementationMethod(NameId)
+    DuplicateImplementationMethod(NameId, Span)
+    ImplementationSignatureMismatch
+    MalformedCanonicalTrait(CanonicalFamily, TraitId)
+    -- A reserved default member, named because a missing one has no method id.
+    MalformedCanonicalMember(ComparisonTrait, NameId)
+    OperatorRequiresCanonical(CanonicalFamily)
+    MissingCanonicalInequality
+    MissingImplementation(TraitMethodId, TypeRef)
+    -- `-value` on an integer format whose library has no Negatable, as an
+    -- unsigned format has no negation.
+    IntegerWithoutNegation(IntegerFormat)
+    MethodNeedsExpectedType(TraitMethodId)
+    SupertraitUnknown
+    -- The walk from the repeated trait back to itself, reported at the closing edge.
+    SupertraitCycle(List[TraitId])
+    -- The implemented trait, its supertrait, the written receiver and why the
+    -- supertrait implementation is absent.
+    SupertraitNotImplemented(TraitId, TraitId, ParsedReceiverHead, AbsentSupertrait)
+    -- The implemented trait, the bound it lacks, the failing receiver argument
+    -- (parameter or concrete type), the written receiver, and why it failed.
+    SupertraitBoundNotEntailed(TraitId, TraitId, TypeRef, ParsedReceiverHead, AbsentSupertrait)
+    SupertraitMethodInImplementation(NameId, TraitId, ParsedReceiverHead)
+    CanonicalEquatableSupertraits
+    -- An applied record or union, the argument that fails one
+    -- of its declaration's bounds, and that bound.
+    DeclaredBoundUnsatisfied(TypeRef, TypeRef, TraitId)
+    -- A record or union that holds a function where a Sendable type is required.
+    NotSendable(SendableUnavailable)
+    -- A function type where a Sendable type is required.
+    FunctionNotSendable(TypeRef)
+    -- A type parameter without the Sendable bound that `SendableRequirer` needs.
+    SendableBoundMissing(SendableRequirer, TypeParameterId)
+    -- An implementation of Sendable, which check derives instead.
+    SendableImplemented
+    -- `trait X = builtin` outside the channel module, or a second one there.
+    UnhomedBuiltinTrait(TraitId)
+    -- `implements Trait for ChannelSender`: an end is lent to the functions
+    -- that take it, so it is never a trait's Self.
+    ChannelEndImplementation
+    -- `implements Trait for Channel`: a channel's type is only a header's (R7).
+    ChannelImplementation
+
+
+-- What requires a type parameter to be Sendable: an applied type whose
+-- declaration bounds the parameter it fills, a called function, or a block
+-- header's `Channel[t]`, by the type it carries.
+union SendableRequirer:
+    AppliedRequirer(TypeRef)
+    CalledRequirer(FunctionId)
+    HeaderRequirer(TypeRef)
+
+
+-- Why a receiver head lacks a supertrait implementation, so the help names the
+-- fix. The later causes are automatic equality's; a missing Sendable, the other
+-- derived trait, reports Sendable's own message instead.
+fixed union AbsentSupertrait:
+    NeverImplemented
+    AutomaticEqualityRejected(EqualityMember)
+    AutomaticEqualityNotFinite
+
+
+fixed union ConstantError:
+    ConstantCalled(ConstantId)
+
+
+union TypeDeclarationError:
+    DuplicateRecordField(NameId, Span)
+    -- A type argument that grows each time a generic declaration reaches
+    -- itself, which would need a layout for every level.
+    GrowingRecursiveType
+    -- A fixed union payload whose stored type is not a number, Void, a fixed
+    -- record or a fixed union.
+    NonFixedPayload(TypeRef)
+    -- A fixed record field whose stored type is not a number, a fixed record
+    -- or a fixed union.
+    NonFixedField(TypeRef)
+    -- The field or payload that closes a cycle of fixed types stored by value.
+    RecursiveFixedType(TypeRef)
+    DuplicateTypeParameter(TypeParameterId, TypeParameterId, Span)
+
+
+fixed union TypeTermError:
+    TraitUsedAsType(TraitId)
+    PrivateTypeInPublicDeclaration(NameId, NameId)
+    -- A record or union written with the wrong number of arguments.
+    MissingTypeArguments(AggregateId, Int)
+    TypeArgumentCountMismatch(AggregateId, Int, Int)
+    OrdinaryTypeApplied(AggregateId)
+    UnknownType(NameId)
+    UnknownTypeParameter(NameId)
+    MockTargetTypeParameterTerm(NameId)
+    NonApplicableType(NameId)
+    ListTypeArgumentCount
+    -- A channel end, by its written name, without its one type argument.
+    ChannelEndArgumentCount(NameId)
+    -- `Channel`, by its written name, without its one type argument.
+    ChannelArgumentCount(NameId)
+
+
+union SignatureError:
+    GenericMain(TypeParameterId)
+    UnboundedFunctionTypeParameter(NameId)
+    UnusedFunctionTypeParameter(NameId)
+    MainHasParameters(Int)
+    MainParameterType
+    MainReturnType(TypeRef)
+    MainForTests
+    MissingMain
+    TestFileNeedsRunner
+
+
+union BuiltinError:
+    BuiltinTypesRejected(BuiltinTypeError)
+    BuiltinContractMismatch(ParsedRuntimeOperation)
+    BuiltinOutsideStandardLibrary(ParsedRuntimeOperation)
+    BuiltinInDependencyModule(ParsedRuntimeOperation)
+    BuiltinTailAnnotation
+    BuiltinRestricted(RestrictedBuiltin)
+
+
+-- A builtin only some library modules may declare: a raw filesystem handle,
+-- a parallel native, a workers native, or an audio native.
+fixed union RestrictedBuiltin:
+    FilesystemHandle
+    ParallelMapNative
+    ParallelFilterNative
+    WorkersOpenNative
+    WorkersRunNative
+    WorkersLaunchNative
+    WorkersEachNative
+    WorkersMapNative
+    AudioNative(AudioOperation)
+
+
+-- What a pure body called, or was given as a pure callback, that is impure.
+-- A method's purity is its requirement's, whatever the receiver.
+fixed union ImpureCallee:
+    CalledFunction(FunctionId)
+    CalledMethod(TraitMethodId)
+
+
+-- A union variant's field that asked for a pure callback. `impure_sibling` is
+-- the one variant of the union that takes the same payload with an impure
+-- callback there, which the caller can use instead; none when no variant or
+-- several variants qualify.
+fixed record VariantCallback {
+    variant: VariantId,
+    impure_sibling: ImpureSibling
+}
+
+
+fixed union ImpureSibling:
+    NoImpureSibling
+    ImpureSiblingVariant(VariantId)
+
+
+union CallError:
+    CallableReceiverSyntax(CallIdentity)
+    ImpureCallback(ImpureCallee)
+    -- An impure callback to a pure callable parameter of a declared function.
+    ImpureDeclaredCallback(FunctionId, ImpureCallee)
+    ImpureVariantCallback(VariantCallback, ImpureCallee)
+    CallableValueRequired
+    UnknownFunction(NameId)
+    UncallableBinding(BindingSite, BindingOrigin, TypeRef)
+    ArgumentCountMismatch(ArityMismatch)
+    ImpureCall(BodyOwner, ImpureCallee)
+    -- A `test func` used by code that an application runs.
+    TestFuncOutsideTest(NameId)
+    ImpureCallableCall(BodyOwner)
+    DebugLogImpureCall(ImpureCallee)
+    DebugLogImpureCallable
+    ImpureLambda
+    -- An impure lambda for a variant's pure callable field.
+    ImpureVariantLambda(VariantCallback)
+    -- An impure lambda for a `mock` replacement (`None` until attached in `bodies.brp`).
+    ImpureMockLambda(Option[MockTargetLabel])
+    -- An impure named function, method, or local for a `mock` replacement.
+    ImpureMockReplacement(Option[MockTargetLabel], Option[ImpureCallee])
+    LambdaArityMismatch(Int, Int)
+    MockLambdaArityMismatch(Option[MockTargetLabel], Int, Int)
+    -- An impure predicate for the gateway.
+    ImpurePredicate(FunctionId)
+    LambdaInputNeedsType
+    LambdaCallbackNeedsResult
+    LambdaResultNeedsType
+    -- The parameter's type, then the argument's.
+    ArgumentTypeMismatch(TypeRef, TypeRef)
+    GenericArgumentConflict(GenericConflict)
+    -- A conflict at the canonical add between a String and another type.
+    TextJoinConflict
+    UninferableTypeParameter(TypeParameterId)
+    InfiniteTypeArgument
+
+
+union MethodError:
+    OverlappingReceivers(NameId, ReceiverOverlap)
+    NoApplicableMethod(MissingMethod)
+    MethodReceiverNeedsType(NameId, List[MethodCandidateSite])
+
+
+-- What the capitalized `X` of `X.Variant` names when it is not a union.
+fixed union QualifierKind:
+    RecordQualifier
+    ConstantQualifier
+    BuiltinTypeQualifier
+    TraitQualifier
+
+
+union ConstructorError:
+    ConstructorNeedsExpectedType(VariantId)
+    -- A generic payload-taking variant used as a function without context to
+    -- infer its union's type arguments.
+    ConstructorFunctionNeedsExpectedType(VariantId)
+    -- `X.Variant` where X is not a union: the name written as X, and what it is.
+    QualifierNotUnion(NameId, QualifierKind)
+    -- `X.Variant` where X names nothing this module can see as a type.
+    UnknownUnion(NameId)
+    -- `Union.Variant` where the union declares no such variant.
+    UnionHasNoVariant(UnionId, NameId, List[VariantId])
+    -- `Union.Variant` outside the module that declares the private variant.
+    ForeignPrivateVariant(VariantId, VariantUse)
+    -- Constructing a `private_create` variant outside its declaring module.
+    ForeignPrivateCreateVariant(VariantId)
+    -- A literal or update of a `private_create` record outside its module.
+    ForeignRecordCreation(RecordId, RecordCreationForm)
+    VariantNotInExpectedType(NameId, TypeRef)
+    PayloadFreeVariantCalled(VariantId)
+    -- The variant's declared fields, and how many arguments were written.
+    ConstructorFieldCountMismatch(VariantId, List[TypeUse], Int)
+
+
+-- Which expression created the record: both are creations.
+fixed union RecordCreationForm:
+    LiteralCreation
+    UpdateCreation
+
+
+union RecordError:
+    RecordNeedsExpectedType
+    UnknownRecordField(NameId, RecordId)
+    DuplicateLiteralField(NameId, Span)
+    DuplicateUpdateField(NameId, Span)
+    MissingRecordField(FieldId, Span)
+    RecordFieldTypeMismatch(FieldId, TypeUse, TypeUse)
+    FieldRequiresRecord(TypeRef)
+    UpdateRequiresRecord(TypeRef)
+
+
+-- Which element type a list literal's elements must share.
+fixed union ListElementReference:
+    EarlierElement
+    ExpectedElement
+
+
+record ListElementMismatch {
+    position: Int,
+    actual: TypeRef,
+    expected: TypeRef,
+    reference: ListElementReference
+}
+
+
+union ValueError:
+    TupleIndexRequiresTuple(TypeRef)
+    TupleIndexMustBeLiteral
+    TupleIndexOutOfRange(Int, Int)
+    MutableCapture(ScopedBindingId)
+    WithMutableCapture(ScopedBindingId)
+    MissingIfElse
+    IfBranchWithoutValue
+    PermissionBlockWithoutValue(PermissionScopeKind)
+    -- An impure function does not leave a permission block: by a name, unknown
+    -- after the block that binds it, by the block's value, or by the error a
+    -- `?=` returns.
+    FunctionAfterPermissionBlock(NameId, PermissionScopeKind)
+    PermissionBlockGivesFunction(PermissionScopeKind)
+    PropagationGivesFunction(PermissionScopeKind)
+    MockBlockWithoutValue
+    WithBlockWithoutValue
+    UnknownValue(NameId)
+    -- A type's or a trait's name where a value is wanted.
+    TypeUsedAsValue(NameId)
+    TraitUsedAsValue(NameId)
+    -- A bare name that must be written `Union.Variant`: the variant of a union
+    -- this module sees by name but did not import, or several variants in
+    -- scope that share the spelling. The first, then the others, in order.
+    VariantNeedsUnion(VariantId, List[VariantId])
+    ExpressionTypeMismatch(ExpressionMismatch)
+    MockReplacementTypeMismatch(MockTargetLabel, ExpressionMismatch)
+    InterpolationRequiresStringable(TypeRef)
+    EmptyListNeedsElementType
+    ListElementTypeMismatch(ListElementMismatch)
+    -- `{}` without an expected type: no entry supplies K or V.
+    EmptyDictNeedsType
+    -- The configured prelude selects no Dict whose module declares the
+    -- functions a literal calls.
+    DictLiteralRequiresDict
+    -- An integer literal, or literal pattern, outside its format's limits.
+    IntegerLiteralOutOfRange(Int, IntegerFormat)
+    -- A hexadecimal or binary literal that needs more bits than its format has.
+    IntegerPatternTooWide(Int, IntegerFormat)
+    -- A Float literal, as written, whose nearest value in its format is an
+    -- infinity.
+    FloatLiteralOutOfRange(String, FloatFormat)
+
+
+fixed union BindingError:
+    ModuleBindingConflict(ClaimedValue)
+    LocalBindingConflict(BindingSite, BindingOrigin)
+    CallableBindingConflict(CallableParameterId, Span)
+
+
+-- The error a `?=` finds and the one it would pass it on as, which differ.
+record PropagationErrors {
+    found: TypeRef,
+    taken: TypeRef,
+    in_with_block: Bool
+}
+
+
+-- A value that a test computes and then drops.
+fixed union UnusedTestValue:
+    UnusedBool
+    -- A Result that `assert` takes, and one it does not.
+    UnusedCheck
+    UnusedResult
+    UnusedOther
+
+
+-- What an expression statement computes and then drops, which picks the fix.
+fixed union DroppedValue:
+    DroppedResult
+    DroppedOption
+    DroppedOther
+
+
+union StatementError:
+    NonBooleanCondition(TypeRef)
+    NonIterableFor(TypeRef)
+    -- A `for` over a receiver in a pure body: each turn receives.
+    ReceivingForInPure
+    TupleBindingRequiresTuple(TypeRef)
+    TupleBindingArityMismatch(Int, Int)
+    PropagationNeedsReturn(TypeRef)
+    AssertOutsideTest
+    -- In a `test func` that cannot return a failure.
+    AssertNeedsFailure
+    AssertCannotEndTest
+    -- A Result with another payload or error, or an Option, and the condition as
+    -- written.
+    AssertedResult(String)
+    AssertedOption(String)
+    AssertNeedsBool(TypeRef)
+    -- `assert testing.skip(...), "extra"` duplicates the skip reason.
+    SkipAssertMessage
+    -- Skipping via `assert` or `?=` inside a `test func` returning `Result[T, TestFailure]`.
+    SkipInFailureTestFunc(TypeRef)
+    UnusedInTest(UnusedTestValue)
+    -- In a test, which takes a value out of either.
+    PropagationNeedsResultOrOption
+    -- In a test, a value whose type its own arguments do not give.
+    PropagationNeedsNamedType
+    PropagationNeedsResultValue(TypeRef)
+    PropagationOptionInResult(TypeRef)
+    PropagationNeedsOptionValue(TypeRef)
+    PropagationResultInOption(TypeRef)
+    PropagationErrorMismatch(PropagationErrors)
+    NonVoidStatement(DroppedValue)
+    NonVoidMatchArm(TypeRef)
+    ImmutableAssignment(BindingSite)
+    CapturedAssignment(ScopedBindingId)
+    WithCapturedAssignment(ScopedBindingId)
+    CallableAssignment(CallableParameterId)
+    ImpureCallableVar
+    PermissionInConstant(PermissionScopeKind)
+    MockInConstant
+    WithInConstant
+
+
+-- A rule of a `concurrent:` block's tasks. Check makes each task the body of
+-- a lambda, so a lambda's rules fire inside tasks too; these word them for
+-- what the user wrote, a task, where a lambda's wording would mislead.
+fixed union TaskRule:
+    -- An impure call in a task of a pure body, whose tasks are pure.
+    TaskImpureCall
+    -- A binding another task of the same block makes.
+    TaskSiblingBinding
+    TaskAssignment
+    TaskVarRead
+    TaskResource
+    TaskScopedCallable
+
+
+fixed union PureRaceSite:
+    PureFunctionRace
+    PureLambdaRace
+    ConstantRace
+
+
+union ConcurrencyError:
+    -- The rule a task broke, and the function, method or binding it used.
+    TaskRejection(TaskRule, NameId)
+    -- The value of a task that is an expression: the existing rule that an
+    -- expression statement is Void, worded for a block, which has no value.
+    UnboundTaskValue
+    FirstNeedsImport
+    UnusedFirstValue
+    FirstInPureBody(PureRaceSite)
+    PureFirstBranch
+    FirstDeadlineType(TypeRef)
+    FirstCannotInfer
+    TimeoutCollision
+    -- Non-designated call on a captured resource binding in a `first:` branch;
+    -- None marks an indirect call, and NameId names the captured resource.
+    FirstResourceCall(Option[ImpureCallee], NameId)
+    FirstResourceLoop
+    FirstResourceSecondCall
+    -- Impure work beside a lent-resource call in a `first:` branch; None marks
+    -- an indirect call, impure runtime operation, or nested concurrency block.
+    FirstResourceImpureWork(Option[ImpureCallee])
+    -- A builtin send, receive or receiving loop written directly in a work
+    -- branch that is more than that operation: a teaching rule, since a work
+    -- branch that loses loses what it took (STREAMS_AND_CHANNELS_PLAN.md, 6g).
+    ChannelUseInBranch(BranchChannelUse)
+    ChannelBlockRejection(ChannelBlockRule)
+
+
+fixed union BranchChannelUse:
+    BranchSend
+    BranchReceive
+    BranchReceivingLoop
+
+
+-- The rules of a channel block (STREAMS_AND_CHANNELS_PLAN.md, "The rules"),
+-- each with the channel it names.
+union ChannelBlockRule:
+    -- R7: `Channel[t]` outside a header, by its element.
+    ChannelOutsideHeader(TypeRef)
+    -- R6: a header's type that is not `Channel[t]`, and a capacity that reads
+    -- a channel of its own block.
+    HeaderNotChannel(TypeRef)
+    CapacityReadsChannel(NameId)
+    -- R3: a channel's writing end used by a second line, by no line, and a
+    -- channel no line reads.
+    SecondWriterLine(NameId)
+    ChannelWithoutWriter(NameId)
+    ChannelWithoutReader(NameId)
+    -- R4: a line that reaches two senders.
+    TwoSenders(ReachedSender, ReachedSender)
+    -- R5: `.sender` after an end that is not a channel of an enclosing block,
+    -- by the binding's name and where it was bound.
+    SenderOutsideBlock(NameId, BindingOrigin)
+    -- R8: a channel's name read after its block, and whether that block is a
+    -- ensemble block rather than a pipeline block, as in the next three rules.
+    ChannelAfterBlock(NameId, Bool)
+    BlockInPureBody(Bool)
+    -- S1: a line that reads a channel whose writer line is below it, when no
+    -- cycle runs through the two lines and when one does, and a writer line
+    -- that reads its own channel.
+    ReaderAboveWriter(NameId)
+    ReaderInCycle(NameId)
+    WriterReadsOwnChannel(NameId)
+    -- S3: a writer line that binds.
+    WriterLineBinds(NameId)
+    UnusedLineValue(Bool)
+    -- A name another line of the block binds, as TaskSiblingBinding is a task's.
+    LineSiblingBinding(NameId, Bool)
+    -- C1: an ensemble block's value unused, and a name a line of one binds read after it.
+    UnusedEnsembleValue
+    LineBindingAfterBlock(NameId)
+    -- C6: an ensemble block whose wiring has no cycle, and whose `yield` reads
+    -- no value a writer line binds.
+    BlockCannotDeadlock
+    -- A `yield` with a line below it, and a second `yield`.
+    YieldNotLast
+    SecondYield
+    -- A `yield` outside an ensemble block's lines.
+    YieldOutsideBlock
+    -- A channel of the block, named by its `yield`.
+    ChannelInYield(NameId)
+
+
+-- A sender a channel block line reaches: a channel's writing end, `name.sender`, or
+-- an end the enclosing function takes, by its name.
+fixed union ReachedSender:
+    BlockSender(NameId)
+    SenderParameter(NameId)
+
+
+union PatternWitness:
+    AnyWitness
+    -- The variants of this union private to another module, which only `_`
+    -- or a binder covers. It prints as `_`.
+    HiddenWitness(UnionId)
+    VariantWitness(VariantId, List[PatternWitness])
+    TupleWitness(List[PatternWitness])
+    EmptyListWitness
+    ConsListWitness(PatternWitnessChildren)
+    OtherValueWitness
+
+
+record PatternWitnessChildren {
+    head: PatternWitness,
+    tail: PatternWitness
+}
+
+
+union MatchError:
+    ArmWithoutValue
+    PatternFieldCountMismatch(VariantId, Int, Int)
+    TuplePatternRequiresTuple(TypeRef)
+    TuplePatternArityMismatch(Int, Int)
+    BarePatternName(NameId, TypeRef)
+    -- The variant, and whether its union is in scope under its own name, so
+    -- that `Union.Variant` would reach it.
+    UnimportedConstructorPattern(VariantId, Bool)
+    -- `Union.Variant` named a variant of a union other than the matched one.
+    WrongUnionPattern(VariantId, UnionId)
+    UnknownConstructorPattern(NameId, TypeRef)
+    UnreachableArm
+    OrPatternBindingsDiffer
+    OrPatternBindingTypeMismatch(NameId, TypeRef, TypeRef)
+    NonExhaustiveMatch(List[VariantId])
+    NonExhaustiveStructuralMatch(PatternWitness)
+    -- The scrutinee's type, and the union whose private variants the
+    -- witness's `_` stands for, outside that union's module.
+    PrivateVariantsUncovered(TypeRef, UnionId, PatternWitness)
+    PatternTypeMismatch(TypeRef)
+    InvalidMatchScrutinee(TypeRef)
+
+
+fixed union RecursionError:
+    PropagationTailRecursionUnsupported
+    CallableTailRecursionUnsupported
+    AnnotatedSelfCallback
+    UnprovenTraitInstantiation
+    GrowingRecursiveInstantiation
+    NonTailSelfCall(FunctionId)
+    NoSelfRecursion
+    GenericTailRecursionUnsupported
+    -- A self call that is a nested match's arm value: at the tail, but a
+    -- backedge cannot leave a join until the loops milestone.
+    TailCallInNestedMatch
+
+
+fixed union PermissionCallee:
+    NamedPermissionCallee(FunctionId)
+    MethodPermissionCallee(TraitMethodId)
+    BuiltinPermissionCallee(ParsedRuntimeOperation)
+    CallbackPermissionCallee
+    DeadlinePermissionCallee
+    ServiceStartPermissionCallee(ServiceId)
+
+
+fixed union ScopeBound:
+    Unscoped
+    DisallowedOnly(CapabilitySet)
+    ScopedTo(CapabilitySet)
+
+
+record GatewayLabel {
+    id: GatewayId,
+    canonical_name: String
+}
+
+
+union PermissionNote:
+    EnclosingAllowNote(Span, CapabilitySet)
+    DisallowedHereNote(Span, CapabilitySet)
+    CallStepNote(Span, FunctionId, FunctionId)
+    BuiltinCallStepNote(Span, FunctionId, ParsedRuntimeOperation, Permission)
+    InternalAllowStepNote(Span, FunctionId, CapabilitySet)
+    MixedCallbackRecordNote(Span)
+    GenericTraitReceiverNote(Span, TraitMethodId, TypeRef)
+    ManifestRestrictNote(Span, String, CapabilitySet)
+    ServiceIntervalClockNote(Span, ServiceId)
+
+
+fixed union PureScopeContext:
+    PureFunctionScope
+    PureLambdaScope
+    PureTaskScope
+
+
+fixed union GatewayRejection:
+    GatewayInUserModule
+    GatewayInNonPublicFunction
+    GatewayInPureFunction
+    GatewayNeedsResultReturn
+    GatewayInTailRecursion
+    GatewayGenericTarget
+    GatewayResourceTarget
+    -- A refused call returns the denial, and nothing charges what it calls.
+    GatewayImpureDenial
+
+
+union PermissionError:
+    -- The optional set is the program's `restrict_to`, which bounds the grant
+    -- the help may offer.
+    PermissionDeniedOutsideAllow(
+        PermissionCallee,
+        CapabilitySet,
+        Option[CapabilitySet],
+        List[PermissionNote]
+    )
+    PermissionDeniedInAllow(
+        PermissionCallee,
+        CapabilitySet,
+        Span,
+        CapabilitySet,
+        List[PermissionNote]
+    )
+    PermissionDisallowed(PermissionCallee, CapabilitySet, Span, List[PermissionNote])
+    InternalAllowEscalation(
+        PermissionCallee,
+        CapabilitySet,
+        Span,
+        CapabilitySet,
+        List[PermissionNote]
+    )
+    InternalAllowDisallowed(PermissionCallee, CapabilitySet, Span, List[PermissionNote])
+    CallbackScopeViolation(PermissionCallee, CapabilitySet, ScopeBound, List[PermissionNote])
+    NestedAllowEscalation(CapabilitySet, Span, CapabilitySet, List[PermissionNote])
+    NestedAllowDisallowed(CapabilitySet, CapabilitySet, Span, List[PermissionNote])
+    PermissionInPureBody(PermissionScopeKind, PureScopeContext)
+    PermissionInLibraryModule(PermissionScopeKind)
+    PermissionInDependencyModule(PermissionScopeKind)
+    MockInPureBody(PureScopeContext)
+    MockInLibraryModule
+    MockInDependencyModule
+    AllowExceedsRestrictTo(CapabilitySet, String, CapabilitySet, Span)
+    DependencyPermissionDenied(String, CapabilitySet, Span, CapabilitySet, List[PermissionNote])
+    -- A predicate given to a function without a permission check of its own.
+    PredicateWithoutCheck(FunctionId)
+    -- A predicate given to a gateway whose clause names no parameters, with the
+    -- domain its clause guards.
+    PredicateOnBareGateway(FunctionId, Permission)
+    -- A `guarded by` clause on a function of an internal module.
+    ClauseInInternalModule(FunctionId)
+    -- A public library function or method that reaches whole domains
+    -- without a clause of its own; which of them a function it returns reaches;
+    -- the domain its clause guards if it has one; and the call chain to the
+    -- first.
+    UnguardedDomain(
+        FunctionId,
+        PermissionSet,
+        PermissionSet,
+        Option[Permission],
+        List[PermissionNote]
+    )
+    -- The module path and function an `allow` item named: the module is loaded
+    -- but offers no such public function, or offers something that is not one.
+    UnknownGateway(String, WrittenName)
+    NonFunctionGateway(String, WrittenName)
+    -- An item that names no loaded gateway module, as written.
+    UnresolvedGatewayPath(String)
+    -- An item spelled through an import (`http.send`) that names a gateway of
+    -- its domain: `allow` lists it by its module path instead.
+    ImportedGatewayName(FunctionId)
+    NotPermissionGateway(FunctionId, Permission, List[GatewayId])
+    WrongGatewayDomain(FunctionId, Permission, Permission)
+    GatewayCallsOtherGateway(FunctionId, GatewayId, Permission)
+    TooManyGateways
+    ManifestUnknownGateway(String, Permission)
+    GatewayInvalid(GatewayRejection)
+    -- A name in the gateway's `guarded by` clause that is not its parameter.
+    GatewayTargetNotParameter(FunctionId, WrittenName)
+
+
+fixed union NonFunctionMockTarget:
+    MockTargetLocal
+    MockTargetCallableParam
+    MockTargetConstant
+    MockTargetVariant
+    MockTargetBareAlias
+    MockTargetType
+
+
+record MockBoundFailure {
+    target: FunctionId,
+    parameter_name: NameId,
+    required_trait: TraitId,
+    argument: TypeRef
+}
+
+
+-- A rule a template declaration breaks, each its own error. T is the type
+-- the template's text function returns.
+union TemplateRule:
+    TextNotPublicFunction
+    TextSignature
+    HolesNotTrait(TypeRef)
+    HolesMethodCount(TypeRef)
+    HolesSignature(TraitMethodId, TypeRef)
+    ResultCreatedElsewhere(TypeRef)
+    ResultNotAddable(TypeRef)
+
+
+-- A name used against what it denotes, before a String or away from one.
+fixed union TemplateNameMisuse:
+    NotATemplate
+    FunctionNotTemplate
+    TemplateUsedAsValue
+
+
+-- A declaration's error names its template, whose row holds the names it was
+-- written with.
+union TemplateError:
+    BrokenTemplateRule(TemplateId, TemplateRule)
+    TemplateNameMisused(NameId, TemplateNameMisuse)
+    -- A hole whose type does not implement the template's hole trait.
+    HoleWithoutTrait(TemplateId, TypeRef)
+
+
+record ServiceMockMismatch {
+    service: ServiceId,
+    action: TypeRef,
+    reply: TypeRef,
+    start_error: Option[TypeRef],
+    actual: TypeRef
+}
+
+
+union MockError:
+    MockOutsideTest
+    UnknownMockTarget(NameId, Bool)
+    MockTargetNotFunction(NameId, NonFunctionMockTarget)
+    MockTargetUnexpectedTypeArguments(FunctionId)
+    MockTargetMissingTypeArguments(FunctionId)
+    MockTargetTypeArgumentCount(FunctionId, Int, Int)
+    MockTargetTypeParameter(NameId)
+    MockTargetUnsatisfiedBound(MockBoundFailure)
+    MockTraitMethodMissingReceiver(TraitMethodId)
+    MockTraitMethodReceiverCount(TraitMethodId, Int)
+    MockTraitNotImplemented(TraitMethodId, TypeRef)
+    MockTraitQualifiedSyntax(TraitMethodId, Option[TypeRef])
+    MockTraitUnknownMethod(TraitId, NameId)
+    MockTypeQualifiedMethod(NameId, Bool, NameId)
+    MockTypeQualifiedFunction(NameId, NameId)
+    MockRuntimeTarget(MockTargetLabel)
+    MockScopedTarget(MockTargetLabel)
+    MockImpureCallableReturnTarget(MockTargetLabel)
+    DuplicateMockTarget(MockTargetLabel, Span)
+    MockSelfReplacement(MockTargetLabel)
+    MockServiceUnexpectedTypeArguments(ServiceId)
+    MockServiceMemberTarget(ServiceId, NameId)
+    MockServicePrivateProtocol(ServiceId)
+    MockServiceInfallibleStartError(ServiceId)
+    MockServiceReplacementMismatch(ServiceMockMismatch)
+
+
+record CheckError {
+    span: Span,
+    kind: CheckErrorKind
+}
+
+
+record CheckErrors {
+    first: CheckError,
+    remaining: List[CheckError]
+}
+
+
+private pure func rejected(span: Span, kind: CheckErrorKind) -> CheckError:
+    { span = span, kind = kind }
+
+
+-- A rejection is built through its family's constructor, which names the
+-- family once.
+pure func unsupported_form(span: Span, form: UnsupportedForm) -> CheckError:
+    rejected(span, UnsupportedSyntax(form))
+
+
+pure func namespace_rejection(span: Span, problem: NamespaceProblem) -> CheckError:
+    rejected(span, NamespaceRejection(problem))
+
+
+pure func type_declaration_error(span: Span, error: TypeDeclarationError) -> CheckError:
+    rejected(span, TypeDeclarationRejection(error))
+
+
+pure func type_term_error(span: Span, error: TypeTermError) -> CheckError:
+    rejected(span, TypeTermRejection(error))
+
+
+pure func binding_error(span: Span, error: BindingError) -> CheckError:
+    rejected(span, BindingRejection(error))
+
+
+pure func signature_error(span: Span, error: SignatureError) -> CheckError:
+    rejected(span, SignatureRejection(error))
+
+
+pure func builtin_error(span: Span, error: BuiltinError) -> CheckError:
+    rejected(span, BuiltinRejection(error))
+
+
+pure func call_error(span: Span, error: CallError) -> CheckError:
+    rejected(span, CallRejection(error))
+
+
+pure func constant_error(span: Span, error: ConstantError) -> CheckError:
+    rejected(span, ConstantRejection(error))
+
+
+pure func method_error(span: Span, error: MethodError) -> CheckError:
+    rejected(span, MethodRejection(error))
+
+
+pure func constructor_error(span: Span, error: ConstructorError) -> CheckError:
+    rejected(span, ConstructorRejection(error))
+
+
+pure func record_error(span: Span, error: RecordError) -> CheckError:
+    rejected(span, RecordRejection(error))
+
+
+pure func qualified_error(span: Span, error: QualifiedError) -> CheckError:
+    { span = span, kind = QualifiedRejection(error) }
+
+
+pure func value_error(span: Span, error: ValueError) -> CheckError:
+    rejected(span, ValueRejection(error))
+
+
+-- The one error for each way an integer literal can miss its format, so
+-- that every literal, pattern and tuple index reports it alike.
+pure func literal_misfit_error(
+    span: Span,
+    misfit: LiteralMisfit,
+    format: IntegerFormat
+) -> CheckError:
+    match misfit:
+        ValueOutOfRange(value): value_error(span, IntegerLiteralOutOfRange(value, format))
+        PatternTooWide(bit_count): value_error(span, IntegerPatternTooWide(bit_count, format))
+
+
+pure func statement_error(span: Span, error: StatementError) -> CheckError:
+    rejected(span, StatementRejection(error))
+
+
+pure func match_error(span: Span, error: MatchError) -> CheckError:
+    rejected(span, MatchRejection(error))
+
+
+pure func recursion_error(span: Span, error: RecursionError) -> CheckError:
+    rejected(span, RecursionRejection(error))
+
+
+pure func channel_block_error(span: Span, rule: ChannelBlockRule) -> CheckError:
+    concurrency_error(span, ChannelBlockRejection(rule))
+
+
+pure func concurrency_error(span: Span, error: ConcurrencyError) -> CheckError:
+    rejected(span, ConcurrencyRejection(error))
+
+
+pure func permission_error(
+    span: Span,
+    error: PermissionError,
+    gateways: List[GatewayLabel]
+) -> CheckError:
+    rejected(span, PermissionRejection(error, gateways))
+
+
+pure func mock_error(span: Span, error: MockError) -> CheckError:
+    rejected(span, MockRejection(error))
+
+
+pure func template_error(span: Span, error: TemplateError) -> CheckError:
+    rejected(span, TemplateRejection(error))
+
+
+fixed union CheckerInvariant:
+    GenericConstructorContract
+    InvalidInferenceVariable(Int)
+    InvalidInferenceWorklist
+    InvalidDeclarationVisit
+    InvalidRecordField(FieldId)
+    MissingCallParameter(Int)
+    InvalidFunctionContract
+    InvalidReceiverScope
+    InvalidDesignatedModule(ModuleId)
+    -- The namespace has the role of every module of the program it was built from.
+    UnknownModuleRole(ModuleId)
+    -- The parser rejects `break` and `continue` outside a loop, so a stray
+    -- loop control can only reach checking through a parser fault.
+    LoopControlOutsideLoop
+    -- The parser admits `?=` only among a function's own top-level statements,
+    -- which body resolution handles before nested blocks.
+    NestedPropagation
+    MissingGenericParameter(Int)
+    InvalidRecordDeclaration(RecordId)
+    InvalidConstantDeclaration(ConstantId)
+    InvalidResolvedFunction(FunctionId)
+    InvalidUnionDeclaration(UnionId)
+    InvalidResolvedUnion(UnionId)
+    InvalidCheckedUnion(UnionId)
+    InvalidResolvedVariant(VariantId)
+    InvalidParameterDeclaration(TypeParameterId)
+    InvalidParameterName(TypeParameterId)
+    ParameterOwnerWithoutParameter(TypeParameterId)
+    InvalidParsedName(NameId)
+    InvalidResolvedParameter(Int)
+    InvalidCallName(NameId)
+    -- An application build checked the body of a `test func`.
+    TestFuncInApplication
+    -- Pattern resolution received a form the match's pre-scan rejects.
+    UnsupportedPatternReachedResolution
+    -- A parsed match has an arm, so a synthesized join's type is decided.
+    JoinWithoutArms
+    -- Check rejects matching a callable or a resource, and admission
+    -- rejects a construction that could hold a loan before it checks the root.
+    LoanInMatchRoot
+    -- A check with Self read as a resource rejected something other than it:
+    -- every other rejection was possible with Self rigid, and was made then.
+    UnlentRejection
+    -- Compilation never lexes a completion hole, so none reaches rendering.
+    CompletionHoleRendered
+    -- A probe parsed a hole in a body, and every body that can hold one is
+    -- checked, so checking cannot end without reaching it.
+    CompletionHoleUnreached
+    -- Permission scopes sit beside an enclosing statement list so check-side
+    -- erasure can flatten them before specialization.
+    UnerasedPermissionScope
+    -- Permission checking queried a library body that reachability skipped.
+    UnreachedBodyInPermissionCheck(FunctionId)
+    -- A block's call names a lambda check made of a task or a rest, which
+    -- returns the value its bindings form and reads only what the block
+    -- captured for it.
+    InvalidBlockTask
+    -- An ensemble block's header names Channel, so the channel module, whose
+    -- Deadlock check designates, is loaded.
+    UndesignatedDeadlock
+    -- A block's channel end enters a scope only with its block's lines, whose
+    -- context holds the channel live; so a read of one is never ended.
+    EndedChannelInScope
+    -- Every line of an ensemble block gives one result, so each writer line
+    -- has a row of bindings, empty when it binds nothing.
+    MissingLineBindings
+
+
+pure func checker_invariant(span: Span, invariant: CheckerInvariant) -> CheckError:
+    rejected(span, InternalInvariant(invariant))
+
+
+pure func completion_hole_reached(span: Span, facts: CompletionFacts) -> CheckError:
+    rejected(span, CompletionHoleReached(facts))
+
+
+-- A fact earlier phases guarantee. The error is built here, only when the fact
+-- is missing: `value.to_result(checker_invariant(...))` would build it on every
+-- call, and a lookup that almost never fails runs that call millions of times.
+pure func or_checker_invariant(
+    value: Option[t],
+    span: Span,
+    invariant: CheckerInvariant
+) -> Result[t, CheckError]:
+    match value:
+        Some(present): Ok(present)
+        None: Err(checker_invariant(span, invariant))
+
+
+pure func trait_error(span: Span, error: TraitError) -> CheckError:
+    rejected(span, TraitRejection(error))
+
+
+pure func resource_error(span: Span, error: ResourceError) -> CheckError:
+    rejected(span, ResourceRejection(error))
+
+
+pure func service_rejection(span: Span, error: ServiceError) -> CheckError:
+    rejected(span, ServiceRejection(error))
+
+
+pure func service_error(span: Span, message: String, help: String) -> CheckError:
+    rejected(span, ServiceRejection(ServiceMessage(message, help)))
+
+
+pure func with_error(span: Span, error: WithError) -> CheckError:
+    rejected(span, WithRejection(error))
+
+
+pure func unfit_opener(span: Span, fault: UnfitOpener) -> CheckError:
+    rejected(span, WithRejection(WithUnfitOpener(fault)))
+
+
+pure func with_message(span: Span, message: String, help: String) -> CheckError:
+    rejected(span, WithRejection(WithMessage(message, help)))
+
+
+pure func scoped_error(span: Span, use: ScopedUse) -> CheckError:
+    rejected(span, ResourceRejection(MisusedScoped(use)))
+
+
+-- What a check with Self read as `resource_type` rejected, or the error itself
+-- when no loan rule made it. The same check with Self rigid made every other
+-- rejection first, so a rejection of another resource or rule is a defect.
+pure func lent_misuse(
+    error: CheckError,
+    resource_type: AggregateId
+) -> Result[LentMisuse, CheckError]:
+    match error.kind:
+        ResourceRejection(MisusedResource(lent, use)):
+            if (
+                (lent == DeclaredResource(resource_type))
+                    .or(lent == WorkerGroupHandle(resource_type))
+                    .or(lent == ServiceHandle(resource_type))
+            ):
+                Ok(LentResource(use))
+            else:
+                Err(checker_invariant(error.span, UnlentRejection))
+        ResourceRejection(MisusedScoped(use)):
+            Ok(LentScoped(use))
+        ResourceRejection(_):
+            Err(checker_invariant(error.span, UnlentRejection))
+        _:
+            Err(error)

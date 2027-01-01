@@ -1,0 +1,92 @@
+---
+Removing a directory and everything in it with `remove_directory_tree`.
+---
+-- A native reports a failure as an Int code, which the decoder below turns into
+-- the error union of remove_directory_tree.
+import:
+    _base: Int, String, Void, Option(Some), Result, Stringable
+    _native_errors: NativeErrorKind, native_error_kind, other_os_number
+    int64: Int methods
+    path: Path
+
+
+---
+Why a directory tree could not be removed.
+
+`IsADirectory` and `DirectoryNotEmpty` can only come from another process
+modifying the tree concurrently.
+---
+fixed union RemoveTreeError:
+    NotFound
+    PermissionDenied
+    NotADirectory
+    IsADirectory
+    DirectoryNotEmpty
+    ReadOnlyFilesystem
+    -- A mount point or another device met by the walk.
+    CrossesDevices
+    -- Another process moved a directory while the walk was inside it.
+    ChangedDuringRemoval
+    -- Any other errno, such as a final `.` or `..`.
+    OtherOs(Int)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as _native_errors does.
+pure func decode_remove_tree_error(code: Int) -> RemoveTreeError:
+    match native_error_kind(code):
+        Some(NativeErrorKind.NotFound): NotFound
+        Some(NativeErrorKind.PermissionDenied): PermissionDenied
+        Some(NativeErrorKind.NotADirectory): NotADirectory
+        Some(NativeErrorKind.IsADirectory): IsADirectory
+        Some(NativeErrorKind.DirectoryNotEmpty): DirectoryNotEmpty
+        Some(NativeErrorKind.ReadOnlyFilesystem): ReadOnlyFilesystem
+        Some(NativeErrorKind.CrossesDevices): CrossesDevices
+        Some(NativeErrorKind.ChangedDuringRemoval): ChangedDuringRemoval
+        _: OtherOs(other_os_number(code))
+
+
+implements Stringable for RemoveTreeError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotFound: "no such file"
+            PermissionDenied: "permission denied"
+            NotADirectory: "not a directory"
+            IsADirectory: "is a directory"
+            DirectoryNotEmpty: "directory not empty"
+            ReadOnlyFilesystem: "read-only file system"
+            CrossesDevices: "crosses devices"
+            ChangedDuringRemoval: "changed during removal"
+            OtherOs(number): "operating system error ${number}"
+
+
+private func native_remove_directory_tree(path: String) -> Result[Void, Int]:
+    builtin("fs.remove_directory_tree")
+
+
+---
+Recursively removes a directory and everything in it without following symlinks
+or crossing filesystem boundaries.
+
+* Only a real directory is accepted as the root: a file or symlink fails with
+  `NotADirectory`, and trailing slashes are stripped first.
+* A trailing `.` or `..` fails with `OtherOs` before any system call.
+* A missing path fails with `NotFound`.
+* Mount points (including `/` or a mount inside the tree) fail with
+  `CrossesDevices`; same-device bind mounts are entered and emptied.
+* `ChangedDuringRemoval` reports that another process moved a directory during
+  traversal.
+* Stops on the first failure; entries already removed stay removed.
+* An empty root that cannot be searched (mode `0400`) fails with
+  `PermissionDenied` because the mount-point check opens the root's `..` (where
+  `rm -rf` succeeds). A child that cannot be opened (mode `000`) is removed
+  only when empty, and otherwise fails with `PermissionDenied`.
+---
+func remove_directory_tree(path: Path) -> Result[Void, RemoveTreeError]:
+    guarded by FileWrite(path) else RemoveTreeError.PermissionDenied
+
+    path
+        .to_string()
+        .native_remove_directory_tree()
+        .map_err(decode_remove_tree_error)

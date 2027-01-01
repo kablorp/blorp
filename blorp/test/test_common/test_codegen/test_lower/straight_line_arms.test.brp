@@ -1,0 +1,349 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/list_update_inputs: lowered_with, UPDATE_OPERATIONS
+    ../../../support/module_input: TestOperations, combined
+
+
+private PROGRAM_DECLARATIONS: String =
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |
+
+
+private PROGRAM_OPERATIONS: TestOperations = {
+    declarations = PROGRAM_DECLARATIONS,
+    selection = ["add"]
+}
+
+
+-- `Stem` and `Counter` are erased: one variant, one payload. `Pair` has two
+-- payloads, so it keeps its tag and its payloads are read by projection.
+-- `Unit` has one variant and no payload.
+private PROGRAM: String =
+    |union Stem:
+    |    Underlying(List[Int])
+    |union Pair:
+    |    Underlying(List[Int], Int)
+    |union Counter:
+    |    Underlying(Int)
+    |union Unit:
+    |    Only
+    |pure func matched(stem: Stem) -> Int:
+    |    match stem:
+    |        Stem.Underlying(items): length(items)
+    |pure func bound(stem: Stem) -> Int:
+    |    items = match stem:
+    |        Stem.Underlying(found): found
+    |    length(items)
+    |pure func paired(pair: Pair) -> Int:
+    |    match pair:
+    |        Pair.Underlying(items, _): length(items)
+    |pure func carried(stem: Stem) -> Int:
+    |    var count = 0
+    |    match stem:
+    |        Stem.Underlying(items):
+    |            count = length(items)
+    |    count
+    |pure func summed(stems: List[Stem]) -> Int:
+    |    var total = 0
+    |    for stem in stems:
+    |        match stem:
+    |            Stem.Underlying(items):
+    |                total = add(total, length(items))
+    |    total
+    |pure func first(stems: List[Stem]) -> Int:
+    |    var found = 0
+    |    for stem in stems:
+    |        match stem:
+    |            Stem.Underlying(items):
+    |                found = length(items)
+    |                break
+    |    found
+    |pure func skipped(stems: List[Stem]) -> Int:
+    |    var seen = 0
+    |    for stem in stems:
+    |        seen = add(seen, 1)
+    |        match stem:
+    |            Stem.Underlying(_):
+    |                continue
+    |    seen
+    |@tail_recursive
+    |pure func countdown(counter: Counter, total: Int) -> Int:
+    |    remaining = match counter:
+    |        Counter.Underlying(value): value
+    |    match less_than(remaining, 1):
+    |        True: total
+    |        False: countdown(Counter.Underlying(add(remaining, -1)), add(total, 2))
+    |@tail_recursive
+    |pure func spin(counter: Counter) -> Int:
+    |    match counter:
+    |        Counter.Underlying(value): spin(Counter.Underlying(value))
+    |pure func ignored(pair: Pair, unit: Unit, both: (Int, Int)) -> Int:
+    |    tagged = match pair:
+    |        Pair.Underlying(_, _): 1
+    |    bare = match unit:
+    |        Only: 2
+    |    paired_up = match both:
+    |        (_, _): 3
+    |    add(add(tagged, bare), paired_up)
+    |func main() -> Int:
+    |    stem = Stem.Underlying([1, 2])
+    |    stems = [stem, Stem.Underlying([3])]
+    |    counter = Counter.Underlying(3)
+    |    sizes = [matched(stem), bound(stem), paired(Pair.Underlying([4], 5)), ignored(Pair.Underlying([], 0), Only, (1, 2)), carried(stem), summed(stems), first(stems), skipped(stems), countdown(counter, 0)]
+    |    if less_than(length(sizes), 0):
+    |        spin(counter)
+    |    else:
+    |        length(sizes)
+    |
+
+
+private pure func lowered_function(name: String) -> Option[lower.LoweredFunction]:
+    match lowered_with(PROGRAM, UPDATE_OPERATIONS.combined(PROGRAM_OPERATIONS)):
+        Err(_):
+            None
+        Ok(program):
+            lower.lowered_functions(program).functions.find(
+                pure func(function): label_text(function.label) == "module_0." + name
+            )
+
+
+-- The joins in `steps` and in every block nested in them.
+private pure func joins(steps: List[lower.LoweredStep]) -> List[lower.LoweredJoin]:
+    var found: List[lower.LoweredJoin] = []
+
+    for step in steps:
+        match step:
+            lower.Join(join):
+                found = found.append(join)
+
+                for arm in join.arms:
+                    found = found.concat(joins(arm.steps))
+            lower.Loop(loop):
+                found = found.concat(loop_block_joins(loop.body))
+            lower.Define(_) | lower.PushFrame(_) | lower.PopFrame(_):
+                void
+
+    found
+
+
+private pure func loop_block_joins(block: lower.LoopBlock) -> List[lower.LoweredJoin]:
+    var found = joins(block.steps)
+
+    match block.tail:
+        lower.MatchLoop(matched):
+            for arm in matched.arms:
+                found = found.concat(loop_block_joins(arm.body))
+        lower.ExitLoop(_):
+            void
+
+    found
+
+
+private pure func join_count(name: String) -> Int:
+    match lowered_function(name):
+        Some(function): joins(function.steps).length()
+        None: -1
+
+
+private pure func first_loop(name: String) -> Option[lower.LoweredLoop]:
+    steps = match lowered_function(name):
+        Some(function): function.steps
+        None: []
+
+    var found: Option[lower.LoweredLoop] = None
+
+    for step in steps:
+        match step:
+            lower.Loop(loop):
+                found = Some(loop)
+                break
+            _:
+                void
+
+    found
+
+
+-- A for loop's body is the arm its condition enters when an element is present.
+private pure func element_arm(name: String) -> Option[lower.LoopBlock]:
+    match first_loop(name):
+        Some(loop):
+            match loop.body.tail:
+                lower.MatchLoop(matched):
+                    matched.arms
+                        .get(0)
+                        .map(pure func(arm): arm.body)
+                lower.ExitLoop(_):
+                    None
+        None:
+            None
+
+
+-- Whether a call in `steps` defines `value`.
+private pure func defined_by_call(steps: List[lower.LoweredStep], value: lower.ValueId) -> Bool:
+    steps.any_match(pure func(step: lower.LoweredStep) -> Bool:
+        match step:
+            lower.Define(definition):
+                match definition.operation:
+                    lower.CallValue(_, _): definition.id == value
+                    _: False
+            _:
+                False
+    )
+
+
+-- `length(items)` reads the parameter itself: the arm's input is the scrutinee.
+private pure func reads_its_parameter(name: String) -> Bool:
+    match lowered_function(name):
+        Some(function):
+            match function.steps:
+                [lower.Define(parameter), lower.Define(call)]:
+                    match call.operation:
+                        lower.CallValue(_, [argument]):
+                            (argument == parameter.id).and(function.result == call.id)
+                        _:
+                            False
+                _:
+                    False
+        None:
+            False
+
+
+pure test func a_tagged_one_variant_union_keeps_its_selection() -> Result[Void, TestFailure]:
+    function ?= lowered_function("paired")
+    function_joins = joins(function.steps)
+
+    match function_joins:
+        [join]:
+            assert join.selection.nodes.any_match(
+                pure func(node: lower.LoweredDecisionNode) -> Bool:
+                    match node:
+                        lower.EnterArm(edge):
+                            match edge.definitions:
+                                [lower.BorrowUnionField(_, _, _)]: True
+                                _: False
+                        _:
+                            False
+            )
+        _:
+            assert False, "expected one join, not ${function_joins.length()}"
+
+    Ok(void)
+
+
+pure test func a_var_an_arm_assigns_continues_without_a_join_output() -> Result[Void, TestFailure]:
+    function ?= lowered_function("carried")
+    assert joins(function.steps).length() == 0
+    assert function.steps.defined_by_call(function.result)
+    Ok(void)
+
+
+-- The loop's backedge carries the total the arm computed.
+pure test func a_var_an_arm_assigns_in_a_loop_reaches_the_backedge() -> Result[Void, TestFailure]:
+    body ?= element_arm("summed")
+
+    match body.tail:
+        lower.ExitLoop(lower.Recur(values, _)):
+            match values.last():
+                Some(total):
+                    assert loop_block_joins(body).length() == 0
+                    assert body.steps.defined_by_call(total)
+                None:
+                    assert False, "expected the backedge to carry the total, but it carries no values"
+        _:
+            assert False, "expected the body to end in a backedge, not ${debug.to_string(body.tail)}"
+
+    Ok(void)
+
+
+pure test func an_arm_that_breaks_ends_the_loop_body() -> Result[Void, TestFailure]:
+    body ?= element_arm("first")
+
+    match body.tail:
+        lower.ExitLoop(lower.Break(_)): void
+        _: assert False, "expected the body to end in a break, not ${debug.to_string(body.tail)}"
+
+    Ok(void)
+
+
+pure test func an_arm_that_continues_ends_the_loop_body() -> Result[Void, TestFailure]:
+    body ?= element_arm("skipped")
+
+    match body.tail:
+        lower.ExitLoop(lower.Recur(_, _)): void
+        _: assert False, "expected the body to end in a backedge, not ${debug.to_string(body.tail)}"
+
+    Ok(void)
+
+
+-- The binding is in the self-tail loop's body; the final Bool match stays.
+pure test func an_erased_binding_continues_a_self_tail_loop_body() -> Result[Void, TestFailure]:
+    loop ?= first_loop("countdown")
+
+    match loop.body.tail:
+        lower.MatchLoop(_): assert loop_block_joins(loop.body).length() == 0
+        lower.ExitLoop(_): assert False, "expected the loop body to end in a match"
+
+    Ok(void)
+
+
+-- A self-tail function's final one-arm match is always its self call, so it
+-- keeps its selection.
+pure test func a_self_tail_final_one_arm_match_keeps_its_selection() -> Result[Void, TestFailure]:
+    loop ?= first_loop("spin")
+
+    match loop.body.tail:
+        lower.MatchLoop(matched):
+            nodes = matched.selection.nodes
+
+            match nodes:
+                [lower.EnterArm(_)]: void
+                _: assert False, "expected one EnterArm node, not ${nodes.length()} nodes"
+        lower.ExitLoop(_):
+            assert False, "expected the loop body to end in a match"
+
+    Ok(void)
+
+
+pure test "an erased arm continues its block":
+    assert reads_its_parameter("matched").and(join_count("matched") == 0)
+
+
+pure test "an erased match binding continues its block":
+    assert reads_its_parameter("bound").and(join_count("bound") == 0)
+
+
+pure test "a tagged one-variant union keeps its selection":
+    assert a_tagged_one_variant_union_keeps_its_selection()
+
+
+-- The var's new value reaches the result directly, with no join output.
+-- A tagged union's wildcards, a payload-free variant and a tuple of wildcards.
+pure test "a pattern that binds nothing continues its block":
+    assert join_count("ignored") == 0
+
+
+pure test "a var an arm assigns continues without a join output":
+    assert a_var_an_arm_assigns_continues_without_a_join_output()
+
+
+pure test "a var an arm assigns in a loop reaches the backedge":
+    assert a_var_an_arm_assigns_in_a_loop_reaches_the_backedge()
+
+
+pure test "an arm that breaks ends the loop body":
+    assert an_arm_that_breaks_ends_the_loop_body()
+
+
+pure test "an arm that continues ends the loop body":
+    assert an_arm_that_continues_ends_the_loop_body()
+
+
+pure test "an erased binding continues a self-tail loop body":
+    assert an_erased_binding_continues_a_self_tail_loop_body()
+
+
+pure test "a self-tail final one-arm match keeps its selection":
+    assert a_self_tail_final_one_arm_match_keeps_its_selection()

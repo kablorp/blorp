@@ -1,0 +1,254 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../support/list_update_inputs: lowered, lowered_with, placeholder_label, UPDATE_OPERATIONS
+    ../../../support/ownership_inputs: InputIds, input_ids, span
+
+
+private pure func list_type() -> specialized.TypeRef:
+    specialized.ListType(specialized.IntegerType(Int64Format))
+
+
+private pure func held_string(value: lower.ValueId) -> own.Owner:
+    { value = value, value_type = specialized.StringType }
+
+
+private pure func held_list(value: lower.ValueId) -> own.Owner:
+    { value = value, value_type = list_type() }
+
+
+-- Parent outputs and their following definitions precede deferred edges and
+-- arms. The arm's nested join yields the borrowed parameter, which it must
+-- acquire; were it to yield the arm's input, which enters it, it would move
+-- that owner instead. The arm then has a List loop, with a borrowed entry and
+-- managed header.
+private pure func nested_function(ids: InputIds) -> lower.LoweredFunction:
+    loop: lower.LoweredLoop = {
+        result = { id = ids.eighth, value_type = list_type(), span = span(50) },
+        carried = [],
+        headers = [
+            {
+                parameter = { id = ids.ninth, value_type = list_type(), span = span(60) },
+                initial = ids.second
+            }
+        ],
+        body = {
+            steps = [],
+            tail = lower.ExitLoop(
+                lower.Break({ value = ids.ninth, carried = [], span = span(65) })
+            )
+        },
+        body_reads = []
+    }
+
+    nested: lower.LoweredJoin = {
+        result = { id = ids.seventh, value_type = specialized.StringType, span = span(45) },
+        carried = [],
+        selection = {
+            root = lower.ScrutineeValue(ids.third),
+            entry = model.decision_node_id(0),
+            nodes = [
+                lower.EnterArm({ arm = model.match_arm_id(0), definitions = [], arguments = [] })
+            ]
+        },
+        arms = [
+            {
+                id = model.match_arm_id(0),
+                inputs = [],
+                steps = [],
+                exit = lower.Yield({ value = ids.first, carried = [] })
+            }
+        ],
+        reads = [ids.first]
+    }
+
+    join: lower.LoweredJoin = {
+        result = { id = ids.fourth, value_type = specialized.StringType, span = span(20) },
+        carried = [],
+        selection = {
+            root = lower.ScrutineeValue(ids.third),
+            entry = model.decision_node_id(0),
+            nodes = [
+                lower.EnterArm({
+                    arm = model.match_arm_id(0),
+                    definitions = [],
+                    arguments = [ids.first]
+                })
+            ]
+        },
+        arms = [
+            {
+                id = model.match_arm_id(0),
+                inputs = [{ id = ids.sixth, value_type = specialized.StringType, span = span(40) }],
+                steps = [lower.Join(nested), lower.Loop(loop)],
+                exit = lower.Yield({ value = ids.seventh, carried = [] })
+            }
+        ],
+        reads = [ids.first, ids.second]
+    }
+
+    {
+        label = placeholder_label("nested"),
+        signature = {
+            parameters = [specialized.StringType, list_type()],
+            return_type = specialized.ListType(specialized.StringType)
+        },
+        steps = [
+            lower.Define({
+                id = ids.first,
+                value_type = specialized.StringType,
+                operation = lower.ParameterValue(0),
+                span = span(10)
+            }),
+            lower.Define({
+                id = ids.second,
+                value_type = list_type(),
+                operation = lower.ParameterValue(1),
+                span = span(11)
+            }),
+            lower.Define({
+                id = ids.third,
+                value_type = specialized.IntegerType(Int64Format),
+                operation = lower.IntegerValue(Int64Format, 0),
+                span = span(12)
+            }),
+            lower.Join(join),
+            lower.Define({
+                id = ids.fifth,
+                value_type = specialized.ListType(specialized.StringType),
+                operation = lower.ConstructListValue([ids.fourth]),
+                span = span(25)
+            })
+        ],
+        result = ids.fifth
+    }
+
+
+pure test func dense_rows_follow_parent_edges_arms_and_loop_headers() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    function ?= own.insert_function(nested_function(ids), [], [])
+
+    expected: List[own.Owner] = [
+        held_string(ids.fourth),
+        { value = ids.fifth, value_type = specialized.ListType(specialized.StringType) },
+        held_string(ids.first),
+        held_string(ids.sixth),
+        held_string(ids.seventh),
+        held_list(ids.eighth),
+        -- The nested join acquires its borrowed yield after the arm's
+        -- parent outputs, before the following loop's entry/header.
+        held_string(ids.first),
+        held_list(ids.second),
+        held_list(ids.ninth)
+    ]
+
+    assert function.owners == expected
+    assert has_deferred_owners(function.operations)
+    Ok(void)
+
+
+-- Witness the distinct introductions behind the expected dense rows, without
+-- reusing the production projection or block traversal as the test oracle.
+private pure func has_deferred_owners(operations: List[own.OwnershipOperation]) -> Bool:
+    match operations:
+        [_, _, _, own.ExecuteJoin(outer), _]:
+            match (outer.selection.nodes, outer.arms):
+                ([own.EnterArm(edge)], [arm]):
+                    match (edge.operations, arm.inputs, arm.operations):
+                        ([own.AcquireOwner(edge_owner, _, _)], [own.ManagedJoinParameter(_, input_owner)], [own.DropOwner(unread, _), own.ExecuteJoin(nested), own.ExecuteLoop(loop), ..._]):
+                            match (nested.arms, loop.entry_acquisitions, loop.headers):
+                                ([nested_arm], [entry], [header]):
+                                    nested_yield = nested_arm.operations.any_match(
+                                        pure func(operation):
+                                            match operation:
+                                                own.AcquireOwner(owner, _, _):
+                                                    own.owner_number(owner) == 6
+                                                _:
+                                                    False
+                                    )
+
+                                    (own.owner_number(edge_owner) == 2)
+                                        .and(own.owner_number(input_owner) == 3)
+                                        .and(unread == input_owner)
+                                        .and(nested_yield)
+                                        .and(own.owner_number(entry.owner) == 7)
+                                        .and(
+                                            (
+                                                header.parameter
+                                                == own.ManagedJoinParameter(
+                                                    own.join_parameter(header.parameter),
+                                                    own.owner_id(8)
+                                                )
+                                            )
+                                        )
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+        _:
+            False
+
+
+private pure func owns_parameter_then_result(function: own.OwnedFunction) -> Bool:
+    match (function.operations, function.result):
+        ([own.DefineValue(parameter), ..._], own.OwnedReturn(returned, _)):
+            function.owners == [held_list(parameter.id), held_list(returned)]
+        _:
+            False
+
+
+private PROGRAM: String =
+    |pure func grow(values: List[Int]) -> List[Int]:
+    |    append(values, 1)
+    |func main() -> Int:
+    |    length(grow([]))
+    |
+
+
+pure test func final_owned_parameter_and_call_result_rows_are_published() -> Result[Void, TestFailure]:
+    lowered_program ?= lowered_with(PROGRAM, UPDATE_OPERATIONS)
+    program ?= own.insert_ownership(lowered_program, own.AllOwnedExceptPinned)
+
+    function ?= program.functions.find(
+        pure func(function): label_text(function.label) == "module_0.grow"
+    )
+
+    _ ?= verify(program)
+
+    match function.parameters:
+        [own.ManagedParameter(passing)]:
+            assert passing.owned
+            assert owns_parameter_then_result(function)
+        _:
+            assert False, "expected one managed parameter, not ${debug.to_string(function.parameters)}"
+
+    Ok(void)
+
+
+pure test func unmanaged_function_publishes_no_owner_rows() -> Result[Void, TestFailure]:
+    program ?= lowered("func main() -> Int:\n    0\n").and_then(own.own)
+
+    for function in program.functions:
+        assert function.owners.is_empty()
+
+    Ok(void)
+
+
+pure test "dense rows follow parent, edges, arms and loop headers":
+    assert dense_rows_follow_parent_edges_arms_and_loop_headers()
+
+
+pure test "final owned parameter and call result rows are published":
+    assert final_owned_parameter_and_call_result_rows_are_published()
+
+
+pure test "unmanaged function publishes no owner rows":
+    assert unmanaged_function_publishes_no_owner_rows()

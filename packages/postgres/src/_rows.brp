@@ -1,0 +1,132 @@
+---
+How a result row becomes a `Row`: each column's text is read by the type number
+the server names for the column, and a NULL is `Null` whatever the type.
+---
+import:
+    hex: from_hex
+    uuid: to_uuid
+    ./_wire: ColumnHeader, JSON_TYPE, JSONB_TYPE, UUID_TYPE
+    ./values: Column, PgValue(Null, Integer, Real, Text, Boolean, Binary, Uuid, Json), Row
+
+
+-- The type numbers (OIDs) of Postgres's built-in types, from
+-- `src/include/catalog/pg_type.dat` in the Postgres source. They are fixed
+-- for every release and every database.
+private BOOL_TYPE: Int = 16
+private BYTEA_TYPE: Int = 17
+private INT8_TYPE: Int = 20
+private INT2_TYPE: Int = 21
+private INT4_TYPE: Int = 23
+private OID_TYPE: Int = 26
+private FLOAT4_TYPE: Int = 700
+private FLOAT8_TYPE: Int = 701
+
+private INTEGER_TYPES: List[Int] = [INT2_TYPE, INT4_TYPE, INT8_TYPE, OID_TYPE]
+private FLOAT_TYPES: List[Int] = [FLOAT4_TYPE, FLOAT8_TYPE]
+
+-- 1e308 * 10 overflows to the IEEE 754 infinity, which Blorp has no literal for.
+private POSITIVE_INFINITY: Float = 1.0e308 * 10.0
+
+
+---
+The row of `values` (None for NULL) under a result's `headers`, or why it is not
+one: a count that differs, or text that does not read as its column's type.
+`int2`, `int4`, `int8` and `oid` are `Integer`, `float4` and `float8` are
+`Real`, `bool` is `Boolean`, `bytea` is `Binary`, `uuid` is `Uuid`, `json` and
+`jsonb` are `Json` holding their text, and any other type (text, numeric, date,
+an array) is `Text` as Postgres prints it.
+---
+pure func build_row(
+    headers: List[ColumnHeader],
+    values: List[Option[String]]
+) -> Result[Row, String]:
+    var columns: List[Column] = []
+    var unreadable: Option[String] = None
+
+    for (header, text) in headers.zip(values):
+        match text:
+            None:
+                columns = columns.append({ name = header.name, value = Null })
+            Some(content):
+                match column_value(header.type_number, content):
+                    Some(value):
+                        columns = columns.append({ name = header.name, value = value })
+                    None:
+                        unreadable = Some(
+                            "the server sent `${content}` for column \"${header.name}\", whose type number ${header.type_number} does not read it"
+                        )
+
+                        break
+
+    if headers.length() != values.length():
+        Err("a row of ${values.length()} columns under a description of ${headers.length()}")
+    else:
+        match unreadable:
+            Some(reason): Err(reason)
+            None: Ok({ columns = columns })
+
+
+private pure func column_value(type_number: Int, text: String) -> Option[PgValue]:
+    if INTEGER_TYPES.contains(type_number):
+        text
+            .parse_int()
+            .map(pure func(number: Int) -> PgValue:
+                Integer(number)
+            )
+    else if FLOAT_TYPES.contains(type_number):
+        text.float_value()
+    else if type_number == BOOL_TYPE:
+        text.boolean_value()
+    else if type_number == BYTEA_TYPE:
+        text.binary_value()
+    else if type_number == UUID_TYPE:
+        text.uuid_value()
+    else if (type_number == JSON_TYPE).or(type_number == JSONB_TYPE):
+        -- Parsed when it is read: a `json` column keeps valid text that
+        -- `json.parse` refuses, which is no fault of the protocol.
+        Some(Json(text))
+    else:
+        Some(Text(text))
+
+
+-- Postgres prints `Infinity`, `-Infinity` and `NaN` for the values that have
+-- no decimal text, and `parse_float` reads only finite decimals.
+private pure func float_value(text: String) -> Option[PgValue]:
+    match text:
+        "Infinity":
+            Some(Real(POSITIVE_INFINITY))
+        "-Infinity":
+            Some(Real(-POSITIVE_INFINITY))
+        "NaN":
+            Some(Real(POSITIVE_INFINITY - POSITIVE_INFINITY))
+        _:
+            text
+                .parse_float()
+                .map(pure func(number: Float) -> PgValue:
+                    Real(number)
+                )
+
+
+-- `bool` is printed as `t` or `f`.
+private pure func boolean_value(text: String) -> Option[PgValue]:
+    match text:
+        "t": Some(Boolean(True))
+        "f": Some(Boolean(False))
+        _: None
+
+
+-- `bytea` is printed as `\x` and hex.
+private pure func binary_value(text: String) -> Option[PgValue]:
+    match text.strip_prefix("\\x"):
+        Some(digits):
+            match digits.from_hex():
+                Ok(data): Some(Binary(data))
+                Err(_): None
+        None:
+            None
+
+
+private pure func uuid_value(text: String) -> Option[PgValue]:
+    match text.to_uuid():
+        Ok(id): Some(Uuid(id))
+        Err(_): None

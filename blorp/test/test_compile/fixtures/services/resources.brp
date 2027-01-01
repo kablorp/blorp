@@ -1,0 +1,261 @@
+---
+Resource E2E suite for declared `service`:
+1. 1-resource loopback TCP echo service with `on interval` keepalive and
+   `ReplyAndRestart` reconnect;
+2. 2-resource `temporary_directory` + `atomic_writer` LIFO unwind:
+   `ReplyAndRestart` unwinds via `Err` (discarding partial atomic file, verified
+   directly from the restarted worker's `init`), while clean `stop` unwinds via
+   `Ok` (publishing the committed file).
+---
+import:
+    bytes: to_bytes, to_text
+    files/read: read_text
+    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+    files/write: WriteError, Writer, atomic_writer, write_all
+    first: First(Finished, Timeout)
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        ConnectError,
+        Connection,
+        ListenError,
+        Listener,
+        Received(Chunk),
+        local_port,
+        receive,
+        send,
+        serve,
+        connection,
+        listener_on_any_port
+    path: Path, join, to_path
+    service: ActionStep(Reply, ReplyAndRestart), EventStep(Continue, Restart)
+    time: Duration, milliseconds, seconds, sleep
+
+
+union EchoAction:
+    SendText(String)
+    SendAndRestart(String)
+    KeepaliveCount
+
+
+service TcpEchoPool(port: Int):
+    workers = 1
+    resource conn = connection(LOOPBACK_IPV4, port, seconds(2))
+    init = func(): 0
+
+    on action = func(pings: Int, action: EchoAction) -> ActionStep[Int, String]:
+        match action:
+            SendText(text):
+                sent = conn.send(to_bytes(text), seconds(2))
+
+                reply = match conn.receive(seconds(2)):
+                    Ok(Chunk(data)):
+                        data
+                            .to_text()
+                            .get_or("utf8-err")
+                    _:
+                        "recv-err"
+
+                Reply(pings, reply)
+            SendAndRestart(text):
+                sent = conn.send(to_bytes(text), seconds(2))
+
+                reply = match conn.receive(seconds(2)):
+                    Ok(Chunk(data)):
+                        data
+                            .to_text()
+                            .get_or("utf8-err")
+                    _:
+                        "recv-err"
+
+                ReplyAndRestart(reply)
+            KeepaliveCount:
+                Reply(pings, pings.to_string())
+
+    on interval(Some(milliseconds(25))) = func(pings: Int) -> EventStep[Int]:
+        sent = conn.send(to_bytes("K"), seconds(1))
+
+        match conn.receive(seconds(1)):
+            Ok(Chunk(_)): Continue(pings + 1)
+            _: Restart
+
+
+func echo_connection(conn: Connection) -> Void:
+    while True:
+        match conn.receive(seconds(2)):
+            Ok(Chunk(data)):
+                match conn.send(data, seconds(2)):
+                    Ok(_): void
+                    Err(_): break
+            _:
+                break
+
+    void
+
+
+func run_echo_client(port: Int) -> Void:
+    out = match TcpEchoPool.start(
+        port,
+        pure func(_: ConnectError) -> String:
+            "connect-err"
+        ,
+        func(pool: TcpEchoPool) -> Result[String, String]:
+            r1 = pool
+                .call(SendText("hello"))
+                .get_or("none")
+
+            sleep(milliseconds(80))
+
+            pings = pool
+                .call(KeepaliveCount)
+                .get_or("0")
+
+            r2 = pool
+                .call(SendAndRestart("recycle"))
+                .get_or("none")
+
+            r3 = pool
+                .call(SendText("after"))
+                .get_or("none")
+
+            Ok("${r1}|pings>=1:${pings != "0"}|${r2}|${r3}")
+    ):
+        Ok(s): s
+        Err(e): e
+
+    print("tcp:${out}")
+
+
+func test_tcp_echo_service() -> Void:
+    res = listener_on_any_port(
+        LOOPBACK_IPV4,
+        pure func(_: ListenError) -> String:
+            "listen-err"
+        ,
+        func(listener: Listener) -> Result[Void, String]:
+            port = listener.local_port()
+
+            outcome = first:
+                serve(listener, 8, echo_connection)
+                run_echo_client(port)
+
+            Ok(void)
+    )
+
+    match res:
+        Ok(_): void
+        Err(e): print("tcp:${e}")
+
+
+union GenAction:
+    NextGen
+
+
+service GenCounter():
+    workers = 1
+    init = func(): 0
+
+    on action = func(n: Int, action: GenAction) -> ActionStep[Int, Int]:
+        Reply(n + 1, n + 1)
+
+
+union FileSvcErr:
+    DirErr(TemporaryDirectoryError)
+    WriteErr(WriteError)
+
+
+union FileAction:
+    WriteAndRestart(String)
+    WriteAndKeep(String)
+    SawFileOnInit
+
+
+record FileState {
+    gen: Int,
+    existed_on_init: Bool
+}
+
+
+service AtomicFileSvc(gen_counter: GenCounter, parent: Path, target: Path):
+    workers = 1
+    resource scratch = temporary_directory(parent, "svc-r-") else DirErr
+    resource writer = atomic_writer(target) else WriteErr
+
+    init = func() -> FileState:
+        g = gen_counter
+            .call(NextGen)
+            .get_or(0)
+
+        existed = read_text(target).is_ok()
+        { gen = g, existed_on_init = existed }
+
+    on action = func(state: FileState, action: FileAction) -> ActionStep[FileState, String]:
+        match action:
+            WriteAndRestart(text):
+                wrote = write_all(writer, to_bytes(text))
+                ReplyAndRestart("restarting:${state.gen}")
+            WriteAndKeep(text):
+                wrote = write_all(writer, to_bytes(text))
+                Reply(state, "kept:${state.gen}")
+            SawFileOnInit:
+                Reply(state, "${state.gen}:${state.existed_on_init}")
+
+
+func test_atomic_writer_unwind() -> String:
+    match "/tmp".to_path():
+        Err(_):
+            "bad-tmp"
+        Ok(tmp):
+            match temporary_directory(
+                tmp,
+                "blorp-svc-atomic-",
+                pure func(_: TemporaryDirectoryError) -> String:
+                    "outer-tmp-err"
+                ,
+                func(root: Path) -> Result[String, String]:
+                    match "published.txt".to_path():
+                        Err(_):
+                            Ok("bad-rel")
+                        Ok(rel):
+                            target = root.join(rel)
+
+                            res = GenCounter.start(func(gc: GenCounter) -> String:
+                                match AtomicFileSvc.start(
+                                    gc,
+                                    root,
+                                    target,
+                                    pure func(_: FileSvcErr) -> String:
+                                        "open-err"
+                                    ,
+                                    func(svc: AtomicFileSvc) -> Result[String, String]:
+                                        a1 = svc
+                                            .call(WriteAndRestart("partial-discarded"))
+                                            .get_or("none")
+
+                                        -- After ReplyAndRestart, attempt 1 unwound via Err so target must NOT exist on attempt 2's init!
+                                        a2 = svc
+                                            .call(SawFileOnInit)
+                                            .get_or("none")
+
+                                        a3 = svc
+                                            .call(WriteAndKeep("committed-clean"))
+                                            .get_or("none")
+
+                                        Ok("${a1}|${a2}|${a3}")
+                                ):
+                                    Ok(s): s
+                                    Err(e): e
+                            )
+
+                            final_text = read_text(target).get_or("missing")
+                            Ok("${res}|final=${final_text}")
+            ):
+                Ok(s): s
+                Err(e): e
+
+
+func main() -> Int:
+    allow Clock, Console, FileRead, FileWrite, Network:
+        test_tcp_echo_service()
+        print("atomic:${test_atomic_writer_unwind()}")
+
+    0

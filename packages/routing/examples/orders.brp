@@ -1,0 +1,187 @@
+---
+A routed server on this machine (127.0.0.1) only; run from a project whose
+`blorp.toml` declares `routing` as a dependency:
+
+    blorp run --program orders PORT
+
+It reads no file and stores no order: each route answers with what reached it.
+---
+import:
+    bytes: String methods
+    console/output: print_error
+    list: List methods
+    network/http:
+        GET,
+        POST,
+        OK,
+        CREATED,
+        BAD_REQUEST,
+        NOT_FOUND,
+        INTERNAL_SERVER_ERROR,
+        Field,
+        Response,
+        Status,
+        to_fields
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, serve_http_at
+    network/ip_address: LOOPBACK_IPV4
+    path: Path, SegmentError, join_segment, to_path
+    routing: Endpoint, Routed(Found, Answered), on, routed
+    string: String methods
+    url: from_query
+
+
+union Route:
+    Health
+    OrderList
+    OrderCreate
+    OrderShow(Int)
+    Search
+    Static(List[String])
+
+
+-- How many connections are served at once.
+private CONNECTION_LIMIT: Int = 16
+
+-- Where `/static/...` would read from, and the file a directory stands for.
+private STATIC_ROOT: String = "public"
+private INDEX_FILE: String = "index.html"
+
+private NOT_FOUND_PAGE: String = "<!doctype html><title>Not found</title><p>No such page."
+
+
+pure func endpoint_at(path: List[String]) -> Option[Endpoint[Route]]:
+    match path:
+        ["health"]:
+            Some(on(GET, Health))
+        ["orders"]:
+            Some(on(GET, OrderList).and_on(POST, OrderCreate))
+        ["orders", id]:
+            id
+                .parse_int()
+                .map(pure func(number: Int): on(GET, OrderShow(number)))
+        ["search"]:
+            Some(on(GET, Search))
+        ["static", ...rest]:
+            Some(on(GET, Static(rest)))
+        _:
+            None
+
+
+private func answer(request: Request) -> Response:
+    match request.routed(endpoint_at):
+        Found(Health):
+            reply(OK, "health")
+        Found(OrderList):
+            reply(OK, "order list")
+        Found(OrderCreate):
+            reply(CREATED, "order created")
+        Found(OrderShow(id)):
+            reply(OK, "order ${id}")
+        Found(Search):
+            search(request)
+        Found(Static(segments)):
+            static_file(segments)
+        Answered(response):
+            -- The other cases, 405 and 204, stay as they are, with their `Allow`.
+            if response.status == NOT_FOUND:
+                not_found_page(response)
+            else:
+                response
+
+
+private pure func search(request: Request) -> Response:
+    match from_query(request.head.target.query.get_or("")):
+        Ok(pairs):
+            terms = pairs.map(pure func(pair: (String, String)) -> String:
+                (name, value) = pair
+                "${name}=[${value}]"
+            )
+
+            reply(OK, "search ${terms.join(" ")}")
+        Err(error):
+            reply(BAD_REQUEST, "${error}")
+
+
+-- Each segment is joined on its own, so that none can add a directory level. A
+-- real handler must still think about links under `STATIC_ROOT`. Hidden files
+-- (`/static/.env`, `/static/.git/config`) reach the handler too, and would be
+-- served if `static_file` did not refuse a leading dot.
+private pure func file_under(base: Path, segments: List[String]) -> Result[Path, SegmentError]:
+    match segments:
+        []:
+            base.join_segment(INDEX_FILE)
+        [""]:
+            base.join_segment(INDEX_FILE)
+        [file]:
+            base.join_segment(file)
+        [first, ...rest]:
+            match base.join_segment(first):
+                Ok(below): file_under(below, rest)
+                Err(error): Err(error)
+
+
+private pure func is_hidden(segment: String) -> Bool:
+    segment.starts_with(".")
+
+
+private pure func static_file(segments: List[String]) -> Response:
+    if segments.any_match(is_hidden):
+        reply(NOT_FOUND, "hidden files are not served")
+    else:
+        match to_path(STATIC_ROOT):
+            Ok(root):
+                match file_under(root, segments):
+                    Ok(file): reply(OK, "would read ${file}")
+                    Err(error): reply(NOT_FOUND, "${error}")
+            Err(error):
+                reply(INTERNAL_SERVER_ERROR, "${error}")
+
+
+private pure func not_found_page(response: Response) -> Response:
+    { response |
+        fields = response.fields.concat(content_type("text/html")),
+        body = NOT_FOUND_PAGE.to_bytes()
+    }
+
+
+-- `to_fields` gives `None` only for a name or value a header cannot hold, and
+-- every `media_type` here is a literal that it can.
+private pure func content_type(media_type: String) -> List[Field]:
+    to_fields([("content-type", media_type)]).get_or([])
+
+
+private pure func reply(status: Status, text: String) -> Response:
+    { status = status, fields = content_type("text/plain"), body = "${text}\n".to_bytes() }
+
+
+private func main(args: List[String]) -> Int:
+    allow Console, Network(network/tcp.listener), Clock:
+        serve(args)
+
+
+private func serve(args: List[String]) -> Int:
+    match args:
+        [_, port_text]:
+            match port_text.parse_int():
+                Some(port):
+                    match serve_http_at(
+                        LOOPBACK_IPV4,
+                        port,
+                        CONNECTION_LIMIT,
+                        DEFAULT_SERVER_SETTINGS,
+                        answer
+                    ):
+                        Ok(_):
+                            0
+                        Err(error):
+                            print_error("cannot listen: ${error}")
+                            1
+                None:
+                    usage()
+        _:
+            usage()
+
+
+private func usage() -> Int:
+    print_error("usage: orders PORT")
+    2

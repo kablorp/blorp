@@ -1,0 +1,160 @@
+-- What SHA-1 and SHA-256 share (FIPS 180-4): a message read as 64-byte blocks
+-- of big-endian 32-bit words, its padding, and the digest's bytes. Internal, and
+-- not API. The ciphers that TLS is made of use `same_bytes` too, and
+-- `word_le_at` and `WORD_MASK` for words held in Ints whose bits above the low
+-- 32 are zero.
+import:
+    _base: Int, UInt8, UInt32, List, Bool(False), Bitwise
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    uint32: UInt32 methods
+    uint8: UInt8 methods
+
+
+BLOCK_BYTES: Int = 64
+BLOCK_WORDS: Int = 16
+-- An index into the last 16 words of a message schedule is a word's number
+-- modulo 16 (FIPS 180-4, 6.1.3's MASK). `%` costs over a tenth more instructions.
+SCHEDULE_MASK: Int = 15
+private WORD_BYTES: Int = 4
+WORD_MASK: Int = 0xFFFF_FFFF
+private BYTE_BITS: Int = 8
+-- The bit after the message (FIPS 180-4, 5.1.1).
+private END_MARKER: UInt8 = 128
+-- The message's length in bits fills a block's last 8 bytes, so its data and
+-- the marker end within 56.
+private LENGTH_BYTES: Int = 8
+
+
+-- FIPS 180-4, 4.1.1 and 4.1.2: each bit of `y` where `x` has a 1, and of `z`
+-- where it has a 0.
+pure func choice(x: UInt32, y: UInt32, z: UInt32) -> UInt32:
+    x
+        .bit_and(y)
+        .bit_xor(
+            x
+                .bit_not()
+                .bit_and(z)
+        )
+
+
+-- FIPS 180-4, 4.1.1 to 4.1.3: each bit set in at least two of the three.
+-- Generic because SHA-512's words are Ints.
+pure func majority[word: Bitwise](x: word, y: word, z: word) -> word:
+    x
+        .bit_and(y)
+        .bit_xor(x.bit_and(z))
+        .bit_xor(y.bit_and(z))
+
+
+-- The block's 16 big-endian words, in the 64 bytes from `offset`.
+pure func block_at(values: List[UInt8], offset: Int) -> List[UInt32]:
+    var words: List[UInt32] = repeat(0, BLOCK_WORDS)
+
+    for place in 0..BLOCK_WORDS:
+        var word: UInt32 = 0
+
+        for index in 0..WORD_BYTES:
+            word = word
+                .shift_left(BYTE_BITS)
+                .bit_or(
+                    values
+                        .get_or(offset + place * WORD_BYTES + index, 0)
+                        .to_uint32()
+                )
+
+        words = words.set(place, word)
+
+    words
+
+
+-- The little-endian word in the four bytes from `offset`, as ChaCha20 and AES
+-- read them.
+pure func word_le_at(values: List[UInt8], offset: Int) -> Int:
+    values
+        .get_or(offset, 0)
+        .to_int()
+        .bit_or(
+            values
+                .get_or(offset + 1, 0)
+                .to_int()
+                .shift_left(8)
+        )
+        .bit_or(
+            values
+                .get_or(offset + 2, 0)
+                .to_int()
+                .shift_left(16)
+        )
+        .bit_or(
+            values
+                .get_or(offset + 3, 0)
+                .to_int()
+                .shift_left(24)
+        )
+
+
+-- The words' bytes, each word big-endian.
+pure func word_bytes(words: List[UInt32]) -> Bytes:
+    var values: List[UInt8] = []
+
+    for word in words:
+        for place in 1..WORD_BYTES + 1:
+            values = values.append(
+                word
+                    .shift_right((WORD_BYTES - place) * BYTE_BITS)
+                    .wrapped_to_uint8()
+            )
+
+    from_list(values)
+
+
+-- The message's bytes past its whole blocks, then the padding: the end
+-- marker, zeros, and the message's length in bits, big-endian. One block, or
+-- two when the rest leaves no room for the length. The length counts `earlier`
+-- too, the bytes of the whole blocks hashed before `values`.
+pure func last_blocks(values: List[UInt8], earlier: Int) -> List[UInt8]:
+    count = values.length()
+
+    var tail = values
+        .slice(count - count % BLOCK_BYTES, count)
+        .append(END_MARKER)
+
+    while tail.length() % BLOCK_BYTES != BLOCK_BYTES - LENGTH_BYTES:
+        tail = tail.append(0)
+
+    -- Lengths wrap modulo 2^64, as FIPS 180-4 allows a message below 2^64 bits.
+    bits = (earlier + count) * BYTE_BITS
+
+    for place in 1..LENGTH_BYTES + 1:
+        tail = tail.append(
+            bits
+                .shift_right((LENGTH_BYTES - place) * BYTE_BITS)
+                .wrapped_to_uint8()
+        )
+
+    tail
+
+
+-- Whether the two are the same bytes, comparing every byte whatever the first
+-- difference, so that by intent the time taken says nothing about where they
+-- differ; a C compiler is not bound to keep it so. Lengths are public, so
+-- different lengths return at once.
+pure func same_bytes(left: Bytes, right: Bytes) -> Bool:
+    left_values = left.to_list()
+    right_values = right.to_list()
+
+    if left_values.length() != right_values.length():
+        False
+    else:
+        var difference: UInt8 = 0
+
+        for index in 0..left_values.length():
+            difference = difference.bit_or(
+                left_values
+                    .get_or(index, 0)
+                    .bit_xor(right_values.get_or(index, 0))
+            )
+
+        difference == 0

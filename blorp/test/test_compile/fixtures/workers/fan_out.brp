@@ -1,0 +1,204 @@
+-- Consolidated `WorkerGroup` fan-out tests under simulated clocks:
+-- order preservation, captured & closure callbacks, limits <= 1 and > 1,
+-- nested groups, shared-group concurrent `map` at limits 1 and 2, and
+-- pre-/mid-cancelled `map` and `each` running with `cancelled() == True`.
+import:
+    first: First(Finished, Timeout), cancelled, simulate
+    time: milliseconds, sleep
+    workers: WorkerGroup, each, map, workers
+
+
+record Op {
+    call: (Int) -> Int
+}
+
+
+func nap_double(ms: Int) -> Int:
+    sleep(milliseconds(ms))
+    print("done ${ms}")
+    ms * 2
+
+
+func nap_tag(ms: Int) -> String:
+    sleep(milliseconds(ms))
+    "${ms}"
+
+
+func nap_start_done(ms: Int) -> Int:
+    print("start ${ms}")
+    sleep(milliseconds(ms))
+    print("done ${ms}")
+    ms
+
+
+func nap_void(ms: Int) -> Void:
+    sleep(milliseconds(ms))
+    void
+
+
+func nap_add(x: Int) -> Int:
+    sleep(milliseconds(x))
+    x + 1
+
+
+func run_pre_cancelled() -> Void:
+    sleep(milliseconds(10))
+
+    pre_map = workers(2, func(group: WorkerGroup) -> List[String]:
+        group.map([1, 2, 3, 4], func(n: Int) -> String:
+            "${n}:${cancelled()}"
+        )
+    )
+
+    print("pre-map:${pre_map.join(" ")}")
+
+    workers(2, func(group: WorkerGroup) -> Void:
+        group.each([1, 2], func(_: Int) -> Void:
+            if cancelled():
+                print("pre-each:cancelled")
+            else:
+                print("pre-each:ran")
+        )
+    )
+
+
+func run_mid_cancelled() -> Void:
+    mid_map = workers(1, func(group: WorkerGroup) -> List[String]:
+        group.map([10, 30, 20, 5], func(ms: Int) -> String:
+            sleep(milliseconds(ms))
+            "${ms}:${cancelled()}"
+        )
+    )
+
+    print("mid-map:${mid_map.join(" ")}")
+
+
+func main() -> Int:
+    allow Clock, Console:
+        -- 1. Order, captures, stored closures, empty list, Void result.
+        simulate(1, func() -> Void:
+            out = workers(4, func(group: WorkerGroup) -> List[Int]:
+                group.map([40, 10, 30, 20], nap_double)
+            )
+
+            print("first:${out.map(pure func(n: Int) -> String: n.to_string()).join(" ")}")
+
+            prefix = "v:" + ""
+
+            tagged = workers(3, func(group: WorkerGroup) -> List[String]:
+                group.map([30, 10, 20], func(ms: Int) -> String:
+                    "${prefix}${nap_tag(ms)}"
+                )
+            )
+
+            print("captured:${tagged.join(" ")}")
+
+            op: Op = { call = nap_add }
+
+            closed = workers(2, func(group: WorkerGroup) -> List[Int]:
+                group.map([20, 10], op.call)
+            )
+
+            print("closed:${closed.map(pure func(n: Int) -> String: n.to_string()).join(" ")}")
+
+            empty_list: List[Int] = []
+
+            empty = workers(4, func(group: WorkerGroup) -> List[Int]:
+                group.map(empty_list, nap_double)
+            )
+
+            voids = workers(2, func(group: WorkerGroup) -> List[Void]:
+                group.map([10, 5, 15], nap_void)
+            )
+
+            print("empty:${empty.length()}")
+            print("voids:${voids.length()}")
+        )
+
+        -- 2. Limit 1 sequential vs limit 2 bounded vs limits <= 0 clamped to 1.
+        simulate(2, func() -> Void:
+            one = workers(1, func(group: WorkerGroup) -> List[Int]:
+                group.map([30, 10, 20], nap_start_done)
+            )
+
+            two = workers(2, func(group: WorkerGroup) -> List[String]:
+                group.map([30, 10, 20, 20], nap_tag)
+            )
+
+            zero = workers(0, func(group: WorkerGroup) -> List[Int]:
+                group.map([20, 10], nap_start_done)
+            )
+
+            neg = workers(-5, func(group: WorkerGroup) -> List[Int]:
+                group.map([15, 5], nap_start_done)
+            )
+
+            workers(0, func(group: WorkerGroup) -> Void:
+                group.each([10, 5], func(ms: Int) -> Void:
+                    sleep(milliseconds(ms))
+                    print("each ${ms}")
+                )
+            )
+
+            print("one:${one.map(pure func(n: Int) -> String: n.to_string()).join(" ")}")
+            print("two:${two.join(" ")}")
+            print("zero:${zero.map(pure func(n: Int) -> String: n.to_string()).join(" ")}")
+            print("neg:${neg.map(pure func(n: Int) -> String: n.to_string()).join(" ")}")
+        )
+
+        -- 3. Nested workers inside a worker task, and two concurrent maps
+        --    sharing one group at limit = 1 and limit = 2 (no hold-and-wait deadlock).
+        simulate(3, func() -> Void:
+            nested = workers(2, func(outer: WorkerGroup) -> List[String]:
+                outer.map([1, 2, 3], func(row: Int) -> String:
+                    inner = workers(2, func(sub: WorkerGroup) -> List[String]:
+                        sub.map([30, 10, 20], func(ms: Int) -> String:
+                            "${row}:${nap_tag(ms)}"
+                        )
+                    )
+
+                    inner.join(" ")
+                )
+            )
+
+            print("nested:${nested.join(" | ")}")
+
+            shared1 = workers(1, func(group: WorkerGroup) -> String:
+                concurrent:
+                    a = group.map([5, 10, 15], nap_add)
+                    b = group.map([1, 2, 3], nap_add)
+
+                "${a.length()}:${b.length()}"
+            )
+
+            shared2 = workers(2, func(group: WorkerGroup) -> String:
+                concurrent:
+                    a = group.map([5, 10, 15, 20], nap_add)
+                    b = group.map([1, 2, 3, 4], nap_add)
+
+                "${a.length()}:${b.length()}"
+            )
+
+            print("shared:${shared1} ${shared2}")
+        )
+
+        -- 4. Cancellation: pre-cancelled and mid-cancelled map/each see cancelled() == True.
+        simulate(4, func() -> Void:
+            r1 = first:
+                timeout(milliseconds(5))
+                run_pre_cancelled()
+
+            match r1:
+                Timeout: void
+                Finished(_): print("pre:unexpected")
+
+            r2 = first:
+                timeout(milliseconds(15))
+                run_mid_cancelled()
+
+            match r2:
+                Timeout: print("mid-map:timeout")
+                Finished(_): print("mid-map:finished")
+        )
+
+    0

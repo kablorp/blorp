@@ -1,0 +1,1207 @@
+---
+Unit tests for the `yaml` package: `YamlNumber`, getters/lookups, Core Schema
+and custom tags, anchors/aliases/DoS caps, canonical duplicate keys, streams,
+error offsets/wordings, nesting bounds, and `render`/`render_documents`
+round-trips.
+---
+import:
+    float64: float_from_bits
+    int64: INT_MAX, INT_MIN
+    string: from_codepoint
+    yaml:
+        MAX_ALIAS_NODES,
+        MAX_NESTING_DEPTH,
+        ParseError,
+        ParseErrorKind(
+            CyclicAlias,
+            DuplicateKey,
+            DuplicateNodeProperty,
+            ExpectedDocumentStart,
+            ExpectedEscape,
+            ExpectedFlowDelimiter,
+            ExpectedHexDigits,
+            ExpectedValue,
+            InvalidAnchor,
+            InvalidBlockScalarHeader,
+            InvalidBlockScalarIndentation,
+            InvalidCharacter,
+            InvalidDirective,
+            InvalidIndentation,
+            InvalidNumber,
+            InvalidSimpleKey,
+            InvalidTabIndentation,
+            InvalidTag,
+            InvalidTagValue,
+            InvalidUnicodeScalar,
+            MultipleDocuments,
+            TooDeep,
+            TooManyAliasNodes,
+            TrailingData,
+            UnclosedString,
+            UnknownAlias
+        ),
+        Yaml(Boolean, Mapping, Null, Number, Sequence, Tagged, Text),
+        YamlNumber,
+        floating,
+        get_boolean,
+        get_entry,
+        get_field,
+        get_mapping,
+        get_number,
+        get_sequence,
+        get_tagged,
+        get_text,
+        integer,
+        number,
+        number_float,
+        number_int,
+        number_is_integer,
+        number_text,
+        parse,
+        parse_documents,
+        render,
+        render_documents
+
+
+private POS_INF_BITS: Int = 9218868437227405312
+private NEG_INF_BITS: Int = -4503599627370496
+private QNAN_BITS: Int = 9221120237041090560
+private DBL_MAX_BITS: Int = 9218868437227405311
+
+
+private pure func repeat_text(piece: String, count: Int) -> String:
+    var out = ""
+
+    for _ in 0..count:
+        out = out + piece
+
+    out
+
+
+private pure func rejects(
+    source: String,
+    expected_offset: Int,
+    expected_kind: ParseErrorKind
+) -> Bool:
+    match parse(source):
+        Err(err): (err.offset == expected_offset).and(err.kind == expected_kind)
+        Ok(_): False
+
+
+private pure func rejects_docs(
+    source: String,
+    expected_offset: Int,
+    expected_kind: ParseErrorKind
+) -> Bool:
+    match parse_documents(source):
+        Err(err): (err.offset == expected_offset).and(err.kind == expected_kind)
+        Ok(_): False
+
+
+private pure func ok_num(text: String) -> YamlNumber:
+    match number(text):
+        Ok(n): n
+        Err(_): integer(0)
+
+
+pure test "YamlNumber validates Core Schema spellings and preserves kind":
+    int_cases = ["0", "-0", "+0", "42", "-99", "007", "0o0", "0o755", "0x0", "0x10", "0xDEADBEEF"]
+
+    for text in int_cases:
+        match number(text):
+            Ok(n):
+                assert number_is_integer(n)
+                assert number_text(n) == text
+                assert n.to_string() == text
+            Err(err):
+                assert False, "expected valid int ${text}, got ${err}"
+
+    float_cases = [
+        "1.5",
+        "-0.0",
+        ".5",
+        "+.5",
+        "-.5",
+        "12.",
+        "12.e3",
+        "1e20",
+        "1E-5",
+        ".inf",
+        ".Inf",
+        ".INF",
+        "+.inf",
+        "+.Inf",
+        "+.INF",
+        "-.inf",
+        "-.Inf",
+        "-.INF",
+        ".nan",
+        ".NaN",
+        ".NAN"
+    ]
+
+    for text in float_cases:
+        match number(text):
+            Ok(n):
+                assert number_is_integer(n).not()
+                assert number_text(n) == text
+            Err(err):
+                assert False, "expected valid float ${text}, got ${err}"
+
+
+pure test "YamlNumber rejects invalid spellings with exact code-point offsets":
+    bad_cases: List[(String, Int)] = [
+        ("", 0),
+        (" ", 0),
+        ("12 ", 2),
+        ("abc", 0),
+        ("1.2.3", 3),
+        ("0x", 2),
+        ("0o", 2),
+        ("0x1g", 3),
+        ("0o8", 2),
+        ("-0x10", 2),
+        ("-0o10", 2),
+        ("1e", 2),
+        ("1e+", 3),
+        ("+", 1),
+        (".", 1),
+        (".inff", 1),
+        ("0x1é", 3),
+        ("é1", 0)
+    ]
+
+    for (text, expected_offset) in bad_cases:
+        match number(text):
+            Err(err):
+                assert err.kind == InvalidNumber, "wrong kind for ${text}"
+                assert err.offset == expected_offset, "wrong offset for ${text}: got ${err.offset}"
+            Ok(_):
+                assert False, "expected InvalidNumber for ${text}"
+
+
+pure test "integer and floating constructors handle finite, zero, exponential, and special values":
+    assert number_text(integer(0)) == "0"
+    assert number_text(integer(INT_MIN)) == "-9223372036854775808"
+    assert number_text(integer(INT_MAX)) == "9223372036854775807"
+    assert number_is_integer(integer(42))
+
+    assert number_text(floating(1.0)) == "1.0"
+    assert number_text(floating(-0.0)) == "-0.0"
+    assert number_text(floating(1.5)) == "1.5"
+    big = floating(1e20)
+    assert number_is_integer(big).not()
+
+    assert number_text(big)
+        .ends_with(".0")
+        .not()
+
+    assert number_text(floating(float_from_bits(POS_INF_BITS))) == ".inf"
+    assert number_text(floating(float_from_bits(NEG_INF_BITS))) == "-.inf"
+    assert number_text(floating(float_from_bits(QNAN_BITS))) == ".nan"
+
+
+pure test "number_int converts exact Int64 integers and rejects floats and overflows":
+    assert number_int(ok_num("0")) == Some(0)
+    assert number_int(ok_num("-0")) == Some(0)
+    assert number_int(ok_num("007")) == Some(7)
+    assert number_int(ok_num("+42")) == Some(42)
+    assert number_int(ok_num("0o755")) == Some(493)
+    assert number_int(ok_num("0x10")) == Some(16)
+    assert number_int(ok_num("9223372036854775807")) == Some(INT_MAX)
+    assert number_int(ok_num("-9223372036854775808")) == Some(INT_MIN)
+    assert number_int(ok_num("0x7fffffffffffffff")) == Some(INT_MAX)
+    assert number_int(ok_num("9223372036854775808")) == None
+    assert number_int(ok_num("-9223372036854775809")) == None
+    assert number_int(ok_num("0x8000000000000000")) == None
+    assert number_int(ok_num("1.0")) == None
+    assert number_int(ok_num("1e3")) == None
+
+    -- Explicit `!!float "42"` keeps FloatLexeme kind, so number_int returns None.
+    match parse("!!float \"42\""):
+        Ok(Number(n)):
+            assert number_is_integer(n).not()
+            assert number_text(n) == "42"
+            assert number_int(n) == None
+            assert number_float(n) == Some(42.0)
+        _:
+            assert False, "expected FloatLexeme for !!float \"42\""
+
+
+pure test "number_float handles leading/trailing dots, specials, overflow, and exact IEEE 754 0x/0o":
+    assert number_float(ok_num(".5")) == Some(0.5)
+    assert number_float(ok_num("+.5")) == Some(0.5)
+    assert number_float(ok_num("-.5")) == Some(-0.5)
+    assert number_float(ok_num("12.")) == Some(12.0)
+    assert number_float(ok_num("12.e3")) == Some(12000.0)
+    assert number_float(ok_num("1e400")) == None
+
+    match number_float(ok_num(".inf")):
+        Some(f):
+            assert f
+                .is_finite()
+                .not()
+                .and(f > 0.0)
+        None:
+            assert False
+
+    match number_float(ok_num("-.INF")):
+        Some(f):
+            assert f
+                .is_finite()
+                .not()
+                .and(f < 0.0)
+        None:
+            assert False
+
+    match number_float(ok_num(".NaN")):
+        Some(f): assert f.is_nan()
+        None: assert False
+
+    -- Leading zeros in 0x/0o must not falsely overflow.
+    many_zeros = "0x" + repeat_text("0", 300) + "1"
+    assert number_float(ok_num(many_zeros)) == Some(1.0)
+    many_oct_zeros = "0o" + repeat_text("0", 400) + "7"
+    assert number_float(ok_num(many_oct_zeros)) == Some(7.0)
+
+    -- Exact IEEE 754 binary64 boundary for 0x:
+    -- DBL_MAX = 2^1024 - 2^971 = 0xfffffffffffff8 * 16^242
+    -- 2^1024 - 2^970 - 1       = 0xfffffffffffffb + 242 'f's  (rounds down to DBL_MAX)
+    -- 2^1024 - 2^970           = 0xfffffffffffffc + 242 '0's  (halfway tie-to-even -> 2^1024 overflow)
+    dbl_max = float_from_bits(DBL_MAX_BITS)
+    hex_dbl_max = "0xfffffffffffff8" + repeat_text("0", 242)
+    hex_below_cutoff = "0xfffffffffffffb" + repeat_text("f", 242)
+    hex_at_cutoff = "0xfffffffffffffc" + repeat_text("0", 242)
+    assert number_float(ok_num(hex_dbl_max)) == Some(dbl_max)
+    assert number_float(ok_num(hex_below_cutoff)) == Some(dbl_max)
+    assert number_float(ok_num(hex_at_cutoff)) == None
+
+    -- Same exact cutoff in octal (1024 bits = 1 + 341 * 3 bits):
+    -- DBL_MAX        = 2^1024 - 2^971 = 0o1 + 17*'7' + '4' + 323*'0'
+    -- 2^1024 - 2^970 - 1              = 0o1 + 17*'7' + '5' + 323*'7' (rounds down to DBL_MAX)
+    -- 2^1024 - 2^970                  = 0o1 + 17*'7' + '6' + 323*'0' (halfway tie -> overflow)
+    oct_dbl_max = "0o1777777777777777774" + repeat_text("0", 323)
+    oct_below = "0o1777777777777777775" + repeat_text("7", 323)
+    oct_cutoff = "0o1777777777777777776" + repeat_text("0", 323)
+    assert number_float(ok_num(oct_dbl_max)) == Some(dbl_max)
+    assert number_float(ok_num(oct_below)) == Some(dbl_max)
+    assert number_float(ok_num(oct_cutoff)) == None
+
+
+pure test "YamlNumber Equatable and Hashable distinguish kind and exact spelling":
+    int_42 = ok_num("42")
+    hex_16 = ok_num("0x10")
+    dec_16 = ok_num("16")
+    nan_low = ok_num(".nan")
+    nan_mix = ok_num(".NaN")
+
+    assert hex_16 != dec_16
+    assert nan_low == ok_num(".nan")
+    assert nan_low != nan_mix
+
+    match parse("!!float \"42\""):
+        Ok(Number(flt_42)):
+            assert int_42 != flt_42
+            var map: Dict[YamlNumber, String] = {}
+            map = map.set(int_42, "int")
+            map = map.set(flt_42, "float")
+            assert map.get(int_42) == Some("int")
+            assert map.get(flt_42) == Some("float")
+        _:
+            assert False
+
+
+pure test "getters are non-converting and get_field vs canonical get_entry match contract":
+    src = "flag: true\ncount: 0x10\nratio: 1e0\nname: web\nempty: null\nitems: [1, 2]\ntagged: !Ref svc\n? { b: 2, a: 1 }\n: complex\n"
+
+    match parse(src):
+        Err(err):
+            assert False, "unexpected error: ${err}"
+        Ok(doc):
+            assert doc.get_boolean() == None
+            assert doc.get_number() == None
+            assert doc.get_text() == None
+            assert doc.get_sequence() == None
+            assert doc.get_tagged() == None
+
+            assert doc
+                .get_mapping()
+                .is_some()
+
+            assert (
+                doc
+                    .get_field("flag")
+                    .and_then(get_boolean)
+                == Some(True)
+            )
+
+            assert (
+                doc
+                    .get_field("flag")
+                    .and_then(get_text)
+                == None
+            )
+
+            assert (
+                doc
+                    .get_field("count")
+                    .and_then(get_number)
+                == Some(ok_num("0x10"))
+            )
+
+            assert (
+                doc
+                    .get_field("name")
+                    .and_then(get_text)
+                == Some("web")
+            )
+
+            assert doc.get_field("empty") == Some(Null)
+            assert doc.get_field("missing") == None
+
+            assert (
+                doc
+                    .get_field("items")
+                    .and_then(get_sequence)
+                    .map(pure func(xs) -> Int:
+                        xs.length()
+                    )
+                == Some(2)
+            )
+
+            assert (
+                doc
+                    .get_field("tagged")
+                    .and_then(get_tagged)
+                == Some(("!Ref", Text("svc")))
+            )
+
+            assert Null.get_field("a") == None
+            assert Null.get_entry(Text("a")) == None
+
+            -- Canonical get_entry lookup across integer radices, float spellings, and unordered maps.
+            assert (
+                parse("{ 0x10: hex, 1e0: flt }").map(
+                    pure func(m) -> (Option[Yaml], Option[Yaml], Option[Yaml]):
+                        (
+                            m.get_entry(Number(integer(16))),
+                            m.get_entry(Number(floating(1.0))),
+                            m.get_entry(Number(integer(1)))
+                        )
+                )
+                == Ok((Some(Text("hex")), Some(Text("flt")), None))
+            )
+
+            complex_key: Yaml = Mapping([
+                (Text("a"), Number(integer(1))),
+                (Text("b"), Number(integer(2)))
+            ])
+
+            assert doc.get_entry(complex_key) == Some(Text("complex"))
+
+
+pure test "Core Schema resolution rejects YAML 1.1 quirks and handles explicit and custom tags":
+    -- YAML 1.1 values remain plain strings (and 0777 is decimal 777).
+    assert (
+        parse("[yes, no, on, off, y, n, 0777, '<<', <<, 2026-12-31]")
+        == Ok(
+            Sequence([
+                Text("yes"),
+                Text("no"),
+                Text("on"),
+                Text("off"),
+                Text("y"),
+                Text("n"),
+                Number(ok_num("0777")),
+                Text("<<"),
+                Text("<<"),
+                Text("2026-12-31")
+            ])
+        )
+    )
+
+    -- Non-specific `!` forces strings for scalars and keeps collections.
+    assert (
+        parse("[! 42, ! true, ! null, ! [1], ! {a: 1}]")
+        == Ok(
+            Sequence([
+                Text("42"),
+                Text("true"),
+                Text("null"),
+                Sequence([Number(ok_num("1"))]),
+                Mapping([(Text("a"), Number(ok_num("1")))])
+            ])
+        )
+    )
+
+    -- Explicit core tags validate strictly.
+    assert (
+        parse("[!!str 42, !!int \"0x10\", !!null \"~\", !!bool \"TRUE\", !!seq [1], !!map {a: 1}]")
+        == Ok(
+            Sequence([
+                Text("42"),
+                Number(ok_num("0x10")),
+                Null,
+                Boolean(True),
+                Sequence([Number(ok_num("1"))]),
+                Mapping([(Text("a"), Number(ok_num("1")))])
+            ])
+        )
+    )
+
+    assert rejects("!!int \"abc\"", 0, InvalidTagValue)
+    assert rejects("!!bool \"yes\"", 0, InvalidTagValue)
+    assert rejects("!!float \"0x10\"", 0, InvalidTagValue)
+    assert rejects("!!null \"foo\"", 0, InvalidTagValue)
+    assert rejects("!!str [1]", 0, InvalidTagValue)
+    assert rejects("!!seq {a: 1}", 0, InvalidTagValue)
+    assert rejects("!!map 42", 0, InvalidTagValue)
+    assert rejects("!!int [1]", 0, InvalidTagValue)
+
+    -- Custom local, %TAG, %TAG !! override, verbatim %21 preservation, and shorthand %XX decoding.
+    assert parse("!custom 42") == Ok(Tagged("!custom", Text("42")))
+
+    assert (
+        parse("%TAG !e! tag:example.com,2000:\n---\n!e!widget [1]")
+        == Ok(Tagged("tag:example.com,2000:widget", Sequence([Number(ok_num("1"))])))
+    )
+
+    assert (
+        parse("%TAG !! tag:example.com,2000:\n---\n!!int 42")
+        == Ok(Tagged("tag:example.com,2000:int", Text("42")))
+    )
+
+    assert (
+        parse("!<tag:example.com,2000:a%21b> x")
+        == Ok(Tagged("tag:example.com,2000:a%21b", Text("x")))
+    )
+
+    assert parse("!a%21b x") == Ok(Tagged("!a!b", Text("x")))
+    assert parse("!a%C3%A9 x") == Ok(Tagged("!aé", Text("x")))
+
+    assert rejects("!<!> x", 0, InvalidTag)
+    assert rejects("!<> x", 0, InvalidTag)
+    assert rejects("!<tag:example.com%ZZ> x", 17, InvalidTag)
+    assert rejects("!<tag:example.com%> x", 17, InvalidTag)
+    assert rejects("!a%FF x", 0, InvalidTag)
+    assert rejects("!a%2 x", 2, InvalidTag)
+    assert rejects("!u!foo x", 0, InvalidTag)
+
+
+pure test "anchors, redefinitions, document scoping, cycles, and alias bombs":
+    assert (
+        parse("- &a [1, 2]\n- *a\n")
+        == Ok(
+            Sequence([
+                Sequence([Number(ok_num("1")), Number(ok_num("2"))]),
+                Sequence([Number(ok_num("1")), Number(ok_num("2"))])
+            ])
+        )
+    )
+
+    -- Redefinition and nested redefinition `&a [&a 1, *a]` (outer exit must not clobber inner).
+    assert (
+        parse("[&a 1, &a 2, *a]")
+        == Ok(Sequence([Number(ok_num("1")), Number(ok_num("2")), Number(ok_num("2"))]))
+    )
+
+    assert parse("&a [&a 1, *a]") == Ok(Sequence([Number(ok_num("1")), Number(ok_num("1"))]))
+
+    assert (
+        parse("[&a [&a 1, *a], *a]")
+        == Ok(Sequence([Sequence([Number(ok_num("1")), Number(ok_num("1"))]), Number(ok_num("1"))]))
+    )
+
+    -- Document boundary clears anchors.
+    assert rejects_docs("&a 1\n---\n*a", 9, UnknownAlias)
+    assert rejects("*missing", 0, UnknownAlias)
+    assert rejects("&a [*a]", 4, CyclicAlias)
+    assert rejects("&a [1, &b [*a]]", 11, CyclicAlias)
+    assert rejects("[&a [1], &a [*a]]", 13, CyclicAlias)
+
+    -- Single-document billion-laughs bomb hits MAX_ALIAS_NODES cleanly.
+    bomb = "a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\nf: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e,*e]\ng: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f,*f]\n"
+
+    match parse(bomb):
+        Err(err): assert err.kind == TooManyAliasNodes
+        Ok(_): assert False, "expected TooManyAliasNodes"
+
+    -- Multi-document bomb: each doc uses ~250k alias nodes, 5 docs exceed 1_000_000 stream-wide.
+    doc_chunk = "---\na: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\nf: [*e,*e,*e]\n"
+    multi_bomb = repeat_text(doc_chunk, 5)
+
+    match parse_documents(multi_bomb):
+        Err(err): assert err.kind == TooManyAliasNodes
+        Ok(_): assert False, "expected stream-wide TooManyAliasNodes"
+
+    -- Alias-amplified depth beyond MAX_NESTING_DEPTH fails with TooDeep.
+    deep_260 = repeat_text("[", 260) + "1" + repeat_text("]", 260)
+
+    alias_deep = (
+        "a: &a "
+        + deep_260
+        + "\nb: "
+        + repeat_text("[", 260)
+        + "*a"
+        + repeat_text("]", 260)
+    )
+
+    match parse(alias_deep):
+        Err(err): assert err.kind == TooDeep
+        Ok(_): assert False, "expected alias-amplified TooDeep"
+
+    -- Nested mapping keys reusing a large alias use cached O(1) canonical_hash.
+    nested_key_src = "a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nm:\n  ? [1, *c]\n  : x\n  ? [2, *c]\n  : y\n"
+    assert parse(nested_key_src).is_ok()
+
+
+pure test "canonical duplicate keys are rejected and distinct tags are accepted":
+    dup_cases: List[String] = [
+        "{ a: 1, \"a\": 2 }",
+        "{ null: 1, ~: 2 }",
+        "{ true: 1, TRUE: 2 }",
+        "{ 16: 1, 0x10: 2 }",
+        "{ +16: 1, 0o20: 2 }",
+        "{ -0: 1, 0: 2 }",
+        "{ 18446744073709551616: 1, 0x10000000000000000: 2 }",
+        "{ 18446744073709551616: 1, 0o2000000000000000000000: 2 }",
+        "{ 1.0: 1, 1.00: 2 }",
+        "{ 1.0: 1, 1e0: 2 }",
+        "{ -0.0: 1, 0.0: 2 }",
+        "{ 0e99999999999999999999: 1, 0.0: 2 }",
+        "{ 1e9223372036854775807: 1, 10e9223372036854775806: 2 }",
+        "{ .nan: 1, .NaN: 2 }",
+        "{ .inf: 1, +.INF: 2 }",
+        "{ -.inf: 1, -.INF: 2 }",
+        "? { a: 1, b: 2 }\n: first\n? { b: 2, a: 1 }\n: second\n",
+        "{ !t a: 1, !t a: 2 }"
+    ]
+
+    for src in dup_cases:
+        match parse(src):
+            Err(err):
+                assert err.kind == DuplicateKey, "expected DuplicateKey for ${src}, got ${err}"
+            Ok(_):
+                assert False, "expected DuplicateKey for ${src}"
+
+    -- Large >8-entry unordered mapping key duplicate (exercises bucketed comparison).
+    large_dup = "? { k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9 }\n: a\n? { k9: 9, k8: 8, k7: 7, k6: 6, k5: 5, k4: 4, k3: 3, k2: 2, k1: 1, k0: 0 }\n: b\n"
+
+    match parse(large_dup):
+        Err(err): assert err.kind == DuplicateKey
+        Ok(_): assert False, "expected DuplicateKey for 10-entry mapping key"
+
+    -- Distinct tags/kinds do NOT collide.
+    assert parse("{ 1: a, 1.0: b, \"1\": c }").is_ok()
+    assert parse("{ 1: a, !!float \"1\": b }").is_ok()
+    assert parse("{ !t a: 1, a: 2 }").is_ok()
+    assert parse("{ true: 1, \"true\": 2, null: 3, \"null\": 4 }").is_ok()
+    assert parse("{ .inf: 1, -.inf: 2, .nan: 3 }").is_ok()
+
+
+pure test "empty, comment-only, bare-end, and multi-document streams match contract":
+    assert parse("") == Ok(Null)
+    assert parse("   \n# just a comment\n") == Ok(Null)
+    assert parse("...") == Ok(Null)
+    assert parse("---\n...") == Ok(Null)
+
+    assert parse_documents("") == Ok([])
+    assert parse_documents("  # comment\n") == Ok([])
+    assert parse_documents("...") == Ok([])
+    assert parse_documents("---") == Ok([Null])
+    assert parse_documents("---\n---") == Ok([Null, Null])
+    assert parse_documents("a\n---\nb\n...\nc") == Ok([Text("a"), Text("b"), Text("c")])
+    assert rejects("a\n---\nb", 2, MultipleDocuments)
+
+
+pure test "MAX_NESTING_DEPTH accepts 512 and rejects 513 for sequences, mappings, and tagged lists":
+    -- Flow sequence 512 vs 513
+    assert parse(repeat_text("[", MAX_NESTING_DEPTH) + repeat_text("]", MAX_NESTING_DEPTH)).is_ok()
+
+    match parse(repeat_text("[", MAX_NESTING_DEPTH + 1) + repeat_text("]", MAX_NESTING_DEPTH + 1)):
+        Err(err): assert err.kind == TooDeep
+        Ok(_): assert False, "expected TooDeep at 513 flow seq"
+
+    -- Flow mapping 512 vs 513
+    assert parse(repeat_text("{a: ", MAX_NESTING_DEPTH) + "1" + repeat_text("}", MAX_NESTING_DEPTH)).is_ok()
+
+    match parse(
+        repeat_text("{a: ", MAX_NESTING_DEPTH + 1) + "1" + repeat_text("}", MAX_NESTING_DEPTH + 1)
+    ):
+        Err(err): assert err.kind == TooDeep
+        Ok(_): assert False, "expected TooDeep at 513 flow map"
+
+    -- Tagged flow sequence `!t [...]` 512 vs 513 (checks thin recursive frames).
+    assert parse(repeat_text("!t [", MAX_NESTING_DEPTH) + repeat_text("]", MAX_NESTING_DEPTH)).is_ok()
+
+    match parse(
+        repeat_text("!t [", MAX_NESTING_DEPTH + 1) + repeat_text("]", MAX_NESTING_DEPTH + 1)
+    ):
+        Err(err): assert err.kind == TooDeep
+        Ok(_): assert False, "expected TooDeep at 513 tagged flow seq"
+
+    -- Flow single-pair mappings `[a: ...]` add 2 levels each (256 = 512 passes, 257 = 514 fails).
+    assert parse(repeat_text("[a: ", 256) + "1" + repeat_text("]", 256)).is_ok()
+
+    match parse(repeat_text("[a: ", 257) + "1" + repeat_text("]", 257)):
+        Err(err): assert err.kind == TooDeep
+        Ok(_): assert False, "expected TooDeep at 257 single-pair flow mappings (depth 514)"
+
+    -- Deeply nested large mapping (1000 entries at depth 400) verifies O(1) frame updates.
+    var deep_entries = ""
+
+    for i in 0..1000:
+        if i > 0:
+            deep_entries = deep_entries + ", "
+
+        deep_entries = deep_entries + "k${i}: ${i}"
+
+    deep_map = repeat_text("[", 400) + "{" + deep_entries + "}" + repeat_text("]", 400)
+    assert parse(deep_map).is_ok()
+
+
+pure test "all 26 ParseErrorKind variants report exact code-point offsets and fixed wording":
+    -- Multi-byte UTF-8 prefix (`é` is 2 bytes, 1 code point) verifies code-point offset conversion.
+    bad_ctrl = "é" + from_codepoint(1).get_or("")
+    assert rejects(bad_ctrl, 1, InvalidCharacter)
+    assert rejects("a:\n\tb: 1", 3, InvalidTabIndentation)
+    assert rejects("a: \"hello\nworld\"", 10, InvalidIndentation)
+    assert rejects("%YAML 2.0\n---\na", 0, InvalidDirective)
+    assert rejects("%YAML 1.2\na", 10, ExpectedDocumentStart)
+    assert rejects("!<> x", 0, InvalidTag)
+    assert rejects("!!int nope", 0, InvalidTagValue)
+    assert rejects("& a", 0, InvalidAnchor)
+    assert rejects("&a &b 1", 3, DuplicateNodeProperty)
+    assert rejects("*nope", 0, UnknownAlias)
+    assert rejects("&a [*a]", 4, CyclicAlias)
+    assert rejects("\"unclosed", 0, UnclosedString)
+    assert rejects("\"\\q\"", 1, ExpectedEscape)
+    assert rejects("\"\\u12G4\"", 5, ExpectedHexDigits)
+    assert rejects("\"\\uD800\"", 1, InvalidUnicodeScalar)
+    assert rejects("|0\n  a", 1, InvalidBlockScalarHeader)
+    assert rejects("|\n    \n  a", 2, InvalidBlockScalarIndentation)
+    assert rejects("{\"a\nb\": 1}", 1, InvalidSimpleKey)
+    assert rejects("[\"1\" \"2\"]", 5, ExpectedFlowDelimiter)
+    assert rejects("]", 0, ExpectedValue)
+    assert rejects("{a: 1, a: 2}", 7, DuplicateKey)
+    assert rejects("1\n---\n2", 2, MultipleDocuments)
+    assert rejects("[1]]", 3, TrailingData)
+
+    -- Exact `to_string()` check for every one of the 26 `ParseErrorKind` variants + `ParseError`.
+    expected_messages: List[(ParseErrorKind, String)] = [
+        (
+            InvalidCharacter,
+            "character is not allowed in YAML; escape control or non-printable characters in a double-quoted string"
+        ),
+        (
+            InvalidTabIndentation,
+            "tabs cannot be used for YAML block indentation; use spaces instead"
+        ),
+        (InvalidIndentation, "invalid YAML block indentation"),
+        (
+            InvalidDirective,
+            "invalid YAML directive; expected '%YAML 1.x' or '%TAG !handle! prefix'"
+        ),
+        (ExpectedDocumentStart, "expected '---' after YAML directives"),
+        (
+            InvalidTag,
+            "invalid or undefined YAML tag; declare custom '!handle!' handles with '%TAG' or use '!<uri>'"
+        ),
+        (InvalidTagValue, "YAML value does not match its explicit tag"),
+        (
+            InvalidAnchor,
+            "invalid YAML anchor or alias; names cannot be empty or contain whitespace or ', [] {}', and aliases cannot carry properties"
+        ),
+        (DuplicateNodeProperty, "duplicate anchor or tag on the same YAML node"),
+        (
+            UnknownAlias,
+            "alias references an unknown YAML anchor; define '&name' earlier in the same document"
+        ),
+        (CyclicAlias, "YAML alias forms a cycle, which cannot be represented as a value"),
+        (TooManyAliasNodes, "YAML alias expansion exceeds ${MAX_ALIAS_NODES} nodes"),
+        (UnclosedString, "expected closing quote for YAML string"),
+        (ExpectedEscape, "expected a valid YAML escape sequence after backslash"),
+        (ExpectedHexDigits, "expected hexadecimal digits after '\\x', '\\u', or '\\U' escape"),
+        (InvalidUnicodeScalar, "invalid Unicode scalar value or unpaired surrogate in YAML escape"),
+        (
+            InvalidBlockScalarHeader,
+            "invalid YAML block scalar header; only chomping ('-', '+') and indent ('1'-'9') indicators may follow '|' or '>'"
+        ),
+        (
+            InvalidBlockScalarIndentation,
+            "leading spaces before YAML block scalar exceed its content indentation"
+        ),
+        (
+            InvalidSimpleKey,
+            "implicit YAML mapping key must stay on one line within 1024 characters; use '?' for a complex key"
+        ),
+        (ExpectedFlowDelimiter, "expected ',', ']', or '}' in YAML flow collection"),
+        (ExpectedValue, "expected a YAML value"),
+        (DuplicateKey, "duplicate YAML mapping key"),
+        (
+            MultipleDocuments,
+            "expected a single YAML document; use parse_documents for multi-document streams"
+        ),
+        (InvalidNumber, "invalid YAML number"),
+        (TrailingData, "unexpected data after YAML document"),
+        (TooDeep, "YAML nesting is deeper than ${MAX_NESTING_DEPTH} levels")
+    ]
+
+    assert expected_messages.length() == 26
+
+    for (kind, msg) in expected_messages:
+        assert kind.to_string() == msg
+        err: ParseError = { offset = 7, kind = kind }
+        assert err.to_string() == msg
+
+
+pure test "large 2000-key mapping parses cleanly in linear time":
+    var lines = ""
+
+    for i in 0..2000:
+        lines = lines + "key_${i}: ${i}\n"
+
+    match parse(lines):
+        Ok(Mapping(entries)): assert entries.length() == 2000
+        _: assert False, "expected 2000-entry mapping"
+
+
+private pure func round_trip_error(value: Yaml) -> Option[String]:
+    rendered = render(value)
+
+    if (
+        rendered
+            .ends_with("\n")
+            .not()
+    ):
+        Some("missing trailing newline")
+    else:
+        match parse(rendered):
+            Err(err):
+                Some("reparse failed at ${err.offset} (${err}) for:\n${rendered}")
+            Ok(reparsed):
+                if reparsed != value:
+                    Some("value mismatch after reparse for:\n${rendered}")
+                else if render(reparsed) != rendered:
+                    Some("render instability for:\n${rendered}")
+                else:
+                    None
+
+
+pure test "render covers all Yaml variants and block layout rules":
+    assert render(Null) == "null\n"
+    assert render(Boolean(True)) == "true\n"
+    assert render(Boolean(False)) == "false\n"
+    assert render(Sequence([])) == "[]\n"
+    assert render(Mapping([])) == "{}\n"
+    assert round_trip_error(Null) == None
+    assert round_trip_error(Boolean(True)) == None
+    assert round_trip_error(Boolean(False)) == None
+    assert round_trip_error(Sequence([])) == None
+    assert round_trip_error(Mapping([])) == None
+
+    -- Usage example from YAML_PLAN.md.
+    sample: Yaml = Mapping([
+        (
+            Text("server"),
+            Mapping([(Text("host"), Text("127.0.0.1")), (Text("port"), Number(integer(8080)))])
+        ),
+        (Text("tags"), Sequence([Text("api"), Text("v2")]))
+    ])
+
+    expected_sample =
+        |server:
+        |  host: 127.0.0.1
+        |  port: 8080
+        |tags:
+        |  - api
+        |  - v2
+        |
+
+    assert render(sample) == expected_sample
+    assert round_trip_error(sample) == None
+
+    -- Compact sequence of mappings and sequence of sequences.
+    seq_of_maps: Yaml = Sequence([
+        Mapping([(Text("name"), Text("web")), (Text("port"), Number(integer(80)))]),
+        Mapping([(Text("name"), Text("api")), (Text("port"), Number(integer(90)))])
+    ])
+
+    assert render(seq_of_maps) == "- name: web\n  port: 80\n- name: api\n  port: 90\n"
+    assert round_trip_error(seq_of_maps) == None
+
+    seq_of_seqs: Yaml = Sequence([
+        Sequence([Number(integer(1)), Number(integer(2))]),
+        Sequence([Number(integer(3))])
+    ])
+
+    assert render(seq_of_seqs) == "- - 1\n  - 2\n- - 3\n"
+    assert round_trip_error(seq_of_seqs) == None
+
+    -- Non-compact sequence element when first mapping key requires `?` explicit syntax.
+    explicit_first: Yaml = Sequence([
+        Mapping([(Sequence([]), Number(integer(1)))]),
+        Mapping([(Text("a"), Number(integer(2))), (Mapping([]), Number(integer(3)))])
+    ])
+
+    assert render(explicit_first) == "-\n  ? []\n  : 1\n- a: 2\n  ? {}\n  : 3\n"
+    assert round_trip_error(explicit_first) == None
+
+    -- Tagged non-empty collections put the tag on the parent line and indent body by +2.
+    tagged_root_map: Yaml = Tagged("!root", Mapping([(Text("a"), Number(integer(1)))]))
+    assert render(tagged_root_map) == "!root\n  a: 1\n"
+    assert round_trip_error(tagged_root_map) == None
+
+    tagged_root_seq: Yaml = Tagged("!root", Sequence([Text("x"), Text("y")]))
+    assert render(tagged_root_seq) == "!root\n  - x\n  - y\n"
+    assert round_trip_error(tagged_root_seq) == None
+
+    tagged_nested: Yaml = Mapping([
+        (Text("m"), Tagged("!cfg", Mapping([(Text("k"), Text("v"))]))),
+        (Text("s"), Tagged("!list", Sequence([Text("a")]))),
+        (Text("empty_s"), Tagged("!es", Sequence([]))),
+        (Text("empty_m"), Tagged("!em", Mapping([]))),
+        (
+            Text("items"),
+            Sequence([
+                Tagged("!item", Mapping([(Text("a"), Number(integer(1)))])),
+                Tagged("!sub", Sequence([Number(integer(2))]))
+            ])
+        ),
+        (
+            Tagged("!kseq", Sequence([Text("k")])),
+            Tagged("!vmap", Mapping([(Text("v"), Boolean(True))]))
+        )
+    ])
+
+    assert round_trip_error(tagged_nested) == None
+    assert render(tagged_nested).contains("m: !cfg\n  k: v\n")
+    assert render(tagged_nested).contains("  - !item\n    a: 1\n")
+    assert render(tagged_nested).contains("? !kseq\n  - k\n: !vmap\n  v: true\n")
+
+
+pure test "render quotes ambiguous strings, control chars, BOM, and preserves numbers":
+    -- Strings that would resolve to Core Schema non-text or trigger YAML syntax.
+    must_quote: List[String] = [
+        "",
+        "~",
+        "null",
+        "Null",
+        "NULL",
+        "true",
+        "True",
+        "TRUE",
+        "false",
+        "False",
+        "FALSE",
+        "0",
+        "-0",
+        "+42",
+        "007",
+        "0o777",
+        "0x10",
+        "1.0",
+        ".5",
+        "-.5",
+        "12.",
+        "1e3",
+        ".inf",
+        "-.Inf",
+        "+.INF",
+        ".nan",
+        ".NaN",
+        ".NAN",
+        "---",
+        "...",
+        "... hello",
+        " leading",
+        "trailing ",
+        "a: b",
+        "a #b",
+        "a:",
+        "-a",
+        "?a",
+        ":a",
+        ",a",
+        "[a",
+        "]a",
+        "{a",
+        "}a",
+        "#a",
+        "&a",
+        "*a",
+        "!a",
+        "|a",
+        ">a",
+        "'a",
+        "\"a",
+        "%a",
+        "@a",
+        "`a",
+        "line1\nline2\n",
+        "tab\there",
+        "cr\rhere",
+        "\"quote\"and\\slash\n"
+    ]
+
+    for s in must_quote:
+        rendered = render(Text(s))
+        assert rendered.starts_with("\""), "expected quoted rendering for: ${s}"
+        assert round_trip_error(Text(s)) == None
+
+    -- Plain-safe strings (including YAML 1.1 keywords, URLs, interior quotes/backslashes) stay unquoted.
+    stay_plain: List[String] = [
+        "yes",
+        "no",
+        "on",
+        "off",
+        "<<",
+        "2026-12-31",
+        "127.0.0.1",
+        "http://example.com:8080/a#b",
+        "hello world",
+        "quote\"and\\slash",
+        "café 🚀"
+    ]
+
+    for s in stay_plain:
+        assert render(Text(s)) == s + "\n"
+        assert round_trip_error(Text(s)) == None
+
+    -- Control characters, C1, NEL/NBSP/LS/PS, leading & interior BOM, U+FFFE/U+FFFF.
+    bom = from_codepoint(65279).get_or("")
+
+    specials = (
+        from_codepoint(0).get_or("")
+        + from_codepoint(1).get_or("")
+        + from_codepoint(7).get_or("")
+        + from_codepoint(8).get_or("")
+        + from_codepoint(11).get_or("")
+        + from_codepoint(12).get_or("")
+        + from_codepoint(27).get_or("")
+        + from_codepoint(127).get_or("")
+        + from_codepoint(133).get_or("")
+        + from_codepoint(159).get_or("")
+        + from_codepoint(160).get_or("")
+        + from_codepoint(8232).get_or("")
+        + from_codepoint(8233).get_or("")
+        + from_codepoint(65534).get_or("")
+        + from_codepoint(65535).get_or("")
+    )
+
+    assert round_trip_error(Text(bom + "leading")) == None
+    assert round_trip_error(Text("mid" + bom + "bom")) == None
+    assert round_trip_error(Text(specials)) == None
+    assert render(Text(bom + "x")) == "\"\\uFEFFx\"\n"
+
+    assert render(Text(specials)).contains(
+        "\\0\\x01\\a\\b\\v\\f\\e\\x7F\\N\\x9F\\_\\L\\P\\uFFFE\\uFFFF"
+    )
+
+    -- Exact number spellings including `!!float 42`.
+    match parse("!!float 42"):
+        Ok(float_42):
+            assert render(float_42) == "!!float 42\n"
+            assert round_trip_error(float_42) == None
+        Err(_):
+            assert False
+
+    match parse("[0x10, 0o77, 007, -0, -0.0, 1.00, 1e+20, .inf, -.Inf, .NaN, !!float -0]"):
+        Ok(nums):
+            rendered_nums = render(nums)
+            assert rendered_nums.contains("- 0x10\n")
+            assert rendered_nums.contains("- !!float -0\n")
+            assert round_trip_error(nums) == None
+        Err(_):
+            assert False
+
+
+pure test "render handles complex keys and the 1024-rendered-char simple-key limit":
+    -- Complex keys: collections, nested explicit keys, and tagged empty collections.
+    complex: Yaml = Mapping([
+        (Sequence([]), Number(integer(1))),
+        (Mapping([]), Number(integer(2))),
+        (Sequence([Text("a"), Text("b")]), Sequence([Number(integer(3))])),
+        (
+            Mapping([(Text("k1"), Number(integer(1))), (Text("k2"), Number(integer(2)))]),
+            Mapping([(Text("v1"), Boolean(True))])
+        ),
+        (Mapping([(Sequence([]), Number(integer(9)))]), Text("nested explicit")),
+        (Tagged("!ek", Sequence([])), Text("tagged empty seq key"))
+    ])
+
+    assert round_trip_error(complex) == None
+
+    -- Exact 1024 vs 1025 rendered code points: plain, quoted, tagged, `!!float `, and UTF-8.
+    plain_1024: Yaml = Mapping([(Text(repeat_text("a", 1024)), Number(integer(1)))])
+    assert render(plain_1024).starts_with("a")
+    assert round_trip_error(plain_1024) == None
+
+    plain_1025: Yaml = Mapping([(Text(repeat_text("a", 1025)), Number(integer(1)))])
+    assert render(plain_1025).starts_with("? ")
+    assert round_trip_error(plain_1025) == None
+
+    -- Leading space forces quotes: `" " + "a"*1021` -> 1024 rendered chars (simple);
+    -- `" " + "a"*1022` -> 1025 rendered chars (explicit `?`).
+    quoted_1024: Yaml = Mapping([(Text(" " + repeat_text("a", 1021)), Number(integer(1)))])
+    assert render(quoted_1024).starts_with("\" ")
+    assert round_trip_error(quoted_1024) == None
+
+    quoted_1025: Yaml = Mapping([(Text(" " + repeat_text("a", 1022)), Number(integer(1)))])
+    assert render(quoted_1025).starts_with("? \" ")
+    assert round_trip_error(quoted_1025) == None
+
+    -- Tagged key `"!t " + "a"*1021` = 1024 chars (simple); `"!t " + "a"*1022` = 1025 chars (`?`).
+    tagged_1024: Yaml = Mapping([(Tagged("!t", Text(repeat_text("a", 1021))), Number(integer(1)))])
+    assert render(tagged_1024).starts_with("!t ")
+    assert round_trip_error(tagged_1024) == None
+
+    tagged_1025: Yaml = Mapping([(Tagged("!t", Text(repeat_text("a", 1022))), Number(integer(1)))])
+    assert render(tagged_1025).starts_with("? !t ")
+    assert round_trip_error(tagged_1025) == None
+
+    -- `!!float ` prefix adds 8 chars: 1016 zeros -> 1024 (simple), 1017 zeros -> 1025 (`?`).
+    match parse("!!float " + repeat_text("0", 1016)):
+        Ok(fit_f):
+            fit_f_map: Yaml = Mapping([(fit_f, Number(integer(1)))])
+            assert render(fit_f_map).starts_with("!!float ")
+            assert round_trip_error(fit_f_map) == None
+        Err(_):
+            assert False
+
+    match parse("!!float " + repeat_text("0", 1017)):
+        Ok(big_f):
+            big_f_map: Yaml = Mapping([(big_f, Number(integer(1)))])
+            assert render(big_f_map).starts_with("? !!float ")
+            assert round_trip_error(big_f_map) == None
+        Err(_):
+            assert False
+
+    -- Multi-byte UTF-8: 1024 code points (2048 bytes) is simple; 1025 code points is explicit.
+    utf8_1024: Yaml = Mapping([(Text(repeat_text("é", 1024)), Number(integer(1)))])
+    assert render(utf8_1024).starts_with("é")
+    assert round_trip_error(utf8_1024) == None
+
+    utf8_1025: Yaml = Mapping([(Text(repeat_text("é", 1025)), Number(integer(1)))])
+    assert render(utf8_1025).starts_with("? é")
+    assert round_trip_error(utf8_1025) == None
+
+
+pure test "render custom tags and caller-built Tagged edge cases":
+    -- Round-tripping valid custom tags: shorthand, verbatim `%21`, URI, `!!int`, `!a!b`, `!a,b`.
+    assert render(Tagged("!Ref", Text("db"))) == "!Ref db\n"
+    assert round_trip_error(Tagged("!Ref", Text("db"))) == None
+
+    match parse("!<!a%21> val"):
+        Ok(v):
+            assert render(v) == "!<!a%21> val\n"
+            assert round_trip_error(v) == None
+        Err(_):
+            assert False
+
+    assert render(Tagged("tag:example.com,2000:w", Text("ok"))) == "!<tag:example.com,2000:w> ok\n"
+    assert round_trip_error(Tagged("tag:example.com,2000:w", Text("ok"))) == None
+
+    assert render(Tagged("!!int", Text("42"))) == "!<!!int> \"42\"\n"
+    assert round_trip_error(Tagged("!!int", Text("42"))) == None
+
+    assert render(Tagged("!a!b", Text("x"))) == "!<!a!b> x\n"
+    assert round_trip_error(Tagged("!a!b", Text("x"))) == None
+
+    assert render(Tagged("!a,b", Text("x"))) == "!<!a,b> x\n"
+    assert round_trip_error(Tagged("!a,b", Text("x"))) == None
+
+    -- `%XX`-decoded shorthand tags (local `!` and secondary `!!`) round-trip losslessly.
+    decoded_shorthand_cases: List[(String, String)] = [
+        ("!a%20b val", "!a%20b val\n"),
+        ("!caf%C3%A9 val", "!caf%C3%A9 val\n"),
+        ("!a%25z val", "!a%25z val\n"),
+        ("!a%2521%20b val", "!a%2521%20b val\n"),
+        ("!!foo%20bar val", "!!foo%20bar val\n")
+    ]
+
+    for (src, expected_rendered) in decoded_shorthand_cases:
+        match parse(src):
+            Ok(v):
+                assert render(v) == expected_rendered
+                assert round_trip_error(v) == None
+            Err(_):
+                assert False, "failed to parse shorthand tag case: ${src}"
+
+    -- `%TAG`-expanded global tag with decoded non-URI byte renders as valid percent-encoded verbatim.
+    match parse("%TAG !e! tag:example.com,2000:\n---\n!e!a%20b val"):
+        Ok(v):
+            rendered_global = render(v)
+            assert rendered_global == "!<tag:example.com,2000:a%20b> val\n"
+            assert parse(rendered_global).is_ok()
+        Err(_):
+            assert False
+
+    -- Caller-built local tag with non-URI/reserved bytes round-trips via shorthand `%XX`.
+    bad_tag_rendered = render(Tagged("!bad tag<>%ZZ", Text("x")))
+    assert bad_tag_rendered == "!bad%20tag%3C%3E%25ZZ x\n"
+    assert round_trip_error(Tagged("!bad tag<>%ZZ", Text("x"))) == None
+    assert round_trip_error(Tagged("!!bad tag", Text("x"))) == None
+
+    -- Caller-built degenerate Tagged values still emit valid YAML 1.2.2.
+    assert render(Tagged("", Text("bare"))) == "bare\n"
+    assert parse(render(Tagged("", Text("bare")))) == Ok(Text("bare"))
+
+    assert render(Tagged("!", Text("bang"))) == "!<%21> bang\n"
+    assert parse(render(Tagged("!", Text("bang")))).is_ok()
+
+    nested: Yaml = Tagged("!outer", Tagged("!inner", Text("x")))
+    assert render(nested) == "!outer x\n"
+    assert parse(render(nested)) == Ok(Tagged("!outer", Text("x")))
+
+    empty_outer: Yaml = Tagged("", Tagged("!inner", Text("x")))
+    assert render(empty_outer) == "!inner x\n"
+    assert parse(render(empty_outer)) == Ok(Tagged("!inner", Text("x")))
+
+    assert render(Tagged("!t", Null)) == "!t null\n"
+    assert parse(render(Tagged("!t", Null))).is_ok()
+    assert render(Tagged("!t", Boolean(True))) == "!t true\n"
+    assert parse(render(Tagged("!t", Boolean(True)))).is_ok()
+
+    -- Caller-built custom tag over FloatLexeme("42") never emits double tags (`!t !!float 42`).
+    match parse("!!float 42"):
+        Ok(f42):
+            tagged_f42 = render(Tagged("!t", f42))
+            assert tagged_f42 == "!t 42\n"
+            assert parse(tagged_f42).is_ok()
+        Err(_):
+            assert False
+
+
+pure test "render_documents and 512-deep tagged nesting round-trip cleanly":
+    assert render_documents([]) == ""
+    assert parse_documents(render_documents([])) == Ok([])
+
+    assert render_documents([Null]) == "---\nnull\n"
+    assert parse_documents(render_documents([Null])) == Ok([Null])
+
+    assert render_documents([Null, Null]) == "---\nnull\n---\nnull\n"
+    assert parse_documents(render_documents([Null, Null])) == Ok([Null, Null])
+
+    docs: List[Yaml] = [
+        Mapping([(Text("a"), Number(integer(1)))]),
+        Sequence([Text("x"), Text("y")]),
+        Tagged("!doc", Mapping([(Text("ok"), Boolean(True))])),
+        Text("...")
+    ]
+
+    rendered_docs = render_documents(docs)
+
+    match parse_documents(rendered_docs):
+        Ok(reparsed):
+            assert reparsed == docs
+            assert render_documents(reparsed) == rendered_docs
+        Err(err):
+            assert False, "reparse_documents failed at ${err.offset}: ${err}"
+
+    -- 512-deep `!t [...]` round-trip exercises iterative parser, resolver, and renderer.
+    deep_yaml = repeat_text("!t [", 512) + "1" + repeat_text("]", 512)
+
+    match parse(deep_yaml):
+        Ok(deep_val): assert round_trip_error(deep_val) == None
+        Err(err): assert False, "512-deep parse failed at ${err.offset}: ${err}"

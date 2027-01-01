@@ -1,0 +1,677 @@
+---
+A Postgres client: `pgsql"..."` statements, which keep every value apart from
+the code as a parameter, and a session that logs in to one server, runs
+statements on it, and closes. A statement is a `PgSql`, so a
+`sql"..."` query cannot be handed to a Postgres function by mistake. A single-
+connection `Session` is used by one task without TLS; for pooled multi-task
+access, transactions, keepalive, and TLS 1.3, use `postgres/pool`. A program
+reads rows with `postgres/values`.
+---
+import:
+    bytes: Bytes
+    json: Json, render
+    network/ip_address: IpAddress
+    network/tcp: ConnectError, Connection, finish_sending, send, connection
+    sql as core:
+        Dialect(Postgres),
+        Identifier,
+        Query,
+        Statement,
+        StatementError,
+        name_query,
+        parameter_query,
+        query_statement,
+        trusted_query
+    time: Duration
+    uuid: Uuid
+    ./_session:
+        WireAnswer(Accepted, Declined),
+        WireError,
+        WireReply,
+        decode_rows,
+        log_in_over,
+        read_reply_over,
+        rows_changed,
+        statement_wire_bytes,
+        tcp_recv,
+        tcp_send,
+        tcp_wire_error
+    ./_text: array_text
+    ./_wire: MAXIMUM_MESSAGE_BYTES, TERMINATE_MESSAGE, TransactionStatus(Idle)
+    ./values:
+        DecodeError,
+        PgParameter(Value, NullUuid, NullJson, UuidArray),
+        PgValue(Null, Integer, Real, Text, Boolean, Binary, Uuid, Json),
+        Row
+
+
+---
+A statement for Postgres: SQL code written in the program, with every value
+kept apart as a parameter. Only `pgsql"..."` and `trusted_pgsql` build one.
+---
+private_create record PgSql {
+    query: Query[PgParameter]
+}
+
+
+---
+A value that can fill a hole in `pgsql"..."`. An Int, a Float, a String, a
+Bool, Bytes, a Uuid or a Json binds as a parameter, and so does an Option of
+one, where `None` binds NULL. A List of Ints, Floats, Strings, Bools or Bytes
+(or of Options of them) binds as one array parameter, for
+`WHERE id = ANY(${ids})`, and so does a List of Uuids, as a `uuid[]`; an empty
+List is the empty array. A `PgSql` splices as code with its own parameters,
+and an `Identifier` as a quoted name.
+---
+trait PgPart:
+    pure func to_pgsql(part: Self) -> PgSql
+
+
+template pgsql:
+    text = trusted_pgsql
+    holes = PgPart
+
+
+---
+`code` as it is, with nothing bound: the caller vouches that it is safe SQL. A
+literal's own text comes through here too.
+---
+pure func trusted_pgsql(code: String) -> PgSql:
+    { query = trusted_query(code) }
+
+
+implements Addable for PgSql:
+    pure func add(left: Self, right: Self) -> Self:
+        { query = left.query + right.query }
+
+
+private pure func bound(parameter: PgParameter) -> PgSql:
+    { query = parameter_query(parameter) }
+
+
+implements PgPart for Int:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Integer(part)))
+
+
+implements PgPart for Float:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Real(part)))
+
+
+implements PgPart for String:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Text(part)))
+
+
+implements PgPart for Bool:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Boolean(part)))
+
+
+implements PgPart for Bytes:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Binary(part)))
+
+
+implements PgPart for Uuid:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Uuid(part)))
+
+
+implements PgPart for Json:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(Value(Json(part.render())))
+
+
+implements PgPart for PgSql:
+    pure func to_pgsql(part: Self) -> PgSql:
+        part
+
+
+implements PgPart for Identifier:
+    pure func to_pgsql(part: Self) -> PgSql:
+        { query = name_query(part) }
+
+
+-- One implementation for each type, not one over a trait: a NULL declares its
+-- type, and `None` has no value to ask. `None` binds NULL, which no `=`
+-- matches: write `IS NULL` to test for it.
+implements PgPart for Option[Int]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Integer(value)))
+            None: bound(Value(Null))
+
+
+implements PgPart for Option[Float]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Real(value)))
+            None: bound(Value(Null))
+
+
+implements PgPart for Option[String]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Text(value)))
+            None: bound(Value(Null))
+
+
+implements PgPart for Option[Bool]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Boolean(value)))
+            None: bound(Value(Null))
+
+
+implements PgPart for Option[Bytes]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Binary(value)))
+            None: bound(Value(Null))
+
+
+implements PgPart for Option[Uuid]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Uuid(value)))
+            None: bound(NullUuid)
+
+
+implements PgPart for Option[Json]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        match part:
+            Some(value): bound(Value(Json(value.render())))
+            None: bound(NullJson)
+
+
+---
+A value that can be one element of a text array parameter: an Int, a Float, a
+String, a Bool or Bytes. A List of Lists is not an element, so an array has one
+dimension. This trait exists only so that such a List, or a List of Options of
+them, can bind as one array: a program has no need to implement it.
+---
+trait PgArrayElement:
+    pure func to_array_value(element: Self) -> PgValue
+
+
+implements PgArrayElement for Int:
+    pure func to_array_value(element: Self) -> PgValue:
+        Integer(element)
+
+
+implements PgArrayElement for Float:
+    pure func to_array_value(element: Self) -> PgValue:
+        Real(element)
+
+
+implements PgArrayElement for String:
+    pure func to_array_value(element: Self) -> PgValue:
+        Text(element)
+
+
+implements PgArrayElement for Bool:
+    pure func to_array_value(element: Self) -> PgValue:
+        Boolean(element)
+
+
+implements PgArrayElement for Bytes:
+    pure func to_array_value(element: Self) -> PgValue:
+        Binary(element)
+
+
+-- One array parameter, so that `id = ANY(${ids})` takes any number of ids and
+-- none. The server infers the array's type from where the parameter sits.
+private pure func array_parameter(values: List[PgValue]) -> PgSql:
+    bound(Value(Text(array_text(values))))
+
+
+private pure func text_array[t: PgArrayElement](elements: List[t]) -> PgSql:
+    array_parameter(
+        elements.map(pure func(element: t) -> PgValue:
+            element.to_array_value()
+        )
+    )
+
+
+implements PgPart for List[Int]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        text_array(part)
+
+
+implements PgPart for List[Float]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        text_array(part)
+
+
+implements PgPart for List[String]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        text_array(part)
+
+
+implements PgPart for List[Bool]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        text_array(part)
+
+
+implements PgPart for List[Bytes]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        text_array(part)
+
+
+implements PgPart for [t: PgArrayElement]List[Option[t]]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        array_parameter(
+            part.map(pure func(element: Option[t]) -> PgValue:
+                match element:
+                    Some(value): value.to_array_value()
+                    None: Null
+            )
+        )
+
+
+-- Its type is declared, so an empty List is still a `uuid[]`.
+implements PgPart for List[Uuid]:
+    pure func to_pgsql(part: Self) -> PgSql:
+        bound(UuidArray(part))
+
+
+-- A Bind message counts its parameters in 16 bits.
+private MAXIMUM_PARAMETERS: Int = 65535
+
+
+---
+Why a statement cannot be written.
+---
+union PgStatementError:
+    -- The code puts a hole where the database would not read a value.
+    Refused(StatementError)
+    -- A text parameter holds a NUL byte, which Postgres text cannot hold. The
+    -- number is the parameter's `$` number.
+    ParameterHoldsNul(Int)
+    -- The statement's own code holds a NUL byte, where the server would cut
+    -- the statement short.
+    CodeHoldsNul
+    -- More parameters than a Bind message counts (it counts in 16 bits).
+    TooManyParameters(Int)
+
+
+implements Stringable for PgStatementError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Refused(error):
+                error.to_string()
+            CodeHoldsNul:
+                "the statement's own text holds a NUL byte, where Postgres would cut the statement short\nhelp: remove the NUL from the code; a value belongs in a hole, as in `WHERE name = $\{name}`"
+            TooManyParameters(count):
+                "the statement has ${count} parameters, and Postgres takes at most ${MAXIMUM_PARAMETERS}\nhelp: bind a List as one array parameter, as in `id = ANY($\{ids})`, instead of a hole for each element"
+            ParameterHoldsNul(number):
+                "parameter $${number} holds a NUL byte, which Postgres text cannot hold\nhelp: remove the NUL from the value, or send binary data as Bytes, which Postgres reads from hex"
+
+
+---
+What a session sends for `query`: the code with `$1`, `$2`, ... for each
+parameter and each name quoted, and the parameters in order. A program calls
+this to log a statement. It refuses what `sql.statement` refuses, and a text
+parameter or the code itself that holds a NUL byte.
+---
+pure func statement(request: PgSql) -> Result[Statement[PgParameter], PgStatementError]:
+    written ?= core.query_statement(request.query, Postgres).map_err(
+        pure func(error: StatementError) -> PgStatementError:
+            Refused(error)
+    )
+
+    if written.code.contains("\0"):
+        Err(CodeHoldsNul)
+    else if written.parameters.length() > MAXIMUM_PARAMETERS:
+        Err(TooManyParameters(written.parameters.length()))
+    else:
+        match (
+            written.parameters
+                .map(holds_nul)
+                .index_of(True)
+        ):
+            Some(index): Err(ParameterHoldsNul(index + 1))
+            None: Ok(written)
+
+
+-- Only a text parameter can hold a NUL: an array is text too, `render` escapes
+-- a NUL in a Json, and the other cases are written from digits, hex and binary.
+-- The code is checked on its own.
+private pure func holds_nul(parameter: PgParameter) -> Bool:
+    match parameter:
+        Value(Text(text)): text.contains("\0")
+        _: False
+
+
+---
+A logged-in connection to one server, lent to the body of `session` and
+closed when it returns. It is used by one task.
+---
+resource union Session:
+    private Underlying(Connection)
+
+
+---
+How a session or pool protects what it sends.
+---
+union Encryption:
+    -- Statements and rows cross the network readable. The password does not:
+    -- SCRAM proves it without sending it.
+    Unencrypted
+    -- Upgrades the connection with Postgres SSLRequest and TLS 1.3, verifying the
+    -- server's certificate against the given host name. Supported by `postgres/pool`.
+    Tls(String)
+
+
+---
+Where to connect and as whom.
+---
+record Settings {
+    -- An address, not a name: resolve a host name with `network/dns`.
+    address: IpAddress,
+    port: Int,
+    user: String,
+    -- None for a server that trusts the user.
+    password: Option[String],
+    database: String,
+    -- Named so that a reader sees it: TLS adds a second case.
+    encryption: Encryption,
+    -- How long connecting, each wait of the login, and the goodbye may take.
+    timeout: Duration
+}
+
+
+---
+Why a session could not log in or run a statement.
+---
+union PostgresError:
+    CannotConnect(ConnectError)
+    -- The server refused the login: SQLSTATE and message.
+    LoginRefused(String, String)
+    -- The server asked for a login this client does not speak: what it asked
+    -- for, and the fix, as the text to show.
+    UnsupportedLogin(String)
+    -- The server's proof did not match: it does not know the password.
+    ServerNotVerified
+    -- The server refused the statement: SQLSTATE and message. The session is
+    -- still usable.
+    Rejected(String, String)
+    -- The statement could not be written (a hole inside quotes, a NUL).
+    Unwritable(PgStatementError)
+    -- No answer within the timeout. The outcome is unknown, and the session
+    -- is ended.
+    Timeout
+    -- The connection was lost, or the task cancelled, mid-statement. The
+    -- outcome is unknown, and the session is ended.
+    ConnectionLost
+    -- The server sent what the protocol does not allow.
+    ProtocolViolation(String)
+    -- A row was not what the program's reader expected.
+    Undecodable(DecodeError)
+    -- Settings holds what the protocol cannot send: the text says what.
+    InvalidSettings(String)
+    -- The server sent an error and then ended the session (a FATAL error, such
+    -- as an administrator ending it): SQLSTATE and message.
+    ServerEnded(String, String)
+    -- A message from the server is larger than this client reads, and the
+    -- session is ended.
+    MessageTooLarge
+    -- The statement starts a COPY, which this client does not speak, and the
+    -- session is ended.
+    CopyNotSupported
+    -- A statement left the server in a transaction (BEGIN) outside `postgres/pool.transaction`.
+    -- The session is ended, so the server rolls it back.
+    TransactionOpen
+    -- The server declined Postgres SSLRequest (`N`) when `Encryption.Tls` was requested.
+    TlsRefused
+    -- The TLS 1.3 handshake or certificate check failed before Postgres login.
+    TlsFailed(String)
+
+
+implements Stringable for PostgresError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            CannotConnect(ConnectError.PermissionDenied):
+                "cannot connect to the server: permission denied\nhelp: check the address and port in Settings against any predicate given to `Network(network/tcp.connection if ...)`"
+            CannotConnect(error):
+                "cannot connect to the server: ${error}\nhelp: check the address and port in Settings, that the server is running, and that the program allows Network"
+            LoginRefused(sqlstate, message):
+                "the server refused the login (${sqlstate}): ${message}\nhelp: check the user, password and database in Settings against the server's pg_hba.conf"
+            UnsupportedLogin(text):
+                text
+            ServerNotVerified:
+                "the server did not prove that it knows the password\nhelp: check that the address and port are the server you meant, since another program may be answering"
+            Rejected(sqlstate, message):
+                "the server rejected the statement (${sqlstate}): ${message}\n${cast_help(sqlstate)}help: the session is still usable; the SQLSTATE names the cause, listed in the Postgres manual's appendix A"
+            Unwritable(error):
+                "${error}"
+            Timeout:
+                "the server did not answer within the timeout, so the statement may or may not have run, and the session is ended\nhelp: raise the timeout, or open a new session; do not retry a write unless it is safe to run twice"
+            ConnectionLost:
+                "the connection was lost or the task cancelled, so the statement may or may not have run, and the session is ended\nhelp: open a new session; do not retry a write unless it is safe to run twice"
+            ProtocolViolation(what):
+                "the server sent what the Postgres protocol does not allow: ${what}\nhelp: check that the address is a Postgres server and not a proxy or another service"
+            Undecodable(error):
+                "a row was not what the reader expected: ${error}"
+            InvalidSettings(what):
+                if what.contains("\nhelp:"):
+                    what
+                else:
+                    "${what}\nhelp: remove the NUL byte from Settings"
+            ServerEnded(sqlstate, message):
+                "the server ended the session (${sqlstate}): ${message}\nhelp: open a new session"
+            MessageTooLarge:
+                "the result holds a value larger than the ${MAXIMUM_MESSAGE_BYTES / BYTES_PER_MEBIBYTE} MiB this client reads, and the session is ended\nhelp: select less in one statement, such as a slice of the value with substring, or fewer rows"
+            CopyNotSupported:
+                "the statement starts a COPY, which this client does not support, and the session is ended\nhelp: use INSERT with parameters to write rows, and SELECT to read them"
+            TransactionOpen:
+                "the statement opened a transaction outside `postgres/pool.transaction`, so the session is ended and nothing the transaction held is kept\nhelp: use `postgres/pool.transaction` for multi-statement transactions, or write a single self-contained statement"
+            TlsRefused:
+                "the server declined the TLS upgrade (`N` to SSLRequest)\nhelp: enable ssl on the server, or use Encryption.Unencrypted only on a trusted local network"
+            TlsFailed(reason):
+                "TLS failed: ${reason}\nhelp: check the host name in Encryption.Tls, the server's certificate chain, and that the server supports TLS 1.3"
+
+
+private BYTES_PER_MEBIBYTE: Int = 1048576
+
+-- The SQLSTATEs a `uuid` or `jsonb` parameter can cause by not converting to
+-- what sits beside it (the Postgres manual, appendix A).
+private UNDEFINED_FUNCTION: String = "42883"
+private CANNOT_COERCE: String = "42846"
+private DATATYPE_MISMATCH: String = "42804"
+
+
+-- The line that teaches the cast, for a rejection a typed hole can cause.
+private pure func cast_help(sqlstate: String) -> String:
+    if [UNDEFINED_FUNCTION, CANNOT_COERCE, DATATYPE_MISMATCH].contains(sqlstate):
+        "help: a Uuid or Json hole is a `uuid` or `jsonb` and is not converted to fit: cast it, as in `$\{id}::text`, `$\{ids}::text[]` or `$\{doc}::json`\n"
+    else:
+        ""
+
+
+private pure func map_wire_error(error: WireError) -> PostgresError:
+    match error:
+        WireError.LoginRefused(state, msg): PostgresError.LoginRefused(state, msg)
+        WireError.UnsupportedLogin(text): PostgresError.UnsupportedLogin(text)
+        WireError.ServerNotVerified: PostgresError.ServerNotVerified
+        WireError.Timeout: PostgresError.Timeout
+        WireError.ConnectionLost: PostgresError.ConnectionLost
+        WireError.ProtocolViolation(what): PostgresError.ProtocolViolation(what)
+        WireError.InvalidSettings(what): PostgresError.InvalidSettings(what)
+        WireError.ServerEnded(state, msg): PostgresError.ServerEnded(state, msg)
+        WireError.MessageTooLarge: PostgresError.MessageTooLarge
+        WireError.CopyNotSupported: PostgresError.CopyNotSupported
+
+
+private func plain_recv(conn: Connection, timeout: Duration) -> Result[(Void, Bytes), WireError]:
+    tcp_recv(conn, timeout).map(pure func(data: Bytes) -> (Void, Bytes):
+        (void, data)
+    )
+
+
+-- Says goodbye and ends the conversation in the socket. A send after this
+-- fails, so a session that is out of step answers nothing a later call could
+-- mistake for its own: every call begins with a send.
+private func hang_up(conn: Connection, timeout: Duration) -> Void:
+    said = conn.send(TERMINATE_MESSAGE, timeout)
+    finish_sending(conn)
+
+
+private func log_in(conn: Connection, settings: Settings) -> Result[Void, PostgresError]:
+    log_in_over(
+        void,
+        settings.user,
+        settings.password,
+        settings.database,
+        settings.timeout,
+        func(_: Void, data: Bytes, timeout: Duration) -> Result[Void, WireError]:
+            tcp_send(conn, data, timeout)
+        ,
+        func(_: Void, timeout: Duration) -> Result[(Void, Bytes), WireError]:
+            plain_recv(conn, timeout)
+    ).map_err(map_wire_error)
+
+
+private pure func wire_bytes(request: PgSql) -> Result[Bytes, PostgresError]:
+    request
+        .statement()
+        .map(statement_wire_bytes)
+        .map_err(pure func(error: PgStatementError) -> PostgresError:
+            Unwritable(error)
+        )
+
+
+private func transmit(
+    conn: Connection,
+    bytes: Bytes,
+    timeout: Duration
+) -> Result[Void, PostgresError]:
+    match conn.send(bytes, timeout):
+        Err(error):
+            finish_sending(conn)
+            Err(map_wire_error(error.tcp_wire_error()))
+        Ok(_):
+            Ok(void)
+
+
+private pure func accepted(answer: WireAnswer) -> Result[WireReply, PostgresError]:
+    match answer:
+        Accepted(reply): Ok(reply)
+        Declined(report): Err(Rejected(report.sqlstate, report.message))
+
+
+private func run(
+    conn: Connection,
+    request: PgSql,
+    timeout: Duration
+) -> Result[WireReply, PostgresError]:
+    bytes ?= wire_bytes(request)
+    _ ?= transmit(conn, bytes, timeout)
+
+    match read_reply_over(
+        void,
+        func(_: Void, left: Duration) -> Result[(Void, Bytes), WireError]:
+            plain_recv(conn, left)
+        ,
+        timeout
+    ):
+        Err(error):
+            hang_up(conn, timeout)
+            Err(map_wire_error(error))
+        Ok((answer, status, _)):
+            if status == Idle:
+                accepted(answer)
+            else:
+                hang_up(conn, timeout)
+                Err(TransactionOpen)
+
+
+---
+Connects, logs in, runs `body` with the session, says goodbye and closes. Every
+failure before `body` runs, and the connection's own, reaches `on_error`. It
+needs `Network(network/tcp.connection)` to connect and `Random(random.random_bytes)`
+for the login's nonce, which the program grants with `allow`. For TLS 1.3 and
+pooling, use `postgres/pool.postgres_pool`.
+---
+@with_compatible
+func session(
+    settings: Settings,
+    on_error: pure (PostgresError) -> e,
+    body: scoped (Session) -> Result[t, e]
+) -> Result[t, e]:
+    match settings.encryption:
+        Tls(_):
+            Err(
+                on_error(
+                    InvalidSettings(
+                        "single-connection Session does not support Encryption.Tls\nhelp: use postgres/pool.postgres_pool for TLS connections, or Encryption.Unencrypted for a local Session"
+                    )
+                )
+            )
+        Unencrypted:
+            connection(
+                settings.address,
+                settings.port,
+                settings.timeout,
+                pure func(error: ConnectError) -> e:
+                    on_error(CannotConnect(error))
+                ,
+                func(conn: Connection) -> Result[t, e]:
+                    log_in_then(conn, settings, body, on_error)
+            )
+
+
+private func log_in_then(
+    conn: Connection,
+    settings: Settings,
+    body: scoped (Session) -> Result[t, e],
+    on_error: pure (PostgresError) -> e
+) -> Result[t, e]:
+    match log_in(conn, settings):
+        Err(error):
+            Err(on_error(error))
+        Ok(_):
+            outcome = body(Session.Underlying(conn))
+            hang_up(conn, settings.timeout)
+            outcome
+
+
+private func run_on(
+    pg: Session,
+    request: PgSql,
+    timeout: Duration
+) -> Result[WireReply, PostgresError]:
+    match pg:
+        Underlying(conn): run(conn, request, timeout)
+
+
+---
+Each row the statement returns, read by `reader`; none for a statement that
+returns none. The first row `reader` refuses is `Undecodable`. `timeout` bounds
+each wait for the server: after a `Timeout` the session is ended, and every
+later call returns `ConnectionLost`.
+---
+func query(
+    pg: Session,
+    request: PgSql,
+    reader: pure (Row) -> Result[t, DecodeError],
+    timeout: Duration
+) -> Result[List[t], PostgresError]:
+    reply ?= run_on(pg, request, timeout)
+
+    reply.rows
+        .decode_rows(reader)
+        .map_err(pure func(error: DecodeError) -> PostgresError:
+            Undecodable(error)
+        )
+
+
+---
+The number of rows the statement changed, from the server's own count. Rows
+it returns (`RETURNING`) are dropped: read them with `query`.
+---
+func execute(pg: Session, request: PgSql, timeout: Duration) -> Result[Int, PostgresError]:
+    reply ?= run_on(pg, request, timeout)
+    Ok(reply.tag.rows_changed())

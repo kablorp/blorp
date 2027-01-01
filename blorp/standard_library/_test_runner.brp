@@ -1,0 +1,381 @@
+-- Runs the tests of the program that `blorp test` or `blorp compile --test-suite`
+-- builds. Only the entry that the compiler writes for that program calls this module.
+import:
+    _base: Bool(False, True), Int, List, Option(None, Some), Result(Err, Ok), String, UInt8, Void
+    console/output: flush, print, print_error
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    result: Result methods
+    string: String methods, parse_int
+    testing: TestFailure, TestStop
+
+
+-- What a run says, in this order: how many tests it runs, then each test's start and
+-- how it ended, then how many passed, skipped and failed. BadRequest reports an invalid
+-- internal `--blorp-test` invocation to stderr without running any test.
+union TestEvent:
+    Planned(Int)
+    Started(String)
+    Passed(String)
+    Skipped(String, String)
+    Failed(String, TestFailure)
+    Finished(Int, Int, Int)
+    BadRequest(String)
+
+
+-- A test program's exit statuses. `test_command.brp` in the compiler reads them.
+private PASSED_STATUS: Int = 0
+
+private FAILED_STATUS: Int = 1
+
+private UNREPORTED_STATUS: Int = 98
+
+private LINE_FEED: UInt8 = 10
+
+private CARRIAGE_RETURN: UInt8 = 13
+
+
+-- Which tests an internal `--blorp-test` run executes.
+private union TestSelection:
+    AllTests
+    NumberedTests(List[String])
+    CaseShard(Int, Int)
+    FileShard(Int, Int)
+
+
+-- What `blorp test` or the test driver asks for: the file to report to, the seconds
+-- that a test may take (0 is no limit), whether to show the tests that pass or are
+-- skipped, and which tests to run.
+private record RunRequest {
+    report: String,
+    limit_seconds: Int,
+    verbose: Bool,
+    selection: TestSelection
+}
+
+
+private union ParsedRequest:
+    Standalone
+    Requested(RunRequest)
+    Invalid(String)
+
+
+private pure func parse_shard(text: String) -> Option[(Int, Int)]:
+    match text.split("/"):
+        [index_text, count_text]:
+            match (index_text.parse_int(), count_text.parse_int()):
+                (Some(index), Some(count)):
+                    if (index >= 0).and(index < count):
+                        Some((index, count))
+                    else:
+                        None
+                _:
+                    None
+        _:
+            None
+
+
+private pure func parse_selection(rest: List[String]) -> Result[TestSelection, String]:
+    match rest:
+        []:
+            Ok(AllTests)
+        ["--shard", shard]:
+            match parse_shard(shard):
+                Some((index, count)):
+                    Ok(CaseShard(index, count))
+                None:
+                    Err(
+                        "invalid --shard argument '${shard}': expected INDEX/COUNT with 0 <= INDEX < COUNT"
+                    )
+        ["--shard-files", shard]:
+            match parse_shard(shard):
+                Some((index, count)):
+                    Ok(FileShard(index, count))
+                None:
+                    Err(
+                        "invalid --shard-files argument '${shard}': expected INDEX/COUNT with 0 <= INDEX < COUNT"
+                    )
+        ["--shard", ..._]:
+            Err("invalid --shard arguments: expected '--shard INDEX/COUNT'")
+        ["--shard-files", ..._]:
+            Err("invalid --shard-files arguments: expected '--shard-files INDEX/COUNT'")
+        _:
+            var outcome: Result[TestSelection, String] = Ok(NumberedTests(rest))
+
+            for argument in rest:
+                if outcome.is_ok():
+                    if argument.starts_with("--"):
+                        outcome = Err(
+                            "unknown --blorp-test option '${argument}': expected '--shard INDEX/COUNT', '--shard-files INDEX/COUNT', or test numbers"
+                        )
+                    else if (
+                        argument
+                            .parse_int()
+                            .map(pure func(number: Int): number >= 0)
+                        != Some(True)
+                    ):
+                        outcome = Err(
+                            "invalid --blorp-test test number '${argument}': expected a non-negative integer, '--shard INDEX/COUNT', or '--shard-files INDEX/COUNT'"
+                        )
+
+            outcome
+
+
+-- Standalone for a program that a person or another tool started. It runs and shows
+-- every test, with no limit and no report.
+private pure func read_request(arguments: List[String]) -> ParsedRequest:
+    match arguments:
+        [_, "--blorp-test", report, limit, shown, ...rest]:
+            match limit.parse_int():
+                Some(limit_seconds):
+                    if limit_seconds < 0:
+                        Invalid(
+                            "invalid --blorp-test limit '${limit}': expected a non-negative integer"
+                        )
+                    else:
+                        match parse_selection(rest):
+                            Ok(selection):
+                                Requested({
+                                    report = report,
+                                    limit_seconds = limit_seconds,
+                                    verbose = shown == "verbose",
+                                    selection = selection
+                                })
+                            Err(message):
+                                Invalid(message)
+                None:
+                    Invalid(
+                        "invalid --blorp-test limit '${limit}': expected a non-negative integer"
+                    )
+        [_, "--blorp-test", ..._]:
+            Invalid("invalid --blorp-test arguments: expected REPORT LIMIT SHOWN [SELECTION...]")
+        _:
+            Standalone
+
+
+private pure func flatten_roots(
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]]
+) -> List[(String, String, () -> Result[Void, TestStop])]:
+    roots.fold(
+        [],
+        pure func(
+            all: List[(String, String, () -> Result[Void, TestStop])],
+            root: List[(String, String, () -> Result[Void, TestStop])]
+        ): all.concat(root)
+    )
+
+
+private pure func keep_shard(items: List[item], index: Int, count: Int) -> List[item]:
+    initial: (Int, List[item]) = (0, [])
+
+    items.fold(initial, pure func(state: (Int, List[item]), value: item):
+        (position, kept) = state
+
+        if position % count == index:
+            (position + 1, kept.append(value))
+        else:
+            (position + 1, kept)
+    )[1]
+
+
+private pure func select_tests(
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]],
+    selection: TestSelection
+) -> List[(String, String, () -> Result[Void, TestStop])]:
+    match selection:
+        AllTests:
+            flatten_roots(roots)
+        NumberedTests(numbers):
+            flatten_roots(roots).filter(
+                pure func(test: (String, String, () -> Result[Void, TestStop])) -> Bool:
+                    (number, _, _) = test
+                    numbers.contains(number)
+            )
+        CaseShard(index, count):
+            flatten_roots(roots).keep_shard(index, count)
+        FileShard(index, count):
+            flatten_roots(roots.keep_shard(index, count))
+
+
+private func run_selected(
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]],
+    selection: TestSelection,
+    report: (TestEvent) -> Bool
+) -> Int:
+    tests = select_tests(roots, selection)
+    var recorded: Bool = report(Planned(tests.length()))
+    var passed: Int = 0
+    var skipped: Int = 0
+    var failed: Int = 0
+
+    for (_, name, body) in tests:
+        if recorded:
+            recorded = report(Started(name))
+
+        if recorded.not():
+            break
+
+        match body():
+            Ok(_):
+                passed = passed + 1
+                recorded = report(Passed(name))
+            Err(TestStop.Skipped(reason)):
+                skipped = skipped + 1
+                recorded = report(Skipped(name, reason))
+            Err(TestStop.Failed(failure)):
+                failed = failed + 1
+                recorded = report(Failed(name, failure))
+
+    if recorded:
+        recorded = report(Finished(passed, skipped, failed))
+
+    if recorded.not():
+        UNREPORTED_STATUS
+    else if failed > 0:
+        FAILED_STATUS
+    else:
+        PASSED_STATUS
+
+
+---
+Runs the tests of each root of the program, in order, and returns the program's exit
+status. A test is its number, what shows it and its body. The program's `arguments`
+say which tests to run. A run stops when `report` returns False, which says that an
+event could not be recorded.
+---
+func run_tests(
+    arguments: List[String],
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]],
+    report: (TestEvent) -> Bool
+) -> Int:
+    match arguments.read_request():
+        Invalid(message):
+            if report(BadRequest(message)):
+                FAILED_STATUS
+            else:
+                UNREPORTED_STATUS
+        Standalone:
+            run_selected(roots, AllTests, report)
+        Requested(request):
+            run_selected(roots, request.selection, report)
+
+
+private pure func skip_lines(name: String, reason: String) -> List[String]:
+    if reason.is_blank():
+        ["[SKIP] ${name}"]
+    else:
+        var end = reason.byte_length()
+
+        while (end > 0).and(reason.byte_at(end - 1) == Some(LINE_FEED)):
+            end = end - 1
+
+            if (end > 0).and(reason.byte_at(end - 1) == Some(CARRIAGE_RETURN)):
+                end = end - 1
+
+        lines = reason
+            .byte_slice(0, end)
+            .get_or("")
+            .lines()
+
+        match lines:
+            [line]:
+                ["[SKIP] ${name} (${line})"]
+            _:
+                var shown = ["[SKIP] ${name}"]
+
+                for line in lines:
+                    shown = shown.append("  ${line}")
+
+                shown
+
+
+private pure func failure_lines(failure: TestFailure) -> List[String]:
+    -- There for every test file's test: only an `assert` ends one, and it fills the
+    -- location in.
+    located = match failure.location:
+        Some(location): "${location}: ${failure.message}"
+        None: failure.message
+
+    match failure.detail:
+        Some(detail): "${located}\n${detail}".split("\n")
+        None: located.split("\n")
+
+
+private func native_record(report: String, line: String, limit_seconds: Int) -> Result[Void, Int]:
+    builtin("test.record")
+
+
+-- Adds a line to the report, if one is asked for. It ends the time limit of the last
+-- test, and starts the next one's unless `limit_seconds` is 0.
+private func record_line(request: Option[RunRequest], line: String, limit_seconds: Int) -> Bool:
+    match request:
+        Some(asked): native_record(asked.report, line + "\n", limit_seconds).is_ok()
+        None: True
+
+
+---
+Shows and records one event of a run, and returns whether it was recorded.
+---
+func report_event(arguments: List[String], event: TestEvent) -> Bool:
+    request = match arguments.read_request():
+        Requested(asked): Some(asked)
+        _: None
+
+    match event:
+        Planned(count):
+            request.record_line("tests ${count}", 0)
+        Started(name):
+            -- A crash would take along a line that an earlier test left unfinished.
+            flush()
+
+            limit_seconds = match request:
+                Some(asked): asked.limit_seconds
+                None: 0
+
+            request.record_line("start ${name}", limit_seconds)
+        -- Recorded before it is shown, since a full pipe may hold up the writing, and
+        -- that time is not the test's.
+        Passed(name):
+            recorded = request.record_line("pass", 0)
+
+            verbose = match request:
+                Some(asked): asked.verbose
+                None: True
+
+            if verbose:
+                print("[PASS] ${name}")
+
+            recorded
+        Skipped(name, reason):
+            recorded = request.record_line("skip", 0)
+
+            verbose = match request:
+                Some(asked): asked.verbose
+                None: True
+
+            if verbose:
+                for line in name.skip_lines(reason):
+                    print(line)
+
+            recorded
+        Failed(name, failure):
+            recorded = request.record_line("fail", 0)
+            print("[FAIL] ${name}")
+
+            for line in failure.failure_lines():
+                print("  ${line}")
+
+            recorded
+        Finished(passed, skipped, failed):
+            -- `blorp test` counts from the report, for every directory.
+            if request.is_none():
+                if skipped > 0:
+                    print("${passed} passed, ${skipped} skipped, ${failed} failed")
+                else:
+                    print("${passed} passed, ${failed} failed")
+
+            True
+        BadRequest(message):
+            print_error(message)
+            True

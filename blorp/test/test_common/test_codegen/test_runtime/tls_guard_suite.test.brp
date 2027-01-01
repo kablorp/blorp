@@ -1,0 +1,168 @@
+---
+Native runtime probe suite for `TLS_GUARD_RUNTIME` (ASan/UBSan and `-O2`) plus
+on-demand C emission checks verifying `blorp_tls_guard_*` is emitted only when
+a program uses `network/tls`.
+---
+import:
+    process: Exit(Exited)
+    testing: TestFailure
+    ../../../driver/e2e: E2eContext, check_in_context
+    ../../../driver/file_access: read_file, write_file
+    ../../../driver/harness:
+        CCompiler,
+        LIBRARY_ROOT,
+        capture_within,
+        ending,
+        isolated,
+        run_expecting,
+        strict_leak_check
+    ../../../support/text_search: has_text
+    ./probe_cache: check_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+    ./tls_guard_probe: TLS_GUARD_PROBE
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CHILD_TIMEOUT_MS: Int = 300000
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(work_directory, TLS_GUARD_PROBE)
+
+        sanitized ?= build_probe(
+            c_compiler,
+            work_directory,
+            TLS_GUARD_PROBE,
+            "_sanitized",
+            SANITIZED
+        )
+
+        optimized ?= build_probe(c_compiler, work_directory, TLS_GUARD_PROBE, "_opt", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+private func run_mode(executable: String, flavor: String, mode: String) -> Result[Void, String]:
+    command ?= isolated(executable, [mode])
+    label = "tls_guard probe ${mode} (${flavor})"
+    result ?= capture_within(label, command, CHILD_TIMEOUT_MS)
+
+    match result.exit:
+        Exited(0):
+            if (result.stdout == "").and(result.stderr == ""):
+                Ok(void)
+            else:
+                Err(
+                    "${label}: expected silent exit 0; got stdout [${result.stdout}] stderr [${result.stderr}]"
+                )
+        _:
+            Err(
+                "${label}: expected exit 0; got ${result.exit.ending()}, stdout [${result.stdout}] stderr [${result.stderr}]"
+            )
+
+
+private func check_case(mode: String) -> Result[Void, TestFailure]:
+    check_probe_pair(
+        "tls_guard",
+        build_probes,
+        func(sanitized: String) -> Result[Void, String]:
+            run_mode(sanitized, "sanitized", mode)
+        ,
+        func(optimized: String) -> Result[Void, String]:
+            run_mode(optimized, "optimized", mode)
+    )
+
+
+private func check_session_guard_emission(context: E2eContext) -> Result[Void, String]:
+    tls_src = context.work_directory + "/with_guard.brp"
+    tls_c = context.work_directory + "/with_guard.c"
+
+    _ ?= write_file(
+        tls_src,
+        "import:\n    network/tls: session_guard\n\nfunc main() -> Int:\n    with session_guard() as guard:\n        0\n"
+    )
+
+    tls_cmd ?= isolated(context.compiler, [
+        "compile",
+        tls_src,
+        "--library-root",
+        LIBRARY_ROOT,
+        "-o",
+        tls_c
+    ])
+
+    _ ?= run_expecting(
+        "tls_guard session_guard compile",
+        { tls_cmd | environment = strict_leak_check() },
+        COMPILE_TIMEOUT_MS,
+        0
+    )
+
+    tls_emitted ?= read_file(tls_c)
+
+    if has_text(tls_emitted, "blorp_tls_guard_create"):
+        Ok(void)
+    else:
+        Err("session_guard program missing blorp_tls_guard_create runtime")
+
+
+private func check_on_demand_emission(context: E2eContext) -> Result[Void, String]:
+    hello_src = context.work_directory + "/hello.brp"
+    hello_c = context.work_directory + "/hello.c"
+    _ ?= write_file(hello_src, "func main() -> Int:\n    0\n")
+
+    hello_cmd ?= isolated(context.compiler, [
+        "compile",
+        hello_src,
+        "--library-root",
+        LIBRARY_ROOT,
+        "-o",
+        hello_c
+    ])
+
+    _ ?= run_expecting(
+        "tls_guard hello compile",
+        { hello_cmd | environment = strict_leak_check() },
+        COMPILE_TIMEOUT_MS,
+        0
+    )
+
+    hello_emitted ?= read_file(hello_c)
+
+    if has_text(hello_emitted, "blorp_tls_guard"):
+        Err("hello program unexpectedly emitted blorp_tls_guard runtime")
+    else:
+        check_session_guard_emission(context)
+
+
+test "lifecycle, table growth past 64 slots, active==0 free, and ABA generation protection":
+    assert check_case("lifecycle_and_resize")
+
+
+test "invalid handles are rejected safely without affecting live guards":
+    assert check_case("invalid_handles")
+
+
+test "state transitions, overflow guards, and claim_final_send poisoning":
+    assert check_case("state_machine_and_overflow")
+
+
+test "8-thread concurrent race and table resize stress under ASan/UBSan and -O2":
+    assert check_case("concurrent_stress")
+
+
+test "TLS_GUARD_RUNTIME emits strictly on demand when network/tls is used":
+    assert check_in_context(check_on_demand_emission)

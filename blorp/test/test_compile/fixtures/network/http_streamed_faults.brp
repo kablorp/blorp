@@ -1,0 +1,281 @@
+-- The e2e program for what `serve_http_streamed` does when the runtime's state of a
+-- connection cannot be had: when none can be opened, and when one is lost before, during
+-- and after the answer. `http_streamed_faults_cases` takes the state away; a program
+-- cannot. Each client prints what its connection gave it, without the date, and a handler
+-- prints when it runs.
+--
+-- In each case where a state is lost, another connection is open before, and is answered
+-- after: `bystander` in the output.
+import:
+    bytes: Bytes, from_list, to_bytes, to_text
+    console/output: print
+    first: First(Finished, Timeout)
+    http_streamed_faults_cases: give_back, lose_newest_state, take_every_state
+    list: List methods, repeat
+    network/http: OK, RequestHead, Response
+    network/http_server:
+        Answer(Whole),
+        DEFAULT_SERVER_SETTINGS,
+        HttpExchange,
+        Request,
+        answer_whole,
+        serve_http_streamed
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        ListenError,
+        Listener,
+        Received(Chunk, EndOfInput),
+        connection,
+        listener_on_any_port,
+        local_port,
+        receive,
+        send
+    string: String methods
+    time: Duration, seconds
+
+
+private PATIENCE: Duration = seconds(5)
+private RACE_LIMIT: Duration = seconds(60)
+private HANDLERS: Int = 4
+
+-- More than a socket holds unread, so that its send is still waiting for its client when
+-- the state is lost.
+private LARGE_BYTES: Int = 16_777_216
+
+-- `x`.
+private LARGE_FILL: UInt8 = 120
+
+private CONTINUES: String = "HTTP/1.1 100 Continue\r\n\r\n"
+
+
+func hello(request: Request) -> Response:
+    print("  handler: ${request.head.target.path}")
+    { status = OK, fields = [], body = "hello".to_bytes() }
+
+
+func answer(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+    match head.target.path:
+        "/no-state":
+            print("  handler without a state")
+            exchange.answer_whole(hello)
+        "/lose-newest":
+            print("  lost: ${lose_newest_state()}")
+            exchange.answer_whole(hello)
+        "/lose-and-give-whole":
+            print("  lost: ${lose_newest_state()}")
+            Whole({ status = OK, fields = [], body = "hello".to_bytes() })
+        "/lose-inside":
+            exchange.answer_whole(func(request: Request) -> Response:
+                print("  lost: ${lose_newest_state()}")
+                hello(request)
+            )
+        "/large":
+            Whole({ status = OK, fields = [], body = from_list(repeat(LARGE_FILL, LARGE_BYTES)) })
+        _:
+            exchange.answer_whole(hello)
+
+
+pure func get(path: String) -> String:
+    "GET ${path} HTTP/1.1\r\nhost: h\r\n\r\n"
+
+
+pure func post(path: String, expect: String, content: String) -> String:
+    "POST ${path} HTTP/1.1\r\nhost: h\r\n${expect}content-length: 5\r\n\r\n${content}"
+
+
+func say(conn: Connection, text: String) -> Void:
+    sent = conn.send(text.to_bytes(), PATIENCE)
+    void
+
+
+-- What arrives until `ending` has, or until the connection ends: closed, or reset, since
+-- a server that closes with bytes unread resets.
+func read_to(conn: Connection, ending: Option[String], so_far: String) -> String:
+    done = match ending:
+        Some(text): so_far.contains(text)
+        None: False
+
+    if done:
+        so_far
+    else:
+        match conn.receive(PATIENCE):
+            Ok(Chunk(data)):
+                conn.read_to(
+                    ending,
+                    (
+                        so_far
+                        + data
+                            .to_text()
+                            .get_or("not text")
+                    )
+                )
+            Ok(EndOfInput) | Err(_):
+                so_far + "<over>"
+            Ok(_):
+                so_far + "<nothing in time>"
+
+
+pure func shown(text: String) -> String:
+    text
+        .split("\r\n")
+        .filter(pure func(line: String) -> Bool:
+            line
+                .starts_with("date: ")
+                .not()
+        )
+        .join(" | ")
+
+
+func on_connection(port: Int, body: scoped (Connection) -> Void) -> Void:
+    outcome = connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        pure func(error: ConnectError) -> String:
+            "${error}"
+        ,
+        func(conn: Connection) -> Result[Void, String]:
+            Ok(body(conn))
+    )
+
+    match outcome:
+        Ok(_): void
+        Err(text): print("failed: ${text}")
+
+
+-- Opens the bystander, then the connection that loses its state, and asks on the
+-- bystander once `body` is done with that one.
+func beside_another(port: Int, name: String, body: scoped (Connection, Connection) -> Void) -> Void:
+    print(name)
+
+    on_connection(port, func(bystander: Connection) -> Void:
+        bystander.say(get("/before"))
+        before = bystander.read_to(Some("hello"), "")
+
+        on_connection(port, func(conn: Connection) -> Void:
+            body(conn, bystander)
+        )
+
+        bystander.say(get("/after"))
+        print("  bystander: ${bystander.read_to(Some("hello"), "").shown()}")
+    )
+
+
+-- Every state is taken, so none can be opened; then one is given back.
+func no_state_to_open(port: Int) -> Void:
+    print("no state to open")
+    taken = take_every_state()
+
+    on_connection(port, func(conn: Connection) -> Void:
+        conn.say(get("/no-state"))
+        print("  client: ${conn.read_to(None, "").shown()}")
+    )
+
+    ignored = give_back(taken.take(1))
+
+    on_connection(port, func(conn: Connection) -> Void:
+        conn.say(get("/answered"))
+        print("  client: ${conn.read_to(Some("hello"), "").shown()}")
+    )
+
+    print("  given back: ${give_back(taken)}")
+
+
+-- The request that loses its state has another behind it.
+func lost_by_its_handler(port: Int, name: String, request: String) -> Void:
+    beside_another(port, name, func(conn: Connection, _: Connection) -> Void:
+        conn.say(request + get("/behind"))
+        print("  client: ${conn.read_to(None, "").shown()}")
+    )
+
+
+-- The 100 says that the content is being read.
+func lost_while_content_is_read(port: Int) -> Void:
+    beside_another(
+        port,
+        "lost while the content is read",
+        func(conn: Connection, bystander: Connection) -> Void:
+            conn.say(post("/reading", "expect: 100-continue\r\n", ""))
+            print("  client: ${conn.read_to(Some(CONTINUES), "").shown()}")
+            bystander.say(get("/lose-newest"))
+            lost = bystander.read_to(Some("hello"), "")
+            conn.say("after" + get("/behind"))
+            print("  client: ${conn.read_to(None, "").shown()}")
+    )
+
+
+-- The bytes of the response and of anything behind it, and whether the connection ended.
+func count_to_end(conn: Connection, so_far: Int) -> String:
+    match conn.receive(PATIENCE):
+        Ok(Chunk(data)): conn.count_to_end(so_far + data.length())
+        Ok(EndOfInput) | Err(_): "${so_far} bytes, then <over>"
+        Ok(_): "${so_far} bytes, then <nothing in time>"
+
+
+func lost_while_the_answer_is_sent(port: Int) -> Void:
+    beside_another(
+        port,
+        "lost while the answer is sent",
+        func(conn: Connection, bystander: Connection) -> Void:
+            conn.say(get("/large") + get("/behind"))
+
+            head = conn.read_to(Some("\r\n\r\n"), "")
+            bystander.say(get("/lose-newest"))
+            lost = bystander.read_to(Some("hello"), "")
+
+            content_start = (
+                head
+                    .split("\r\n\r\n")
+                    .get(0)
+                    .get_or("")
+                    .byte_length()
+                + 4
+            )
+
+            print("  client: ${conn.count_to_end(head.byte_length() - content_start)}")
+    )
+
+
+func ask_all(port: Int) -> Void:
+    no_state_to_open(port)
+    lost_by_its_handler(port, "lost before a GET is answered", get("/lose-newest"))
+    lost_by_its_handler(port, "lost before a whole response is given", get("/lose-and-give-whole"))
+
+    lost_by_its_handler(
+        port,
+        "lost before content is read",
+        post("/lose-newest", "expect: 100-continue\r\n", "after")
+    )
+
+    lost_by_its_handler(port, "lost after content is read", post("/lose-inside", "", "after"))
+    lost_while_content_is_read(port)
+    lost_while_the_answer_is_sent(port)
+
+
+func serve_and_ask(listener: Listener) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Void] = first:
+        timeout(RACE_LIMIT)
+        listener.serve_http_streamed(HANDLERS, DEFAULT_SERVER_SETTINGS, answer)
+        ask_all(port)
+
+    match outcome:
+        Finished(_): Ok(void)
+        Timeout: Err("timed out")
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+func main() -> Int:
+    allow Network, Console, Clock:
+        match listener_on_any_port(LOOPBACK_IPV4, listen_text, serve_and_ask):
+            Ok(_):
+                0
+            Err(text):
+                print("failed: ${text}")
+                1

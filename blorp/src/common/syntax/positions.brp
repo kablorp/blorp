@@ -1,0 +1,257 @@
+---
+Positions in a document: the protocol's line and character, to and from the
+byte offsets spans hold. LF, CRLF and a lone CR each end a line, as the
+protocol requires; a character counts UTF-8 bytes, UTF-16 code units, or UTF-32
+Unicode scalar values. A text's line starts are found once, so converting many
+positions scans each line only for its own characters.
+---
+import:
+    bool: or
+    order: max
+    sorted_list: SortedList, from_ascending, to_sorted_list
+    ./syntax: UTF8_FOUR_BYTE_LEAD, utf8_scalar_bytes
+
+
+-- What a position's character counts.
+fixed union PositionEncoding:
+    Utf8
+    Utf16
+    Utf32
+
+
+-- The name the protocol gives the encoding.
+pure func encoding_name(encoding: PositionEncoding) -> String:
+    match encoding:
+        Utf8: "utf-8"
+        Utf16: "utf-16"
+        Utf32: "utf-32"
+
+
+-- Zero-based, as the protocol counts both.
+fixed record Position {
+    line: Int,
+    character: Int
+}
+
+
+private LINE_FEED: UInt8 = 10
+
+private CARRIAGE_RETURN: UInt8 = 13
+
+
+-- The characters the scalar that `lead` starts counts for.
+private pure func scalar_width(lead: UInt8, encoding: PositionEncoding) -> Int:
+    match encoding:
+        Utf8:
+            lead.utf8_scalar_bytes()
+        Utf16:
+            if lead >= UTF8_FOUR_BYTE_LEAD:
+                2
+            else:
+                1
+        Utf32:
+            1
+
+
+-- Whether the byte at `cursor` ends a line: an LF, or a CR not followed by an
+-- LF. A CR just before an LF is part of that line ending.
+private pure func ends_line(text: String, cursor: Int) -> Bool:
+    match text.byte_at(cursor):
+        Some(byte):
+            if byte == LINE_FEED:
+                True
+            else if byte == CARRIAGE_RETURN:
+                text.byte_at(cursor + 1) != Some(LINE_FEED)
+            else:
+                False
+        None:
+            False
+
+
+-- A text and the byte offset at which each of its lines starts, the first at
+-- 0. Only `line_index` builds one, so the starts always belong to the text.
+-- Build it once per text and pass it to every conversion.
+private record IndexedText {
+    text: String,
+    starts: SortedList[Int]
+}
+
+
+union LineIndex:
+    private Underlying(IndexedText)
+
+
+pure func line_index(text: String) -> LineIndex:
+    var starts: List[Int] = [0]
+
+    for cursor in 0..text.byte_length():
+        if text.ends_line(cursor):
+            starts = starts.append(cursor + 1)
+
+    -- The starts are ascending by construction; the fallback keeps this total.
+    sorted_starts = match starts.from_ascending():
+        Some(sorted): sorted
+        None: starts.to_sorted_list()
+
+    LineIndex.Underlying({ text = text, starts = sorted_starts })
+
+
+-- The line holding `offset`: the last whose start is at or before it. `starts`
+-- holds 0, so the count is at least 1 from offset 0 on; `max` keeps an offset
+-- before the text on line 0.
+private pure func line_containing(starts: SortedList[Int], offset: Int) -> Int:
+    (starts.count_at_most(offset) - 1).max(0)
+
+
+-- The line holding the byte at `offset`, counting from 0; an offset past the
+-- end is on the last line.
+pure func line_of(index: LineIndex, offset: Int) -> Int:
+    match index:
+        LineIndex.Underlying(contents): contents.starts.line_containing(offset)
+
+
+-- How many lines the text has: one more than its line endings.
+pure func line_count(index: LineIndex) -> Int:
+    match index:
+        LineIndex.Underlying(contents): contents.starts.length()
+
+
+-- The byte offset at which `line` starts.
+pure func line_start(index: LineIndex, line: Int) -> Int:
+    match index:
+        LineIndex.Underlying(contents): contents.starts.get_or(line, 0)
+
+
+-- `line` as written, its ending included.
+pure func line_text(index: LineIndex, line: Int) -> String:
+    match index:
+        LineIndex.Underlying(indexed):
+            indexed.text
+                .byte_slice(
+                    indexed.starts.get_or(line, 0),
+                    indexed.starts.get_or(line + 1, indexed.text.byte_length())
+                )
+                .get_or("")
+
+
+-- The text from byte `start` up to byte `end`, as written.
+pure func written_text(index: LineIndex, start: Int, end: Int) -> String:
+    match index:
+        LineIndex.Underlying(indexed):
+            indexed.text
+                .byte_slice(start, end)
+                .get_or("")
+
+
+-- The position of the byte at `offset`; an offset past the end is the end, and
+-- one inside a scalar or a line ending is where that starts.
+pure func position_of(index: LineIndex, offset: Int, encoding: PositionEncoding) -> Position:
+    indexed = match index:
+        LineIndex.Underlying(indexed): indexed
+
+    line = indexed.starts.line_containing(offset)
+    var character = 0
+    var cursor = indexed.starts.get_or(line, 0)
+
+    while cursor < offset:
+        match indexed.text.byte_at(cursor):
+            None:
+                break
+            Some(byte):
+                if or(
+                    or(byte == LINE_FEED, byte == CARRIAGE_RETURN),
+                    cursor + byte.utf8_scalar_bytes() > offset
+                ):
+                    break
+
+                character = character + byte.scalar_width(encoding)
+                cursor = cursor + byte.utf8_scalar_bytes()
+
+    { line = line, character = character }
+
+
+-- The byte offset of a position. A line past the last is the end of the text;
+-- a character past its line's end is that end, before the line ending, as the
+-- protocol asks; and one inside a scalar is that scalar's start.
+pure func offset_of(index: LineIndex, position: Position, encoding: PositionEncoding) -> Int:
+    indexed = match index:
+        LineIndex.Underlying(indexed): indexed
+
+    text = indexed.text
+
+    start: Option[Int] = if position.line < 0:
+        Some(0)
+    else:
+        indexed.starts.get(position.line)
+
+    match start:
+        None:
+            text.byte_length()
+        Some(first):
+            var character = 0
+            var cursor = first
+
+            while cursor < text.byte_length():
+                match text.byte_at(cursor):
+                    None:
+                        break
+                    Some(byte):
+                        width = byte.scalar_width(encoding)
+
+                        if or(
+                            or(byte == LINE_FEED, byte == CARRIAGE_RETURN),
+                            character + width > position.character
+                        ):
+                            break
+
+                        character = character + width
+                        cursor = cursor + byte.utf8_scalar_bytes()
+
+            cursor
+
+
+-- Part of one line: where it starts, and how many characters it covers.
+fixed record LinePiece {
+    start: Position,
+    length: Int
+}
+
+
+-- The bytes from `start` to `end`, one piece per line they cover, without the
+-- line endings between them; empty pieces are left out. A protocol token
+-- cannot cross a line, so a pipe string or a documentation block becomes one
+-- token per line.
+pure func line_pieces(
+    index: LineIndex,
+    start: Int,
+    end: Int,
+    encoding: PositionEncoding
+) -> List[LinePiece]:
+    indexed = match index:
+        LineIndex.Underlying(indexed): indexed
+
+    first = index.position_of(start, encoding)
+    last = index.position_of(end, encoding)
+    var pieces: List[LinePiece] = []
+
+    for line in first.line..last.line + 1:
+        opening = if line == first.line:
+            first.character
+        else:
+            0
+
+        -- A line before the last ends just before the next one starts. That
+        -- byte is in its line ending, whose start is where the line's text
+        -- ends. The next start always exists, so the fallback is never read.
+        closing = if line == last.line:
+            last.character
+        else:
+            index.position_of(indexed.starts.get_or(line + 1, 0) - 1, encoding).character
+
+        if closing > opening:
+            pieces = pieces.append({
+                start = { line = line, character = opening },
+                length = closing - opening
+            })
+
+    pieces

@@ -1,0 +1,1603 @@
+---
+Checking's public boundary: composes the phases in order and seals either an
+Analysis (every declaration and user body checked, and the library bodies
+checked code can reach; entry function optional), a CheckedProgram (an
+analysis whose root declares the entry function) or a CheckFailure carrying
+the first error.
+---
+import:
+    bool: and, or, not
+    ../../syntax/names:
+        NameTable,
+        is_synthesized_name,
+        name_id,
+        name_number,
+        name_spelling,
+        name_spellings
+    ../../syntax/permissions: DomainGatewayMasks
+    ../../syntax/source:
+        ModuleId,
+        ModuleKind(TestModule),
+        is_user_code,
+        module_number,
+        ROOT_MODULE_ID,
+        source_module
+    ../../syntax/syntax:
+        Diagnostic,
+        Entrypoint,
+        ParsedConstant,
+        Purity(Pure),
+        IntegerFormat(Int64Format),
+        UnionKind(OrdinaryUnion, FixedUnion, ResourceUnion, ServiceHandleUnion),
+        VariantVisibility(PublicVariant, HiddenVariant),
+        Visibility(Public),
+        Span,
+        WrittenName,
+        COMPILER_SPAN,
+        entry_function,
+        internal_error,
+        is_for_tests,
+        or_internal_error
+    ../assemble:
+        FileTest,
+        ParsedBuiltinDeclaration,
+        ParsedContents,
+        ParsedProgram,
+        ProgramTests,
+        TestSource,
+        parsed_contents
+    ../ids:
+        ConstantId,
+        FunctionId,
+        FunctionRole(FreeFunctionBody),
+        FunctionRow,
+        UnionId,
+        VariantId,
+        DeclarationInventory,
+        constant_number,
+        function_number,
+        inventory_constants,
+        inventory_functions,
+        inventory_records,
+        inventory_services,
+        inventory_templates,
+        inventory_traits,
+        inventory_unions,
+        record_number,
+        union_number,
+        variant_number,
+        variant_owner
+    ../namespace/builtins:
+        CheckedFoundation,
+        DesignatedUnions,
+        DesignatedDeadlock,
+        DesignatedRace,
+        DesignatedResult,
+        BuiltinTypeErrorKind(MissingDesignatedUnion, MalformedDesignatedUnion),
+        DesignatedUnionRole(FirstUnion, DurationUnion, DeadlockUnion),
+        ParsedProgram methods
+    ../namespace/namespace:
+        Namespace,
+        NamespaceProblem,
+        TypeHead(UnionHead),
+        ParsedProgram methods,
+        resolved_names
+    ./bodies: TestBodies, erase_permission_scopes, resolve_functions
+    ./callable_types: nominal_callable_facts
+    ./callables: DesignatedServiceMocks, DesignatedTesting
+    ./completion_facts: CompletionFacts
+    ./constants: constant_annotations, constant_headers
+    ./constructors: opens_private_variants
+    ./declarations: validate_declarations
+    ./errors:
+        BuiltinError(BuiltinTypesRejected),
+        SignatureError(MissingMain, TestFileNeedsRunner),
+        CheckError,
+        CheckErrorKind(CompletionHoleReached),
+        CheckErrors,
+        CheckerInvariant(CompletionHoleUnreached, InvalidCheckedUnion, InvalidDesignatedModule),
+        builtin_error,
+        checker_invariant,
+        or_checker_invariant,
+        namespace_rejection,
+        signature_error
+    ./model:
+        TypeRef(ParameterType, IntegerType, StringType),
+        TypeUse,
+        AcceptedTraits,
+        BindingDefinition,
+        CheckedConstant,
+        CheckedFunction,
+        CheckedFunctions,
+        CheckedLambda,
+        CheckedMockTarget,
+        GuardedGateway,
+        CheckedRecord,
+        CheckedService,
+        CheckedUnion,
+        CheckedCapture,
+        CheckedVariant,
+        DesignatedService,
+        FunctionElaboration(BodyNotReached),
+        ImplementationHeader,
+        BodyOwner(
+            DeclaredBody,
+            InitializerBody,
+            LambdaBody,
+            DerivedEqualityBody,
+            DerivedTupleEquality,
+            DebugFormatBody,
+            VariantConstructorBody
+        ),
+        BodyRoot(FunctionRoot, InitializerRoot),
+        ScopedBindingId,
+        lambda_number,
+        visible_variants
+    ./name_uses:
+        NameUse,
+        Referent,
+        declared_referents,
+        referent_declaration,
+        resolved_name_use,
+        scoped_binding
+    ./permission/model:
+        CoarsePermissionSummary,
+        FunctionPermissionSummary,
+        coarse_permission_summary
+    ./permission/solve: solve_permissions
+    ./receiver_clashes: Namespace methods
+    ./recursion: validate_recursive_instantiation, finalize_trait_instances, FinalTraits
+    ./resource_scopes: DesignatedFunctions
+    ./services:
+        designate_deadline_gateway,
+        designate_duration,
+        designate_service,
+        mark_service_wrappers,
+        validate_service_headers
+    ./signatures: AcceptedFunction, validate_signatures
+    ./supertraits: validate_supertrait_implementations
+    ./templates: accept_templates, template_declaration_uses
+    ./traits:
+        prepare_trait_availability,
+        accept_trait_contracts,
+        validate_implementations,
+        TraitAvailability
+    ./well_formed: validate_written_bounds
+
+
+-- What compilation reads after checking: the checked facts, and the parsed
+-- program they were checked from, shared, whose names and modules the later
+-- phases read by identity.
+private record CheckedContents {
+    functions: CheckedFunctions,
+    parsed: ParsedProgram
+}
+
+
+union CheckedProgram:
+    private Underlying(CheckedContents)
+
+
+pure func checked_functions(program: CheckedProgram) -> CheckedFunctions:
+    match program:
+        CheckedProgram.Underlying(contents): contents.functions
+
+
+-- What diagnostics after checking need to name declarations: the parsed
+-- program, and each lambda's root and first capture, by LambdaId. It is taken
+-- from the checked program so that it outlives the checked bodies.
+record CheckedNames {
+    parsed: ParsedProgram,
+    lambdas: List[LambdaNaming]
+}
+
+
+record LambdaNaming {
+    root: BodyRoot,
+    capture: Option[CheckedCapture]
+}
+
+
+pure func checked_names(program: CheckedProgram) -> CheckedNames:
+    match program:
+        CheckedProgram.Underlying(contents):
+            {
+                parsed = contents.parsed,
+                lambdas = contents.functions.lambdas.map(pure func(lambda) -> LambdaNaming:
+                    { root = lambda.root, capture = lambda.captures.get(0) }
+                )
+            }
+
+
+-- Constant `id`'s declaration, which checking accepted.
+pure func constant_declaration(
+    names: CheckedNames,
+    id: ConstantId
+) -> Result[ParsedConstant, Diagnostic]:
+    names.parsed
+        .parsed_contents().declarations
+        .inventory_constants()
+        .get(id.constant_number())
+        .map(pure func(row) -> ParsedConstant:
+            row.declaration
+        )
+        .or_internal_error(COMPILER_SPAN, "unknown constant declaration")
+
+
+-- Whether `span` is in a user module's source, which the user can edit.
+pure func in_user_source(names: CheckedNames, span: Span) -> Bool:
+    match span.source.source_module():
+        Some(module):
+            match (
+                names.parsed
+                    .parsed_contents().modules
+                    .get(module.module_number())
+            ):
+                Some(row): row.role.is_user_code()
+                None: False
+        None:
+            False
+
+
+-- Whether a user module declares constant `id`: every such constant is
+-- computed, read or not (CTFE_PLAN.md, K6).
+pure func user_constant(names: CheckedNames, id: ConstantId) -> Result[Bool, Diagnostic]:
+    declaration ?= names.constant_declaration(id)
+
+    names.parsed
+        .parsed_contents().modules
+        .get(declaration.module.module_number())
+        .map(pure func(module) -> Bool:
+            module.role.is_user_code()
+        )
+        .or_internal_error(declaration.name.span, "unknown constant module")
+
+
+-- A checked name's spelling, for a diagnostic.
+pure func checked_spelling(names: CheckedNames, name: WrittenName) -> Result[String, Diagnostic]:
+    names.parsed
+        .parsed_contents().names
+        .name_spelling(name.id)
+        .or_internal_error(name.span, "unknown name")
+
+
+-- How a diagnostic after checking names a body: a function or a constant by
+-- its name, a lambda by the declaration it is written in, and a derived
+-- equality as such.
+pure func body_description(names: CheckedNames, owner: BodyOwner) -> Result[String, Diagnostic]:
+    match owner:
+        DeclaredBody(id):
+            match (
+                names.parsed
+                    .parsed_contents().declarations
+                    .inventory_functions()
+                    .get(id.function_number())
+            ):
+                Some(row): names.quoted_spelling(row.declaration.function_name)
+                None: Err(internal_error(COMPILER_SPAN, "unknown function declaration"))
+        InitializerBody(id):
+            names
+                .constant_declaration(id)
+                .and_then(pure func(declaration) -> Result[String, Diagnostic]:
+                    names.quoted_spelling(declaration.name)
+                )
+        LambdaBody(id):
+            match names.lambdas.get(id.lambda_number()):
+                Some(lambda):
+                    root: BodyOwner = match lambda.root:
+                        FunctionRoot(function): DeclaredBody(function)
+                        InitializerRoot(constant): InitializerBody(constant)
+
+                    names
+                        .body_description(root)
+                        .map(pure func(described) -> String:
+                            "a lambda in ${described}"
+                        )
+                None:
+                    Err(internal_error(COMPILER_SPAN, "unknown lambda"))
+        DerivedEqualityBody(_) | DerivedTupleEquality(_):
+            Ok("a derived equality")
+        DebugFormatBody:
+            Ok("debug.to_string")
+        VariantConstructorBody(variant):
+            names.variant_description(variant)
+
+
+private pure func variant_description(
+    names: CheckedNames,
+    variant: VariantId
+) -> Result[String, Diagnostic]:
+    owner = variant.variant_owner()
+
+    union_row ?= names.parsed
+        .parsed_contents().declarations
+        .inventory_unions()
+        .get(owner.union_number())
+        .or_internal_error(COMPILER_SPAN, "unknown union declaration")
+
+    variant_row ?= union_row.variants
+        .get(variant.variant_number())
+        .or_internal_error(COMPILER_SPAN, "unknown variant declaration")
+
+    union_name ?= names.checked_spelling(union_row.type_name)
+    variant_name ?= names.checked_spelling(variant_row.declaration.name)
+    Ok("`${union_name}.${variant_name}`")
+
+
+private pure func quoted_spelling(
+    names: CheckedNames,
+    name: WrittenName
+) -> Result[String, Diagnostic]:
+    names
+        .checked_spelling(name)
+        .map(pure func(spelling) -> String:
+            "`${spelling}`"
+        )
+
+
+private record FailureContents {
+    program: ParsedProgram,
+    errors: CheckErrors,
+    functions: List[AcceptedFunction],
+    implementation_headers: List[ImplementationHeader],
+    scope: Option[FailureScope]
+}
+
+
+-- What checking had published when it failed, which the renderer reads: the
+-- namespace, and the designated unions, from which it recognizes an `Option`
+-- or `Result` of a type. Both exist once the namespace is built.
+record FailureScope {
+    namespace: Namespace,
+    designated: DesignatedUnions
+}
+
+
+union CheckFailure:
+    private Underlying(FailureContents)
+
+
+-- Every declaration and body checked. The entry function is optional: this is
+-- what an editor analyses.
+private record AnalysisContents {
+    traits: AcceptedTraits,
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    functions: List[CheckedFunction],
+    implementation_headers: List[ImplementationHeader],
+    lambdas: List[CheckedLambda],
+    constants: List[CheckedConstant],
+    designated: DesignatedUnions,
+    entrypoint: Option[Entrypoint[FunctionId]],
+    -- Every name the program's source uses. `check` and `analyze_completion`
+    -- discard `Analysis`, so they skip collecting uses.
+    uses: List[NameUse],
+    -- The parsed program's own declaration inventory, shared rather than
+    -- copied, which joins a referent to its written name.
+    declarations: DeclarationInventory,
+    -- The base's `type X = builtin` declarations, shared likewise.
+    builtin_types: List[ParsedBuiltinDeclaration],
+    -- Every module's scope, shared: the names each module can write, which an
+    -- editor offers.
+    namespace: Namespace,
+    root_is_test_file: Bool,
+    -- Assembly's record of the program's tests, shared, which an outline lists.
+    tests: Option[ProgramTests],
+    -- The program's one spelling table, shared. It spells the namespace's
+    -- names, and lexes an editor's text to the same ids.
+    names: NameTable,
+    -- Per-function permission summaries for whole-library audit and LSP hover.
+    permissions: List[FunctionPermissionSummary],
+    gateway_masks: DomainGatewayMasks,
+    dependency_permissions: List[String],
+    -- Deduplicated concrete declarations targeted by `mock` in this build.
+    mocked_targets: List[CheckedMockTarget],
+    -- Every gateway a guarded `allow` names in this build.
+    guarded_gateways: List[GuardedGateway]
+}
+
+
+union Analysis:
+    private Underlying(AnalysisContents)
+
+
+private fixed record AnalysisOptions {
+    whole_library: Bool,
+    whole_dependencies: Bool,
+    collect_uses: Bool,
+    for_completion: Bool,
+    -- True for editor `analyze` / `analyze_completion`, which check the body of
+    -- every `test func`. False for `check`, which strictly enforces
+    -- `parsed.compilation_mode`.
+    in_editor: Bool
+}
+
+
+-- Namespace has resolved the home's ordinary Duration import; declaration
+-- checking supplies the field types. This is the only race-shape admission.
+private pure func designate_race(
+    parsed: ParsedContents,
+    home: ModuleId,
+    namespace: Namespace,
+    unions: List[CheckedUnion]
+) -> Result[DesignatedRace[VariantId], CheckError]:
+    words = parsed.names.foundation_words()
+
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    home_end = home_row.end
+
+    missing = pure func(role: DesignatedUnionRole) -> CheckError:
+        builtin_error(
+            home_end,
+            BuiltinTypesRejected({ span = home_end, kind = MissingDesignatedUnion(role) })
+        )
+
+    first ?= unions
+        .find(pure func(row: CheckedUnion) -> Bool:
+            (row.module == home).and(row.name.id == words.first_word)
+        )
+        .to_result(missing(FirstUnion))
+
+    malformed = pure func(role: DesignatedUnionRole, span: Span) -> CheckError:
+        builtin_error(
+            span,
+            BuiltinTypesRejected({ span = span, kind = MalformedDesignatedUnion(role) })
+        )
+
+    first_source ?= parsed.declarations
+        .inventory_unions()
+        .get(first.id.union_number())
+        .or_checker_invariant(first.name.span, InvalidCheckedUnion(first.id))
+
+    finished: CheckedVariant ?= match (
+        first_source.kind,
+        first.type_parameters,
+        first.requirements,
+        first.variants
+    ):
+        (OrdinaryUnion, [parameter], [], [_, _]):
+            first.variants
+                .find(pure func(variant: CheckedVariant) -> Bool:
+                    match (variant.visibility, variant.fields):
+                        (PublicVariant, [field]):
+                            (variant.name.id == words.finished_word).and(
+                                field.value_type == ParameterType(parameter)
+                            )
+                        _:
+                            False
+                )
+                .to_result(malformed(FirstUnion, first.name.span))
+        _:
+            Err(malformed(FirstUnion, first.name.span))
+
+    timeout ?= first.variants
+        .find(pure func(variant: CheckedVariant) -> Bool:
+            (variant.name.id == words.timeout_word)
+                .and(variant.visibility == PublicVariant)
+                .and(variant.fields.is_empty())
+        )
+        .to_result(malformed(FirstUnion, first.name.span))
+
+    duration_id: UnionId ?= match namespace.named_type(home, words.duration_word):
+        Some(named):
+            match named.head:
+                UnionHead(id): Ok(id)
+                _: Err(missing(DurationUnion))
+        None:
+            Err(missing(DurationUnion))
+
+    duration ?= unions
+        .get(duration_id.union_number())
+        .or_checker_invariant(home_end, InvalidCheckedUnion(duration_id))
+
+    duration_source ?= parsed.declarations
+        .inventory_unions()
+        .get(duration.id.union_number())
+        .or_checker_invariant(duration.name.span, InvalidCheckedUnion(duration.id))
+
+    variant: VariantId ?= match (
+        duration_source.kind,
+        duration.type_parameters,
+        duration.requirements,
+        duration.variants
+    ):
+        (FixedUnion, [], [], [variant]):
+            if (
+                variant.fields.map(pure func(field: TypeUse) -> TypeRef:
+                    field.value_type
+                )
+                == [IntegerType(Int64Format)]
+            ):
+                Ok(variant.id)
+            else:
+                Err(malformed(DurationUnion, duration.name.span))
+        _:
+            Err(malformed(DurationUnion, duration.name.span))
+
+    Ok({ first = { finished = finished.id, timeout = timeout.id }, duration = variant })
+
+
+-- The channel module's Deadlock beside Result's constructors, which an ensemble
+-- block's value is built from. This is the only Deadlock-shape admission.
+private pure func designate_deadlock(
+    parsed: ParsedContents,
+    home: ModuleId,
+    unions: List[CheckedUnion],
+    result: DesignatedResult[VariantId]
+) -> Result[DesignatedDeadlock[VariantId], CheckError]:
+    deadlock_word = parsed.names.foundation_words().deadlock_word
+
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    deadlock ?= unions
+        .find(pure func(row: CheckedUnion) -> Bool:
+            (row.module == home).and(row.name.id == deadlock_word)
+        )
+        .to_result(
+            builtin_error(
+                home_row.end,
+                BuiltinTypesRejected({
+                    span = home_row.end,
+                    kind = MissingDesignatedUnion(DeadlockUnion)
+                })
+            )
+        )
+
+    malformed = builtin_error(
+        deadlock.name.span,
+        BuiltinTypesRejected({
+            span = deadlock.name.span,
+            kind = MalformedDesignatedUnion(DeadlockUnion)
+        })
+    )
+
+    match (deadlock.type_parameters, deadlock.requirements, deadlock.variants):
+        ([], [], [report]):
+            match (
+                report.visibility,
+                report.fields.map(pure func(field) -> TypeRef:
+                    field.value_type
+                )
+            ):
+                (HiddenVariant(_), [StringType]): Ok({ result = result, report = report.id })
+                _: Err(malformed)
+        _:
+            Err(malformed)
+
+
+private pure func designated_functions(parsed: ParsedContents) -> DesignatedFunctions:
+    {
+        -- The first-resource race admits these as the one call that holds a resource.
+        race_safe_resources = parsed.public_functions([
+            (parsed.terminal_home, "read_input"),
+            (parsed.keys_home, "read_events"),
+            (parsed.tcp_home, "serve"),
+            (parsed.http_server_home, "serve_http"),
+            (parsed.http_server_home, "serve_http_streamed")
+        ]),
+        -- Runs inline on the caller's fiber while holding one WorkerGroup
+        -- permit: admits local resources, forbids WorkerGroup, channel ends,
+        -- and unknown scoped callables. Must never keep its work.
+        permit_runs = parsed.public_functions([(parsed.workers_home, "run")]),
+        -- Runs on another fiber of the WorkerGroup while holding a permit:
+        -- forbids resources, channel ends, WorkerGroup, and scoped callables.
+        worker_tasks = parsed.public_functions([
+            (parsed.workers_home, "launch"),
+            (parsed.workers_home, "each"),
+            (parsed.workers_home, "map")
+        ]),
+        -- Runs on a fiber per connection and joins every connection before
+        -- returning: admits services and WorkerGroups, forbids resources,
+        -- channel ends, held handles, and scoped/held callables.
+        service_tasks = parsed.public_functions([
+            (parsed.tcp_home, "serve"),
+            (parsed.tcp_home, "serve_at"),
+            (parsed.http_server_home, "serve_http"),
+            (parsed.http_server_home, "serve_http_at"),
+            (parsed.http_server_home, "serve_http_streamed"),
+            (parsed.http_server_home, "serve_http_streamed_at")
+        ])
+    }
+
+
+-- The public free function each pair spells in its module, where that module is loaded.
+private pure func public_functions(
+    parsed: ParsedContents,
+    pairs: List[(Option[ModuleId], String)]
+) -> List[FunctionId]:
+    var functions: List[FunctionId] = []
+
+    for pair in pairs:
+        match pair:
+            (Some(module), spelling):
+                match parsed.names.name_id(spelling):
+                    Some(target):
+                        found = parsed.declarations
+                            .inventory_functions()
+                            .find(pure func(row: FunctionRow) -> Bool:
+                                (row.role == FreeFunctionBody)
+                                    .and(row.declaration.module == module)
+                                    .and(row.declaration.visibility == Public)
+                                    .and(row.declaration.function_name.id == target)
+                            )
+
+                        match found:
+                            Some(row): functions = functions.append(row.id)
+                            None: void
+                    None:
+                        void
+            (None, _):
+                void
+
+    functions
+
+
+-- The types and functions of testing.brp that `assert` and `?=` use. The compiler
+-- helpers are private, so no test file can reach them, and their names are looked up
+-- only when testing.brp is loaded.
+private pure func designate_testing(
+    functions: List[AcceptedFunction],
+    home: ModuleId,
+    parsed: ParsedContents
+) -> Result[DesignatedTesting, CheckError]:
+    function_named = pure func(spelling: String) -> Result[AcceptedFunction, CheckError]:
+        name = parsed.names.name_id(spelling)
+
+        functions
+            .find(
+                pure func(row: AcceptedFunction): (row.declaration.module == home).and(
+                    Some(row.declaration.function_name.id) == name
+                )
+            )
+            .to_result(checker_invariant(parsed.end, InvalidDesignatedModule(home)))
+
+    skip_function ?= function_named("skip")
+    failed_stop ?= function_named("failed_stop")
+    is_failed_result ?= function_named("is_failed_result")
+    stop_is_failed ?= function_named("stop_is_failed")
+    result_error ?= function_named("result_error")
+    passed ?= function_named("passed")
+    comparison ?= function_named("comparison_failure")
+    condition ?= function_named("condition_failure")
+    located ?= function_named("located_failure")
+    located_stop ?= function_named("located_stop")
+    placed ?= function_named("placed_failure")
+    placed_stop ?= function_named("placed_stop")
+    error ?= function_named("error_failure")
+    none ?= function_named("none_failure")
+    named ?= function_named("named_value")
+    none_recorded ?= function_named("none_recorded")
+    recorded_result ?= function_named("recorded_result")
+
+    Ok({
+        failure = condition.signature.return_type.value_type,
+        stop = failed_stop.signature.return_type.value_type,
+        skip_function = skip_function.id,
+        failed_stop = failed_stop.id,
+        is_failed_result = is_failed_result.id,
+        stop_is_failed = stop_is_failed.id,
+        result_error = result_error.id,
+        passed = passed.id,
+        comparison_failure = comparison.id,
+        condition_failure = condition.id,
+        located_failure = located.id,
+        located_stop = located_stop.id,
+        placed_failure = placed.id,
+        placed_stop = placed_stop.id,
+        error_failure = error.id,
+        none_failure = none.id,
+        named_value = named.id,
+        none_recorded = none_recorded.id,
+        recorded_result = recorded_result.id
+    })
+
+
+private pure func designate_service_mocks(
+    functions: List[AcceptedFunction],
+    records: List[CheckedRecord],
+    home: ModuleId,
+    parsed: ParsedContents
+) -> Option[DesignatedServiceMocks]:
+    find_record = pure func(spelling: String) -> Option[CheckedRecord]:
+        name = parsed.names.name_id(spelling)
+
+        parsed.declarations
+            .inventory_records()
+            .find(
+                pure func(row): (row.declaration.module == home).and(
+                    Some(row.declaration.type_name.id) == name
+                )
+            )
+            .and_then(pure func(row): records.get(row.id.record_number()))
+
+    find_fn = pure func(spelling: String) -> Option[FunctionId]:
+        name = parsed.names.name_id(spelling)
+
+        functions
+            .find(
+                pure func(row: AcceptedFunction): (row.declaration.module == home).and(
+                    Some(row.declaration.function_name.id) == name
+                )
+            )
+            .map(pure func(row: AcceptedFunction): row.id)
+
+    match (
+        find_record("StatefulServiceMock"),
+        find_record("ServiceStartErrorMock"),
+        find_fn("mock_stateful"),
+        find_fn("mock_start_error")
+    ):
+        (Some(stateful), Some(start_err), Some(mk_stateful), Some(mk_err)):
+            match (stateful.type_parameters.get(0), start_err.fields.get(0)):
+                (Some(state_param), Some(err_field)):
+                    Some({
+                        stateful_record = stateful.id,
+                        state_param = state_param,
+                        start_error_record = start_err.id,
+                        start_error_field = err_field.id,
+                        mock_stateful = mk_stateful,
+                        mock_start_error = mk_err
+                    })
+                _:
+                    None
+        _:
+            None
+
+
+private pure func root_is_test_file(parsed: ParsedContents) -> Bool:
+    match parsed.modules.get(ROOT_MODULE_ID.module_number()):
+        Some(root): root.role == TestModule
+        None: False
+
+
+-- Setting `collect_uses = False` leaves `Analysis.uses` and per-function
+-- `type_parameter_spans` empty and must only be used by callers that discard
+-- `Analysis` (`check`, `analyze_completion`).
+private pure func analyze_program(
+    program: ParsedProgram,
+    options: AnalysisOptions
+) -> Result[Analysis, CheckFailure]:
+    raw_parsed = program.parsed_contents()
+
+    fail_plain = pure func(error: CheckError) -> CheckFailure:
+        failed(program, error, [], [], None)
+
+    foundation_result: Result[CheckedFoundation, CheckError] = match program.check_builtin_types():
+        Ok(accepted): Ok(accepted)
+        Err(error): Err(builtin_error(error.span, BuiltinTypesRejected(error)))
+
+    primitives ?= foundation_result.map_err(fail_plain)
+
+    namespace_result: Result[Namespace, CheckError] = match program.build_namespace():
+        Ok(accepted): Ok(accepted)
+        Err(problem): Err(namespace_rejection(problem.namespace_problem_span(), problem))
+
+    namespace ?= namespace_result.map_err(fail_plain)
+
+    fail_scoped = pure func(error: CheckError) -> CheckFailure:
+        failed(
+            program,
+            error,
+            [],
+            [],
+            Some({ namespace = namespace, designated = primitives.designated })
+        )
+
+    declared_types ?= raw_parsed
+        .validate_declarations(namespace)
+        .map_err(fail_scoped)
+
+    type_declarations = declared_types.declarations
+
+    -- Mark `resource union` wrappers around service handles as carrying the
+    -- `ServiceHandle` capture class before signatures, traits, and bodies run.
+    parsed: ParsedContents = { raw_parsed |
+        declarations = raw_parsed.declarations.mark_service_wrappers(type_declarations.unions)
+    }
+
+    designated_service: Option[DesignatedService] ?= match parsed.service_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_service(home, type_declarations.unions)
+                .map(Some)
+                .map_err(fail_scoped)
+
+    duration_variant: Option[VariantId] ?= match parsed.time_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_duration(home, type_declarations.unions)
+                .map(Some)
+                .map_err(fail_scoped)
+
+    race: Option[DesignatedRace[VariantId]] ?= match parsed.first_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_race(home, namespace, type_declarations.unions)
+                .map(Some)
+                .map_err(fail_scoped)
+
+    deadlock: Option[DesignatedDeadlock[VariantId]] ?= match parsed.channel_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_deadlock(home, type_declarations.unions, primitives.designated.result)
+                .map(Some)
+                .map_err(fail_scoped)
+
+    foundation: CheckedFoundation = { primitives | race = race, deadlock = deadlock }
+    callable_facts = type_declarations.nominal_callable_facts()
+
+    annotations ?= parsed
+        .constant_annotations(namespace)
+        .map_err(fail_scoped)
+
+    trait_contracts ?= parsed
+        .accept_trait_contracts(namespace, foundation.designated.boolean)
+        .map_err(fail_scoped)
+
+    contracts = trait_contracts.contracts
+
+    signatures ?= parsed
+        .validate_signatures(namespace, foundation.designated, contracts.declarations)
+        .map_err(fail_scoped)
+
+    fail_signed = pure func(error: CheckError) -> CheckFailure:
+        failed(
+            program,
+            error,
+            signatures.functions,
+            signatures.implementation_headers,
+            Some({ namespace = namespace, designated = foundation.designated })
+        )
+
+    authored ?= parsed
+        .validate_implementations(
+            namespace,
+            signatures.implementation_headers,
+            signatures.functions,
+            contracts
+        )
+        .map_err(fail_signed)
+
+    availability ?= parsed
+        .prepare_trait_availability(authored, type_declarations, foundation.designated.boolean)
+        .map_err(fail_signed)
+
+    _: Void ?= parsed
+        .validate_written_bounds(
+            availability,
+            type_declarations,
+            signatures.functions,
+            signatures.implementation_headers,
+            annotations.types
+        )
+        .map_err(fail_signed)
+
+    traits = availability.accepted_traits()
+
+    templates ?= parsed.declarations
+        .accept_templates(namespace, signatures.functions, availability, type_declarations)
+        .map_err(fail_signed)
+
+    template_uses: List[NameUse] ?= if options.collect_uses:
+        parsed.declarations
+            .template_declaration_uses(templates)
+            .map_err(fail_signed)
+    else:
+        Ok([])
+
+    receivers ?= namespace
+        .admit_receivers(
+            signatures.functions,
+            parsed.modules.length(),
+            parsed.dependency_order,
+            parsed.implicit_sources,
+            traits
+        )
+        .map_err(fail_signed)
+
+    headers ?= parsed
+        .constant_headers(annotations.types)
+        .map_err(fail_signed)
+
+    deadline_gateway: Option[FunctionId] ?= parsed
+        .designate_deadline_gateway(signatures.functions)
+        .map_err(fail_signed)
+
+    validated_services ?= parsed
+        .validate_service_headers(
+            namespace,
+            type_declarations,
+            signatures.functions,
+            availability,
+            foundation.designated,
+            designated_service,
+            duration_variant,
+            options.collect_uses
+        )
+        .map_err(fail_signed)
+
+    accepted_functions = validated_services.functions
+
+    entrypoint_id: Option[FunctionId] = signatures.entrypoint.map(pure func(entry) -> FunctionId:
+        entry.entry_function()
+    )
+
+    -- Assembly wrote a test entry itself; no source spells its names. The flag and
+    -- this id agree by construction: assembly points `entrypoint` at that entry.
+    synthesized_entry: Option[FunctionId] = if parsed.synthesized_entry:
+        entrypoint_id
+    else:
+        None
+
+    -- Test-suite builds synthesize their entry function and enable test-only forms.
+    runs_tests = parsed.synthesized_entry
+
+    test_bodies: Option[TestBodies] ?= match parsed.tests:
+        None:
+            Ok(None)
+        Some(tests):
+            accepted_functions
+                .designate_testing(tests.testing, parsed)
+                .map(pure func(calls: DesignatedTesting) -> Option[TestBodies]:
+                    Some({ calls = calls, tests = tests })
+                )
+                .map_err(fail_signed)
+
+    designated_service_mocks: Option[DesignatedServiceMocks] = match parsed.testing_home:
+        Some(home):
+            accepted_functions.designate_service_mocks(type_declarations.records, home, parsed)
+        None:
+            None
+
+    functions ?= accepted_functions
+        .resolve_functions(
+            parsed.modules,
+            parsed.names,
+            parsed.manifest_policy,
+            options.whole_library,
+            options.whole_dependencies,
+            options.collect_uses,
+            options.for_completion,
+            runs_tests.or(options.in_editor),
+            type_declarations,
+            callable_facts,
+            parsed.declarations,
+            namespace,
+            receivers,
+            headers,
+            availability,
+            foundation.designated.result,
+            foundation.designated.boolean,
+            foundation.designated.option,
+            foundation.race,
+            foundation.deadlock,
+            designated_service,
+            duration_variant,
+            deadline_gateway,
+            validated_services.services,
+            designated_service_mocks,
+            parsed.first_home,
+            parsed.channel_home,
+            test_bodies,
+            parsed.designated_functions(),
+            entrypoint_id,
+            synthesized_entry,
+            parsed.completion_body,
+            templates
+        )
+        .map_err(fail_signed)
+
+    unavailable ?= functions.calls
+        .validate_recursive_instantiation(traits)
+        .map_err(fail_signed)
+
+    final ?= functions.constants
+        .finalize_trait_instances(
+            functions.functions,
+            type_declarations.records,
+            type_declarations.unions,
+            functions.lambdas,
+            functions.mock_scoped_functions,
+            functions.mock_scoped_lambdas,
+            traits,
+            unavailable
+        )
+        .map_err(fail_signed)
+
+    _: Void ?= parsed
+        .validate_supertrait_implementations(
+            namespace,
+            signatures.implementation_headers,
+            availability,
+            final
+        )
+        .map_err(fail_signed)
+
+    permission_result ?= parsed
+        .solve_permissions(
+            final.final_traits(),
+            callable_facts,
+            functions,
+            entrypoint_id,
+            options.collect_uses,
+            options.whole_dependencies
+        )
+        .map_err(fail_signed)
+
+    erased ?= functions
+        .erase_permission_scopes()
+        .map_err(fail_signed)
+
+    uses: List[NameUse] = if options.collect_uses:
+        erased.uses
+            .concat(
+                namespace
+                    .resolved_names()
+                    .map(resolved_name_use)
+            )
+            .concat(declared_types.uses)
+            .concat(annotations.uses)
+            .concat(trait_contracts.uses)
+            .concat(signatures.uses)
+            .concat(template_uses)
+            .concat(validated_services.uses)
+    else:
+        []
+
+    Ok(
+        Analysis.Underlying({
+            traits = final.final_traits(),
+            unions = type_declarations.unions,
+            records = type_declarations.records,
+            functions = erased.functions,
+            implementation_headers = signatures.implementation_headers,
+            lambdas = erased.lambdas,
+            constants = erased.constants,
+            designated = foundation.designated,
+            entrypoint = signatures.entrypoint,
+            uses = uses,
+            declarations = parsed.declarations,
+            builtin_types = parsed.builtin_types,
+            namespace = namespace,
+            root_is_test_file = parsed.root_is_test_file(),
+            tests = parsed.tests,
+            names = parsed.names,
+            permissions = permission_result.summaries,
+            gateway_masks = permission_result.gateway_masks,
+            dependency_permissions = permission_result.dependency_permissions,
+            mocked_targets = erased.mocked_targets,
+            guarded_gateways = erased.guarded_gateways
+        })
+    )
+
+
+private pure func failed(
+    program: ParsedProgram,
+    error: CheckError,
+    functions: List[AcceptedFunction],
+    implementation_headers: List[ImplementationHeader],
+    scope: Option[FailureScope]
+) -> CheckFailure:
+    CheckFailure.Underlying({
+        program = program,
+        errors = { first = error, remaining = [] },
+        functions = functions,
+        implementation_headers = implementation_headers,
+        scope = scope
+    })
+
+
+pure func analyze(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
+    program.analyze_program({
+        whole_library = False,
+        whole_dependencies = False,
+        collect_uses = True,
+        for_completion = False,
+        in_editor = True
+    })
+
+
+-- What checking knew at the completion hole of a probe's root. Every
+-- declaration is checked first, then the body that holds the hole, up to the
+-- hole. It fails as `analyze` does when checking stops before the hole.
+pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, CheckFailure]:
+    match program.analyze_program({
+        whole_library = False,
+        whole_dependencies = False,
+        collect_uses = False,
+        for_completion = True,
+        in_editor = True
+    }):
+        Err(failure):
+            contents = match failure:
+                CheckFailure.Underlying(contents): contents
+
+            match contents.errors.first.kind:
+                CompletionHoleReached(facts): Ok(facts)
+                _: Err(failure)
+        Ok(_):
+            hole = checker_invariant(program.parsed_contents().end, CompletionHoleUnreached)
+            Err(failed(program, hole, [], [], None))
+
+
+-- An analysis that also checks every library body, reached or not, so a
+-- library error appears without a program that uses it. `make -C blorp test`
+-- runs it over the whole standard library.
+pure func analyze_whole_library(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
+    program.analyze_program({
+        whole_library = True,
+        whole_dependencies = False,
+        collect_uses = True,
+        for_completion = False,
+        in_editor = False
+    })
+
+
+---
+Checks every module of a package loaded via `load_dependency_package_for_check`
+under `DependencyModule` rules and returns its exact required permissions
+formatted as `blorp.toml` `restrict_to` entries.
+---
+pure func check_dependency_package(program: ParsedProgram) -> Result[List[String], CheckFailure]:
+    analysis ?= program.analyze_program({
+        whole_library = False,
+        whole_dependencies = True,
+        collect_uses = False,
+        for_completion = False,
+        in_editor = False
+    })
+
+    match analysis:
+        Analysis.Underlying(contents): Ok(contents.dependency_permissions)
+
+
+-- Every name used in the analysed program's source, in no promised order. A
+-- library body that was not checked records none.
+pure func name_uses(analysis: Analysis) -> List[NameUse]:
+    match analysis:
+        Analysis.Underlying(contents): contents.uses
+
+
+-- Where go-to lands: the referent's written name, a built-in type's in the
+-- base's `type X = builtin`, or a module's first byte. Ids live for one
+-- analysis: a referent from another analysis names nothing here.
+pure func declaration_span(analysis: Analysis, referent: Referent) -> Option[Span]:
+    match analysis:
+        Analysis.Underlying(contents):
+            referent.referent_declaration(
+                contents.declarations,
+                contents.builtin_types,
+                contents.functions,
+                contents.implementation_headers,
+                contents.lambdas,
+                contents.constants
+            )
+
+
+-- The scopes the analysis resolved names in. Ids live for one analysis.
+pure func analysis_namespace(analysis: Analysis) -> Namespace:
+    match analysis:
+        Analysis.Underlying(contents): contents.namespace
+
+
+-- What completion leaves out where no probe tells whether the cursor is in test
+-- code. In a test file it may be, so nothing. In any other file it seldom is, so
+-- every `test func`.
+pure func unusable_without_probe(analysis: Analysis) -> List[FunctionId]:
+    match analysis:
+        Analysis.Underlying(contents):
+            if contents.root_is_test_file:
+                []
+            else:
+                contents.declarations
+                    .inventory_functions()
+                    .filter(pure func(row): row.declaration.is_for_tests())
+                    .map(pure func(row) -> FunctionId:
+                        row.id
+                    )
+
+
+pure func analysis_names(analysis: Analysis) -> NameTable:
+    match analysis:
+        Analysis.Underlying(contents): contents.names
+
+
+pure func is_service_union(analysis: Analysis, id: UnionId) -> Bool:
+    match analysis:
+        Analysis.Underlying(contents):
+            contents.declarations
+                .service_of_union(id)
+                .is_some()
+
+
+-- The written names of the variants of union `id` that `module` may name, in
+-- declaration order, as its checking named them. Check published the union and
+-- the namespace every module's role, so both are there: `get` is the host's
+-- Option, and the `Err` arm is unreachable today, since a missing role is a
+-- compiler fault that checking already reported. An editor has no fault to show.
+pure func variant_names(analysis: Analysis, id: UnionId, module: ModuleId) -> List[WrittenName]:
+    match analysis:
+        Analysis.Underlying(contents):
+            match contents.unions.get(id.union_number()):
+                Some(declaration):
+                    match contents.namespace.opens_private_variants(
+                        contents.declarations,
+                        module,
+                        declaration,
+                        declaration.name.span
+                    ):
+                        Ok(private_open):
+                            declaration
+                                .visible_variants(private_open)
+                                .map(pure func(variant: CheckedVariant) -> WrittenName:
+                                    variant.name
+                                )
+                        Err(_):
+                            []
+                None:
+                    []
+
+
+-- Every referent the analysis declares, for colouring declarations, except
+-- the built-in types: only the base declares them, and it is never a root.
+pure func declarations(analysis: Analysis) -> List[Referent]:
+    match analysis:
+        Analysis.Underlying(contents):
+            declared_referents(
+                contents.declarations,
+                contents.functions,
+                contents.implementation_headers,
+                contents.lambdas,
+                contents.constants
+            )
+
+
+-- What an outline lists a declaration as.
+fixed union OutlineKind:
+    OutlinedFunction
+    OutlinedTestFunction
+    -- A test, with the purity written before its `test`.
+    OutlinedTest(Purity)
+    OutlinedRecord
+    OutlinedUnion
+    OutlinedService
+    OutlinedTrait
+    OutlinedConstant
+    OutlinedTemplate
+
+
+-- A declaration in an editor's outline: the name it shows, which for a test is its
+-- description, and that name's span.
+record OutlineEntry {
+    name: String,
+    kind: OutlineKind,
+    span: Span
+}
+
+
+-- The tests `module` declares, in order: assembly's, which a test file alone has.
+private pure func module_tests(tests: Option[ProgramTests], module: ModuleId) -> List[FileTest]:
+    match tests:
+        Some(program):
+            match program.sources.find(pure func(source: TestSource) -> Bool:
+                source.module == module
+            ):
+                Some(source): source.tests
+                None: []
+        None:
+            []
+
+
+-- The declarations of `module` that an editor's outline lists, in source order:
+-- its functions, tests, records, unions, traits, constants and templates, private
+-- ones too.
+-- Nothing inside a declaration is listed: no method of a trait or an
+-- implementation, no variant and no field, since no declaration's extent is
+-- recorded to hold them. A test is one of assembly's tests, listed by its
+-- description.
+pure func outline_entries(analysis: Analysis, module: ModuleId) -> List[OutlineEntry]:
+    match analysis:
+        Analysis.Underlying(contents):
+            inventory = contents.declarations
+            tests = contents.tests.module_tests(module)
+
+            var entries: List[OutlineEntry] = []
+            var named: List[(WrittenName, OutlineKind)] = []
+
+            for row in inventory.inventory_functions():
+                function = row.declaration
+
+                match (function.module == module, row.role):
+                    (True, FreeFunctionBody):
+                        written = function.function_name
+
+                        match tests.find(pure func(test: FileTest) -> Bool:
+                            test.function == written
+                        ):
+                            Some(test):
+                                entries = entries.append({
+                                    name = test.description,
+                                    kind = OutlinedTest(function.purity),
+                                    span = written.span
+                                })
+                            None:
+                                kind: OutlineKind = if function.is_for_tests():
+                                    OutlinedTestFunction
+                                else:
+                                    OutlinedFunction
+
+                                named = named.append((written, kind))
+                    _:
+                        void
+
+            for row in inventory.inventory_records():
+                if row.declaration.module == module:
+                    named = named.append((row.declaration.type_name, OutlinedRecord))
+
+            for row in inventory.inventory_unions():
+                if (row.module == module).and(row.kind != ServiceHandleUnion):
+                    named = named.append((row.type_name, OutlinedUnion))
+
+            for row in inventory.inventory_services():
+                if row.declaration.module == module:
+                    named = named.append((row.declaration.name, OutlinedService))
+
+            for row in inventory.inventory_traits():
+                if row.module == module:
+                    named = named.append((row.type_name, OutlinedTrait))
+
+            for row in inventory.inventory_constants():
+                if row.declaration.module == module:
+                    named = named.append((row.declaration.name, OutlinedConstant))
+
+            for row in inventory.inventory_templates():
+                if row.declaration.module == module:
+                    named = named.append((row.declaration.name, OutlinedTemplate))
+
+            -- Read once: each read copies the table. The table issued every id it
+            -- holds, so each name spells.
+            spellings = contents.names.name_spellings()
+
+            for (name, kind) in named:
+                match spellings.get(name.id.name_number()):
+                    Some(spelled):
+                        entries = entries.append({ name = spelled, kind = kind, span = name.span })
+                    None:
+                        void
+
+            entries.sort_by(pure func(entry: OutlineEntry) -> Int:
+                entry.span.start
+            )
+
+
+-- The retained source declarations an editor traverses; no checked facts are
+-- reconstructed from them.
+pure func declaration_inventory(analysis: Analysis) -> DeclarationInventory:
+    match analysis:
+        Analysis.Underlying(contents): contents.declarations
+
+
+-- The elaborated functions, lambdas, constants, and traits of an analysis,
+-- dense by their ids, for whole-library audits that inspect checked call
+-- graphs and resolved signatures.
+pure func analyzed_functions(analysis: Analysis) -> List[CheckedFunction]:
+    match analysis:
+        Analysis.Underlying(contents): contents.functions
+
+
+pure func analyzed_lambdas(analysis: Analysis) -> List[CheckedLambda]:
+    match analysis:
+        Analysis.Underlying(contents): contents.lambdas
+
+
+pure func analyzed_constants(analysis: Analysis) -> List[CheckedConstant]:
+    match analysis:
+        Analysis.Underlying(contents): contents.constants
+
+
+pure func analyzed_traits(analysis: Analysis) -> AcceptedTraits:
+    match analysis:
+        Analysis.Underlying(contents): contents.traits
+
+
+-- What a declared function is: free, an implementation's method or a trait's
+-- default. An editor colours a method's declaration as it colours its calls.
+pure func function_role(analysis: Analysis, id: FunctionId) -> Option[FunctionRole]:
+    match analysis:
+        Analysis.Underlying(contents):
+            contents.declarations
+                .inventory_functions()
+                .get(id.function_number())
+                .map(pure func(row) -> FunctionRole:
+                    row.role
+                )
+
+
+-- A parameter's or local's definition, whose mutability and origin an editor
+-- colours by. None for a binding no source declares, such as derived
+-- equality's.
+pure func binding_definition(analysis: Analysis, id: ScopedBindingId) -> Option[BindingDefinition]:
+    match analysis:
+        Analysis.Underlying(contents):
+            id.scoped_binding(contents.functions, contents.lambdas, contents.constants)
+
+
+-- The inferred direct and internal `allow` capabilities of declared function `id`.
+pure func function_permissions(
+    analysis: Analysis,
+    id: FunctionId
+) -> Option[FunctionPermissionSummary]:
+    match analysis:
+        Analysis.Underlying(contents): contents.permissions.get(id.function_number())
+
+
+-- Coarse-domain projection of `function_permissions` for whole-library audit and LSP hover.
+pure func coarse_function_permissions(
+    analysis: Analysis,
+    id: FunctionId
+) -> Option[CoarsePermissionSummary]:
+    match analysis:
+        Analysis.Underlying(contents):
+            contents.permissions
+                .get(id.function_number())
+                .map(pure func(summary: FunctionPermissionSummary) -> CoarsePermissionSummary:
+                    coarse_permission_summary(summary, contents.gateway_masks)
+                )
+
+
+-- What hover shows for a declared function: how its name is declared after its
+-- purity, as in `test func load`, and inferred permissions (distinguishing an
+-- unreached impure library function from one inferred to require no permissions).
+union FunctionHover:
+    PureFunctionHover(String)
+    ImpureFunctionHover(String, CoarsePermissionSummary)
+    UnreachedImpureHover(String)
+
+
+pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionHover]:
+    match analysis:
+        Analysis.Underlying(contents):
+            index = id.function_number()
+
+            match (
+                contents.declarations
+                    .inventory_functions()
+                    .get(index),
+                contents.functions.get(index)
+            ):
+                (Some(row), Some(checked)):
+                    contents.names
+                        .name_spelling(row.declaration.function_name.id)
+                        .and_then(pure func(name: String) -> Option[FunctionHover]:
+                            declared: String = if row.declaration.is_for_tests():
+                                "test func ${name}"
+                            else:
+                                "func ${name}"
+
+                            if name.is_synthesized_name():
+                                None
+                            else if checked.signature.purity == Pure:
+                                Some(PureFunctionHover(declared))
+                            else:
+                                match checked.elaboration:
+                                    BodyNotReached:
+                                        Some(UnreachedImpureHover(declared))
+                                    _:
+                                        contents.permissions
+                                            .get(index)
+                                            .map(
+                                                pure func(
+                                                    summary: FunctionPermissionSummary
+                                                ) -> FunctionHover:
+                                                    ImpureFunctionHover(
+                                                        declared,
+                                                        coarse_permission_summary(
+                                                            summary,
+                                                            contents.gateway_masks
+                                                        )
+                                                    )
+                                            )
+                        )
+                _:
+                    None
+
+
+-- What compilation needs: an analysis whose root declares the entry function.
+-- The seven checked facts move into the program, so no two values hold them,
+-- beside the parsed program they were checked from.
+pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
+    parsed = program.parsed_contents()
+
+    -- Only the entry that assembly writes can run tests, even beside a `main`.
+    _: Void ?= if (
+        parsed
+            .root_is_test_file()
+            .and(parsed.synthesized_entry.not())
+    ):
+        start = { parsed.end | start = 0, end = 0 }
+        Err(failed(program, signature_error(start, TestFileNeedsRunner), [], [], None))
+    else:
+        Ok(void)
+
+    analysis ?= program.analyze_program({
+        whole_library = False,
+        whole_dependencies = False,
+        collect_uses = False,
+        for_completion = False,
+        in_editor = False
+    })
+
+    match analysis:
+        Analysis.Underlying(contents):
+            match contents.entrypoint:
+                Some(entrypoint):
+                    Ok(
+                        CheckedProgram.Underlying({
+                            functions = {
+                                traits = contents.traits,
+                                unions = contents.unions,
+                                records = contents.records,
+                                functions = contents.functions,
+                                lambdas = contents.lambdas,
+                                constants = contents.constants,
+                                designated = contents.designated,
+                                entrypoint = entrypoint,
+                                mocked_targets = contents.mocked_targets,
+                                guarded_gateways = contents.guarded_gateways
+                            },
+                            parsed = program
+                        })
+                    )
+                None:
+                    Err(
+                        failed(
+                            program,
+                            signature_error(program.parsed_contents().end, MissingMain),
+                            [],
+                            [],
+                            Some({
+                                namespace = contents.namespace,
+                                designated = contents.designated
+                            })
+                        )
+                    )
+
+
+-- Only failed post-signature checking keeps this borrowed accepted view for
+-- normalized binder spelling. Successful checked programs discard the scopes.
+pure func failure_functions(failure: CheckFailure) -> List[AcceptedFunction]:
+    match failure:
+        CheckFailure.Underlying(contents): contents.functions
+
+
+pure func failure_implementation_headers(failure: CheckFailure) -> List[ImplementationHeader]:
+    match failure:
+        CheckFailure.Underlying(contents): contents.implementation_headers
+
+
+pure func failure_scope(failure: CheckFailure) -> Option[FailureScope]:
+    match failure:
+        CheckFailure.Underlying(contents): contents.scope
+
+
+pure func check_errors(failure: CheckFailure) -> CheckErrors:
+    match failure:
+        CheckFailure.Underlying(contents): contents.errors
+
+
+pure func failure_program(failure: CheckFailure) -> ParsedProgram:
+    match failure:
+        CheckFailure.Underlying(contents): contents.program

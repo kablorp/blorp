@@ -1,0 +1,126 @@
+-- Loopback HTTP integration fixture: 32 concurrent clients hit `serve_http`,
+-- which handles `/health` inline and dispatches `/work/<i>` through
+-- `WorkerGroup.run` into a 4-worker declared `service`.
+import:
+    bytes: to_text, String methods
+    console/output: print
+    first: First(Finished, Timeout)
+    network/http: OK, Response
+    network/http_client: get
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, serve_http
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp: ListenError, Listener, local_port, listener_on_any_port
+    service: ActionStep(Reply)
+    time: seconds
+    url: to_url
+    workers: WorkerGroup, map, run, workers
+
+
+private CLIENT_COUNT: Int = 32
+
+
+union LedgerAction:
+    Tag(String)
+
+
+service Ledger():
+    workers = 4
+    init = func(): 0
+
+    on action = func(count: Int, act: LedgerAction) -> ActionStep[Int, String]:
+        match act:
+            Tag(path): Reply(count + 1, "served:${path}")
+
+
+private func fetch_text(url_text: String) -> String:
+    match url_text.to_url():
+        Err(_):
+            "bad-url"
+        Ok(url):
+            match get(url):
+                Ok(reply):
+                    if reply.status == OK:
+                        reply.body
+                            .to_text()
+                            .get_or("bad-utf8")
+                    else:
+                        "status:${reply.status}"
+                Err(error):
+                    "err:${error}"
+
+
+private pure func range_list(limit: Int) -> List[Int]:
+    var items: List[Int] = []
+    var i = 0
+
+    while i < limit:
+        items = items.append(i)
+        i = i + 1
+
+    items
+
+
+private func run_clients(port: Int) -> Void:
+    health = fetch_text("http://127.0.0.1:${port}/health")
+
+    replies = workers(CLIENT_COUNT, func(clients: WorkerGroup) -> List[String]:
+        clients.map(range_list(CLIENT_COUNT), func(i: Int) -> String:
+            fetch_text("http://127.0.0.1:${port}/work/${i}")
+        )
+    )
+
+    var matched = 0
+    var i = 0
+
+    for reply in replies:
+        if reply == "served:/work/${i}":
+            matched = matched + 1
+
+        i = i + 1
+
+    print("health=${health} matched=${matched}/${CLIENT_COUNT}")
+
+
+private pure func same_listen_error(error: ListenError) -> ListenError:
+    error
+
+
+func main() -> Int:
+    allow Certificates, Clock, Console, Network, Random:
+        Ledger.start(func(ledger: Ledger) -> Int:
+            workers(8, func(work: WorkerGroup) -> Int:
+                match listener_on_any_port(
+                    LOOPBACK_IPV4,
+                    same_listen_error,
+                    func(listener: Listener) -> Result[Int, ListenError]:
+                        port = listener.local_port()
+
+                        outcome: First[Void] = first:
+                            timeout(seconds(30))
+
+                            listener.serve_http(
+                                64,
+                                DEFAULT_SERVER_SETTINGS,
+                                func(req: Request) -> Response:
+                                    if req.head.target.path == "/health":
+                                        { status = OK, fields = [], body = "healthy".to_bytes() }
+                                    else:
+                                        work.run(func() -> Response:
+                                            tag = ledger
+                                                .call(Tag(req.head.target.path))
+                                                .get_or("none")
+
+                                            { status = OK, fields = [], body = tag.to_bytes() }
+                                        )
+                            )
+
+                            run_clients(port)
+
+                        match outcome:
+                            Finished(_): Ok(0)
+                            Timeout: Ok(1)
+                ):
+                    Ok(code): code
+                    Err(_): 1
+            )
+        )

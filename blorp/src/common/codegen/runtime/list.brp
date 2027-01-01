@@ -1,0 +1,740 @@
+import:
+    ../../analysis/namespace/builtins: RuntimeOperation(PlainCall, ListAppend, ListSet, ListConcat)
+    ../../syntax/syntax:
+        PlainOperation(StringConcat, StringAppendInt),
+        IntegerFormat(Int64Format, UInt8Format, Int32Format, UInt32Format),
+        FloatFormat(Float64Format, Float32Format),
+        ChannelDirection(Sending, Receiving)
+    ../../utils/text: concat
+    ../specialize/specialize:
+        RecordInstanceId,
+        TypeRef(
+            VoidType,
+            IntegerType,
+            FloatType,
+            StringType,
+            ListType,
+            ChannelEndType,
+            CallableType,
+            RecordType,
+            UnionType
+        ),
+        UnionInstanceId,
+        VariantInstanceId
+    ./memory: depth_checked_release, top_level_drop
+
+
+private union ElementTerminal:
+    VoidElement
+    IntegerElement(IntegerFormat)
+    FloatElement(FloatFormat)
+    StringElement
+    RecordElement(RecordInstanceId)
+    UnionElement(UnionInstanceId)
+    CallableElement(List[TypeRef], TypeRef)
+    -- Check refuses a List of channel ends and verify refuses one that
+    -- reaches it, so no emitted List has this key. It stays because every
+    -- TypeRef has a key and `list_element_key` cannot fail.
+    ChannelEndElement(TypeRef)
+
+
+private record ElementKey {
+    depth: Int,
+    terminal: ElementTerminal
+}
+
+
+-- A disposable emission key, never a type or layout authority. Its factory
+-- retains full nominal instance identity and counts only outer List layers.
+union ListElementKey:
+    private Underlying(ElementKey)
+
+
+private pure func terminal_key(terminal: ElementTerminal, depth: Int) -> ListElementKey:
+    ListElementKey.Underlying({ depth = depth, terminal = terminal })
+
+
+-- `b`, for byte: `u` followed by digits names a union instance. No suffix
+-- starts with a digit, so `i32` cannot read as an Int List's depth or a number.
+-- UInt32 is `w32`, for word, because `u32` is union instance 32.
+private pure func integer_suffix(format: IntegerFormat) -> String:
+    match format:
+        Int64Format: "i"
+        UInt8Format: "b"
+        Int32Format: "i32"
+        UInt32Format: "w32"
+
+
+private pure func float_suffix(format: FloatFormat) -> String:
+    match format:
+        Float64Format: "f"
+        Float32Format: "f32"
+
+
+private pure func element_key_at_depth(element: TypeRef, depth: Int) -> ListElementKey:
+    match element:
+        ListType(child): child.element_key_at_depth(depth + 1)
+        VoidType: terminal_key(VoidElement, depth)
+        IntegerType(format): terminal_key(IntegerElement(format), depth)
+        FloatType(format): terminal_key(FloatElement(format), depth)
+        StringType: terminal_key(StringElement, depth)
+        RecordType(id): terminal_key(RecordElement(id), depth)
+        UnionType(id): terminal_key(UnionElement(id), depth)
+        CallableType(parameters, result): terminal_key(CallableElement(parameters, result), depth)
+        ChannelEndType(_, _): terminal_key(ChannelEndElement(element), depth)
+
+
+pure func list_element_key(element: TypeRef) -> ListElementKey:
+    element.element_key_at_depth(0)
+
+
+pure func list_key_depth(key: ListElementKey) -> Int:
+    match key:
+        ListElementKey.Underlying(contents): contents.depth
+
+
+-- Consumers peel exactly the depth produced by the factory. A terminal key
+-- is unchanged; this total projection does not invent an element or layout.
+pure func list_child_key(key: ListElementKey) -> ListElementKey:
+    match key:
+        ListElementKey.Underlying(contents):
+            if contents.depth > 0:
+                ListElementKey.Underlying({ contents | depth = contents.depth - 1 })
+            else:
+                key
+
+
+private VOID_RANK: Int = 0
+private INT_RANK: Int = 1
+private FLOAT_RANK: Int = 2
+private STRING_RANK: Int = 3
+private RECORD_RANK: Int = 4
+private UNION_RANK: Int = 5
+private CALLABLE_RANK: Int = 6
+private UINT8_RANK: Int = 7
+private INT32_RANK: Int = 8
+private FLOAT32_RANK: Int = 9
+private CHANNEL_END_RANK: Int = 10
+private UINT32_RANK: Int = 11
+private NO_NOMINAL_ORDINAL: Int = 0
+
+
+pure func list_key_rank(key: ListElementKey) -> Int:
+    match key:
+        ListElementKey.Underlying(contents):
+            match contents.terminal:
+                VoidElement: VOID_RANK
+                IntegerElement(Int64Format): INT_RANK
+                IntegerElement(UInt8Format): UINT8_RANK
+                IntegerElement(Int32Format): INT32_RANK
+                IntegerElement(UInt32Format): UINT32_RANK
+                FloatElement(Float64Format): FLOAT_RANK
+                FloatElement(Float32Format): FLOAT32_RANK
+                StringElement: STRING_RANK
+                RecordElement(_): RECORD_RANK
+                UnionElement(_): UNION_RANK
+                CallableElement(_, _): CALLABLE_RANK
+                ChannelEndElement(_): CHANNEL_END_RANK
+
+
+pure func list_key_is_callable(key: ListElementKey) -> Bool:
+    match key:
+        ListElementKey.Underlying(contents):
+            match contents.terminal:
+                CallableElement(_, _): True
+                _: False
+
+
+pure func list_key_ordinal(key: ListElementKey) -> Int:
+    match key:
+        ListElementKey.Underlying(contents):
+            match contents.terminal:
+                RecordElement(id):
+                    id.record_number()
+                UnionElement(id):
+                    id.union_number()
+                VoidElement | IntegerElement(_) | FloatElement(_) | StringElement | CallableElement(_, _) | ChannelEndElement(_):
+                    NO_NOMINAL_ORDINAL
+
+
+-- The `append_*` name writers add a C identifier to `output` in place;
+-- the String-returning wrappers serve the runtime-text templates and tests.
+pure func append_list_suffix(output: String, key: ListElementKey) -> String:
+    prefix = output
+        .append_int(key.list_key_depth())
+        .concat("_")
+
+    match key:
+        ListElementKey.Underlying(contents):
+            match contents.terminal:
+                VoidElement:
+                    prefix.concat("v")
+                IntegerElement(format):
+                    prefix.concat(integer_suffix(format))
+                FloatElement(format):
+                    prefix.concat(float_suffix(format))
+                StringElement:
+                    prefix.concat("s")
+                RecordElement(id):
+                    prefix
+                        .concat("r")
+                        .append_int(id.record_number())
+                UnionElement(id):
+                    prefix
+                        .concat("u")
+                        .append_int(id.union_number())
+                CallableElement(parameters, result):
+                    prefix
+                        .concat("c")
+                        .append_callable_suffix(parameters, result)
+                ChannelEndElement(end):
+                    prefix.append_type_suffix(end)
+
+
+pure func list_suffix(key: ListElementKey) -> String:
+    "".append_list_suffix(key)
+
+
+-- Serialization happens after typed equality; delimiters retain every kind,
+-- arity, nesting boundary and nominal instance ordinal without a hash identity.
+private pure func append_type_suffix(output: String, value: TypeRef) -> String:
+    match value:
+        VoidType:
+            output.concat("v")
+        IntegerType(format):
+            output.concat(integer_suffix(format))
+        FloatType(format):
+            output.concat(float_suffix(format))
+        StringType:
+            output.concat("s")
+        ListType(element):
+            output
+                .concat("l")
+                .append_type_suffix(element)
+                .concat("e")
+        RecordType(id):
+            output
+                .concat("r")
+                .append_int(id.record_number())
+                .concat("e")
+        UnionType(id):
+            output
+                .concat("u")
+                .append_int(id.union_number())
+                .concat("e")
+        CallableType(parameters, result):
+            output
+                .concat("c")
+                .append_callable_suffix(parameters, result)
+        -- `o` for the sender, whose values go out, and `n` for the receiver,
+        -- whose values come in: no other suffix starts with either.
+        ChannelEndType(Sending, element):
+            output
+                .concat("o")
+                .append_type_suffix(element)
+                .concat("e")
+        ChannelEndType(Receiving, element):
+            output
+                .concat("n")
+                .append_type_suffix(element)
+                .concat("e")
+
+
+pure func append_callable_suffix(
+    output: String,
+    parameters: List[TypeRef],
+    result: TypeRef
+) -> String:
+    var suffix = output
+        .concat("p")
+        .append_int(parameters.length())
+        .concat("_")
+
+    for parameter in parameters:
+        suffix = suffix
+            .append_type_suffix(parameter)
+            .concat("_")
+
+    suffix
+        .concat("r_")
+        .append_type_suffix(result)
+        .concat("_e")
+
+
+pure func callable_suffix(parameters: List[TypeRef], result: TypeRef) -> String:
+    "".append_callable_suffix(parameters, result)
+
+
+pure func append_list_c_type(output: String, key: ListElementKey) -> String:
+    output
+        .concat("struct blorp_l_")
+        .append_list_suffix(key)
+        .concat("*")
+
+
+pure func list_c_type(key: ListElementKey) -> String:
+    "".append_list_c_type(key)
+
+
+-- Emitted once for all List layouts. One shared slot policy; callers supply
+-- the concrete root/element byte limit. Use the same ordinary linkage as other
+-- emitted List runtime utilities: a program may need only exact-sized
+-- constructors, leaving growth unused. Diagnostic builds also count the live
+-- owners of every layout's immortal empty root, which dup and drop otherwise
+-- skip, so a missing or extra dup or drop of `[]` still fails the leak
+-- check at exit; normal builds keep only the address test. The count is one
+-- total across all layouts, so an extra drop on one layout can cancel a missing
+-- drop on another: a limit on precision, never a false failure.
+--
+-- `blorp_list_copy_capacity` is the capacity of a copying append or concat,
+-- whose result is about to be appended to again. Sized exactly, it would resize
+-- at once, and `[]` is immortal, so every List built up from `[]` starts as
+-- such a copy. A copy floors at the first growth's capacity, clamped to
+-- `maximum` for elements too large for four slots. `required` is at least 1
+-- and at most `maximum`; callers check it first.
+LIST_SHARED_RUNTIME: String =
+    raw
+        |enum {BLORP_LIST_DEFAULT_CAPACITY=4};
+        |size_t blorp_list_capacity(size_t current,size_t required,size_t maximum){
+        |if((uintmax_t)maximum>(uintmax_t)INT64_MAX)maximum=(size_t)INT64_MAX;
+        |if(current>maximum||required>maximum)abort();
+        |size_t capacity=current;
+        |if(capacity<BLORP_LIST_DEFAULT_CAPACITY)capacity=maximum<BLORP_LIST_DEFAULT_CAPACITY?maximum:BLORP_LIST_DEFAULT_CAPACITY;
+        |while(capacity<required)capacity=capacity>maximum/2?maximum:capacity*2;
+        |return capacity;
+        |}
+        |size_t blorp_list_copy_capacity(size_t required,size_t maximum){
+        |const size_t first_growth=maximum<BLORP_LIST_DEFAULT_CAPACITY?maximum:BLORP_LIST_DEFAULT_CAPACITY;
+        |return required>=first_growth?required:first_growth;
+        |}
+        |#if BLORP_MEMORY_DIAGNOSTICS
+        |static atomic_llong blorp_list_empty_owners;
+        |void *blorp_list_empty_acquire(const void *root){atomic_fetch_add_explicit(&blorp_list_empty_owners,1,memory_order_relaxed);return (void *)root;}
+        |void blorp_list_empty_release(void){atomic_fetch_sub_explicit(&blorp_list_empty_owners,1,memory_order_relaxed);}
+        |int blorp_list_empty_finish(int requested_exit_status){
+        |const long long owners=atomic_load_explicit(&blorp_list_empty_owners,memory_order_relaxed);
+        |if(blorp_leak_check==BLORP_LEAK_CHECK_OFF||owners==0)return requested_exit_status;
+        |fprintf(stderr,"blorp: leak check: unbalanced empty list owners: %lld\n",owners);
+        |return BLORP_STRICT_LEAK_EXIT_STATUS;
+        |}
+        |#else
+        |#define blorp_list_empty_acquire(root) ((void *)(root))
+        |#define blorp_list_empty_release() ((void)0)
+        |#define blorp_list_empty_finish(requested_exit_status) (requested_exit_status)
+        |#endif
+        |/* A constant's nonempty List: a writable static object at BLORP_STATIC_REFERENCES, whose elements are
+        |   a braced initializer list of exactly count values. As for a static String, a union of a sized image
+        |   with the managed struct initializes the flexible array member without a compiler extension, and the
+        |   assertion checks that the image lays out like the List. Its capacity is its length: it is never
+        |   unique, so nothing grows it in place. */
+        |#define BLORP_STATIC_LIST(name,list,element,count,...) union name##_image {struct {atomic_size_t references;int64_t length;size_t capacity;element values[count];} image;struct list value;};\
+        |_Static_assert(offsetof(union name##_image,image.values)==offsetof(struct list,values),"a static List image must lay out like its List");\
+        |static union name##_image name={.image={BLORP_STATIC_REFERENCES,(count),(count),__VA_ARGS__}}
+        |
+
+
+-- A fresh root named `name` with `count` slots, published empty; callers
+-- initialize each slot through list_slot_store so length never exceeds
+-- initialized storage. Helpers and inline literal construction share it.
+pure func list_root_allocation(declaration: String, name: String, count: String) -> String:
+    "${declaration} ${name}=blorp_memory_allocate(sizeof *${name}+(size_t)${count}*sizeof *${name}->values);".concat(
+        "if(!${name})abort();atomic_init(&${name}->references,1);${name}->length=0;${name}->capacity=(size_t)${count};"
+    )
+
+
+private pure func empty_root_name(suffix: String) -> String:
+    "blorp_list_empty_${suffix}"
+
+
+-- `[]` names its layout's one immortal root instead of allocating. The root's
+-- address is its marker: dup and drop, the only code that changes a List count
+-- after allocation, skip it. Its count therefore keeps its static zero
+-- initialization, never the 1 a consumed update needs to write in place, so
+-- every update copies the root and none writes, frees or resizes it. Every
+-- thread shares it; `const` storage turns a stray write into a fault. A large
+-- starting count would also never reach 0 or 1, but every dup and drop would
+-- then write one location shared by all threads, the root could not be
+-- read-only, and the argument that the count stays far from 1 weakens where
+-- size_t is 32 bits.
+pure func list_empty_root(key: ListElementKey) -> String:
+    "(${key.list_c_type()})blorp_list_empty_acquire(&${key.list_suffix().empty_root_name()})"
+
+
+-- `[]`'s root as a static object's link to an empty List. A link between
+-- static objects holds no count, so it claims no owner of the root.
+pure func list_empty_root_address(key: ListElementKey) -> String:
+    "(${key.list_c_type()})&${key.list_suffix().empty_root_name()}"
+
+
+private pure func allocate_root(type_name: String, count: String) -> String:
+    list_root_allocation(type_name, "result", count)
+
+
+-- A copying append or concat's root, sized by `blorp_list_copy_capacity`.
+private pure func allocate_growing_root(
+    type_name: String,
+    required: String,
+    maximum: String
+) -> String:
+    "const size_t capacity=blorp_list_copy_capacity(${required},${maximum});${list_root_allocation(type_name, "result", "capacity")}"
+
+
+-- Stores one occurrence the caller already owns into `name`'s next slot.
+pure func list_slot_store(name: String, slot: String, value: String) -> String:
+    "${name}->values[${slot}]=${value};${name}->length++;"
+
+
+-- `acquire` refers to the C local `element`; the slot owns that occurrence.
+private pure func store_occurrence(acquire: String, slot: String) -> String:
+    acquire.concat(list_slot_store("result", slot, "element"))
+
+
+-- The caller has checked required length and concrete byte bounds before any
+-- addition. Resizing `values` moves its existing slot obligations unchanged.
+private pure func reserve_unique(helper: String, required: String) -> String:
+    "if(${required}>values->capacity)values=${helper}_grow(values,(size_t)(${required}));"
+
+
+-- The resize of an in-place helper, out of line: see `helper_head`.
+private pure func grow_function(type_name: String, helper: String, maximum: String) -> String:
+    "static BLORP_COLD ${type_name} ${helper}_grow(${type_name} values,size_t required){"
+        .concat("const size_t capacity=blorp_list_capacity(values->capacity,required,${maximum});")
+        .concat(
+            "${type_name} grown=blorp_memory_resize(values,sizeof *values+capacity*sizeof *values->values);if(!grown)abort();"
+        )
+        .concat("grown->capacity=capacity;return grown;}")
+
+
+-- The start of an in-place helper, and before it the cold function that takes
+-- a root with other owners: it copies with `copy`, then drops this owner's
+-- count. An in-place helper keeps its rare paths in `BLORP_COLD` functions,
+-- `${helper}_shared` and `${helper}_grow`, so that a call site inlines only the
+-- count test and the capacity test.
+private pure func helper_head(
+    key: ListElementKey,
+    helper: String,
+    copy: String,
+    parameters: String,
+    arguments: String
+) -> String:
+    type_name = key.list_c_type()
+    cold = "static BLORP_COLD ${type_name} ${helper}_shared(${type_name} values,${parameters}){"
+
+    cold
+        .concat(
+            "${type_name} result=${copy}(values,${arguments});blorp_list_drop_${key.list_suffix()}(values);return result;}"
+        )
+        .concat("${type_name} ${helper}(${type_name} values,${parameters}){")
+        .concat(
+            "if(atomic_load_explicit(&values->references,memory_order_acquire)!=1)return ${helper}_shared(values,${arguments});"
+        )
+
+
+-- The release body of a List layout, which drops each element and frees the root.
+pure func list_release_name(key: ListElementKey) -> String:
+    "blorp_list_release_${key.list_suffix()}"
+
+
+-- The supplied element ABI and dup/drop fragments come from accepted concrete
+-- layouts. A root owns every initialized slot, including equal occurrences.
+-- The drop only decrements and calls the release body, so the C compiler can
+-- inline the decrement where a List is dropped and keep the release apart.
+-- A layout whose elements may own children joins the release scheduler, and
+-- `release` is then its element's nested destroy fragment, which uses `depth`.
+pure func list_runtime(
+    key: ListElementKey,
+    element_type: String,
+    acquire: String,
+    destroy: String,
+    release: Option[String]
+) -> String:
+    suffix = key.list_suffix()
+    type_name = key.list_c_type()
+    empty = suffix.empty_root_name()
+    body = key.list_release_name()
+    drop = "void blorp_list_drop_${suffix}(${type_name} value)"
+    nested = "void blorp_list_drop_at_${suffix}(${type_name} value,unsigned depth){"
+
+    dead = "if(value==&${empty}){blorp_list_empty_release();return;}".concat(
+        "if(blorp_size_count_subtract(&value->references)!=1)return;"
+    )
+
+    each = "for(int64_t index=0;index<value->length;index++){${element_type} element=value->values[index];(void)element;"
+
+    released = match release:
+        Some(nested_destroy):
+            "void ${body}(${type_name} value,unsigned depth){${each}${nested_destroy}}blorp_memory_release(value);}"
+                .concat("${nested}${dead}${depth_checked_release(body)}")
+                .concat(top_level_drop(drop, "blorp_list_drop_at_${suffix}"))
+        None:
+            "void ${body}(${type_name} value){${each}${destroy}}blorp_memory_release(value);}"
+                .concat("${drop}{${dead}${body}(value);}")
+                .concat("${nested}(void)depth;blorp_list_drop_${suffix}(value);}")
+
+    "struct blorp_l_${suffix}{atomic_size_t references;int64_t length;size_t capacity;${element_type} values[];};"
+        .concat("static const struct blorp_l_${suffix} ${empty}={.length=0,.capacity=0};")
+        .concat(
+            "void blorp_list_dup_${suffix}(${type_name} value){if(value==&${empty})(void)blorp_list_empty_acquire(value);"
+        )
+        .concat("else (void)blorp_size_count_add(&value->references);}")
+        .concat(released)
+        .concat("${type_name} blorp_list_repeat_${suffix}(${element_type} element,int64_t count){")
+        .concat("const uint64_t requested=count<=0?UINT64_C(0):(uint64_t)count;")
+        .concat(
+            "if(requested>(SIZE_MAX-sizeof(struct blorp_l_${suffix}))/sizeof(${element_type}))abort();"
+        )
+        .concat(
+            "${allocate_root(type_name, "requested")}for(uint64_t index=0;index<requested;index++){"
+        )
+        .concat("${store_occurrence(acquire, "index")}}return result;}")
+        .concat(
+            "int64_t blorp_list_length_${suffix}(const struct blorp_l_${suffix} *value){return value->length;}"
+        )
+        .concat(
+            "int blorp_list_get_${suffix}(const struct blorp_l_${suffix} *value,int64_t index,${element_type} *result){"
+        )
+        .concat(
+            "if(index<0||index>=value->length)return 0;${element_type} element=value->values[index];${acquire}*result=element;"
+        )
+        .concat("return 1;}")
+
+
+fixed union ListUpdate:
+    AppendUpdate
+    SetUpdate
+    ConcatUpdate
+    SuffixUpdate
+    SliceUpdate
+
+
+pure func append_list_update_name(
+    output: String,
+    update: ListUpdate,
+    key: ListElementKey
+) -> String:
+    prefix = match update:
+        AppendUpdate: "blorp_list_append_"
+        SetUpdate: "blorp_list_set_"
+        ConcatUpdate: "blorp_list_concat_"
+        SuffixUpdate: "blorp_list_suffix_"
+        SliceUpdate: "blorp_list_slice_"
+
+    output
+        .concat(prefix)
+        .append_list_suffix(key)
+
+
+pure func list_update_name(update: ListUpdate, key: ListElementKey) -> String:
+    "".append_list_update_name(update, key)
+
+
+-- The symbol of the in-place helper a runtime operation calls when it
+-- receives operand 0's obligation. Only an operation that reuses its first
+-- operand has one, and a user call never does. The List and String runtime
+-- definitions and emission all name the helper through this function, so a
+-- definition and its call cannot disagree.
+pure func consuming_helper_name(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef]
+) -> Option[String]:
+    if operation.reuses_first_operand():
+        match operation:
+            PlainCall(StringConcat):
+                Some("blorp_string_concat_take_left")
+            PlainCall(StringAppendInt):
+                Some("blorp_string_append_int_take_left")
+            ListAppend(element):
+                Some("blorp_list_append_take_left_${element.list_element_key().list_suffix()}")
+            ListSet(element):
+                Some("blorp_list_set_take_left_${element.list_element_key().list_suffix()}")
+            ListConcat(element):
+                Some("blorp_list_concat_take_left_${element.list_element_key().list_suffix()}")
+            -- An operation newly marked reusing has no helper yet; emission
+            -- rejects a consumed operand of it rather than calling a copy.
+            _:
+                None
+    else:
+        None
+
+
+-- Borrowed updates copy live slots, acquiring every stored occurrence.
+-- Consumed updates check uniqueness before mutation, which the immortal empty
+-- root never passes. The test must stay `!=1` rather than, say, `>1`: the
+-- root's count is 0. Relocation preserves the old slots' obligations. Invalid
+-- set preserves the original value. Growing outputs check int64_t length and
+-- size_t storage before arithmetic.
+pure func list_update_runtime(
+    update: ListUpdate,
+    element: TypeRef,
+    element_type: String,
+    acquire: String,
+    destroy: String
+) -> String:
+    key = element.list_element_key()
+    suffix = key.list_suffix()
+    type_name = key.list_c_type()
+    name = update.list_update_name(key)
+    borrowed = "const struct blorp_l_${suffix} *"
+    capacity = "(SIZE_MAX-sizeof(struct blorp_l_${suffix}))/sizeof(${element_type})"
+
+    match update:
+        AppendUpdate:
+            in_place: String = match consuming_helper_name(ListAppend(element)):
+                None:
+                    ""
+                Some(helper):
+                    grow_function(type_name, helper, capacity)
+                        .concat(helper_head(key, helper, name, "${element_type} value", "value"))
+                        .concat(
+                            "const size_t count=(size_t)values->length;if(count>=(uintmax_t)INT64_MAX||count>=${capacity})abort();"
+                        )
+                        .concat(reserve_unique(helper, "count+1"))
+                        .concat("${element_type} element=value;${acquire}")
+                        .concat(list_slot_store("values", "count", "element"))
+                        .concat("return values;}")
+
+            "${type_name} ${name}(${borrowed}values,${element_type} value){const uint64_t count=(uint64_t)values->length;"
+                .concat("if(count>=(uint64_t)INT64_MAX||count>=${capacity})abort();")
+                .concat(
+                    "${allocate_growing_root(type_name, "(size_t)(count+1)", capacity)}for(uint64_t index=0;index<count;index++){"
+                )
+                .concat(
+                    "${element_type} element=values->values[index];${store_occurrence(acquire, "index")}}${element_type} element=value;"
+                )
+                .concat("${store_occurrence(acquire, "count")}return result;}")
+                .concat(in_place)
+        SetUpdate:
+            in_place: String = match consuming_helper_name(ListSet(element)):
+                None:
+                    ""
+                Some(helper):
+                    helper_head(
+                        key,
+                        helper,
+                        name,
+                        "int64_t index,${element_type} value",
+                        "index,value"
+                    )
+                        .concat("if(index<0||index>=values->length)return values;")
+                        .concat("{${element_type} element=value;(void)element;${acquire}}")
+                        .concat(
+                            "{${element_type} element=values->values[index];(void)element;${destroy}}"
+                        )
+                        .concat("values->values[index]=value;return values;}")
+
+            -- Acquiring first protects a replacement equal to the old occurrence.
+            "${type_name} ${name}(${borrowed}values,int64_t index,${element_type} value){"
+                .concat("const uint64_t count=(uint64_t)values->length;")
+                .concat(
+                    "${allocate_root(type_name, "count")}for(uint64_t slot=0;slot<count;slot++){"
+                )
+                .concat(
+                    "${element_type} element=(index>=0&&(uint64_t)index==slot)?value:values->values[slot];"
+                )
+                .concat("${store_occurrence(acquire, "slot")}}return result;}")
+                .concat(in_place)
+        SuffixUpdate:
+            -- Selection verification proves 0 <= start <= length. The new
+            -- root is no larger than its source, whose allocation succeeded.
+            -- An empty suffix is the shared `[]`, as an empty slice is.
+            "${type_name} ${name}(${borrowed}values,int64_t start){const uint64_t count=(uint64_t)(values->length-start);"
+                .concat("if(count==0)return ${key.list_empty_root()};")
+                .concat(
+                    "${allocate_root(type_name, "count")}for(uint64_t index=0;index<count;index++){"
+                )
+                .concat(
+                    "${element_type} element=values->values[(uint64_t)start+index];${store_occurrence(acquire, "index")}}return result;}"
+                )
+        SliceUpdate:
+            -- Both bounds clamp, so 0 <= first <= last <= length for any start
+            -- and end, and an empty slice is [], which allocates nothing. The
+            -- root is no larger than its source, whose allocation succeeded.
+            -- One memcpy copies the kept slots, because an unoptimized build
+            -- would otherwise copy them one iteration at a time; each copied
+            -- occurrence then gains its owner, and length is published once
+            -- every slot is initialized.
+            "${type_name} ${name}(${borrowed}values,int64_t start,int64_t end){const int64_t length=values->length;"
+                .concat(
+                    "const int64_t first=start<0?0:start>length?length:start;const int64_t last=end<first?first:end>length?length:end;"
+                )
+                .concat(
+                    "const uint64_t count=(uint64_t)(last-first);if(count==0)return ${key.list_empty_root()};"
+                )
+                .concat(allocate_root(type_name, "count"))
+                .concat(
+                    "memcpy(result->values,values->values+first,(size_t)count*sizeof *result->values);"
+                )
+                .concat(
+                    "for(uint64_t index=0;index<count;index++){${element_type} element=result->values[index];(void)element;${acquire}}"
+                )
+                .concat("result->length=(int64_t)count;return result;}")
+        ConcatUpdate:
+            in_place: String = match consuming_helper_name(ListConcat(element)):
+                None:
+                    ""
+                Some(helper):
+                    grow_function(type_name, helper, capacity)
+                        .concat(helper_head(key, helper, name, "${borrowed}right", "right"))
+                        .concat(
+                            "const uint64_t first=(uint64_t)values->length;const uint64_t second=(uint64_t)right->length;"
+                        )
+                        .concat(
+                            "if(second>(uint64_t)INT64_MAX-first||second>${capacity}-first)abort();"
+                        )
+                        .concat(reserve_unique(helper, "first+second"))
+                        .concat(
+                            "for(uint64_t index=0;index<second;index++){${element_type} element=right->values[index];${acquire}"
+                        )
+                        .concat(list_slot_store("values", "first+index", "element"))
+                        .concat("}return values;}")
+
+            -- An empty operand makes the join the other operand, shared with its own count.
+            -- Every in-place path tests for a count of one, so a shared root is never written.
+            -- The cast drops `const` only to return the root: `dup` never writes the const `[]`.
+            "${type_name} ${name}(${borrowed}left,${borrowed}right){const uint64_t first=(uint64_t)left->length;"
+                .concat("const uint64_t second=(uint64_t)right->length;")
+                .concat(
+                    "if(first==0){${type_name} shared=(${type_name})right;blorp_list_dup_${suffix}(shared);return shared;}"
+                )
+                .concat(
+                    "if(second==0){${type_name} shared=(${type_name})left;blorp_list_dup_${suffix}(shared);return shared;}"
+                )
+                .concat("if(second>(uint64_t)INT64_MAX-first||first+second>${capacity})abort();")
+                .concat(
+                    "${allocate_growing_root(type_name, "(size_t)(first+second)", capacity)}for(uint64_t index=0;index<first;index++){"
+                )
+                .concat(
+                    "${element_type} element=left->values[index];${store_occurrence(acquire, "index")}}"
+                )
+                .concat(
+                    "for(uint64_t index=0;index<second;index++){${element_type} element=right->values[index];"
+                )
+                .concat("${store_occurrence(acquire, "first+index")}}return result;}")
+                .concat(in_place)
+
+
+-- argv uses the same concrete String list root and destruction as source Lists.
+pure func arguments_runtime(arguments_key: ListElementKey) -> String:
+    suffix = arguments_key.list_suffix()
+
+    runtime: String =
+        |struct blorp_l_${suffix} *blorp_list_from_argv(int argc,char **argv){
+        |if(argc<0){abort();}
+        |const size_t count=(size_t)argc;
+        |if(count>(SIZE_MAX-sizeof(struct blorp_l_${suffix}))/sizeof(struct blorp_string *)){abort();}
+        |struct blorp_l_${suffix} *result=blorp_memory_allocate(sizeof *result+count*sizeof *result->values);
+        |if(result==NULL){abort();}
+        |atomic_init(&result->references,1);result->length=0;result->capacity=count;
+        |for(size_t index=0;index<count;index++){
+        |const size_t length=strlen(argv[index]);
+        |if(length>(size_t)INT64_MAX||length>SIZE_MAX-sizeof(struct blorp_string)-1){abort();}
+        |if(!blorp_string_from_utf8(argv[index],length,&result->values[index])){
+        |blorp_list_drop_${suffix}(result);
+        |return NULL;
+        |}
+        |result->length++;
+        |}
+        |return result;
+        |}
+        |
+
+    runtime

@@ -1,0 +1,848 @@
+---
+Check's half of the `ensemble` block (STREAMS_AND_CHANNELS_PLAN.md, "The
+`channel` block"), against the real standard library's `channel` module: its
+value, `Result[t, Deadlock]` with `t` the type of its last line's `yield`
+(CONCURRENT_BLOCKS_PLAN.md), and the places it may stand (C1); what `yield`
+may name and where it may stand (E3 to E6); the lines' lent values (E7); the
+refusal of a block that cannot deadlock (C6, E8); a pure function (R9); and
+nesting with the pipeline block. The rules both blocks share
+are `pipeline_blocks.test.brp`'s. Each rejection marks the span of its one
+diagnostic with `[[` and `]]`.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/syntax: Diagnostics, COMPILER_SPAN, diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/ensemble-blocks-check/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+-- Writers, readers and relays for the blocks below.
+private PREFIX: String =
+    |import:
+    |    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send, receive
+    |
+    |func main() -> Int:
+    |    0
+    |
+    |
+    |func produce(out: ChannelSender[Int]) -> Void:
+    |    sent = out.send(1)
+    |    void
+    |
+    |
+    |func counter(out: ChannelSender[Int]) -> Int:
+    |    0
+    |
+    |
+    |func total(values: ChannelReceiver[Int]) -> Int:
+    |    match values.receive():
+    |        Some(value): value
+    |        None: 0
+    |
+    |
+    |func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    |    void
+    |
+    |
+    |func counted_relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+    |    0
+    |
+    |
+    |func apply(work: () -> Int) -> Int:
+    |    work()
+    |
+    |
+
+
+private test func diagnose(source: String) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void:
+                    void
+                )
+                .map_err(render_failure)
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match diagnose(PREFIX + source):
+        Ok(_): Ok(void)
+        Err(diagnostics): fail("refused: ${diagnostics.first.message} / ${diagnostics.first.help}")
+
+
+private CANNOT_DEADLOCK_MESSAGE: String = "this ensemble block cannot deadlock: no line waits, through its channels, on itself"
+
+
+private CANNOT_DEADLOCK_HELP: String = "write pipeline in place of ensemble, with each line below the writers of the channels it reads, and bind the last line's value, as total = sum_all(counts); a writer line then binds nothing, and is cancelled once its readers finish. To give a writer's value, bind it in the writer line and read it in yield"
+
+
+test "an ensemble block's value is its yield's, as Result[t, Deadlock]":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    outcome: Result[Int, Deadlock] = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted = counted_relay(left, right.sender)
+        |        yield counted
+        |    outcome
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block's type is inferred for a binding":
+    source: String =
+        |func run() -> Int:
+        |    outcome = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted = counted_relay(left, right.sender)
+        |        yield counted
+        |    match outcome:
+        |        Ok(count): count
+        |        Err(deadlock): 0
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block with no yield is Result[Void, Deadlock]":
+    source: String =
+        |func ring() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block's value propagates its Deadlock with ?=":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    count ?= ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted = counted_relay(left, right.sender)
+        |        yield counted
+        |    Ok(count + 1)
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block's value is checked against what the place wants":
+    marked: String =
+        |func run() -> Result[String, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted = counted_relay(left, right.sender)
+        |        yield [[counted]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "expression does not match the expected type",
+        "use an expression of type String here"
+    )
+
+
+test "a line's binding does not leave an ensemble block":
+    marked: String =
+        |func run() -> Int:
+        |    outcome = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        pages = counted_relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    [[pages]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "pages is bound by a line of this ensemble block, and does not leave it",
+        "give it with yield, as yield report(sent, done), and use the block's value"
+    )
+
+
+test "a channel of an ensemble block ends with the block":
+    marked: String =
+        |func run() -> Int:
+        |    outcome = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    total([[left]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "left is a channel of the ensemble block above, so it ends with the block",
+        "read it in a line of the block"
+    )
+
+
+test "an ensemble block's value is not discarded":
+    marked: String =
+        |func run() -> Int:
+        |    [[ensemble]] left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this ensemble block's value is unused",
+        "bind it: outcome = ensemble ...:, and match outcome to see whether its lines deadlocked"
+    )
+
+
+test "an ensemble block is not a Void function's last expression":
+    marked: String =
+        |func run() -> Void:
+        |    [[ensemble]] left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this ensemble block's value is unused",
+        "bind it: outcome = ensemble ...:, and match outcome to see whether its lines deadlocked"
+    )
+
+
+test "an ensemble block is not part of a larger expression":
+    marked: String =
+        |func handle(outcome: Result[Void, Deadlock]) -> Int:
+        |    0
+        |
+        |func run() -> Int:
+        |    handle(
+        |        [[ensemble ring: Channel[Int](1):
+        |            relay(ring, ring.sender)]]
+        |    )
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "an ensemble block stands only as a binding's value or a body's last expression",
+        "bind it first: outcome = ensemble ...:, then pass outcome"
+    )
+
+
+test "a pure function cannot hold an ensemble block":
+    marked: String =
+        |pure func run() -> Result[Void, Deadlock]:
+        |    [[ensemble]] left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "an ensemble block's lines send, so a pure function cannot hold one",
+        "remove pure from the function"
+    )
+
+
+test "an ensemble block's lines may wait on each other in either order":
+    source: String =
+        |func forward() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+        |
+        |func backward() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(left, right.sender)
+        |        relay(right, left.sender)
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block's line may read its own channel":
+    source: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block without a cycle is refused, whatever its order":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    [[ensemble]] numbers: Channel[Int](1), doubled: Channel[Int](1):
+        |        relay(numbers, doubled.sender)
+        |        produce(numbers.sender)
+        |        counted = total(doubled)
+        |        yield counted
+        |
+
+    assert rejects(PREFIX + marked, CANNOT_DEADLOCK_MESSAGE, CANNOT_DEADLOCK_HELP)
+
+
+test "an ensemble block without a cycle is refused in a pipeline block's order too":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    [[ensemble]] numbers: Channel[Int](1):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        yield counted
+        |
+
+    assert rejects(PREFIX + marked, CANNOT_DEADLOCK_MESSAGE, CANNOT_DEADLOCK_HELP)
+
+
+-- Its value is a writer's, which a pipeline block cannot give.
+test "an ensemble block without a cycle whose yield reads a writer's binding is accepted":
+    source: String =
+        |func run() -> Result[(Int, Int), Deadlock]:
+        |    ensemble numbers: Channel[Int](1):
+        |        counted = total(numbers)
+        |        sent = counter(numbers.sender)
+        |        yield (counted, sent)
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block without a cycle is refused when yield does not read the writer's binding":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    [[ensemble]] numbers: Channel[Int](1):
+        |        counted = total(numbers)
+        |        sent = counter(numbers.sender)
+        |        yield counted
+        |
+
+    assert rejects(PREFIX + marked, CANNOT_DEADLOCK_MESSAGE, CANNOT_DEADLOCK_HELP)
+
+
+test "an ensemble block without a cycle is refused when its writer binds nothing":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    [[ensemble]] numbers: Channel[Int](1):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        yield counted
+        |
+
+    assert rejects(PREFIX + marked, CANNOT_DEADLOCK_MESSAGE, CANNOT_DEADLOCK_HELP)
+
+
+-- yield reads the writer's binding only inside a lambda, which is still a read.
+test "an ensemble block without a cycle is accepted when a lambda in yield reads the writer's binding":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble numbers: Channel[Int](1):
+        |        counted = total(numbers)
+        |        sent = counter(numbers.sender)
+        |        yield apply(func() -> Int: sent + counted)
+        |
+
+    assert accepts(source)
+
+
+test "an ensemble block's line may hold a pipeline block":
+    source: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        pipeline inner: Channel[Int](0):
+        |            relay(left, inner.sender)
+        |            relay(inner, right.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a pipeline block's line may hold an ensemble block":
+    source: String =
+        |func run() -> Int:
+        |    pipeline numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        outcome = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |            relay(right, left.sender)
+        |            more = counted_relay(left, right.sender)
+        |            yield more
+        |    match outcome:
+        |        Ok(more): counted + more
+        |        Err(deadlock): counted
+        |
+
+    assert accepts(source)
+
+
+-- Groups are transparent to check, so a parenthesized block is still the binding's value.
+test "a parenthesized ensemble block is a binding's value":
+    source: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    outcome = (ensemble ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |    )
+        |    outcome
+        |
+
+    assert accepts(source)
+
+
+-- Its value is a Result, never a tuple, so no later use of a name is checked.
+test "an ensemble block's value cannot be destructured":
+    marked: String =
+        |func run() -> Int:
+        |    [[(first, second)]] = ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    total(left)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "tuple destructuring requires a tuple value",
+        "destructure a structural tuple with one name or '_' per element"
+    )
+
+
+test "an ensemble block's line binds its value":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        [[counted_relay(right, left.sender)]]
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this ensemble block's line gives a value that is unused",
+        "bind it, as done = work(jobs, results.sender), then give it with yield done"
+    )
+
+
+test "an ensemble block's line cannot use another line's binding":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        pages = counted_relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        later = [[pages]] + 1
+        |        yield later
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "pages is bound by another line of this ensemble block, and lines run at once, so this line cannot read it",
+        "give a value that uses several lines' bindings with yield, on a last line after the lines: yield report(sent, done)"
+    )
+
+
+test "an ensemble block's channel has one writer line":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |        produce([[ring]].sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "ring.sender is used by two lines of this block",
+        "a channel has one writer line: send from one line, and start the tasks that share the sender from that line"
+    )
+
+
+test "an ensemble block's line reaches one sender of the block":
+    marked: String =
+        |func split(evens: ChannelSender[Int], odds: ChannelSender[Int]) -> Void:
+        |    void
+        |
+        |
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble evens: Channel[Int](1), odds: Channel[Int](1):
+        |        split(evens.sender, [[odds]].sender)
+        |        relay(evens, odds.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, evens.sender and odds.sender",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )
+
+
+test "an ensemble block's yield reads every line's binding":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        sent = counted_relay(right, left.sender)
+        |        done = counted_relay(left, right.sender)
+        |        yield sent + done
+        |
+
+    assert accepts(source)
+
+
+-- One line and one channel: the payload is a tuple of one.
+test "a one-line ensemble block's line binds its value for yield":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble ring: Channel[Int](1):
+        |        counted = counted_relay(ring, ring.sender)
+        |        yield counted
+        |
+
+    assert accepts(source)
+
+
+test "a yield may open a block, and may be an ensemble block itself":
+    source: String =
+        |func run() -> Result[Result[Void, Deadlock], Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        yield ensemble ring: Channel[Int](1):
+        |            relay(ring, ring.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a nested block may be a line that is not the first":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        pipeline inner: Channel[Int](1):
+        |            produce(inner.sender)
+        |            counted = total(inner)
+        |        relay(left, right.sender)
+        |        yield 1
+        |
+
+    assert accepts(source)
+
+
+test "two lines of an ensemble block cannot bind one name":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        a = counted_relay(right, left.sender)
+        |        [[a]] = counted_relay(left, right.sender)
+        |        yield a
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`a` is already a local in this function",
+        "choose a different name for this binding"
+    )
+
+
+test "a line cannot bind a name the function already has":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    a = 5
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        [[a]] = counted_relay(right, left.sender)
+        |        b = counted_relay(left, right.sender)
+        |        yield a
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a concurrent task cannot assign a",
+        "bind the result to a new name in the task"
+    )
+
+
+test "a yield must be an ensemble block's last line":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        [[yield]] 1
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "yield must be the last line of the block, since it runs after every line has finished",
+        "move it below the other lines"
+    )
+
+
+test "an ensemble block gives one yield":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        yield 1
+        |        [[yield]] 2
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this ensemble block already has a yield",
+        "a block gives one value; combine them, as yield (sent, done)"
+    )
+
+
+private YIELD_OUTSIDE_HELP: String = "yield gives an ensemble block's value, on its own line below the block's lines; in a function, make the value the last expression; after a pipeline block or a concurrent block, use the names its lines bound"
+
+
+test "a yield in a pipeline block is refused":
+    marked: String =
+        |func run() -> Int:
+        |    pipeline numbers: Channel[Int](1):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        [[yield]] counted
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this yield is not a line of an ensemble block",
+        YIELD_OUTSIDE_HELP
+    )
+
+
+test "a yield in a concurrent block is refused":
+    marked: String =
+        |func run() -> Int:
+        |    concurrent:
+        |        got = apply(func() -> Int: 1)
+        |        [[yield]] got
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this yield is not a line of an ensemble block",
+        YIELD_OUTSIDE_HELP
+    )
+
+
+test "a yield in a function body is refused":
+    marked: String =
+        |func run() -> Int:
+        |    [[yield]] 5
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this yield is not a line of an ensemble block",
+        YIELD_OUTSIDE_HELP
+    )
+
+
+test "a yield inside an ensemble block's line is refused":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        if True:
+        |            [[yield]] 5
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this yield is not a line of an ensemble block",
+        YIELD_OUTSIDE_HELP
+    )
+
+
+test "a yield cannot name a channel of its ensemble block":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        yield total([[left]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "left is a channel of this ensemble block, and yield runs after its lines have finished",
+        "read left in a line, bind the value there, and give it with yield"
+    )
+
+
+test "a yield cannot name a channel's sender":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        yield counted_relay([[right]], left.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "right is a channel of this ensemble block, and yield runs after its lines have finished",
+        "read right in a line, bind the value there, and give it with yield"
+    )
+
+
+private END_VALUE_MESSAGE: String = "a concurrent task's value cannot be the channel end ChannelReceiver[Int]"
+
+
+private END_VALUE_HELP: String = "use the end inside the task, and bind what the call gives"
+
+
+test "a line cannot bind a closure over a channel end for yield to run":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        [[reader = func() -> Int: total(left)]]
+        |        relay(left, right.sender)
+        |        yield reader()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+test "a line cannot bind a channel end":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        [[kept = left]]
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(PREFIX + marked, END_VALUE_MESSAGE, END_VALUE_HELP)
+
+
+test "a last line cannot bind a channel end":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        [[kept = left]]
+        |
+
+    assert rejects(PREFIX + marked, END_VALUE_MESSAGE, END_VALUE_HELP)
+
+
+test "a record that holds a channel end is refused where it is declared, so no line binds one":
+    marked: String =
+        |record Held { end: [[ChannelReceiver[Int]]] }
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "the channel end ChannelReceiver[Int] cannot be stored",
+        "pass the receiver to the functions that receive from it"
+    )
+
+
+test "a line cannot bind a resource":
+    marked: String =
+        |import:
+        |    channel: Channel, ChannelReceiver, ChannelSender, Deadlock
+        |    terminal/input: Terminal
+        |
+        |func main() -> Int:
+        |    0
+        |
+        |
+        |func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+        |    void
+        |
+        |
+        |func run(screen: Terminal) -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        kept = [[screen]]
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        marked,
+        "screen is a resource, so a concurrent task cannot use it",
+        "use the resource before or after the block"
+    )
+
+
+test "a line cannot bind a resource union that wraps a resource":
+    marked: String =
+        |import:
+        |    channel: Channel, ChannelReceiver, ChannelSender, Deadlock
+        |    network/tcp: Connection
+        |
+        |resource union Wrapped:
+        |    private Underlying(Connection)
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+        |
+        |func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+        |    void
+        |
+        |
+        |func run(wrapped: Wrapped) -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        kept = [[wrapped]]
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        marked,
+        "wrapped is a resource, so a concurrent task cannot use it",
+        "use the resource before or after the block"
+    )
+
+
+test "a line cannot bind a tuple that holds a channel end":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    ensemble left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        kept = [[(left, 1)]]
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "generic parameters and containers cannot mention the channel end ChannelReceiver[Int]",
+        "the inferred type here is (ChannelReceiver[Int], Int); pass the end itself to the function that uses it"
+    )

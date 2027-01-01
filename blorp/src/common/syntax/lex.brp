@@ -1,0 +1,2660 @@
+import:
+    bool: and, not, or
+    ../utils/text as text_utils
+    ./names: NameId, NameTable
+    ./source: SourceId
+    ./syntax:
+        Diagnostic,
+        COMPILER_SPAN,
+        internal_error,
+        Keyword(
+            PureKeyword,
+            FunctionKeyword,
+            MatchKeyword,
+            VarKeyword,
+            VoidKeyword,
+            IfKeyword,
+            ElseKeyword,
+            WhileKeyword,
+            ForKeyword,
+            InKeyword,
+            BreakKeyword,
+            ContinueKeyword,
+            ImportKeyword,
+            TypeKeyword,
+            PrivateKeyword,
+            RecordKeyword,
+            UnionKeyword,
+            BuiltinKeyword,
+            AsKeyword,
+            AllowKeyword,
+            DisallowKeyword,
+            MockKeyword,
+            WithKeyword,
+            AssertKeyword,
+            AliasKeyword,
+            DetachKeyword,
+            ForeignKeyword,
+            FromKeyword,
+            ImplementsKeyword,
+            ResourceKeyword,
+            ScopedKeyword,
+            TraitKeyword,
+            TryKeyword,
+            YieldKeyword
+        ),
+        Comment,
+        CompletionHole,
+        LexFailure,
+        LexedProgram,
+        Spacing(Adjacent, Spaced),
+        Symbol(
+            Wildcard,
+            LeftParen,
+            RightParen,
+            Dot,
+            Arrow,
+            FatArrow,
+            Colon,
+            Newline,
+            Indent,
+            Dedent,
+            Equals,
+            EqualsEquals,
+            NotEquals,
+            Less,
+            Greater,
+            LessEquals,
+            GreaterEquals,
+            QuestionEquals,
+            LeftBracket,
+            RightBracket,
+            LeftBrace,
+            RightBrace,
+            Bar,
+            Comma,
+            AtSign,
+            Slash,
+            Star,
+            Plus,
+            Minus,
+            Percent,
+            Caret,
+            DotDot,
+            Ellipsis
+        ),
+        NameForm(CapitalizedCamel, LowerSnake, Malformed, SingleCapitalWord, UpperSnake),
+        Token,
+        TokenKind(
+            IdentifierToken,
+            KeywordToken,
+            SymbolToken,
+            IntegerLiteral,
+            FloatLiteral,
+            QuotedString,
+            PipeString,
+            StringStart,
+            StringSegment,
+            InterpolationOpen,
+            InterpolationClose,
+            StringEnd,
+            CharLiteral,
+            CompletionHoleToken
+        ),
+        StringForm(QuotedStringForm, PipeStringForm, QuotedTemplateForm, PipeTemplateForm),
+        UTF8_CONTINUATION_START,
+        WrittenName,
+        diagnostic,
+        utf8_scalar_bytes
+
+
+-- The bytes being lexed and the source identity of every span made from them.
+-- A completion hole travels apart, to the scans that place it, so this record,
+-- which every byte test receives, stays two words.
+private record SourceText {
+    origin: SourceId,
+    bytes: String
+}
+
+
+private record ErrorText {
+    message: String,
+    help: String
+}
+
+
+private INVALID_INDENTATION: ErrorText = {
+    message = "invalid indentation",
+    help = "use tabs only, or spaces in groups of four; do not mix tabs and spaces"
+}
+
+
+private INCONSISTENT_INDENTATION: ErrorText = {
+    message = "inconsistent indentation",
+    help = "indent every line of a block by the same amount, and dedent only to the indentation of an enclosing block (a tab counts as 4 columns)"
+}
+
+
+private LINE_ENDING: ErrorText = {
+    message = "only LF line endings are supported",
+    help = "replace CRLF or CR line endings with LF"
+}
+
+
+private SEPARATING_TAB: ErrorText = {
+    message = "tabs are allowed only in the body indentation",
+    help = "separate tokens with spaces and indent the body deeper than its header"
+}
+
+
+private HEX_DIGITS: String = "0123456789ABCDEF"
+
+-- Unicode 16.0 scalar bounds used by `comment_scalar_error` (precondition: scalar >= 128).
+private UNICODE_C1_END: Int = 159 -- U+009F
+private UNICODE_NEL: Int = 133 -- U+0085
+private UNICODE_SOFT_HYPHEN: Int = 173 -- U+00AD
+private UNICODE_FIRST_CF_AFTER_LATIN: Int = 1536 -- U+0600
+private UNICODE_LINE_SEPARATOR: Int = 8232 -- U+2028
+private UNICODE_PARAGRAPH_SEPARATOR: Int = 8233 -- U+2029
+private UNICODE_AFTER_FORMAT_BLOCK: Int = 8304 -- U+2070
+private UNICODE_BOM: Int = 65279 -- U+FEFF
+
+
+private pure func scalar_hex(scalar: Int) -> String:
+    var remaining: Int = scalar
+    var digits: String = ""
+    var count: Int = 0
+
+    while (remaining > 0).or(count < 4):
+        nibble = remaining % 16
+        digit = HEX_DIGITS.slice(nibble, nibble + 1)
+        digits = text_utils.concat(digit, digits)
+        remaining = remaining / 16
+        count = count + 1
+
+    digits
+
+
+private pure func comment_place(in_doc_block: Bool) -> String:
+    if in_doc_block:
+        "documentation block"
+    else:
+        "comment"
+
+
+private pure func line_separator_error(scalar: Int, in_doc_block: Bool) -> ErrorText:
+    place = comment_place(in_doc_block)
+
+    {
+        message = "Unicode line separator U+${scalar_hex(scalar)} is not allowed in a ${place}",
+        help = "replace it with an LF line break or remove it; only LF ends a line"
+    }
+
+
+private pure func format_character_error(scalar: Int, in_doc_block: Bool) -> ErrorText:
+    place = comment_place(in_doc_block)
+
+    {
+        message = "invisible format character U+${scalar_hex(scalar)} is not allowed in a ${place}",
+        help = "remove the Unicode format character; comments disallow invisible joiners, zero-width spaces and format controls"
+    }
+
+
+private pure func scalar_within(scalar: Int, first: Int, last: Int) -> Bool:
+    (scalar >= first).and(scalar <= last)
+
+
+-- Rejects non-ASCII (`scalar >= 128`) Unicode 16.0 General Categories Cc
+-- (U+0080..U+009F, including NEL U+0085), Zl/Zp (U+2028, U+2029), and Cf
+-- (bidirectional controls, zero-width joiners/spaces, BOM, soft hyphen, tags).
+private pure func comment_scalar_error(scalar: Int, in_doc_block: Bool) -> Option[ErrorText]:
+    if scalar <= UNICODE_C1_END:
+        if scalar == UNICODE_NEL:
+            Some(line_separator_error(scalar, in_doc_block))
+        else:
+            place = comment_place(in_doc_block)
+
+            Some({
+                message = "control character U+${scalar_hex(scalar)} is not allowed in a ${place}",
+                help = "remove the C1 control character (U+0080..U+009F) from the ${place}"
+            })
+    else if scalar < UNICODE_FIRST_CF_AFTER_LATIN:
+        if scalar == UNICODE_SOFT_HYPHEN:
+            Some(format_character_error(scalar, in_doc_block))
+        else:
+            None
+    else if (scalar >= UNICODE_AFTER_FORMAT_BLOCK).and(scalar < UNICODE_BOM):
+        None
+    else if (
+        (scalar == 1564) -- U+061C ARABIC LETTER MARK
+            .or(scalar_within(scalar, 8206, 8207)) -- U+200E..U+200F LRM, RLM
+            .or(scalar_within(scalar, 8234, 8238)) -- U+202A..U+202E LRE..RLO
+            .or(scalar_within(scalar, 8294, 8297)) -- U+2066..U+2069 LRI..PDI
+    ):
+        place = comment_place(in_doc_block)
+
+        Some({
+            message = "bidirectional control U+${scalar_hex(scalar)} is not allowed in a ${place}",
+            help = "remove the bidirectional control character; comments forbid hidden text-direction overrides"
+        })
+    else if (scalar == UNICODE_LINE_SEPARATOR).or(scalar == UNICODE_PARAGRAPH_SEPARATOR):
+        Some(line_separator_error(scalar, in_doc_block))
+    else if (
+        scalar_within(scalar, 1536, 1541) -- U+0600..U+0605
+            .or(scalar == 1757) -- U+06DD
+            .or(scalar == 1807) -- U+070F
+            .or(scalar_within(scalar, 2192, 2193)) -- U+0890..U+0891
+            .or(scalar == 2274) -- U+08E2
+            .or(scalar == 6158) -- U+180E MVS
+            .or(scalar_within(scalar, 8203, 8205)) -- U+200B..U+200D ZWSP, ZWNJ, ZWJ
+            .or(scalar_within(scalar, 8288, 8292)) -- U+2060..U+2064 WJ, invisible ops
+            .or(scalar_within(scalar, 8298, 8303)) -- U+206A..U+206F deprecated Cf
+            .or(scalar == UNICODE_BOM) -- U+FEFF BOM / ZWNBSP
+            .or(scalar_within(scalar, 65529, 65531)) -- U+FFF9..U+FFFB interlinear
+            .or(scalar == 69821) -- U+110BD
+            .or(scalar == 69837) -- U+110CD
+            .or(scalar_within(scalar, 78896, 78911)) -- U+13430..U+1343F
+            .or(scalar_within(scalar, 113824, 113827)) -- U+1BCA0..U+1BCA3
+            .or(scalar_within(scalar, 119155, 119162)) -- U+1D173..U+1D17A
+            .or(scalar == 917505) -- U+E0001 language tag
+            .or(scalar_within(scalar, 917536, 917631)) -- U+E0020..U+E007F tags
+    ):
+        Some(format_character_error(scalar, in_doc_block))
+    else:
+        None
+
+
+private UNSUPPORTED_CHARACTER: ErrorText = {
+    message = "unsupported character",
+    help = "use ASCII function declarations and numeric literals, parameter names, or calls; keep -> adjacent"
+}
+
+
+-- An operator spelling from another language; the help names Blorp's.
+private pure func foreign_operator(spelling: String, help: String) -> ErrorText:
+    { message = "'${spelling}' is not an operator", help = help }
+
+
+-- A compound assignment such as `+=`; the help writes the assignment out.
+private pure func compound_assignment(spelling: String, help: String) -> ErrorText:
+    { message = "'${spelling}' is not supported yet", help = help }
+
+
+private COMMENT_AFTER_VALUE: ErrorText = {
+    message = "'--' directly after a value starts a comment",
+    help = "write a - -1 to subtract a negative number, or add a space before the comment"
+}
+
+
+private NUMERIC_SUFFIX: ErrorText = {
+    message = "numeric literals cannot have suffixes",
+    help = "a literal takes its type from its context, as in mask: UInt8 = 0xFF"
+}
+
+
+private MISPLACED_SEPARATOR: ErrorText = {
+    message = "an underscore goes between two digits",
+    help = "write 1_000, 0xFFFF_FFFF or 0b1010_0101"
+}
+
+
+private PATTERN_FRACTION: ErrorText = {
+    message = "hexadecimal and binary literals have no fraction",
+    help = "write a Float in decimal, such as 12.0"
+}
+
+
+private OCTAL_LITERAL: ErrorText = {
+    message = "octal literals are not supported",
+    help = "write the value in hexadecimal, binary or decimal, such as 0xF, 0b1111 or 15"
+}
+
+
+private UPPERCASE_PREFIX: ErrorText = {
+    message = "write the prefix in lowercase",
+    help = "write 0x or 0b, as in 0x1F"
+}
+
+
+-- A base written after a `0` and a letter, and the words its errors use.
+private record PrefixedBase {
+    digits: ByteClass,
+    prefix: String,
+    name: String,
+    example: String,
+    digit_help: String
+}
+
+
+private HEXADECIMAL: PrefixedBase = {
+    digits = HexadecimalDigit,
+    prefix = "0x",
+    name = "hexadecimal",
+    example = "0xFF",
+    digit_help = "hexadecimal digits are 0 to 9 and A to F"
+}
+
+
+private BINARY: PrefixedBase = {
+    digits = BinaryDigit,
+    prefix = "0b",
+    name = "binary",
+    example = "0b1010",
+    digit_help = "binary digits are 0 and 1"
+}
+
+
+private MISSING_EXPONENT: ErrorText = {
+    message = "expected decimal digits in Float exponent",
+    help = "write a decimal Float such as 1.0, 0.5 or 1e2; an exponent needs at least one digit"
+}
+
+
+private MISSING_FRACTION: ErrorText = {
+    message = "Float literals need digits after the decimal point",
+    help = "write 1.0; otherwise use a UFCS function call after '.'"
+}
+
+
+private STRING_LINE_BREAK: ErrorText = {
+    message = "String literals must stay on one line",
+    help = "close the quote before LF; write \\n for a newline byte"
+}
+
+
+private RAW_BEFORE_QUOTE: ErrorText = {
+    message = "`raw` starts a raw block only at the end of a line",
+    help = "end the line with `raw` and indent `|` lines below it, or write `$\\{` in a String for a literal `$\{`"
+}
+
+
+private RAW_CONTROL_BYTE: ErrorText = {
+    message = "unsupported raw byte in String literal",
+    help = "use printable text and fixed escapes for control bytes"
+}
+
+
+private UNTERMINATED_STRING: ErrorText = {
+    message = "unterminated String literal",
+    help = "add a closing double quote on the same line"
+}
+
+
+private UNTERMINATED_ESCAPE: ErrorText = {
+    message = "unterminated String escape",
+    help = "complete the escape and close the double quote on the same line"
+}
+
+
+private CHAR_WIDTH: ErrorText = {
+    message = "Char literals hold one character",
+    help = "write one character or one escape between single quotes, such as 'a' or '\\n', or text between double quotes"
+}
+
+
+private UNTERMINATED_CHAR: ErrorText = {
+    message = "unterminated Char literal",
+    help = "add the closing single quote on the same line"
+}
+
+
+private CHAR_CONTROL_BYTE: ErrorText = {
+    message = "unsupported raw byte in Char literal",
+    help = "use a printable character or a fixed escape such as '\\t'"
+}
+
+
+private NESTED_INTERPOLATION: ErrorText = {
+    message = "an interpolated String cannot appear inside an interpolation hole",
+    help = "bind the inner interpolated String before the outer String, then use that binding in the hole"
+}
+
+
+-- The lexer finds a hole's end before the hole is parsed, so it cannot tell a
+-- template literal's own quotes from the hole's: it refuses one, as it refuses
+-- an interpolated String.
+private TEMPLATE_IN_HOLE: ErrorText = {
+    message = "a hole cannot hold a template literal",
+    help = "bind the literal to a name first, then put the name in the hole"
+}
+
+
+private UNCLOSED_INTERPOLATION: ErrorText = {
+    message = "unterminated interpolation hole",
+    help = "close the hole with '}' on the same line; each hole holds one expression"
+}
+
+
+private UNCLOSED_HOLE_STRING: ErrorText = {
+    message = "unterminated quoted String in interpolation hole",
+    help = "close the nested quote and then close the hole with '}' on the same line"
+}
+
+
+private DOC_BLOCK_IN_BRACKETS: ErrorText = {
+    message = "documentation block inside brackets",
+    help = "close the bracket before the --- fence, or put the block before a declaration"
+}
+
+
+private UNTERMINATED_DOC_BLOCK: ErrorText = {
+    message = "unterminated documentation block",
+    help = "close the block with a line holding only --- at column 1"
+}
+
+
+private TEXT_AFTER_FENCE: ErrorText = {
+    message = "`--- ` starts a comment here, not a documentation block",
+    help = "put --- alone on its line to open a block, or write -- for a comment"
+}
+
+
+-- A documentation fence is three dashes alone on their line.
+private DOC_FENCE_WIDTH: Int = 3
+
+
+private SPACE_INDENT_WIDTH: Int = 4
+
+-- Bytes below SPACE, and DEL, are ASCII controls.
+private ASCII_SPACE: UInt8 = 32
+
+private ASCII_DEL: UInt8 = 127
+
+-- The ASCII classes of identifiers and numbers. The naming rules import these
+-- so that they and the lexer always agree on what a letter is.
+ASCII_ZERO: UInt8 = 48
+ASCII_NINE: UInt8 = 57
+ASCII_UPPER_A: UInt8 = 65
+ASCII_UPPER_Z: UInt8 = 90
+ASCII_UNDERSCORE: UInt8 = 95
+ASCII_LOWER_A: UInt8 = 97
+ASCII_LOWER_Z: UInt8 = 122
+
+-- ASCII codes used by the source classifiers and punctuation dispatch.
+private ASCII_TAB: UInt8 = 9
+private ASCII_LF: UInt8 = 10
+private ASCII_CR: UInt8 = 13
+private ASCII_DOUBLE_QUOTE: UInt8 = 34
+private ASCII_DOLLAR: UInt8 = 36
+private ASCII_PERCENT: UInt8 = 37
+private ASCII_SINGLE_QUOTE: UInt8 = 39
+private ASCII_LEFT_PAREN: UInt8 = 40
+private ASCII_RIGHT_PAREN: UInt8 = 41
+private ASCII_STAR: UInt8 = 42
+private ASCII_PLUS: UInt8 = 43
+private ASCII_COMMA: UInt8 = 44
+private ASCII_MINUS: UInt8 = 45
+private ASCII_DOT: UInt8 = 46
+private ASCII_SLASH: UInt8 = 47
+private ASCII_ONE: UInt8 = 49
+private ASCII_COLON: UInt8 = 58
+private ASCII_EXCLAMATION: UInt8 = 33
+private ASCII_LESS: UInt8 = 60
+private ASCII_EQUALS: UInt8 = 61
+private ASCII_GREATER: UInt8 = 62
+private ASCII_QUESTION: UInt8 = 63
+private ASCII_AT_SIGN: UInt8 = 64
+private ASCII_UPPER_B: UInt8 = 66
+private ASCII_UPPER_E: UInt8 = 69
+private ASCII_UPPER_F: UInt8 = 70
+private ASCII_UPPER_X: UInt8 = 88
+private ASCII_LEFT_BRACKET: UInt8 = 91
+private ASCII_BACKSLASH: UInt8 = 92
+private ASCII_RIGHT_BRACKET: UInt8 = 93
+private ASCII_CARET: UInt8 = 94
+private ASCII_LOWER_B: UInt8 = 98
+private ASCII_LOWER_E: UInt8 = 101
+private ASCII_LOWER_F: UInt8 = 102
+private ASCII_LOWER_O: UInt8 = 111
+private ASCII_LOWER_R: UInt8 = 114
+private ASCII_LOWER_W: UInt8 = 119
+private ASCII_LOWER_X: UInt8 = 120
+private ASCII_LEFT_BRACE: UInt8 = 123
+private ASCII_BAR: UInt8 = 124
+private ASCII_RIGHT_BRACE: UInt8 = 125
+
+-- Each continuation byte carries six payload bits.
+private UTF8_CONTINUATION_RADIX: Int = 64
+
+-- The low seven bits of a byte. The lead byte of a scalar `width` bytes long
+-- keeps the low `7 - width` of them as payload (RFC 3629 section 3).
+private UTF8_LEAD_PAYLOAD_MASK: UInt8 = 127
+
+
+-- The byte sets that runs of source bytes are scanned over.
+private fixed union ByteClass:
+    SpaceByte
+    TabByte
+    IndentationByte
+    DecimalDigit
+    HexadecimalDigit
+    BinaryDigit
+    -- `_`, which may stand between two digits of a number.
+    SeparatorByte
+    IdentifierStart
+    IdentifierByte
+
+
+-- A line's start and the end of its indentation prefix.
+private fixed record LinePrefix {
+    start: Int,
+    end: Int
+}
+
+
+-- A code line's indentation and level. At the end of the source it is an empty
+-- line at level 0, which closes every open level. It is `fixed` so that
+-- `SkippedLines` carries it without an allocation of its own.
+private fixed record CodeLine {
+    prefix: LinePrefix,
+    level: Int
+}
+
+
+-- The comments on the blank and comment-only lines skipped before the next
+-- code line, and that line or the error that stopped the scan. The comments
+-- are kept on failure: the lexer consumed them, and an editor colours them.
+private record SkippedLines {
+    comments: List[Comment],
+    line: Result[CodeLine, Diagnostic]
+}
+
+
+private pure func within(value: UInt8, first: UInt8, last: UInt8) -> Bool:
+    (value >= first).and(value <= last)
+
+
+private pure func in_class(code: UInt8, class: ByteClass) -> Bool:
+    match class:
+        SpaceByte:
+            code == ASCII_SPACE
+        TabByte:
+            code == ASCII_TAB
+        IndentationByte:
+            (code == ASCII_SPACE).or(code == ASCII_TAB)
+        DecimalDigit:
+            code.within(ASCII_ZERO, ASCII_NINE)
+        HexadecimalDigit:
+            code
+                .in_class(DecimalDigit)
+                .or(code.within(ASCII_UPPER_A, ASCII_UPPER_F))
+                .or(code.within(ASCII_LOWER_A, ASCII_LOWER_F))
+        BinaryDigit:
+            (code == ASCII_ZERO).or(code == ASCII_ONE)
+        SeparatorByte:
+            code == ASCII_UNDERSCORE
+        IdentifierStart:
+            code
+                .within(ASCII_LOWER_A, ASCII_LOWER_Z)
+                .or(code.within(ASCII_UPPER_A, ASCII_UPPER_Z))
+                .or(code == ASCII_UNDERSCORE)
+        IdentifierByte:
+            code
+                .in_class(IdentifierStart)
+                .or(code.in_class(DecimalDigit))
+
+
+-- Byte reads compare codes: a one-byte substring would allocate a String.
+private pure func byte_is(text: SourceText, position: Int, expected: UInt8) -> Bool:
+    match text.bytes.byte_at(position):
+        Some(byte): byte == expected
+        None: False
+
+
+-- Whether a byte of `class` is at `position`; there is none at the end.
+private pure func byte_in(text: SourceText, position: Int, class: ByteClass) -> Bool:
+    match text.bytes.byte_at(position):
+        Some(byte): byte.in_class(class)
+        None: False
+
+
+-- The first position at or after `start` whose byte is not in `class`.
+private pure func run_end(text: SourceText, start: Int, class: ByteClass) -> Int:
+    var end: Int = start
+
+    while text.byte_in(end, class):
+        end = end + 1
+
+    end
+
+
+private pure func error_at(text: SourceText, start: Int, end: Int, error: ErrorText) -> Diagnostic:
+    diagnostic({ source = text.origin, start = start, end = end }, error.message, error.help)
+
+
+private pure func byte_error(text: SourceText, position: Int, error: ErrorText) -> Diagnostic:
+    error_at(text, position, position + 1, error)
+
+
+-- Layout tokens get spacing too; no syntax reads it there.
+private pure func token(text: SourceText, kind: TokenKind, start: Int, end: Int) -> Token:
+    previous = start - 1
+
+    spacing: Spacing = if text.byte_in(previous, IndentationByte):
+        Spaced
+    else:
+        Adjacent
+
+    { kind = kind, span = { source = text.origin, start = start, end = end }, spacing = spacing }
+
+
+-- The completion hole, when it starts at `position`.
+private pure func hole_at(
+    completion_hole: Option[CompletionHole],
+    position: Int
+) -> Option[CompletionHole]:
+    match completion_hole:
+        Some(hole):
+            if hole.start == position:
+                completion_hole
+            else:
+                None
+        None:
+            None
+
+
+private pure func completion_hole_token(text: SourceText, hole: CompletionHole) -> ScannedToken:
+    ReadyToken(token(text, CompletionHoleToken, hole.start, hole.end))
+
+
+private pure func symbol(text: SourceText, value: Symbol, start: Int, end: Int) -> Token:
+    token(text, SymbolToken(value), start, end)
+
+
+-- A scalar's value and the byte offset immediately after its encoding.
+private fixed record DecodedScalar {
+    scalar: Int,
+    end: Int
+}
+
+
+-- Decodes the non-ASCII scalar whose lead byte `lead` is at `start`: the
+-- lead's payload, then six bits from each continuation byte. A String holds
+-- valid UTF-8, so `lead` is a lead byte, never a continuation byte, and all of
+-- its continuation bytes are there: the `get_or` default is never taken.
+private pure func decoded_scalar(text: SourceText, start: Int, lead: UInt8) -> DecodedScalar:
+    width = lead.utf8_scalar_bytes()
+    end = start + width
+
+    var scalar = lead
+        .bit_and(UTF8_LEAD_PAYLOAD_MASK.shift_right(width))
+        .to_int()
+
+    for position in (start + 1)..end:
+        continuation = text.bytes
+            .byte_at(position)
+            .get_or(UTF8_CONTINUATION_START)
+
+        payload = (continuation - UTF8_CONTINUATION_START).to_int()
+        scalar = scalar * UTF8_CONTINUATION_RADIX + payload
+
+    { scalar = scalar, end = end }
+
+
+-- The end of one raw String byte or UTF-8 scalar at `position`.
+private pure func raw_character_end(
+    text: SourceText,
+    position: Int,
+    byte: UInt8
+) -> Result[Int, Diagnostic]:
+    if byte == ASCII_LF:
+        Err(byte_error(text, position, STRING_LINE_BREAK))
+    else if (byte < ASCII_SPACE).or(byte == ASCII_DEL):
+        Err(byte_error(text, position, RAW_CONTROL_BYTE))
+    else if byte > ASCII_DEL:
+        Ok(position + byte.utf8_scalar_bytes())
+    else:
+        Ok(position + 1)
+
+
+-- Validates the character or escape pair at `cursor`, which is not the
+-- closing quote, and returns where the next one starts. The parser decodes
+-- escapes; the lexer only keeps an escaped byte from closing the literal.
+private pure func quoted_character_end(
+    text: SourceText,
+    start: Int,
+    cursor: Int
+) -> Result[Int, Diagnostic]:
+    escaped = cursor + 1
+
+    match text.bytes.byte_at(cursor):
+        None:
+            Err(error_at(text, start, cursor, UNTERMINATED_STRING))
+        Some(byte):
+            if byte != ASCII_BACKSLASH:
+                text.raw_character_end(cursor, byte)
+            else:
+                match text.bytes.byte_at(escaped):
+                    None: Err(byte_error(text, cursor, UNTERMINATED_ESCAPE))
+                    Some(escaped_byte): text.raw_character_end(escaped, escaped_byte)
+
+
+-- A String literal inside an interpolation hole: a single line without nested
+-- interpolation. Code outside a hole scans its Strings with `quoted_tokens`.
+private pure func hole_quoted_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
+    contents_start = start + 1
+    -- One Result carries the scan to the closing quote or to the first error.
+    var scan: Result[Int, Diagnostic] = Ok(contents_start)
+
+    while True:
+        match scan:
+            Ok(cursor):
+                if text.byte_is(cursor, ASCII_DOUBLE_QUOTE):
+                    break
+
+                if (cursor == text.bytes.byte_length()).or(text.byte_is(cursor, ASCII_LF)):
+                    scan = Err(error_at(text, start, cursor, UNCLOSED_HOLE_STRING))
+                    break
+
+                if (
+                    text
+                        .byte_is(cursor, ASCII_DOLLAR)
+                        .and(text.byte_is(cursor + 1, ASCII_LEFT_BRACE))
+                ):
+                    scan = Err(error_at(text, cursor, cursor + 2, NESTED_INTERPOLATION))
+                    break
+
+                scan = text.quoted_character_end(start, cursor)
+            Err(_):
+                break
+
+    closing ?= scan
+
+    -- The successful scan starts after ASCII quote and ends at ASCII quote,
+    -- advancing only across complete UTF-8 scalars and escape pairs.
+    contents = text.bytes
+        .byte_slice(contents_start, closing)
+        .get_or("")
+
+    Ok(token(text, QuotedString(contents), start, closing + 1))
+
+
+-- The end of the one character or escape pair at `cursor` in a Char literal
+-- opened at `start`. An escaped byte cannot close the literal; decoding the
+-- escape waits for the Char type.
+private pure func char_content_end(
+    text: SourceText,
+    start: Int,
+    cursor: Int
+) -> Result[Int, Diagnostic]:
+    match text.bytes.byte_at(cursor):
+        None:
+            Err(error_at(text, start, cursor, UNTERMINATED_CHAR))
+        Some(byte):
+            escaped = cursor + 1
+
+            if byte == ASCII_LF:
+                Err(error_at(text, start, cursor, UNTERMINATED_CHAR))
+            else if byte == ASCII_SINGLE_QUOTE:
+                Err(error_at(text, start, escaped, CHAR_WIDTH))
+            else if byte == ASCII_BACKSLASH:
+                if (escaped == text.bytes.byte_length()).or(text.byte_is(escaped, ASCII_LF)):
+                    Err(error_at(text, start, escaped, UNTERMINATED_CHAR))
+                else:
+                    Ok(escaped + 1)
+            else if (byte < ASCII_SPACE).or(byte == ASCII_DEL):
+                Err(byte_error(text, cursor, CHAR_CONTROL_BYTE))
+            else if byte > ASCII_DEL:
+                Ok(cursor + byte.utf8_scalar_bytes())
+            else:
+                Ok(escaped)
+
+
+-- A Char literal: a quote, one character or escape pair, and the closing quote.
+private pure func char_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
+    contents_start = start + 1
+    contents_end ?= text.char_content_end(start, contents_start)
+    after = contents_end + 1
+
+    if text.byte_is(contents_end, ASCII_SINGLE_QUOTE):
+        Ok(token(text, CharLiteral, start, after))
+    else if (contents_end == text.bytes.byte_length()).or(text.byte_is(contents_end, ASCII_LF)):
+        Err(error_at(text, start, contents_end, UNTERMINATED_CHAR))
+    else:
+        Err(error_at(text, start, after, CHAR_WIDTH))
+
+
+-- A misplaced separator is reported before the suffix check, which would
+-- otherwise take `_` for the start of a name.
+private pure func numeric_token_end(
+    text: SourceText,
+    start: Int,
+    end: Int,
+    is_float: Bool
+) -> Result[Token, Diagnostic]:
+    if text.byte_in(end, SeparatorByte):
+        Err(text.misplaced_separator(end))
+    else if text.byte_in(end, IdentifierStart):
+        Err(error_at(text, start, text.run_end(end, IdentifierByte), NUMERIC_SUFFIX))
+    else:
+        -- The numeric scan stays within its ASCII run, so neither end splits a scalar.
+        spelling = text.bytes
+            .byte_slice(start, end)
+            .get_or("")
+
+        kind: TokenKind = if is_float:
+            FloatLiteral(spelling)
+        else:
+            IntegerLiteral(spelling)
+
+        Ok(token(text, kind, start, end))
+
+
+-- Whether a field or function name follows `position` on its line.
+private pure func name_follows(text: SourceText, position: Int) -> Bool:
+    text.byte_in(text.run_end(position, SpaceByte), IdentifierStart)
+
+
+-- Whether the dot at `position` would start a fraction: `0..n` is an integer
+-- and a range symbol, and `1.abs()` or `0xFF.abs()` a receiver call.
+private pure func fraction_dot(text: SourceText, position: Int) -> Bool:
+    after_dot = position + 1
+
+    text
+        .byte_is(position, ASCII_DOT)
+        .and(
+            text
+                .byte_is(after_dot, ASCII_DOT)
+                .not()
+        )
+        .and(
+            text
+                .name_follows(after_dot)
+                .not()
+        )
+
+
+private pure func exponent_token(
+    text: SourceText,
+    start: Int,
+    marker: Int
+) -> Result[Token, Diagnostic]:
+    sign = marker + 1
+
+    digits = if (
+        text
+            .byte_is(sign, ASCII_PLUS)
+            .or(text.byte_is(sign, ASCII_MINUS))
+    ):
+        sign + 1
+    else:
+        sign
+
+    if text.byte_in(digits, DecimalDigit):
+        text.numeric_token_end(start, text.digits_end(digits, DecimalDigit), True)
+    else if text.byte_in(digits, SeparatorByte):
+        Err(text.misplaced_separator(digits))
+    else:
+        Err(error_at(text, start, digits, MISSING_EXPONENT))
+
+
+-- The end of the digits of `digits` from `start`, where `_` may stand between
+-- two digits. A run ends at any other `_`, which the caller rejects.
+private pure func digits_end(text: SourceText, start: Int, digits: ByteClass) -> Int:
+    var end = text.run_end(start, digits)
+
+    while (
+        text
+            .byte_in(end, SeparatorByte)
+            .and(text.byte_in(end + 1, digits))
+    ):
+        end = text.run_end(end + 1, digits)
+
+    end
+
+
+-- The underscores at `position`, which do not stand between two digits.
+private pure func misplaced_separator(text: SourceText, position: Int) -> Diagnostic:
+    error_at(text, position, text.run_end(position, SeparatorByte), MISPLACED_SEPARATOR)
+
+
+-- A number starts at a decimal digit. `0x` and `0b` start a hexadecimal or
+-- binary literal; anything else is decimal.
+private pure func numeric_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
+    marker = start + 1
+
+    if (
+        text
+            .byte_is(start, ASCII_ZERO)
+            .not()
+    ):
+        text.decimal_token(start)
+    else if text.byte_is(marker, ASCII_LOWER_X):
+        text.prefixed_token(start, HEXADECIMAL)
+    else if text.byte_is(marker, ASCII_LOWER_B):
+        text.prefixed_token(start, BINARY)
+    else if (
+        text
+            .byte_is(marker, ASCII_UPPER_X)
+            .or(text.byte_is(marker, ASCII_UPPER_B))
+    ):
+        Err(error_at(text, start, marker + 1, UPPERCASE_PREFIX))
+    else if text.byte_is(marker, ASCII_LOWER_O):
+        Err(error_at(text, start, text.run_end(marker, IdentifierByte), OCTAL_LITERAL))
+    else:
+        text.decimal_token(start)
+
+
+-- Only a dot followed immediately by a digit belongs to a number. An integer
+-- receiver's UFCS dot remains an ordinary symbol token when a name follows it;
+-- any other dot directly after an integer is a Float missing its fraction.
+private pure func decimal_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
+    integer_end = text.digits_end(start, DecimalDigit)
+    after_dot = integer_end + 1
+    dotted = text.fraction_dot(integer_end)
+    fraction = dotted.and(text.byte_in(after_dot, DecimalDigit))
+
+    mantissa_end = if fraction:
+        text.digits_end(after_dot, DecimalDigit)
+    else:
+        integer_end
+
+    if (
+        text
+            .byte_is(mantissa_end, ASCII_LOWER_E)
+            .or(text.byte_is(mantissa_end, ASCII_UPPER_E))
+    ):
+        text.exponent_token(start, mantissa_end)
+    else if dotted.and(fraction.not()):
+        Err(error_at(text, start, after_dot, MISSING_FRACTION))
+    else:
+        text.numeric_token_end(start, mantissa_end, fraction)
+
+
+-- `0x` or `0b`, then digits of `base`, in which `0x1E5`'s `E` is a digit.
+-- There is no fraction or exponent, but a dot follows the integer rule:
+-- `0x0..0xF` is a range and `0xFF.abs()` a call.
+private pure func prefixed_token(
+    text: SourceText,
+    start: Int,
+    base: PrefixedBase
+) -> Result[Token, Diagnostic]:
+    first = start + 2
+
+    if text.byte_in(first, base.digits):
+        end = text.digits_end(first, base.digits)
+
+        -- A decimal digit outside the base is the mistake, even after a
+        -- separator, as in `0b102` and `0b1_2`; a letter after a digit is a
+        -- suffix.
+        stray = text.run_end(end, SeparatorByte)
+
+        if text.byte_in(stray, DecimalDigit):
+            Err(text.digit_error(stray, base))
+        else if text.fraction_dot(end):
+            Err(error_at(text, start, end + 1, PATTERN_FRACTION))
+        else:
+            text.numeric_token_end(start, end, False)
+    else if text.byte_in(first, SeparatorByte):
+        Err(text.misplaced_separator(first))
+    else if text.byte_in(first, IdentifierByte):
+        Err(text.digit_error(first, base))
+    else:
+        Err(
+            error_at(text, start, first, {
+                message = "${base.prefix} needs ${base.name} digits",
+                help = "write digits after the prefix, such as ${base.example}"
+            })
+        )
+
+
+-- The ASCII letter or digit at `position`, which is not a digit of `base`.
+private pure func digit_error(text: SourceText, position: Int, base: PrefixedBase) -> Diagnostic:
+    character = text.bytes
+        .byte_slice(position, position + 1)
+        .get_or("")
+
+    byte_error(text, position, {
+        message = "${character} is not a ${base.name} digit",
+        help = base.digit_help
+    })
+
+
+-- Every reserved word stays a keyword token, including unsupported forms.
+-- This is the sole spelling map; the parser admits only and/or/not as callable
+-- names through their existing seeded IDs.
+-- The words the parser still recognises by seeded id (`fixed`, `methods`,
+-- `tail_recursive`, `with_compatible`, the base type names) are names in the
+-- host too, so they stay identifiers, as do `True`, `False` and `Self` in this compiler.
+pure func word_kind(spelling: String) -> Option[TokenKind]:
+    match spelling:
+        "func": Some(KeywordToken(FunctionKeyword))
+        "pure": Some(KeywordToken(PureKeyword))
+        "void": Some(KeywordToken(VoidKeyword))
+        "var": Some(KeywordToken(VarKeyword))
+        "match": Some(KeywordToken(MatchKeyword))
+        "_": Some(SymbolToken(Wildcard))
+        "if": Some(KeywordToken(IfKeyword))
+        "else": Some(KeywordToken(ElseKeyword))
+        "while": Some(KeywordToken(WhileKeyword))
+        "for": Some(KeywordToken(ForKeyword))
+        "in": Some(KeywordToken(InKeyword))
+        "break": Some(KeywordToken(BreakKeyword))
+        "continue": Some(KeywordToken(ContinueKeyword))
+        "import": Some(KeywordToken(ImportKeyword))
+        "type": Some(KeywordToken(TypeKeyword))
+        "private": Some(KeywordToken(PrivateKeyword))
+        "record": Some(KeywordToken(RecordKeyword))
+        "union": Some(KeywordToken(UnionKeyword))
+        "builtin": Some(KeywordToken(BuiltinKeyword))
+        "as": Some(KeywordToken(AsKeyword))
+        "allow": Some(KeywordToken(AllowKeyword))
+        "disallow": Some(KeywordToken(DisallowKeyword))
+        "mock": Some(KeywordToken(MockKeyword))
+        "with": Some(KeywordToken(WithKeyword))
+        "assert": Some(KeywordToken(AssertKeyword))
+        "alias": Some(KeywordToken(AliasKeyword))
+        "detach": Some(KeywordToken(DetachKeyword))
+        "foreign": Some(KeywordToken(ForeignKeyword))
+        "from": Some(KeywordToken(FromKeyword))
+        "implements": Some(KeywordToken(ImplementsKeyword))
+        "resource": Some(KeywordToken(ResourceKeyword))
+        "scoped": Some(KeywordToken(ScopedKeyword))
+        "trait": Some(KeywordToken(TraitKeyword))
+        "try": Some(KeywordToken(TryKeyword))
+        "yield": Some(KeywordToken(YieldKeyword))
+        _: None
+
+
+-- A template literal's name, scanned before the quote it touches or the
+-- marker lines below it: its spelling and byte range.
+private record TemplateName {
+    spelling: String,
+    start: Int,
+    end: Int
+}
+
+
+-- A template literal's opening as scanned: its name, and whether the name
+-- touches the quote of a one-line literal rather than ending its line above
+-- the marker lines of a multi-line one.
+private record ScannedTemplate {
+    name: TemplateName,
+    quoted: Bool
+}
+
+
+-- Identifier IDs are minted after the scan (see `lex`); until then an
+-- identifier, and a template literal's name, keeps its spelling and byte
+-- range. The scan's word arm reads the spelling once, into the batch
+-- `intern_names` receives.
+private union ScannedToken:
+    WordToken(String, Int, Int, NameForm)
+    TemplateOpening(ScannedTemplate)
+    ReadyToken(Token)
+
+
+-- A flat batch shares the outer lexer's one identifier-interning operation.
+private record ScannedCode {
+    tokens: List[ScannedToken],
+    end: Int
+}
+
+
+private pure func punctuation(byte: UInt8) -> Option[Symbol]:
+    if byte == ASCII_AT_SIGN:
+        Some(AtSign)
+    else if byte == ASCII_LEFT_PAREN:
+        Some(LeftParen)
+    else if byte == ASCII_RIGHT_PAREN:
+        Some(RightParen)
+    else if byte == ASCII_LEFT_BRACE:
+        Some(LeftBrace)
+    else if byte == ASCII_RIGHT_BRACE:
+        Some(RightBrace)
+    else if byte == ASCII_BAR:
+        Some(Bar)
+    else if byte == ASCII_LEFT_BRACKET:
+        Some(LeftBracket)
+    else if byte == ASCII_RIGHT_BRACKET:
+        Some(RightBracket)
+    else if byte == ASCII_COMMA:
+        Some(Comma)
+    else if byte == ASCII_DOT:
+        Some(Dot)
+    else if byte == ASCII_COLON:
+        Some(Colon)
+    else:
+        None
+
+
+-- A word's end and case, read in the one pass that finds its end. A leading,
+-- doubled or trailing underscore is Malformed in every form, so the pass
+-- records whether any underscore was out of place.
+private fixed record ScannedWord {
+    end: Int,
+    form: NameForm
+}
+
+
+-- `start` is the word's first byte, a letter or underscore.
+private pure func scan_word(text: SourceText, start: Int) -> ScannedWord:
+    var has_lower: Bool = False
+    var has_upper: Bool = False
+    var has_underscore: Bool = False
+    -- Starts True so that an underscore in first position counts as doubled.
+    var after_underscore: Bool = True
+    var stray_underscore: Bool = False
+    var end: Int = start
+
+    first_lower = text.bytes
+        .byte_at(start)
+        .get_or(0)
+        .within(ASCII_LOWER_A, ASCII_LOWER_Z)
+
+    while True:
+        byte = text.bytes
+            .byte_at(end)
+            .get_or(0)
+
+        if byte == ASCII_UNDERSCORE:
+            has_underscore = True
+            stray_underscore = stray_underscore.or(after_underscore)
+            after_underscore = True
+        else if byte.within(ASCII_LOWER_A, ASCII_LOWER_Z):
+            has_lower = True
+            after_underscore = False
+        else if byte.within(ASCII_UPPER_A, ASCII_UPPER_Z):
+            has_upper = True
+            after_underscore = False
+        else if byte.in_class(DecimalDigit):
+            after_underscore = False
+        else:
+            break
+
+        end = end + 1
+
+    form: NameForm = if stray_underscore.or(after_underscore):
+        Malformed
+    else if first_lower:
+        if has_upper:
+            Malformed
+        else:
+            LowerSnake
+    else if has_underscore:
+        if has_lower:
+            Malformed
+        else:
+            UpperSnake
+    else if has_lower:
+        CapitalizedCamel
+    else:
+        SingleCapitalWord
+
+    { end = end, form = form }
+
+
+-- Scans the code token at `cursor`; the caller handles spaces, comments and LF.
+private pure func code_token(text: SourceText, cursor: Int) -> Result[ScannedToken, Diagnostic]:
+    if text.byte_in(cursor, IdentifierStart):
+        word = text.scan_word(cursor)
+
+        -- Identifier bytes are ASCII only; the scan cannot cross a scalar boundary.
+        spelling = text.bytes
+            .byte_slice(cursor, word.end)
+            .get_or("")
+
+        match spelling.word_kind():
+            Some(kind): Ok(ReadyToken(token(text, kind, cursor, word.end)))
+            None: Ok(WordToken(spelling, cursor, word.end, word.form))
+    else:
+        match text.literal_or_symbol(cursor):
+            Ok(scanned): Ok(ReadyToken(scanned))
+            Err(error): Err(error)
+
+
+private pure func literal_or_symbol(text: SourceText, cursor: Int) -> Result[Token, Diagnostic]:
+    next = cursor + 1
+
+    if text.byte_is(cursor, ASCII_DOUBLE_QUOTE):
+        text.hole_quoted_token(cursor)
+    else if text.byte_is(cursor, ASCII_SINGLE_QUOTE):
+        text.char_token(cursor)
+    else if (
+        text
+            .byte_is(cursor, ASCII_DOT)
+            .and(text.byte_is(next, ASCII_DOT))
+            .and(text.byte_is(cursor + 2, ASCII_DOT))
+    ):
+        Ok(symbol(text, Ellipsis, cursor, cursor + 3))
+    else if (
+        text
+            .byte_is(cursor, ASCII_DOT)
+            .and(text.byte_is(next, ASCII_DOT))
+    ):
+        Ok(symbol(text, DotDot, cursor, cursor + 2))
+    -- A token starting with `=`, `<`, `>` or an arithmetic operator is told
+    -- apart by its second byte here, so other tokens pay one test per first
+    -- byte, not one per spelling. The caller has already taken `--` as a comment.
+    else if text.byte_is(cursor, ASCII_MINUS):
+        if text.byte_is(next, ASCII_GREATER):
+            Ok(symbol(text, Arrow, cursor, cursor + 2))
+        else if text.byte_is(next, ASCII_EQUALS):
+            Err(error_at(text, cursor, cursor + 2, compound_assignment("-=", "write x = x - 1")))
+        else:
+            Ok(symbol(text, Minus, cursor, next))
+    else if text.byte_is(cursor, ASCII_PLUS):
+        if text.byte_is(next, ASCII_EQUALS):
+            Err(error_at(text, cursor, cursor + 2, compound_assignment("+=", "write x = x + 1")))
+        else:
+            Ok(symbol(text, Plus, cursor, next))
+    else if text.byte_is(cursor, ASCII_STAR):
+        if text.byte_is(next, ASCII_EQUALS):
+            Err(error_at(text, cursor, cursor + 2, compound_assignment("*=", "write x = x * 2")))
+        else if text.byte_is(next, ASCII_STAR):
+            Err(
+                error_at(
+                    text,
+                    cursor,
+                    cursor + 2,
+                    foreign_operator("**", "write a ^ b for a power")
+                )
+            )
+        else:
+            Ok(symbol(text, Star, cursor, next))
+    else if text.byte_is(cursor, ASCII_SLASH):
+        if text.byte_is(next, ASCII_EQUALS):
+            Err(
+                error_at(
+                    text,
+                    cursor,
+                    cursor + 2,
+                    compound_assignment("/=", "write x = x / 2, or write != for inequality")
+                )
+            )
+        else if text.byte_is(next, ASCII_SLASH):
+            Err(
+                error_at(
+                    text,
+                    cursor,
+                    cursor + 2,
+                    foreign_operator("//", "comments start with --; write a / b to divide")
+                )
+            )
+        else:
+            Ok(symbol(text, Slash, cursor, next))
+    else if text.byte_is(cursor, ASCII_PERCENT):
+        if text.byte_is(next, ASCII_EQUALS):
+            Err(error_at(text, cursor, cursor + 2, compound_assignment("%=", "write x = x % 2")))
+        else:
+            Ok(symbol(text, Percent, cursor, next))
+    else if text.byte_is(cursor, ASCII_CARET):
+        if text.byte_is(next, ASCII_EQUALS):
+            Err(error_at(text, cursor, cursor + 2, compound_assignment("^=", "write x = x ^ 2")))
+        else:
+            Ok(symbol(text, Caret, cursor, next))
+    else if text.byte_is(cursor, ASCII_EQUALS):
+        if text.byte_is(next, ASCII_EQUALS):
+            Ok(symbol(text, EqualsEquals, cursor, cursor + 2))
+        else if text.byte_is(next, ASCII_GREATER):
+            Ok(symbol(text, FatArrow, cursor, cursor + 2))
+        else if text.byte_is(next, ASCII_LESS):
+            Err(error_at(text, cursor, cursor + 2, foreign_operator("=<", "write '<='")))
+        else:
+            Ok(symbol(text, Equals, cursor, next))
+    else if text.byte_is(cursor, ASCII_LESS):
+        if text.byte_is(next, ASCII_EQUALS):
+            Ok(symbol(text, LessEquals, cursor, cursor + 2))
+        else if text.byte_is(next, ASCII_GREATER):
+            Err(
+                error_at(
+                    text,
+                    cursor,
+                    cursor + 2,
+                    foreign_operator("<>", "write '!=' for inequality")
+                )
+            )
+        else:
+            Ok(symbol(text, Less, cursor, next))
+    else if text.byte_is(cursor, ASCII_GREATER):
+        if text.byte_is(next, ASCII_EQUALS):
+            Ok(symbol(text, GreaterEquals, cursor, cursor + 2))
+        else:
+            Ok(symbol(text, Greater, cursor, next))
+    else if (
+        text
+            .byte_is(cursor, ASCII_EXCLAMATION)
+            .and(text.byte_is(next, ASCII_EQUALS))
+    ):
+        Ok(symbol(text, NotEquals, cursor, cursor + 2))
+    else if (
+        text
+            .byte_is(cursor, ASCII_QUESTION)
+            .and(text.byte_is(next, ASCII_EQUALS))
+    ):
+        Ok(symbol(text, QuestionEquals, cursor, cursor + 2))
+    else if text.byte_in(cursor, DecimalDigit):
+        text.numeric_token(cursor)
+    else if text.byte_is(cursor, ASCII_CR):
+        Err(byte_error(text, cursor, LINE_ENDING))
+    else if text.byte_is(cursor, ASCII_TAB):
+        Err(byte_error(text, cursor, SEPARATING_TAB))
+    else:
+        punctuator = match text.bytes.byte_at(cursor):
+            Some(byte): byte.punctuation()
+            None: None
+
+        match punctuator:
+            Some(value): Ok(symbol(text, value, cursor, next))
+            None: Err(byte_error(text, cursor, UNSUPPORTED_CHARACTER))
+
+
+-- Braces belong to record expressions until the hole's own closing brace.
+-- Quoted/Char tokens are scanned atomically, so their braces cannot close it.
+private pure func interpolation_tokens(
+    text: SourceText,
+    opening: Int,
+    completion_hole: Option[CompletionHole]
+) -> Result[ScannedCode, Diagnostic]:
+    var tokens: List[ScannedToken] = [
+        ReadyToken(token(text, InterpolationOpen, opening, opening + 2))
+    ]
+
+    var scan: Result[Int, Diagnostic] = Ok(opening + 2)
+    var braces = 0
+    var waiting = completion_hole
+
+    while True:
+        match scan:
+            Err(_):
+                break
+            Ok(cursor):
+                -- An empty hole ends where it starts, so the next turn scans on.
+                match hole_at(waiting, cursor):
+                    Some(hole):
+                        tokens = tokens.append(text.completion_hole_token(hole))
+                        waiting = None
+                        scan = Ok(hole.end)
+                    None:
+                        if (cursor == text.bytes.byte_length()).or(text.byte_is(cursor, ASCII_LF)):
+                            scan = Err(error_at(text, opening, opening + 2, UNCLOSED_INTERPOLATION))
+                        else if text.byte_is(cursor, ASCII_SPACE):
+                            scan = Ok(cursor + 1)
+                        else if text.comment_starts(cursor):
+                            scan = text.code_comment_end(tokens.last(), cursor)
+                        else if (
+                            text
+                                .byte_is(cursor, ASCII_RIGHT_BRACE)
+                                .and(braces == 0)
+                        ):
+                            end = cursor + 1
+
+                            tokens = tokens.append(
+                                ReadyToken(token(text, InterpolationClose, cursor, end))
+                            )
+
+                            scan = Ok(end)
+                            break
+                        else:
+                            scan = match text.code_token(cursor):
+                                Err(error):
+                                    Err(error)
+                                Ok(scanned):
+                                    tokens = tokens.append(scanned)
+
+                                    match scanned:
+                                        WordToken(_, start, end, _):
+                                            if text.byte_is(end, ASCII_DOUBLE_QUOTE):
+                                                Err(
+                                                    error_at(
+                                                        text,
+                                                        start,
+                                                        end + 1,
+                                                        TEMPLATE_IN_HOLE
+                                                    )
+                                                )
+                                            else:
+                                                Ok(end)
+                                        TemplateOpening(_):
+                                            Err(
+                                                internal_error(
+                                                    COMPILER_SPAN,
+                                                    "a word scan made a template opening"
+                                                )
+                                            )
+                                        ReadyToken(ready):
+                                            match ready.kind:
+                                                SymbolToken(LeftBrace): braces = braces + 1
+                                                SymbolToken(RightBrace): braces = braces - 1
+                                                _: void
+
+                                            Ok(ready.span.end)
+
+    end ?= scan
+    Ok({ tokens = tokens, end = end })
+
+
+-- The String whose quote is at `opening`, or the template literal `template`
+-- names. A String without holes is one QuotedString token; anything else has
+-- boundaries, and a template literal always does, so that its opening carries
+-- its name.
+private pure func quoted_tokens(
+    text: SourceText,
+    opening: Int,
+    completion_hole: Option[CompletionHole],
+    template: Option[TemplateName]
+) -> Result[ScannedCode, Diagnostic]:
+    contents = opening + 1
+    var scan: Result[Int, Diagnostic] = Ok(contents)
+    var start = contents
+
+    var tokens: List[ScannedToken] = match template:
+        Some(name): [TemplateOpening({ name = name, quoted = True })]
+        None: []
+
+    while True:
+        match scan:
+            Err(_):
+                break
+            Ok(cursor):
+                if text.byte_is(cursor, ASCII_DOUBLE_QUOTE):
+                    end = cursor + 1
+
+                    if tokens.is_empty():
+                        bytes = text.bytes
+                            .byte_slice(contents, cursor)
+                            .get_or("")
+
+                        tokens = [ReadyToken(token(text, QuotedString(bytes), opening, end))]
+                    else:
+                        if start < cursor:
+                            bytes = text.bytes
+                                .byte_slice(start, cursor)
+                                .get_or("")
+
+                            tokens = tokens.append(
+                                ReadyToken(token(text, StringSegment(bytes), start, cursor))
+                            )
+
+                        tokens = tokens.append(ReadyToken(token(text, StringEnd, cursor, end)))
+
+                    scan = Ok(end)
+                    break
+                else if (
+                    text
+                        .byte_is(cursor, ASCII_DOLLAR)
+                        .and(text.byte_is(cursor + 1, ASCII_LEFT_BRACE))
+                ):
+                    if tokens.is_empty():
+                        tokens = tokens.append(
+                            ReadyToken(
+                                token(text, StringStart(QuotedStringForm), opening, contents)
+                            )
+                        )
+
+                    if start < cursor:
+                        bytes = text.bytes
+                            .byte_slice(start, cursor)
+                            .get_or("")
+
+                        tokens = tokens.append(
+                            ReadyToken(token(text, StringSegment(bytes), start, cursor))
+                        )
+
+                    scan = match text.interpolation_tokens(cursor, completion_hole):
+                        Err(error):
+                            Err(error)
+                        Ok(hole):
+                            for item in hole.tokens:
+                                tokens = tokens.append(item)
+
+                            start = hole.end
+                            Ok(hole.end)
+                else:
+                    scan = text.quoted_character_end(opening, cursor)
+
+    end ?= scan
+    Ok({ tokens = tokens, end = end })
+
+
+-- Scans a `--` comment or `---` documentation line from `start` up to its LF
+-- or EOF, admitting ASCII bytes (except CR) and valid UTF-8 scalars outside
+-- the disallowed Unicode control/separator/format set.
+private pure func comment_line_end(
+    text: SourceText,
+    start: Int,
+    in_doc_block: Bool
+) -> Result[Int, Diagnostic]:
+    var cursor: Int = start
+    var failure: Option[Diagnostic] = None
+    length = text.bytes.byte_length()
+
+    while cursor < length:
+        match text.bytes.byte_at(cursor):
+            None:
+                break
+            Some(byte):
+                if byte == ASCII_LF:
+                    break
+                else if byte == ASCII_CR:
+                    failure = Some(byte_error(text, cursor, LINE_ENDING))
+                    break
+                else if byte <= ASCII_DEL:
+                    cursor = cursor + 1
+                else:
+                    decoded = text.decoded_scalar(cursor, byte)
+
+                    match comment_scalar_error(decoded.scalar, in_doc_block):
+                        Some(problem):
+                            failure = Some(error_at(text, cursor, decoded.end, problem))
+                            break
+                        None:
+                            cursor = decoded.end
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(cursor)
+
+
+-- A `--` comment runs from after `--` up to the LF or EOF ending its line. One
+-- that is exactly three dashes and then text is rejected: Lua and Haskell
+-- write documentation so, and here it would silently be a comment. A CR after
+-- the dashes is left to the scan, which rejects it as a line ending.
+private pure func comment_end(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
+    after_fence = start + DOC_FENCE_WIDTH
+    ends_in_cr = text.byte_is(text.run_end(after_fence, SpaceByte), ASCII_CR)
+
+    text_after_fence = and(
+        text.byte_is(start + 2, ASCII_MINUS),
+        not(or(text.byte_is(after_fence, ASCII_MINUS), or(text.fence_at(start), ends_in_cr)))
+    )
+
+    if text_after_fence:
+        Err(error_at(text, start, after_fence, TEXT_AFTER_FENCE))
+    else:
+        text.comment_line_end(start + 2, False)
+
+
+-- A comment after code on its line. `--` directly after a name, a literal,
+-- `void` or a closing bracket is rejected, so `a--1` cannot silently read as `a`.
+private pure func code_comment_end(
+    text: SourceText,
+    previous: Option[ScannedToken],
+    cursor: Int
+) -> Result[Int, Diagnostic]:
+    after_value: Bool = match previous:
+        Some(WordToken(_, _, end, _)):
+            end == cursor
+        Some(ReadyToken(ready)):
+            match ready.kind:
+                KeywordToken(VoidKeyword) | IntegerLiteral(_) | FloatLiteral(_) | QuotedString(_) | StringEnd | CharLiteral | SymbolToken(RightParen) | SymbolToken(RightBracket) | SymbolToken(RightBrace):
+                    ready.span.end == cursor
+                _:
+                    False
+        -- A template literal's opening is followed by its text, never a comment.
+        Some(TemplateOpening(_)) | None:
+            False
+
+    if after_value:
+        Err(error_at(text, cursor, cursor + 2, COMMENT_AFTER_VALUE))
+    else:
+        text.comment_end(cursor)
+
+
+private pure func comment_starts(text: SourceText, cursor: Int) -> Bool:
+    text
+        .byte_is(cursor, ASCII_MINUS)
+        .and(text.byte_is(cursor + 1, ASCII_MINUS))
+
+
+-- Whether a fence line starts at `start`: DOC_FENCE, spaces, then LF or EOF.
+private pure func fence_at(text: SourceText, start: Int) -> Bool:
+    after_fence = start + DOC_FENCE_WIDTH
+    after_spaces = text.run_end(after_fence, SpaceByte)
+
+    text
+        .byte_is(start, ASCII_MINUS)
+        .and(text.byte_is(start + 1, ASCII_MINUS))
+        .and(text.byte_is(start + 2, ASCII_MINUS))
+        .and((after_spaces == text.bytes.byte_length()).or(text.byte_is(after_spaces, ASCII_LF)))
+
+
+-- The start of the line after the one at `start`, or the end of the source.
+private pure func next_line_start(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
+    end ?= text.documentation_line_end(start)
+    Ok((end + 1).min(text.bytes.byte_length()))
+
+
+-- The LF ending the documentation line at `start`, or the end of the source.
+private pure func documentation_line_end(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
+    text.comment_line_end(start, True)
+
+
+-- A documentation block opens at the fence line at `fence` and ends at the LF
+-- or EOF of the next fence line at column 1; the lines between are trivia.
+private pure func doc_block_end(text: SourceText, fence: Int) -> Result[Int, Diagnostic]:
+    -- One Result carries each line start inside the block, or the first error.
+    var scan: Result[Int, Diagnostic] = text.next_line_start(fence)
+
+    while True:
+        match scan:
+            Ok(line):
+                if (line == text.bytes.byte_length()).or(text.fence_at(line)):
+                    break
+
+                scan = text.next_line_start(line)
+            Err(_):
+                break
+
+    closing ?= scan
+
+    if closing == text.bytes.byte_length():
+        Err(error_at(text, fence, fence + DOC_FENCE_WIDTH, UNTERMINATED_DOC_BLOCK))
+    else:
+        text.documentation_line_end(closing)
+
+
+-- Returns where the trivia at `start`, which is an LF, EOF or comment, ends:
+-- `start` itself at LF or EOF, or the LF or EOF ending the comment there.
+private pure func trivia_end(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
+    if text.byte_is(start, ASCII_MINUS):
+        text.comment_end(start)
+    else:
+        Ok(start)
+
+
+-- A comment read from `start` to `end`, a documentation block or a `--` line.
+private pure func comment(text: SourceText, start: Int, end: Int, documentation: Bool) -> Comment:
+    { span = { source = text.origin, start = start, end = end }, documentation = documentation }
+
+
+-- An indentation prefix is all tabs, or spaces in groups of four.
+private pure func indentation_level(
+    text: SourceText,
+    prefix: LinePrefix
+) -> Result[Int, Diagnostic]:
+    width = prefix.end - prefix.start
+    whole_groups = width % SPACE_INDENT_WIDTH == 0
+
+    if text.run_end(prefix.start, TabByte) == prefix.end:
+        Ok(width)
+    else if (text.run_end(prefix.start, SpaceByte) == prefix.end).and(whole_groups):
+        Ok(width / SPACE_INDENT_WIDTH)
+    else:
+        Err(error_at(text, prefix.start, prefix.end, INVALID_INDENTATION))
+
+
+private pure func line_prefix(text: SourceText, start: Int) -> LinePrefix:
+    { start = start, end = text.run_end(start, IndentationByte) }
+
+
+-- Skips blank, whitespace-only and comment-only lines from the line at `start`
+-- to the next code line, with its indentation level and the comments skipped.
+private pure func next_code_line(
+    text: SourceText,
+    start: Int,
+    completion_hole: Option[CompletionHole]
+) -> SkippedLines:
+    -- One Result carries the line past trivia lines, or the first error.
+    var scan: Result[LinePrefix, Diagnostic] = Ok(text.line_prefix(start))
+    var skipped: List[Comment] = []
+
+    while True:
+        match scan:
+            Ok(line):
+                if (line.end == text.bytes.byte_length()).or(
+                    text
+                        .byte_is(line.end, ASCII_LF)
+                        .or(text.comment_starts(line.end))
+                        .not()
+                ):
+                    break
+
+                -- A blank line is a code line when the completion hole starts it.
+                if hole_at(completion_hole, line.end).is_some():
+                    break
+
+                starts_doc_block = if line.start == line.end:
+                    text.fence_at(line.end)
+                else:
+                    False
+
+                scan = if starts_doc_block:
+                    match text.doc_block_end(line.end):
+                        Ok(block_end):
+                            skipped = skipped.append(text.comment(line.end, block_end, True))
+                            Ok(text.line_prefix((block_end + 1).min(text.bytes.byte_length())))
+                        Err(error):
+                            Err(error)
+                else:
+                    match text.trivia_end(line.end):
+                        Ok(end):
+                            if text.comment_starts(line.end):
+                                skipped = skipped.append(text.comment(line.end, end, False))
+
+                            Ok(text.line_prefix((end + 1).min(text.bytes.byte_length())))
+                        Err(error):
+                            Err(error)
+            Err(_):
+                break
+
+    end = text.bytes.byte_length()
+
+    line: Result[CodeLine, Diagnostic] = match scan:
+        Ok(prefix):
+            if (prefix.end == end).and(hole_at(completion_hole, end).is_none()):
+                Ok({ prefix = { start = end, end = end }, level = 0 })
+            else:
+                match text.indentation_level(prefix):
+                    Ok(level): Ok({ prefix = prefix, level = level })
+                    Err(error): Err(error)
+        Err(error):
+            Err(error)
+
+    { comments = skipped, line = line }
+
+
+-- A pipe String's joined value and where its last line's text ends: at the
+-- LF that is the code line's Newline, or at the end of the source.
+private record PipeBlock {
+    value: String,
+    end: Int
+}
+
+
+-- A pipe line's text byte: a tab, a printable byte or a UTF-8 scalar.
+private pure func pipe_byte_end(
+    text: SourceText,
+    position: Int,
+    byte: UInt8
+) -> Result[Int, Diagnostic]:
+    if byte == ASCII_TAB:
+        Ok(position + 1)
+    else:
+        text.raw_character_end(position, byte)
+
+
+-- The end of the pipe line text starting at `start`: its LF, the end of
+-- the source, an interpolation opener when `stop_at_interpolation` is set,
+-- or the first invalid byte.
+private pure func pipe_line_end(
+    text: SourceText,
+    start: Int,
+    stop_at_interpolation: Bool
+) -> Result[Int, Diagnostic]:
+    -- One Result carries the scan across the line's text, or the first error.
+    var scan: Result[Int, Diagnostic] = Ok(start)
+
+    while True:
+        match scan:
+            Ok(cursor):
+                match text.bytes.byte_at(cursor):
+                    None:
+                        break
+                    Some(byte):
+                        if byte == ASCII_LF:
+                            break
+
+                        if stop_at_interpolation.and(byte == ASCII_DOLLAR):
+                            if text.byte_is(cursor + 1, ASCII_LEFT_BRACE):
+                                break
+
+                        scan = text.pipe_byte_end(cursor, byte)
+            Err(_):
+                break
+
+    scan
+
+
+-- Whether the line starting at `line_start` begins with exactly the bytes
+-- of the indentation prefix `first`. The prefix lies inside the source, so
+-- the `None` arm cannot be reached; the host requires it, as elsewhere.
+private pure func same_indentation(text: SourceText, first: LinePrefix, line_start: Int) -> Bool:
+    var offset: Int = 0
+    var same: Bool = True
+
+    while same.and(offset < first.end - first.start):
+        same = match text.bytes.byte_at(first.start + offset):
+            Some(expected): text.byte_is(line_start + offset, expected)
+            None: False
+
+        offset = offset + 1
+
+    same
+
+
+-- The marker of the next line when it continues the block: the line after
+-- the LF at `line_end` starts with the first marker's indentation bytes and
+-- then `|`.
+private pure func continuing_marker(
+    text: SourceText,
+    line_end: Int,
+    first: LinePrefix
+) -> Option[Int]:
+    line_start = line_end + 1
+    marker = line_start + (first.end - first.start)
+
+    continues_block = match text.byte_is(line_end, ASCII_LF):
+        True:
+            match text.same_indentation(first, line_start):
+                True: text.byte_is(marker, ASCII_BAR)
+                False: False
+        False:
+            False
+
+    if continues_block:
+        Some(marker)
+    else:
+        None
+
+
+-- Reads the raw block whose first marker ends the indentation prefix `first`,
+-- keeping every byte and joining the lines' text with LF.
+private pure func pipe_block(text: SourceText, first: LinePrefix) -> Result[PipeBlock, Diagnostic]:
+    var parts: List[String] = []
+    -- One Result carries the marker of each line to read, or the first error.
+    var lines: Result[Int, Diagnostic] = Ok(first.end)
+    var end: Int = first.end
+
+    while True:
+        match lines:
+            Ok(marker):
+                text_start = marker + 1
+
+                match text.pipe_line_end(text_start, False):
+                    Err(error):
+                        lines = Err(error)
+                    Ok(line_end):
+                        -- A successful line scan starts after ASCII marker and consumes whole
+                        -- scalars through LF or source end; both endpoints are in bounds.
+                        line_text = text.bytes
+                            .byte_slice(text_start, line_end)
+                            .get_or("")
+
+                        parts = parts.append(line_text)
+                        end = line_end
+
+                        match text.continuing_marker(line_end, first):
+                            Some(next_marker): lines = Ok(next_marker)
+                            None: break
+            Err(_):
+                break
+
+    finished ?= lines
+    Ok({ value = parts.join("\n"), end = end })
+
+
+-- The pipe String whose first marker ends `first`, or the multi-line template
+-- literal `template` names. A pipe String without holes is one joined token.
+-- Anything else has boundaries, and a template literal always does, so that
+-- its opening carries its name; text and code tokens keep their source
+-- offsets rather than joined ones.
+private pure func pipe_tokens(
+    text: SourceText,
+    first: LinePrefix,
+    completion_hole: Option[CompletionHole],
+    template: Option[TemplateName]
+) -> Result[ScannedCode, Diagnostic]:
+    contents = first.end + 1
+    var scan: Result[Int, Diagnostic] = Ok(contents)
+    var prefix: List[String] = []
+    var end = contents
+
+    var tokens: List[ScannedToken] = match template:
+        Some(name): [TemplateOpening({ name = name, quoted = False })]
+        None: []
+
+    while True:
+        match scan:
+            Err(_):
+                break
+            Ok(start):
+                match text.pipe_line_end(start, True):
+                    Err(error):
+                        scan = Err(error)
+                    Ok(stop):
+                        bytes = text.bytes
+                            .byte_slice(start, stop)
+                            .get_or("")
+
+                        if tokens.is_empty():
+                            prefix = prefix.append(bytes)
+                        else if start < stop:
+                            tokens = tokens.append(
+                                ReadyToken(token(text, StringSegment(bytes), start, stop))
+                            )
+
+                        if text.byte_is(stop, ASCII_DOLLAR):
+                            if tokens.is_empty():
+                                tokens = tokens.append(
+                                    ReadyToken(
+                                        token(
+                                            text,
+                                            StringStart(PipeStringForm),
+                                            first.end,
+                                            contents
+                                        )
+                                    )
+                                )
+
+                                if (
+                                    prefix
+                                        .is_empty()
+                                        .not()
+                                ):
+                                    tokens = tokens.append(
+                                        ReadyToken(
+                                            token(
+                                                text,
+                                                StringSegment(prefix.join("")),
+                                                contents,
+                                                stop
+                                            )
+                                        )
+                                    )
+
+                                prefix = []
+
+                            scan = match text.interpolation_tokens(stop, completion_hole):
+                                Err(error):
+                                    Err(error)
+                                Ok(hole):
+                                    for item in hole.tokens:
+                                        tokens = tokens.append(item)
+
+                                    Ok(hole.end)
+                        else:
+                            end = stop
+
+                            match text.continuing_marker(stop, first):
+                                None:
+                                    break
+                                Some(marker):
+                                    if tokens.is_empty():
+                                        prefix = prefix.append("\n")
+                                    else:
+                                        tokens = tokens.append(
+                                            ReadyToken(
+                                                token(text, StringSegment("\n"), stop, stop + 1)
+                                            )
+                                        )
+
+                                    scan = Ok(marker + 1)
+
+    finished ?= scan
+
+    if tokens.is_empty():
+        Ok({
+            tokens = [ReadyToken(token(text, PipeString(prefix.join(""), False), first.end, end))],
+            end = end
+        })
+    else:
+        Ok({ tokens = tokens.append(ReadyToken(token(text, StringEnd, end, end))), end = end })
+
+
+-- The word `raw` is compared byte by byte: a substring would allocate.
+private RAW_WORD_WIDTH: Int = 3
+
+
+private pure func is_raw_word(text: SourceText, start: Int, end: Int) -> Bool:
+    (end == start + RAW_WORD_WIDTH)
+        .and(text.byte_is(start, ASCII_LOWER_R))
+        .and(text.byte_is(start + 1, ASCII_LOWER_A))
+        .and(text.byte_is(start + 2, ASCII_LOWER_W))
+
+
+-- The raw block `raw` opens, from the word at `start` to the end of the block
+-- whose first marker ends `first`: one token, whose `${` is text.
+private pure func raw_block(
+    text: SourceText,
+    start: Int,
+    first: LinePrefix
+) -> Result[ScannedCode, Diagnostic]:
+    block ?= text.pipe_block(first)
+
+    Ok({
+        tokens = [ReadyToken(token(text, PipeString(block.value, True), start, block.end))],
+        end = block.end
+    })
+
+
+-- The first marker line of a multi-line template literal, when the word
+-- ending at `word_end` names one: only spaces follow the word to its LF, and
+-- the next line's code starts with `|`, indented deeper than `word_line`, the
+-- line holding the word. Markers no deeper than the innermost open level are
+-- a String after the word's line, which is valid without templates, so a
+-- continuation line indented shallower than its block does not make them
+-- deeper; a continuation line whose indentation is no level opens none. A
+-- completion hole the scan stops at, at `stop`, is a token after the word.
+private pure func template_marker_line(
+    text: SourceText,
+    word_end: Int,
+    word_line: LinePrefix,
+    levels: List[Int],
+    stop: Int
+) -> Option[LinePrefix]:
+    -- Every name passes through here, so each test runs only when the one
+    -- before it passed; `and` would evaluate them all.
+    line_end = text.run_end(word_end, SpaceByte)
+
+    if text.byte_is(line_end, ASCII_LF):
+        marker_line = text.line_prefix(line_end + 1)
+
+        if (line_end < stop).and(text.byte_is(marker_line.end, ASCII_BAR)):
+            match (text.indentation_level(word_line), text.indentation_level(marker_line)):
+                (Ok(word_level), Ok(marker_level)):
+                    if marker_level > word_level.max(levels.top_level()):
+                        Some(marker_line)
+                    else:
+                        None
+                _:
+                    None
+        else:
+            None
+    else:
+        None
+
+
+-- What the code of a line is, after its indentation prefix: a pipe String
+-- token, or ordinary code starting at the prefix's end.
+private union LineCode:
+    PipeLine(ScannedCode)
+    OrdinaryCode
+
+
+-- The code of the line with `prefix`: a pipe String starts at a `|` first on
+-- the line, on any line including a continuation line inside brackets.
+private pure func line_code(
+    text: SourceText,
+    prefix: LinePrefix,
+    completion_hole: Option[CompletionHole]
+) -> Result[LineCode, Diagnostic]:
+    if text.byte_is(prefix.end, ASCII_BAR):
+        match text.pipe_tokens(prefix, completion_hole, None):
+            Ok(block): Ok(PipeLine(block))
+            Err(error): Err(error)
+    else:
+        Ok(OrdinaryCode)
+
+
+-- An open bracketed block: `group` is the bracket depth
+-- whose line breaks it makes significant, `base` the indentation level of
+-- the line that opened it with a `:`.
+private fixed record BracketedBlock {
+    group: Int,
+    base: Int
+}
+
+
+private pure func innermost_block(bodies: List[BracketedBlock]) -> Option[BracketedBlock]:
+    bodies.get(bodies.length() - 1)
+
+
+-- Host 2.2 `insignificant(depth)`: a line break inside brackets is trivia
+-- unless a bracketed block is open at exactly this depth.
+private pure func insignificant_break(brackets: Int, bodies: List[BracketedBlock]) -> Bool:
+    match bodies.innermost_block():
+        None: True
+        Some(block): brackets != block.group
+
+
+-- Host 2.2 `opens_block(depth)`: a `:` ending a line inside brackets opens
+-- a bracketed block, unless one is already open at this depth or deeper.
+private pure func opens_bracketed_block(
+    brackets: Int,
+    last_colon: Bool,
+    bodies: List[BracketedBlock]
+) -> Bool:
+    open_deeper: Bool = match bodies.innermost_block():
+        None: True
+        Some(block): brackets > block.group
+
+    last_colon.and(open_deeper)
+
+
+-- Host 2.3 DEDENT-TO: a line dedented to `level` closes every bracketed
+-- block whose base is at or above it. Blocks open in stack order with
+-- non-decreasing bases, so the survivors are a prefix.
+private pure func blocks_open_below(
+    bodies: List[BracketedBlock],
+    level: Int
+) -> List[BracketedBlock]:
+    var kept: List[BracketedBlock] = []
+
+    for block in bodies:
+        if block.base < level:
+            kept = kept.append(block)
+
+    kept
+
+
+-- The innermost open level; `levels` always holds 0.
+private pure func top_level(levels: List[Int]) -> Int:
+    match levels.get(levels.length() - 1):
+        Some(level): level
+        None: 0
+
+
+-- Host 2.3 L2 case 3: a line indented strictly between the open bracketed
+-- block's base and the block's own level, at the block's bracket depth,
+-- closes the block (the block's lines were deeper; this one belongs to the
+-- enclosing brackets). `level` is then no open level: case 6 would report
+-- it as inconsistent.
+private pure func closes_bracketed_block(
+    bodies: List[BracketedBlock],
+    brackets: Int,
+    level: Int,
+    levels: List[Int]
+) -> Option[Int]:
+    match bodies.innermost_block():
+        None:
+            None
+        Some(block):
+            between = (block.base < level).and(level < levels.top_level())
+
+            closes_between_levels = if brackets == block.group:
+                match between:
+                    True:
+                        levels
+                            .contains(level)
+                            .not()
+                    False:
+                        False
+            else:
+                False
+
+            if closes_between_levels:
+                Some(block.base)
+            else:
+                None
+
+
+private pure func is_colon(kind: TokenKind) -> Bool:
+    match kind:
+        SymbolToken(Colon): True
+        _: False
+
+
+-- Open brackets raise the depth and closing ones lower it, never below zero:
+-- a closer with nothing open is the parser's error, not a layout change.
+private pure func bracket_depth(depth: Int, kind: TokenKind) -> Int:
+    match kind:
+        SymbolToken(LeftParen) | SymbolToken(LeftBracket) | SymbolToken(LeftBrace):
+            depth + 1
+        SymbolToken(RightParen) | SymbolToken(RightBracket) | SymbolToken(RightBrace):
+            (depth - 1).max(0)
+        _:
+            depth
+
+
+-- A template literal's name as the parser reads it, once interned.
+private pure func written_name(text: SourceText, name: TemplateName, id: NameId) -> WrittenName:
+    { id = id, span = { source = text.origin, start = name.start, end = name.end } }
+
+
+-- The spelling of each WordToken, in token order.
+private pure func word_spellings(tokens: List[ScannedToken]) -> List[String]:
+    var spellings: List[String] = []
+
+    for scanned in tokens:
+        match scanned:
+            WordToken(spelling, _, _, _): spellings = spellings.append(spelling)
+            TemplateOpening(template): spellings = spellings.append(template.name.spelling)
+            ReadyToken(_): void
+
+    spellings
+
+
+-- The program the scanned tokens and comments make. Interning during the scan
+-- would extend a table the loop still holds, which the host copies for each
+-- new spelling, so one `intern_names` call mints the IDs of all the scanned
+-- spellings. Its `ids` hold one ID per word or template name, in order, so
+-- the `None` arm, the only failure, never runs; it would leave a prefix of
+-- the converted tokens, so it is reported ahead of any scan error.
+private pure func lexed_program(
+    text: SourceText,
+    tokens: List[ScannedToken],
+    comments: List[Comment],
+    names: NameTable
+) -> Result[LexedProgram, LexFailure]:
+    interned = names.intern_names(tokens.word_spellings())
+    var lexed: List[Token] = []
+    var word_position: Int = 0
+    var missing: Option[Diagnostic] = None
+
+    for scanned in tokens:
+        match (scanned, interned.ids.get(word_position)):
+            (ReadyToken(ready), _):
+                lexed = lexed.append(ready)
+            (WordToken(_, start, end, form), Some(id)):
+                lexed = lexed.append(token(text, IdentifierToken(id, form), start, end))
+                word_position = word_position + 1
+            (TemplateOpening(template), Some(id)):
+                name = template.name
+                written = text.written_name(name, id)
+
+                -- A one-line literal's opening holds its quote too.
+                opening: Token = if template.quoted:
+                    token(text, StringStart(QuotedTemplateForm(written)), name.start, name.end + 1)
+                else:
+                    token(text, StringStart(PipeTemplateForm(written)), name.start, name.end)
+
+                lexed = lexed.append(opening)
+                word_position = word_position + 1
+            (WordToken(_, _, _, _) | TemplateOpening(_), None):
+                missing = Some(
+                    internal_error(COMPILER_SPAN, "a scanned identifier has no interned ID")
+                )
+
+                break
+
+    program: LexedProgram = {
+        source_text = text.bytes,
+        tokens = lexed,
+        comments = comments,
+        end = {
+            source = text.origin,
+            start = text.bytes.byte_length(),
+            end = text.bytes.byte_length()
+        },
+        names = interned.names,
+        completion_hole = None
+    }
+
+    match missing:
+        Some(error): Err({ error = error, prefix = program })
+        None: Ok(program)
+
+
+-- The layout algorithm, over levels counted in
+-- tabs or four-space groups. A code line deeper than the innermost open
+-- level starts with an Indent and opens its level, whatever the step; a
+-- shallower line emits one Dedent per level it closes and must land on an
+-- open level, or it is inconsistent indentation. Each code line ends with
+-- Newline: its LF, or empty at the end of a source without one. Inside an
+-- open bracket a LF and the next line's indentation are trivia, so the code
+-- line continues there without layout tokens, unless a bracketed block is
+-- open at that depth: a `:` ending a line inside brackets opens one, its
+-- lines are laid out like any block, and a line dedented to its base, or
+-- indented strictly between its base and its level, closes it. A closing
+-- bracket never closes a block; the Dedent comes with the next line, or
+-- with the end of the input.
+pure func lex(
+    origin: SourceId,
+    source: String,
+    names: NameTable
+) -> Result[LexedProgram, LexFailure]:
+    lex_text({ origin = origin, bytes = source }, names, None)
+
+
+-- Lexes `source` as `lex` does, with `hole` lexed as one completion hole
+-- token in place of its bytes. The hole must be empty or a whole word, and start
+-- where a token can: at a line's code, after a token, or in an interpolation.
+pure func lex_with_completion_hole(
+    origin: SourceId,
+    source: String,
+    names: NameTable,
+    hole: CompletionHole
+) -> Result[LexedProgram, Diagnostic]:
+    text: SourceText = { origin = origin, bytes = source }
+
+    word = (hole.start == hole.end).or(
+        text
+            .byte_in(hole.start, IdentifierStart)
+            .and(text.run_end(hole.start, IdentifierByte) == hole.end)
+    )
+
+    _: Void ?= if (
+        (0 <= hole.start)
+            .and(hole.end <= source.byte_length())
+            .and(word)
+    ):
+        Ok(void)
+    else:
+        Err(internal_error(COMPILER_SPAN, "the completion hole is not a word"))
+
+    lexed ?= text
+        .lex_text(names, Some(hole))
+        .map_err(pure func(failure) -> Diagnostic:
+            failure.error
+        )
+
+    var position = 0
+    var at: Option[Int] = None
+
+    for lexed_token in lexed.tokens:
+        match lexed_token.kind:
+            CompletionHoleToken:
+                at = Some(position)
+                break
+            _:
+                position = position + 1
+
+    if at.is_some():
+        Ok({ lexed | completion_hole = at })
+    else:
+        Err(internal_error(COMPILER_SPAN, "the completion hole is not where a token can start"))
+
+
+private pure func lex_text(
+    text: SourceText,
+    names: NameTable,
+    completion_hole: Option[CompletionHole]
+) -> Result[LexedProgram, LexFailure]:
+    source = text.bytes
+    var tokens: List[ScannedToken] = []
+    var comments: List[Comment] = []
+    -- The open indentation levels, innermost last; host `levels`.
+    var levels: List[Int] = [0]
+    -- Bracket depth and the open bracketed blocks persist across code lines.
+    var brackets: Int = 0
+    var bodies: List[BracketedBlock] = []
+    -- Where a line's scan stops: the end of the source, or first the completion
+    -- hole's start while the hole waits to be lexed. The scans still take the
+    -- hole once it is placed: each starts past it, so it never matches again.
+    var pending: Option[CompletionHole] = completion_hole
+
+    var stop: Int = match completion_hole:
+        Some(hole): hole.start
+        None: source.byte_length()
+
+    -- One Result carries each code line to lay out, or the first error.
+    first = text.next_code_line(0, completion_hole)
+    var lines: Result[CodeLine, Diagnostic] = first.line
+
+    for item in first.comments:
+        comments = comments.append(item)
+
+    while True:
+        match lines:
+            Ok(line):
+                if line.level > levels.top_level():
+                    tokens = tokens.append(
+                        ReadyToken(symbol(text, Indent, line.prefix.start, line.prefix.end))
+                    )
+
+                    levels = levels.append(line.level)
+                else if line.level < levels.top_level():
+                    -- Host DEDENT-TO: to the line's level, or to the base of the
+                    -- bracketed block the line closes (L2 case 3).
+                    target = match bodies.closes_bracketed_block(brackets, line.level, levels):
+                        Some(base): base
+                        None: line.level
+
+                    while levels.top_level() > target:
+                        tokens = tokens.append(
+                            ReadyToken(symbol(text, Dedent, line.prefix.start, line.prefix.end))
+                        )
+
+                        levels = levels.take(levels.length() - 1)
+
+                    if levels.top_level() != target:
+                        lines = Err(
+                            error_at(
+                                text,
+                                line.prefix.start,
+                                line.prefix.end,
+                                INCONSISTENT_INDENTATION
+                            )
+                        )
+
+                        break
+
+                    bodies = bodies.blocks_open_below(target)
+
+                -- Only the end of the source starts a line there, and it ends
+                -- the scan unless the completion hole waits there.
+                if line.prefix.start == source.byte_length():
+                    if pending.is_none():
+                        break
+
+                -- One Result carries the cursor across the line to its LF or EOF, or the first error.
+                var code: Result[Int, Diagnostic] = match text.line_code(
+                    line.prefix,
+                    completion_hole
+                ):
+                    Ok(PipeLine(pipe)):
+                        for item in pipe.tokens:
+                            tokens = tokens.append(item)
+
+                        Ok(pipe.end)
+                    Ok(OrdinaryCode):
+                        Ok(line.prefix.end)
+                    Err(error):
+                        Err(error)
+
+                -- Whether the last token scanned on this code line is a `:`.
+                var last_colon: Bool = False
+                -- The physical line being scanned: the code line's own, or a
+                -- continuation line's inside brackets.
+                var physical_line: LinePrefix = line.prefix
+
+                while True:
+                    while True:
+                        match code:
+                            Ok(cursor):
+                                if cursor >= stop:
+                                    break
+
+                                -- A LF ends the code line at depth zero, when it opens a
+                                -- bracketed block, or when it is inside the one open at
+                                -- this depth; any other LF inside brackets is trivia.
+                                line_ends: Bool = if (
+                                    text
+                                        .byte_is(cursor, ASCII_LF)
+                                        .not()
+                                ):
+                                    False
+                                else if brackets == 0:
+                                    True
+                                else if brackets.opens_bracketed_block(last_colon, bodies):
+                                    bodies = bodies.append({
+                                        group = brackets,
+                                        base = levels.top_level()
+                                    })
+
+                                    True
+                                else:
+                                    brackets
+                                        .insignificant_break(bodies)
+                                        .not()
+
+                                if line_ends:
+                                    break
+
+                                code = if text.byte_is(cursor, ASCII_LF):
+                                    -- A continuation line inside brackets: its indentation is
+                                    -- trivia, a column-1 fence is an error, and its code may be
+                                    -- a pipe String as on any line.
+                                    continued = text.line_prefix(cursor + 1)
+                                    physical_line = continued
+
+                                    bracketed_doc_block = if continued.start == continued.end:
+                                        text.fence_at(continued.end)
+                                    else:
+                                        False
+
+                                    if bracketed_doc_block:
+                                        Err(
+                                            error_at(
+                                                text,
+                                                continued.end,
+                                                continued.end + DOC_FENCE_WIDTH,
+                                                DOC_BLOCK_IN_BRACKETS
+                                            )
+                                        )
+                                    else:
+                                        match text.line_code(continued, completion_hole):
+                                            Ok(PipeLine(pipe)):
+                                                for item in pipe.tokens:
+                                                    tokens = tokens.append(item)
+
+                                                last_colon = False
+                                                Ok(pipe.end)
+                                            Ok(OrdinaryCode):
+                                                Ok(continued.end)
+                                            Err(error):
+                                                Err(error)
+                                else if text.byte_is(cursor, ASCII_SPACE):
+                                    Ok(cursor + 1)
+                                else if text.comment_starts(cursor):
+                                    match text.code_comment_end(tokens.last(), cursor):
+                                        Ok(end):
+                                            comments = comments.append(
+                                                text.comment(cursor, end, False)
+                                            )
+
+                                            Ok(end)
+                                        Err(error):
+                                            Err(error)
+                                else if text.byte_is(cursor, ASCII_DOUBLE_QUOTE):
+                                    match text.quoted_tokens(cursor, completion_hole, None):
+                                        Err(error):
+                                            Err(error)
+                                        Ok(quoted):
+                                            for item in quoted.tokens:
+                                                tokens = tokens.append(item)
+
+                                            last_colon = False
+                                            Ok(quoted.end)
+                                else:
+                                    match text.code_token(cursor):
+                                        Ok(scanned):
+                                            match scanned:
+                                                WordToken(spelling, start, end, _):
+                                                    last_colon = False
+
+                                                    -- A name touching a quote opens a one-line
+                                                    -- template literal, and a name ending its
+                                                    -- line above deeper marker lines a multi-line
+                                                    -- one. A keyword stays a keyword, as in
+                                                    -- `for c in"ab"`.
+                                                    template: Option[Result[ScannedCode, Diagnostic]] = if text.byte_is(
+                                                        end,
+                                                        ASCII_DOUBLE_QUOTE
+                                                    ):
+                                                        if text.is_raw_word(start, end):
+                                                            Some(
+                                                                Err(
+                                                                    error_at(
+                                                                        text,
+                                                                        start,
+                                                                        end,
+                                                                        RAW_BEFORE_QUOTE
+                                                                    )
+                                                                )
+                                                            )
+                                                        else:
+                                                            name: TemplateName = {
+                                                                spelling = spelling,
+                                                                start = start,
+                                                                end = end
+                                                            }
+
+                                                            Some(
+                                                                text.quoted_tokens(
+                                                                    end,
+                                                                    completion_hole,
+                                                                    Some(name)
+                                                                )
+                                                            )
+                                                    else:
+                                                        match text.template_marker_line(
+                                                            end,
+                                                            physical_line,
+                                                            levels,
+                                                            stop
+                                                        ):
+                                                            Some(marker_line):
+                                                                if text.is_raw_word(start, end):
+                                                                    -- `raw` ending its line opens a
+                                                                    -- raw block, whose `${` is text.
+                                                                    Some(
+                                                                        text.raw_block(
+                                                                            start,
+                                                                            marker_line
+                                                                        )
+                                                                    )
+                                                                else:
+                                                                    name: TemplateName = {
+                                                                        spelling = spelling,
+                                                                        start = start,
+                                                                        end = end
+                                                                    }
+
+                                                                    Some(
+                                                                        text.pipe_tokens(
+                                                                            marker_line,
+                                                                            completion_hole,
+                                                                            Some(name)
+                                                                        )
+                                                                    )
+                                                            None:
+                                                                None
+
+                                                    match template:
+                                                        Some(Ok(literal)):
+                                                            for item in literal.tokens:
+                                                                tokens = tokens.append(item)
+
+                                                            Ok(literal.end)
+                                                        Some(Err(error)):
+                                                            Err(error)
+                                                        None:
+                                                            tokens = tokens.append(scanned)
+                                                            Ok(end)
+                                                TemplateOpening(_):
+                                                    Err(
+                                                        internal_error(
+                                                            COMPILER_SPAN,
+                                                            "a word scan made a template opening"
+                                                        )
+                                                    )
+                                                ReadyToken(ready):
+                                                    tokens = tokens.append(scanned)
+                                                    brackets = brackets.bracket_depth(ready.kind)
+                                                    last_colon = ready.kind.is_colon()
+                                                    Ok(ready.span.end)
+                                        Err(error):
+                                            Err(error)
+                            Err(_):
+                                break
+
+                    -- The scan stopped where the line or the source ends, or, in a probe,
+                    -- at the completion hole's start. There it lexes the hole, unless a
+                    -- token held that byte, and scans on. Compilation has no hole, so
+                    -- this runs once per line, not once per token.
+                    match pending:
+                        None:
+                            break
+                        Some(hole):
+                            match code:
+                                Ok(cursor):
+                                    if cursor < stop:
+                                        break
+
+                                    pending = None
+                                    stop = source.byte_length()
+
+                                    if cursor == hole.start:
+                                        tokens = tokens.append(text.completion_hole_token(hole))
+                                        code = Ok(hole.end)
+                                Err(_):
+                                    break
+
+                lines = match code:
+                    Ok(line_end):
+                        next = (line_end + 1).min(source.byte_length())
+                        tokens = tokens.append(ReadyToken(symbol(text, Newline, line_end, next)))
+                        following = text.next_code_line(next, completion_hole)
+
+                        for item in following.comments:
+                            comments = comments.append(item)
+
+                        following.line
+                    Err(error):
+                        Err(error)
+            Err(_):
+                break
+
+    -- The scan ended at the end of the source or at its first error; either
+    -- way the tokens and comments so far become a program.
+    program = text.lexed_program(tokens, comments, names)
+
+    match lines:
+        Ok(_):
+            program
+        Err(error):
+            match program:
+                Ok(prefix): Err({ error = error, prefix = prefix })
+                Err(internal): Err(internal)

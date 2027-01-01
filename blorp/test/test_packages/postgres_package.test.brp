@@ -1,0 +1,566 @@
+---
+Unit tests for `packages/postgres`: what each `pgsql"..."` hole writes
+through `statement`, the array form and the refusals. Purely in memory:
+nothing here connects to a server. The package's archive policy, whole-package
+typecheck and permission audit are checked in `official_packages.test.brp`.
+---
+import:
+    bytes: Bytes, from_list
+    json: Json, ParseError, ParseErrorKind(DuplicateName, TooDeep), parse
+    list: repeat
+    postgres:
+        PgStatementError(Refused, ParameterHoldsNul, CodeHoldsNul, TooManyParameters),
+        PostgresError(Rejected),
+        pgsql,
+        statement,
+        trusted_pgsql
+    postgres/values:
+        Column,
+        ColumnType(
+            IntegerColumn,
+            RealColumn,
+            TextColumn,
+            BooleanColumn,
+            BinaryColumn,
+            UuidColumn,
+            JsonColumn
+        ),
+        DecodeError(MissingColumn, DuplicateColumn, NullColumn, WrongType, UnreadableJson),
+        PgParameter(Value, NullUuid, NullJson, UuidArray),
+        PgValue(Null, Integer, Real, Text, Boolean, Binary),
+        Row,
+        boolean,
+        bytes,
+        float,
+        int,
+        json,
+        optional,
+        text,
+        uuid
+    result: Result methods
+    sql:
+        Statement,
+        StatementError(InsideQuotes, InsideComment, DigitAfterHole, NameBeforeHole),
+        identifier
+    uuid: Uuid, NIL_UUID, MAX_UUID
+
+
+private pure func written(code: String, parameters: List[PgParameter]) -> Statement[PgParameter]:
+    { code = code, parameters = parameters }
+
+
+-- 1e308 * 10 overflows to the IEEE 754 infinity, which Blorp has no literal for.
+private pure func infinity() -> Float:
+    1.0e308 * 10.0
+
+
+pure test "each scalar hole binds one parameter as its own PgValue":
+    data = from_list([1, 255])
+    query = pgsql"SELECT ${7}, ${2.5}, ${"ada"}, ${True}, ${data}"
+
+    assert (
+        query.statement()
+        == Ok(
+            written("SELECT $1, $2, $3, $4, $5", [
+                Value(Integer(7)),
+                Value(Real(2.5)),
+                Value(Text("ada")),
+                Value(Boolean(True)),
+                Value(Binary(data))
+            ])
+        )
+    )
+
+
+pure test "an Option hole binds its value, and None binds NULL":
+    present: Option[Int] = Some(7)
+    absent: Option[String] = None
+
+    assert (
+        pgsql"WHERE a = ${present} AND b = ${absent}".statement()
+        == Ok(written("WHERE a = $1 AND b = $2", [Value(Integer(7)), Value(Null)]))
+    )
+
+
+pure test "a hostile String stays a parameter and never becomes code":
+    name = "x'; DROP TABLE orders; --"
+
+    assert (
+        pgsql"SELECT id FROM orders WHERE customer = ${name}".statement()
+        == Ok(written("SELECT id FROM orders WHERE customer = $1", [Value(Text(name))]))
+    )
+
+
+pure test "trusted_pgsql keeps its code as written and binds nothing":
+    assert trusted_pgsql("SELECT 1").statement() == Ok(written("SELECT 1", []))
+
+
+pure test "a List of Ints is one array parameter":
+    ids = [1, 2, 3]
+
+    assert (
+        pgsql"WHERE id = ANY(${ids})".statement()
+        == Ok(written("WHERE id = ANY($1)", [Value(Text("{\"1\",\"2\",\"3\"}"))]))
+    )
+
+
+pure test "an empty List is the empty array":
+    ids: List[Int] = []
+
+    assert (
+        pgsql"WHERE id = ANY(${ids})".statement()
+        == Ok(written("WHERE id = ANY($1)", [Value(Text("{}"))]))
+    )
+
+
+-- The elements are a quote, a backslash, a comma, both braces, the text NULL,
+-- the empty string and a newline. Each is quoted and escaped, so each stays
+-- one element and the array has eight.
+pure test "hostile String elements stay one element each":
+    names = ["\"", "\\", ",", "{", "}", "NULL", "", "\n"]
+
+    assert (
+        pgsql"WHERE name = ANY(${names})".statement()
+        == Ok(
+            written("WHERE name = ANY($1)", [
+                Value(Text("{\"\\\"\",\"\\\\\",\",\",\"{\",\"}\",\"NULL\",\"\",\"\n\"}"))
+            ])
+        )
+    )
+
+
+pure test "None in a List is a NULL element, and the text NULL is not":
+    names: List[Option[String]] = [Some("a"), None, Some("NULL")]
+
+    assert (
+        pgsql"WHERE name = ANY(${names})".statement()
+        == Ok(written("WHERE name = ANY($1)", [Value(Text("{\"a\",NULL,\"NULL\"}"))]))
+    )
+
+
+pure test "a Bytes element keeps its backslash after the escape":
+    blobs = [from_list([0, 255])]
+
+    assert (
+        pgsql"WHERE data = ANY(${blobs})".statement()
+        == Ok(written("WHERE data = ANY($1)", [Value(Text("{\"\\\\x00ff\"}"))]))
+    )
+
+
+pure test "Bool and Float elements use the spellings Postgres reads":
+    flags = [True, False]
+    ratios = [1.5, infinity(), -infinity(), infinity() - infinity()]
+
+    assert (
+        pgsql"${flags} ${ratios}".statement()
+        == Ok(
+            written("$1 $2", [
+                Value(Text("{\"true\",\"false\"}")),
+                Value(Text("{\"1.5\",\"Infinity\",\"-Infinity\",\"NaN\"}"))
+            ])
+        )
+    )
+
+
+pure test "a fragment splices as code and its parameters are renumbered":
+    adult = pgsql"age >= ${18}"
+
+    assert (
+        pgsql"SELECT 1 WHERE ${5} = 5 AND ${adult}".statement()
+        == Ok(
+            written("SELECT 1 WHERE $1 = 5 AND age >= $2", [Value(Integer(5)), Value(Integer(18))])
+        )
+    )
+
+
+pure test "adding two statements joins their code and parameters in order":
+    query = pgsql"WHERE a = ${1}" + pgsql" AND b = ${"x"}"
+
+    assert (
+        query.statement()
+        == Ok(written("WHERE a = $1 AND b = $2", [Value(Integer(1)), Value(Text("x"))]))
+    )
+
+
+pure test "an Identifier splices as a quoted name":
+    match identifier("or\"ders"):
+        Ok(table):
+            assert (
+                pgsql"SELECT id FROM ${table} WHERE id = ${3}".statement()
+                == Ok(written("SELECT id FROM \"or\"\"ders\" WHERE id = $1", [Value(Integer(3))]))
+            )
+        Err(_):
+            assert False, "identifier refused a plain name"
+
+
+pure test "a hole inside quotes is refused with the core's message":
+    result = pgsql"SELECT '${"x"}'".statement()
+
+    assert result == Err(Refused(InsideQuotes("SELECT '")))
+
+    assert (
+        result.map_err(pure func(error: PgStatementError) -> String:
+            "${error}"
+        )
+        == Err(
+            "a hole after `SELECT '` is inside quotes, where the database reads text, not a value\nhelp: write the hole bare, as in `WHERE name = $\{name}`: the database quotes a parameter itself"
+        )
+    )
+
+
+pure test "a hole inside a comment is refused":
+    assert pgsql"SELECT 1 -- ${"x"}".statement() == Err(Refused(InsideComment("SELECT 1 -- ")))
+
+
+pure test "a digit after a hole is refused":
+    assert pgsql"SELECT ${1}0".statement() == Err(Refused(DigitAfterHole("SELECT $1")))
+
+
+pure test "a hole joined to a name is refused":
+    assert pgsql"SELECT x${1}".statement() == Err(Refused(NameBeforeHole("SELECT x")))
+
+
+pure test "a text parameter holding NUL is refused with the fix":
+    result = pgsql"SELECT ${1}, ${"a\0b"}".statement()
+
+    assert result == Err(ParameterHoldsNul(2))
+
+    assert (
+        result.map_err(pure func(error: PgStatementError) -> String:
+            "${error}"
+        )
+        == Err(
+            "parameter $2 holds a NUL byte, which Postgres text cannot hold\nhelp: remove the NUL from the value, or send binary data as Bytes, which Postgres reads from hex"
+        )
+    )
+
+
+pure test "a NUL inside an array element is refused":
+    names = ["ok", "a\0b"]
+
+    assert pgsql"WHERE name = ANY(${names})".statement() == Err(ParameterHoldsNul(1))
+
+
+pure test "a Bytes element that is an Option is a hex element or NULL":
+    blobs: List[Option[Bytes]] = [Some(from_list([1, 2])), None]
+
+    assert (
+        pgsql"WHERE data = ANY(${blobs})".statement()
+        == Ok(written("WHERE data = ANY($1)", [Value(Text("{\"\\\\x0102\",NULL}"))]))
+    )
+
+
+pure test "a List of Option Ints carries NULL elements":
+    ids: List[Option[Int]] = [Some(1), None, Some(3)]
+
+    assert (
+        pgsql"WHERE id = ANY(${ids})".statement()
+        == Ok(written("WHERE id = ANY($1)", [Value(Text("{\"1\",NULL,\"3\"}"))]))
+    )
+
+
+pure test "a NUL in the statement's own code is refused with the fix":
+    result = trusted_pgsql("SELECT 'x\0y'").statement()
+
+    assert result == Err(CodeHoldsNul)
+
+    assert (
+        result.map_err(pure func(error: PgStatementError) -> String:
+            "${error}"
+        )
+        == Err(
+            "the statement's own text holds a NUL byte, where Postgres would cut the statement short\nhelp: remove the NUL from the code; a value belongs in a hole, as in `WHERE name = $\{name}`"
+        )
+    )
+
+
+pure test "more parameters than a Bind message counts are refused with the fix":
+    var holes = trusted_pgsql("SELECT ")
+
+    for number in 0..65536:
+        holes = holes + pgsql" ${number},"
+
+    result = holes.statement()
+
+    assert result == Err(TooManyParameters(65536))
+
+    assert (
+        result.map_err(pure func(error: PgStatementError) -> String:
+            "${error}"
+        )
+        == Err(
+            "the statement has 65536 parameters, and Postgres takes at most 65535\nhelp: bind a List as one array parameter, as in `id = ANY($\{ids})`, instead of a hole for each element"
+        )
+    )
+
+    assert pgsql"SELECT ${1}"
+        .statement()
+        .is_ok()
+
+
+pure test "a Uuid and a Json hole bind as themselves, and their None as a declared NULL":
+    present: Option[Uuid] = Some(MAX_UUID)
+    absent: Option[Uuid] = None
+    no_document: Option[Json] = None
+
+    match parse("{ \"a\": [1] }"):
+        Ok(document):
+            some_document = Some(document)
+
+            assert (
+                pgsql"${NIL_UUID} ${document} ${present} ${absent} ${some_document} ${no_document}".statement()
+                == Ok(
+                    written("$1 $2 $3 $4 $5 $6", [
+                        Value(PgValue.Uuid(NIL_UUID)),
+                        Value(PgValue.Json("{\"a\":[1]}")),
+                        Value(PgValue.Uuid(MAX_UUID)),
+                        NullUuid,
+                        Value(PgValue.Json("{\"a\":[1]}")),
+                        NullJson
+                    ])
+                )
+            )
+        Err(_):
+            assert False, "the document did not parse"
+
+
+pure test "a List of Uuids is one uuid array parameter, empty or not":
+    ids = [NIL_UUID, MAX_UUID]
+    none: List[Uuid] = []
+
+    assert (
+        pgsql"WHERE id = ANY(${ids}) OR id = ANY(${none})".statement()
+        == Ok(written("WHERE id = ANY($1) OR id = ANY($2)", [UuidArray(ids), UuidArray(none)]))
+    )
+
+
+private pure func unreadable(name: String) -> pure (ParseError) -> DecodeError:
+    pure func(error: ParseError) -> DecodeError:
+        UnreadableJson(name, error)
+
+
+-- The message `json` gives for column `note` holding `stored`.
+private pure func refusal(stored: String) -> Result[Json, String]:
+    row: Row = { columns = [{ name = "note", value = PgValue.Json(stored) }] }
+
+    row
+        .json("note")
+        .map_err(pure func(error: DecodeError) -> String:
+            "${error}"
+        )
+
+
+pure test "stored JSON that json.parse refuses is the read's error, with help for its reason":
+    repeated = "{\"a\":1,\"a\":2}"
+
+    assert (
+        refusal(repeated)
+        == Err(
+            "column \"note\" holds JSON that json.parse refuses: duplicate object name\nhelp: select `note::jsonb`, which keeps the last of each repeated name, or `note::text` to read it as written"
+        )
+    )
+
+    assert (
+        refusal(
+            (
+                "["
+                    .repeat(513)
+                    .join("")
+                + "]"
+                    .repeat(513)
+                    .join("")
+            )
+        )
+        == Err(
+            "column \"note\" holds JSON that json.parse refuses: JSON nesting is deeper than 512 levels\nhelp: select `note::text` and read it with `text`"
+        )
+    )
+
+    row: Row = { columns = [{ name = "note", value = PgValue.Json(repeated) }] }
+
+    assert (
+        row.optional("note", json)
+        == row
+            .json("note")
+            .map(Some)
+    )
+
+    match row.optional("note", json):
+        Err(UnreadableJson(name, error)):
+            assert name == "note"
+            assert error.kind == DuplicateName
+        _:
+            assert False, "optional did not give the json reader's error"
+
+
+pure test "a rejection a typed hole can cause says to cast it":
+    cast = "help: a Uuid or Json hole is a `uuid` or `jsonb` and is not converted to fit: cast it, as in `$\{id}::text`, `$\{ids}::text[]` or `$\{doc}::json`\n"
+    usable = "help: the session is still usable; the SQLSTATE names the cause, listed in the Postgres manual's appendix A"
+
+    for sqlstate in ["42883", "42846", "42804"]:
+        assert (
+            "${PostgresError.Rejected(sqlstate, "no")}"
+            == "the server rejected the statement (${sqlstate}): no\n" + cast + usable
+        )
+
+    assert (
+        "${PostgresError.Rejected("23505", "no")}"
+        == "the server rejected the statement (23505): no\n" + usable
+    )
+
+
+private DETAILS: String = "{\"gift\": true}"
+
+
+private pure func order_row() -> Row:
+    {
+        columns = [
+            { name = "id", value = PgValue.Integer(7) },
+            { name = "total", value = PgValue.Real(2.5) },
+            { name = "customer", value = PgValue.Text("ada") },
+            { name = "paid", value = PgValue.Boolean(True) },
+            { name = "receipt", value = PgValue.Binary(from_list([1, 2])) },
+            { name = "note", value = PgValue.Null },
+            { name = "reference", value = PgValue.Uuid(MAX_UUID) },
+            { name = "details", value = PgValue.Json(DETAILS) }
+        ]
+    }
+
+
+pure test "each reader reads its own type":
+    row = order_row()
+    assert row.int("id") == Ok(7)
+    assert row.float("total") == Ok(2.5)
+    assert row.text("customer") == Ok("ada")
+    assert row.boolean("paid") == Ok(True)
+    assert row.bytes("receipt") == Ok(from_list([1, 2]))
+    assert row.uuid("reference") == Ok(MAX_UUID)
+
+    assert (
+        row.json("details")
+        == DETAILS
+            .parse()
+            .map_err(unreadable("details"))
+    )
+
+
+pure test "a reader on NULL is a DecodeError naming the column":
+    row = order_row()
+    assert row.int("note") == Err(NullColumn("note"))
+    assert row.float("note") == Err(NullColumn("note"))
+    assert row.text("note") == Err(NullColumn("note"))
+    assert row.boolean("note") == Err(NullColumn("note"))
+    assert row.bytes("note") == Err(NullColumn("note"))
+    assert row.uuid("note") == Err(NullColumn("note"))
+    assert row.json("note") == Err(NullColumn("note"))
+
+    assert (
+        "${DecodeError.NullColumn("note")}"
+        == "column \"note\" is NULL\nhelp: read a column that can be NULL with `optional`, as in `row.optional(\"note\", text)`"
+    )
+
+
+pure test "a reader on a missing name is a DecodeError":
+    row = order_row()
+    assert row.int("idd") == Err(MissingColumn("idd"))
+    assert row.float("idd") == Err(MissingColumn("idd"))
+    assert row.text("idd") == Err(MissingColumn("idd"))
+    assert row.boolean("idd") == Err(MissingColumn("idd"))
+    assert row.bytes("idd") == Err(MissingColumn("idd"))
+    assert row.uuid("idd") == Err(MissingColumn("idd"))
+    assert row.json("idd") == Err(MissingColumn("idd"))
+    assert row.optional("idd", text) == Err(MissingColumn("idd"))
+
+    assert (
+        "${DecodeError.MissingColumn("idd")}"
+        == "the row has no column \"idd\"\nhelp: check the name against the query's SELECT list, where `SELECT total AS total_cents` names it `total_cents`"
+    )
+
+
+pure test "a reader on another type is a DecodeError naming what the column holds":
+    row = order_row()
+    assert row.int("customer") == Err(WrongType("customer", TextColumn, IntegerColumn))
+    assert row.float("id") == Err(WrongType("id", IntegerColumn, RealColumn))
+    assert row.text("paid") == Err(WrongType("paid", BooleanColumn, TextColumn))
+    assert row.boolean("receipt") == Err(WrongType("receipt", BinaryColumn, BooleanColumn))
+    assert row.bytes("total") == Err(WrongType("total", RealColumn, BinaryColumn))
+    assert row.optional("id", text) == Err(WrongType("id", IntegerColumn, TextColumn))
+    assert row.uuid("customer") == Err(WrongType("customer", TextColumn, UuidColumn))
+    assert row.json("customer") == Err(WrongType("customer", TextColumn, JsonColumn))
+    assert row.text("reference") == Err(WrongType("reference", UuidColumn, TextColumn))
+    assert row.int("details") == Err(WrongType("details", JsonColumn, IntegerColumn))
+
+    assert (
+        "${DecodeError.WrongType("id", UuidColumn, TextColumn)}"
+        == "column \"id\" holds Uuid, but text reads Text\nhelp: read a Uuid column with `uuid`"
+    )
+
+    assert (
+        "${DecodeError.WrongType("details", JsonColumn, IntegerColumn)}"
+        == "column \"details\" holds Json, but int reads Integer\nhelp: read a Json column with `json`"
+    )
+
+    assert (
+        "${DecodeError.WrongType("id", TextColumn, IntegerColumn)}"
+        == "column \"id\" holds Text, but int reads Integer\nhelp: read a Text column with `text`"
+    )
+
+
+pure test "a duplicated name is an error only when it is read":
+    row: Row = {
+        columns = [
+            { name = "id", value = PgValue.Integer(1) },
+            { name = "id", value = PgValue.Integer(2) },
+            { name = "x", value = PgValue.Integer(3) }
+        ]
+    }
+
+    assert row.int("x") == Ok(3)
+    assert row.int("id") == Err(DuplicateColumn("id"))
+    assert row.text("id") == Err(DuplicateColumn("id"))
+    assert row.optional("id", int) == Err(DuplicateColumn("id"))
+    assert row.uuid("id") == Err(DuplicateColumn("id"))
+    assert row.json("id") == Err(DuplicateColumn("id"))
+
+    assert (
+        "${DecodeError.DuplicateColumn("id")}"
+        == "the row has two columns named \"id\"\nhelp: alias one of them in the query, as in `SELECT a.id AS a_id, b.id`"
+    )
+
+
+pure test "optional gives None for NULL and reads any other value":
+    row = order_row()
+    assert row.optional("note", text) == Ok(None)
+    assert row.optional("note", int) == Ok(None)
+    assert row.optional("customer", text) == Ok(Some("ada"))
+    assert row.optional("id", int) == Ok(Some(7))
+    assert row.optional("paid", boolean) == Ok(Some(True))
+    assert row.optional("total", float) == Ok(Some(2.5))
+    assert row.optional("receipt", bytes) == Ok(Some(from_list([1, 2])))
+    assert row.optional("reference", uuid) == Ok(Some(MAX_UUID))
+    assert row.optional("note", uuid) == Ok(None)
+    assert row.optional("note", json) == Ok(None)
+
+    assert (
+        row.optional("details", json)
+        == row
+            .json("details")
+            .map(Some)
+    )
+
+
+pure test "a row decodes by hand, as the plan's orders do":
+    row = order_row()
+
+    result = row.decoded()
+    assert result == Ok((7, "ada", None))
+
+    note_row: Row = { columns = [{ name = "id", value = PgValue.Integer(1) }] }
+    assert note_row.decoded() == Err(MissingColumn("customer"))
+
+
+private pure func decoded(row: Row) -> Result[(Int, String, Option[String]), DecodeError]:
+    id ?= row.int("id")
+    customer ?= row.text("customer")
+    note ?= row.optional("note", text)
+    Ok((id, customer, note))

@@ -1,0 +1,171 @@
+---
+SHA-1 (FIPS 180-4), for protocols that require it, such as the WebSocket
+handshake (RFC 6455).
+
+It is broken for collision resistance: use `sha256` for anything new. Import it
+as `sha1: Sha1Digest, sha1`; selecting the digest type reaches `to_hex` and
+`to_bytes`.
+---
+-- Implemented in Blorp.
+import:
+    _base: Int, UInt8, UInt32, String, List, Bool, Equatable, Hashable, Stringable
+    _sha_blocks:
+        BLOCK_BYTES,
+        BLOCK_WORDS,
+        SCHEDULE_MASK,
+        block_at,
+        choice,
+        last_blocks,
+        majority,
+        same_bytes,
+        word_bytes
+    bytes: Bytes
+    hex: Bytes methods
+    int64: Int methods
+    list: List methods
+    uint32: UInt32 methods
+
+
+---
+A 20-byte SHA-1 digest, constructed only by `sha1`.
+---
+union Sha1Digest:
+    private Underlying(Bytes)
+
+
+-- Compares every byte whatever the first difference, by intent, as
+-- `Sha256Digest` does; a C compiler is not bound to keep it so.
+implements Equatable for Sha1Digest:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left
+            .to_bytes()
+            .same_bytes(right.to_bytes())
+
+
+-- The 40 lowercase hex digits.
+implements Stringable for Sha1Digest:
+    pure func to_string(value: Self) -> String:
+        value.to_hex()
+
+
+implements Hashable for Sha1Digest:
+    pure func hash(value: Self) -> Int:
+        value
+            .to_bytes()
+            .hash()
+
+
+---
+Returns the 20 raw bytes of `digest`.
+---
+pure func to_bytes(digest: Sha1Digest) -> Bytes:
+    match digest:
+        Underlying(data): data
+
+
+---
+Returns `digest` as 40 lowercase hex digits, as `shasum` prints them.
+---
+pure func to_hex(digest: Sha1Digest) -> String:
+    digest
+        .to_bytes()
+        .to_hex()
+
+
+private ROUNDS: Int = 80
+private ROUNDS_PER_STAGE: Int = 20
+
+
+-- FIPS 180-4, 5.3.1.
+private INITIAL_HASH: List[UInt32] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+
+
+-- One for each stage of 20 rounds (FIPS 180-4, 4.2.1).
+private STAGE_CONSTANTS: List[UInt32] = [0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6]
+
+
+-- The stage's function of three words (FIPS 180-4, 4.1.1): choice, parity,
+-- majority, then parity again.
+private pure func mix(stage: Int, x: UInt32, y: UInt32, z: UInt32) -> UInt32:
+    if stage == 0:
+        choice(x, y, z)
+    else if stage == 2:
+        majority(x, y, z)
+    else:
+        x
+            .bit_xor(y)
+            .bit_xor(z)
+
+
+-- The hash value after one block of 16 words (FIPS 180-4, 6.1.2), with the
+-- standard's rotations by 5 and 30.
+private pure func compress(state: List[UInt32], block: List[UInt32]) -> List[UInt32]:
+    -- The message schedule's last 16 words. A word depends on none earlier, so
+    -- each takes the place of the one 16 before it (6.1.3's method).
+    var schedule = block
+
+    -- a to e are FIPS 180-4's working variables.
+    var a = state.get_or(0, 0)
+    var b = state.get_or(1, 0)
+    var c = state.get_or(2, 0)
+    var d = state.get_or(3, 0)
+    var e = state.get_or(4, 0)
+
+    for index in 0..ROUNDS:
+        stage = index / ROUNDS_PER_STAGE
+        place = index.bit_and(SCHEDULE_MASK)
+
+        if index >= BLOCK_WORDS:
+            schedule = schedule.set(
+                place,
+                schedule
+                    .get_or((index - 3).bit_and(SCHEDULE_MASK), 0)
+                    .bit_xor(schedule.get_or((index - 8).bit_and(SCHEDULE_MASK), 0))
+                    .bit_xor(schedule.get_or((index - 14).bit_and(SCHEDULE_MASK), 0))
+                    .bit_xor(schedule.get_or(place, 0))
+                    .rotate_left(1)
+            )
+
+        next = (
+            a.rotate_left(5)
+            + mix(stage, b, c, d)
+            + e
+            + STAGE_CONSTANTS.get_or(stage, 0)
+            + schedule.get_or(place, 0)
+        )
+
+        e = d
+        d = c
+        c = b.rotate_left(30)
+        b = a
+        a = next
+
+    [
+        state.get_or(0, 0) + a,
+        state.get_or(1, 0) + b,
+        state.get_or(2, 0) + c,
+        state.get_or(3, 0) + d,
+        state.get_or(4, 0) + e
+    ]
+
+
+---
+Computes the SHA-1 digest of `data` (FIPS 180-4).
+
+SHA-1 is broken for collision resistance; use `sha256` for anything new.
+---
+pure func sha1(data: Bytes) -> Sha1Digest:
+    -- Whole blocks are read in place; only the last one or two, which hold the
+    -- padding, are built.
+    values = data.to_list()
+    var state = INITIAL_HASH
+
+    for block in 0..values.length() / BLOCK_BYTES:
+        state = state.compress(values.block_at(block * BLOCK_BYTES))
+
+    tail = values.last_blocks(0)
+
+    for block in 0..tail.length() / BLOCK_BYTES:
+        state = state.compress(tail.block_at(block * BLOCK_BYTES))
+
+    Underlying(state.word_bytes())

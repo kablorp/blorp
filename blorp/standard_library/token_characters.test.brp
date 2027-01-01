@@ -1,0 +1,93 @@
+---
+RFC 9110's `token`, as the three modules that read one take it: `network/http`,
+`network/cookie` and `media_type`.
+---
+import:
+    bytes: Bytes, from_list, String methods
+    int64: wrapped_to_uint8
+    list: repeat
+    media_type: to_media_type
+    network/cookie: to_set_cookie, DEFAULT_COOKIE_OPTIONS
+    network/http:
+        ReadOutcome(Complete, Incomplete, Rejected),
+        DEFAULT_LIMITS,
+        read_request_head,
+        to_field,
+        to_method
+    string: String methods, from_codepoint
+
+
+-- RFC 9110, section 5.6.2, `tchar`: these, DIGIT and ALPHA.
+private TCHAR_SYMBOLS: String = "!#$%&'*+-.^_`|~"
+
+
+private pure func is_tchar(code: Int) -> Bool:
+    letter = ((code >= 65).and(code <= 90)).or((code >= 97).and(code <= 122))
+    digit = (code >= 48).and(code <= 57)
+
+    symbol = TCHAR_SYMBOLS
+        .codepoints()
+        .any_match(pure func(listed: Int) -> Bool:
+            listed == code
+        )
+
+    letter
+        .or(digit)
+        .or(symbol)
+
+
+-- Whether each place that reads a token accepts `text` as one, in one order: a method,
+-- a field name, a cookie name, and a media type's subtype.
+private pure func accepted_by(text: String) -> List[Bool]:
+    [
+        to_method(text).is_some(),
+        to_field(text, "v").is_some(),
+        to_set_cookie(text, "v", DEFAULT_COOKIE_OPTIONS).is_ok(),
+        "text/${text}"
+            .to_media_type()
+            .is_ok()
+    ]
+
+
+pure test "every reader of a token takes the tchars of RFC 9110, of code points 0 to 255":
+    var wrong: List[Int] = []
+
+    for code in 0..256:
+        character = from_codepoint(code).get_or("")
+
+        -- Between two letters, so that a blank is not one that could be trimmed.
+        if accepted_by("x${character}x") != repeat(is_tchar(code), 4):
+            wrong = wrong.append(code)
+
+    assert wrong.is_empty()
+
+
+-- Whether a request with the field line `X<byte>y: v` is read.
+private pure func head_takes(byte: Int) -> Bool:
+    data = (
+        "GET / HTTP/1.1\r\nHost: h\r\nX".to_bytes()
+        + from_list([byte.wrapped_to_uint8()])
+        + "y: v\r\n\r\n".to_bytes()
+    )
+
+    match data.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(_, _): True
+        Incomplete: False
+        Rejected(_): False
+
+
+-- The head reader takes bytes off the wire, where a byte from 128 is not the two bytes
+-- that its code point is in a `String`.
+pure test "a field name on the wire takes the tchars of RFC 9110, of all 256 bytes":
+    var wrong: List[Int] = []
+
+    for byte in 0..256:
+        -- `:` is no tchar: it ends the name `X`, and the rest of the line is its value.
+        if head_takes(byte) != is_tchar(byte).or(byte == 58):
+            wrong = wrong.append(byte)
+
+    assert wrong.is_empty()
+
+
+pure test "a token is not empty":
+    assert accepted_by("") == repeat(False, 4)

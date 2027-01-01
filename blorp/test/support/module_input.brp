@@ -1,0 +1,361 @@
+import:
+    bool: and
+    int64 as int_ops
+    list: join
+    string as string_ops
+    ../../src/common/analysis/assemble:
+        ParsedAssembly,
+        ParsedProgram,
+        SealFailure(MalformedBundle, ImportCycle),
+        append_module,
+        EMPTY_ASSEMBLY,
+        parse_next_module,
+        seal_program
+    ../../src/common/syntax/source:
+        COMPILER_SOURCE,
+        ModuleId,
+        ModuleKind(
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule,
+            LibraryModule,
+            UserModule
+        ),
+        module_id,
+        ROOT_MODULE_ID
+    ../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem), diagnostic
+
+
+-- A test foundation: the base declarations, and what the test prelude selects
+-- from the base. User modules see base types only through the prelude, as in
+-- the configured target library.
+record TestFoundation {
+    types: String,
+    prelude_selections: String
+}
+
+
+-- The complete foundation contract: the eight primitive heads and the three
+-- designated unions the foundation check requires.
+FOUNDATION_TYPES: String =
+    |type Int = builtin
+    |type UInt8 = builtin
+    |type Int32 = builtin
+    |type UInt32 = builtin
+    |type Float = builtin
+    |type Float32 = builtin
+    |type String = builtin
+    |type Void = builtin
+    |type List[t] = builtin
+    |fixed union Bool:
+    |    True
+    |    False
+    |union Option[a]:
+    |    Some(a)
+    |    None
+    |union Result[value, error]:
+    |    Ok(value)
+    |    Err(error)
+    |
+
+
+-- Raw downstream phase tests see only the primitives: their prelude selects no
+-- designated union, so test programs may declare their own unions freely.
+pure func primitive_base() -> TestFoundation:
+    { types = FOUNDATION_TYPES, prelude_selections = "Int, Float, String, Void, List" }
+
+
+-- Namespace tests also exercise the ordinary nominal base declarations.
+pure func test_base() -> TestFoundation:
+    {
+        types = FOUNDATION_TYPES,
+        prelude_selections = "Int, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)"
+    }
+
+
+record ModuleInput {
+    source: String,
+    targets: List[Int]
+}
+
+
+private pure func invalid_identity() -> Diagnostic:
+    {
+        span = { source = COMPILER_SOURCE, start = 0, end = 0 },
+        kind = ProgramProblem,
+        note = None,
+        message = "invalid test module inventory",
+        help = "supply module ordinals from this explicit input list and one resolved target per written import"
+    }
+
+
+private pure func append_input(
+    assembly: ParsedAssembly,
+    input: ModuleInput,
+    position: Int,
+    role: ModuleKind
+) -> Result[ParsedAssembly, Diagnostic]:
+    module ?= module_id(position).to_result(invalid_identity())
+
+    pending ?= assembly.parse_next_module(module, input.source, None)
+    var resolved: Result[List[ModuleId], Diagnostic] = Ok([])
+
+    for ordinal in input.targets:
+        resolved = resolved.and_then(
+            pure func(targets): module_id(ordinal)
+                .to_result(invalid_identity())
+                .map(pure func(target): targets.append(target))
+        )
+
+    targets ?= resolved
+    append_module(pending, targets, role, None, string_ops.append_int("module_", position))
+
+
+-- The test prelude's source: one import of the base.
+pure func prelude_source(foundation: TestFoundation) -> String:
+    ("import:\n    _base: " + foundation.prelude_selections) + "\n"
+
+
+-- The test foundation methods module: it selects nothing, so these library
+-- inputs import what they use.
+private EMPTY_METHODS: ModuleInput = { source = "", targets = [] }
+
+
+-- The base at `position`, then the prelude and the methods module after it.
+private pure func append_foundation(
+    assembly: ParsedAssembly,
+    position: Int,
+    types: String,
+    prelude: ModuleInput
+) -> Result[ParsedProgram, Diagnostic]:
+    base ?= append_input(
+        assembly,
+        { source = types, targets = [] },
+        position,
+        FoundationTypesModule
+    )
+
+    with_prelude ?= append_input(base, prelude, position + 1, FoundationPreludeModule)
+    complete ?= append_input(with_prelude, EMPTY_METHODS, position + 2, FoundationMethodsModule)
+    sealed(complete)
+
+
+-- Sealing as the loader does. A cycle is reported at its closing import; the
+-- loader's own text, with display paths, is tested in `test_load`.
+pure func sealed(assembly: ParsedAssembly) -> Result[ParsedProgram, Diagnostic]:
+    match seal_program(assembly):
+        Ok(program):
+            Ok(program)
+        Err(MalformedBundle(error)):
+            Err(error)
+        Err(ImportCycle(_, closing)):
+            Err(
+                diagnostic(
+                    closing,
+                    "import cycle among the test modules",
+                    "remove one import of the cycle"
+                )
+            )
+
+
+-- Already resolved edges preserve user declaration ordinals. The test prelude
+-- adds no operation functions beyond the `TestOperations` it is given;
+-- production defaults have separate e2e tests.
+-- Inputs from position `first_library` on are library modules, which do not
+-- receive the prelude. An input's target is another input's position. The base
+-- follows the inputs: the prelude and the library modules may name it, a user
+-- module may not, so a missing target never binds a user module to the
+-- foundation.
+private pure func parse_in_roles(
+    inputs: List[ModuleInput],
+    types: String,
+    prelude: ModuleInput,
+    first_library: Int
+) -> Result[ParsedProgram, Diagnostic]:
+    var valid_targets: Bool = True
+    var input_position: Int = 0
+
+    for input in inputs:
+        last_target = if input_position < first_library:
+            inputs.length() - 1
+        else:
+            inputs.length()
+
+        for ordinal in input.targets:
+            if valid_targets:
+                valid_targets = and(ordinal >= 0, ordinal <= last_target)
+
+        input_position = input_position + 1
+
+    for ordinal in prelude.targets:
+        if valid_targets:
+            valid_targets = and(ordinal >= 0, ordinal <= inputs.length())
+
+    targets: Void ?= if valid_targets:
+        Ok(void)
+    else:
+        Err(invalid_identity())
+
+    var assembly: Result[ParsedAssembly, Diagnostic] = Ok(EMPTY_ASSEMBLY)
+    var position: Int = 0
+
+    for input in inputs:
+        ordinal = position
+
+        role: ModuleKind = if position < first_library:
+            UserModule
+        else:
+            LibraryModule
+
+        assembly = assembly.and_then(
+            pure func(builder): append_input(builder, input, ordinal, role)
+        )
+
+        position = position + 1
+
+    complete ?= assembly
+    append_foundation(complete, position, types, prelude)
+
+
+-- The prelude of `foundation`: one import of the base, which follows the inputs.
+private pure func foundation_prelude(
+    inputs: List[ModuleInput],
+    foundation: TestFoundation
+) -> ModuleInput:
+    { source = prelude_source(foundation), targets = [inputs.length()] }
+
+
+pure func parse_modules_with_base(
+    inputs: List[ModuleInput],
+    foundation: TestFoundation
+) -> Result[ParsedProgram, Diagnostic]:
+    parse_in_roles(
+        inputs,
+        foundation.types,
+        foundation_prelude(inputs, foundation),
+        inputs.length()
+    )
+
+
+pure func parse_modules(inputs: List[ModuleInput]) -> Result[ParsedProgram, Diagnostic]:
+    parse_modules_with_base(inputs, test_base())
+
+
+pure func parse_modules_with_libraries(
+    inputs: List[ModuleInput],
+    first_library: Int,
+    foundation: TestFoundation
+) -> Result[ParsedProgram, Diagnostic]:
+    parse_in_roles(inputs, foundation.types, foundation_prelude(inputs, foundation), first_library)
+
+
+-- The same, with a prelude of the test's own over the test base.
+pure func parse_modules_with_prelude(
+    inputs: List[ModuleInput],
+    first_library: Int,
+    prelude: ModuleInput
+) -> Result[ParsedProgram, Diagnostic]:
+    parse_in_roles(inputs, test_base().types, prelude, first_library)
+
+
+-- What a library module declares for the base types its operations use.
+LIBRARY_BASE_IMPORT: String =
+    |import:
+    |    _base: Int, UInt8, Int32, Float, Float32, String, Void, List, Bool, Option, Result
+    |
+
+
+---
+Primitive declarations a test program uses. Only library code may declare a
+builtin body, so they live in a library module beside the root, and the test
+prelude selects `selection` from it, so the root names them unchanged.
+`declarations` follow `LIBRARY_BASE_IMPORT`, which supplies the base types.
+---
+record TestOperations {
+    declarations: String,
+    selection: List[String]
+}
+
+
+-- Both operation sets: each one's declarations and selections, in order.
+pure func combined(first: TestOperations, second: TestOperations) -> TestOperations:
+    {
+        declarations = first.declarations + second.declarations,
+        selection = first.selection.concat(second.selection)
+    }
+
+
+-- Where `parse_modules_with_operations` puts the operations library when the
+-- program is one root: right after it.
+ONE_ROOT_OPERATIONS_POSITION: Int = 1
+
+
+-- The prelude's import of `names` from the operations library.
+pure func selecting_import(names: List[String]) -> String:
+    "    operations: ${names.join(", ")}\n"
+
+
+-- The same, with the prelude also selecting `operations` from a library module
+-- that follows the `inputs`, which are the user modules; the operations library
+-- sees the base through `LIBRARY_BASE_IMPORT`. So a test body declares no
+-- builtin of its own and names the operations as before.
+pure func parse_modules_with_operations(
+    inputs: List[ModuleInput],
+    foundation: TestFoundation,
+    operations: TestOperations
+) -> Result[ParsedProgram, Diagnostic]:
+    base = inputs.length() + 1
+
+    library: ModuleInput = {
+        source = LIBRARY_BASE_IMPORT + operations.declarations,
+        targets = [base]
+    }
+
+    prelude: ModuleInput = if operations.selection.is_empty():
+        { source = prelude_source(foundation), targets = [base] }
+    else:
+        {
+            source = prelude_source(foundation) + selecting_import(operations.selection),
+            targets = [base, inputs.length()]
+        }
+
+    parse_in_roles(inputs.append(library), foundation.types, prelude, inputs.length())
+
+
+-- Callers select these small source inputs explicitly, together with their edges.
+INTEGER_OPERATIONS: String =
+    |import:
+    |    _base: Int, String, Bool
+    |pure func to_string(value: Int) -> String:
+    |    builtin("int.to_string")
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |
+
+
+STRING_OPERATIONS: String =
+    |import:
+    |    _base: Int, String
+    |pure func length(value: String) -> Int:
+    |    builtin("string.byte_length")
+    |
+
+
+FLOAT_OPERATIONS: String =
+    |import:
+    |    _base: Float, String
+    |pure func to_string(value: Float) -> String:
+    |    builtin("float.to_string")
+    |
+
+
+-- Source-only phase tests have no implicit operation dependencies.
+pure func parse_root(source: String) -> Result[ParsedProgram, Diagnostic]:
+    pending ?= EMPTY_ASSEMBLY.parse_next_module(ROOT_MODULE_ID, source, None)
+    root ?= append_module(pending, [], UserModule, None, "module_0")
+    foundation = primitive_base()
+
+    append_foundation(root, 1, foundation.types, {
+        source = prelude_source(foundation),
+        targets = [1]
+    })

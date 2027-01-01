@@ -1,0 +1,1768 @@
+---
+Recursion analyses over checked bodies: guaranteed self tail calls, and the
+rejection of recursive calls that grow type arguments without bound.
+---
+import:
+    ../../syntax/syntax:
+        FunctionExecution(OrdinaryCalls, SelfTailLoop),
+        ParsedFunction,
+        tail_recursion_mark,
+        Span,
+        Purity,
+        COMPILER_SPAN
+    ../ids:
+        FunctionId,
+        TraitId,
+        TraitMethodId,
+        VariantId,
+        function_number,
+        record_number,
+        union_number
+    ./declarations: Substitution, substitute_type
+    ./errors:
+        CheckError,
+        checker_invariant,
+        or_checker_invariant,
+        CheckerInvariant(InvalidFunctionContract),
+        RecursionError(
+            GenericTailRecursionUnsupported,
+            GrowingRecursiveInstantiation,
+            UnprovenTraitInstantiation,
+            NoSelfRecursion,
+            NonTailSelfCall,
+            TailCallInNestedMatch
+        ),
+        recursion_error
+    ./instantiation_paths:
+        InstantiationPath,
+        PathOperation(KeepPath, PushPath, PopPath),
+        PathBoundedness(BoundedPaths, UnboundedPaths),
+        bound_instantiation_paths,
+        strong_components
+    ./model:
+        BodyOwner(
+            DeclaredBody,
+            LambdaBody,
+            DerivedEqualityBody,
+            DerivedTupleEquality,
+            DebugFormatBody,
+            InitializerBody,
+            VariantConstructorBody
+        ),
+        AggregateId(RecordAggregate, UnionAggregate),
+        BodyUses,
+        body_uses,
+        AcceptedTraits,
+        AcceptedImplementation,
+        ImplementationTable,
+        ImplementationMatch(NoImplementationMatch, MatchedImplementation),
+        match_implementation,
+        AcceptedMethodCall,
+        ImplementedBody(AuthoredMethod, TraitDefault, StructuralEquality, TupleEquality),
+        CallTarget(
+            TraitMethod,
+            RuntimeFunction,
+            UserFunction,
+            CallableParameter,
+            ValueCall,
+            RunTask,
+            JoinTasks,
+            StartFibers,
+            StartChannelBlock,
+            RaceTasks,
+            StartService,
+            ServiceHold,
+            ServiceRunLoop
+        ),
+        CheckedArm,
+        CheckedBody(CheckedMatchBody, CheckedValueBody),
+        CheckedCallOperand(ValueOperand, CallableOperand),
+        CheckedCall,
+        CallableChoice(
+            MethodCallable,
+            NamedCallable,
+            VariantCallable,
+            ForwardedCallable,
+            LambdaCallable,
+            StoredCallable
+        ),
+        CheckedExit(RecurWith, ReturnExpression),
+        CheckedExpr,
+        CheckedForm(MakeCallable, InvokeFunction, Match, FrameScope, PermissionScope),
+        CheckedFunction,
+        BindingId,
+        GuardBinding,
+        CheckedMockBinding,
+        CheckedMockKind(MockFunction, MockService),
+        BodyRoot(FunctionRoot, InitializerRoot),
+        FrameBindings(GuardBindings, MockBindings),
+        CheckedRecord,
+        CheckedUnion,
+        CheckedLambda,
+        CheckedConstant,
+        CheckedIteration(AscendingIntRange, ChannelReceiverIteration, ListIteration),
+        CheckedStatement(
+            BreakSourceLoop,
+            ContinueSourceLoop,
+            DiscardExpression,
+            InitializeBinding,
+            FrameStatements,
+            ReassignBinding,
+            RunFor,
+            RunWhile,
+            ScopedStatements
+        ),
+        FunctionElaboration(BodyNotReached, ElaboratedBody, ElaboratedBuiltin),
+        LambdaId,
+        lambda_number,
+        canonical_owner,
+        TypeParameterId,
+        TypeParameterOwner(FunctionDeclaration, TupleDeclaration),
+        TraitRequirement,
+        accepted_method,
+        TypeRef(TupleType, CallableType, NominalType, ListType, ParameterType),
+        child_expressions,
+        statement_expressions,
+        type_children,
+        type_parameter_id
+    ./traits: checked_implementation_table
+
+
+private pure func is_self_call(
+    call: CheckedCall,
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Bool:
+    match call.target:
+        TraitMethod(method):
+            match traits.method_body(method):
+                Some(selected):
+                    match selected.body:
+                        DeclaredBody(function): function == current
+                        _: False
+                None:
+                    False
+        UserFunction(id, _):
+            id == current
+        RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_) | StartChannelBlock(_) | StartService(_) | ServiceHold(_) | ServiceRunLoop(_):
+            False
+
+
+-- The first direct self call among evaluated values, in evaluation order.
+-- These checks traverse evaluated children, never recovering identity from names.
+private pure func first_self_call(
+    values: List[CheckedExpr],
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Option[Span]:
+    var found: Option[Span] = None
+
+    for value in values:
+        found = value.self_call_in(current, traits)
+
+        if found.is_some():
+            break
+
+    found
+
+
+-- A node's children are evaluated before the node, so a call's arguments,
+-- receiver first, are searched before the call itself. A self call anywhere in
+-- a non-tail match is a non-tail call, so its arms are children too.
+private pure func self_call_in(
+    value: CheckedExpr,
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Option[Span]:
+    match (
+        value.form
+            .child_expressions()
+            .first_self_call(current, traits)
+    ):
+        Some(span):
+            Some(span)
+        None:
+            match value.form:
+                InvokeFunction(call):
+                    if call.is_self_call(current, traits):
+                        Some(value.span)
+                    else:
+                        None
+                _:
+                    None
+
+
+private pure func reject_self_calls(
+    values: List[CheckedExpr],
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Result[Void, CheckError]:
+    match values.first_self_call(current, traits):
+        Some(span): Err(recursion_error(span, NonTailSelfCall(current)))
+        None: Ok(void)
+
+
+-- A returned value that is a direct self call; its receiver, if written as one,
+-- is already the first argument.
+private record TailCall {
+    arguments: List[CheckedExpr],
+    span: Span
+}
+
+
+private pure func tail_call(
+    value: CheckedExpr,
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Option[TailCall]:
+    match value.form:
+        InvokeFunction(call):
+            if call.is_self_call(current, traits):
+                var arguments: List[CheckedExpr] = []
+
+                for operand in call.operands:
+                    match operand:
+                        ValueOperand(argument): arguments = arguments.append(argument)
+                        CallableOperand(_, _, _): void
+
+                Some({ arguments = arguments, span = value.span })
+            else:
+                None
+        _:
+            None
+
+
+private pure func tail_exit(
+    exit: CheckedExit,
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Result[CheckedExit, CheckError]:
+    match exit:
+        RecurWith(_, _):
+            Ok(exit)
+        ReturnExpression(value):
+            match value.tail_call(current, traits):
+                Some(call):
+                    match call.arguments.reject_self_calls(current, traits):
+                        Ok(valid): Ok(RecurWith(call.arguments, call.span))
+                        Err(error): Err(error)
+                None:
+                    match value.nested_tail(current, traits):
+                        Ok(valid): Ok(exit)
+                        Err(error): Err(error)
+
+
+-- A tail value other than a direct self call. A match there passes the tail
+-- to each arm's value: a self call that is such a value needs a backedge out
+-- of a join, which does not exist yet; a self call anywhere else is an
+-- ordinary non-tail call.
+private pure func nested_tail(
+    value: CheckedExpr,
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Result[Void, CheckError]:
+    match value.tail_call(current, traits):
+        Some(call):
+            Err(recursion_error(call.span, TailCallInNestedMatch))
+        None:
+            match value.form:
+                Match(join):
+                    var checked = reject_self_calls([join.scrutinee], current, traits)
+
+                    for arm in join.arms:
+                        if checked.is_ok():
+                            checked = arm.statements
+                                .statement_expressions()
+                                .reject_self_calls(current, traits)
+
+                        if checked.is_ok():
+                            checked = arm.value.nested_tail(current, traits)
+
+                    checked
+                _:
+                    reject_self_calls([value], current, traits)
+
+
+private pure func tail_arms(
+    arms: List[CheckedArm],
+    current: FunctionId,
+    traits: AcceptedTraits,
+    checked: List[CheckedArm]
+) -> Result[List[CheckedArm], CheckError]:
+    match arms.get(checked.length()):
+        None:
+            Ok(checked)
+        Some(arm):
+            match (
+                arm.statements
+                    .statement_expressions()
+                    .reject_self_calls(current, traits)
+            ):
+                Ok(prefix):
+                    match arm.body.tail_exit(current, traits):
+                        Ok(exit):
+                            arms.tail_arms(current, traits, checked.append({ arm | body = exit }))
+                        Err(error):
+                            Err(error)
+                Err(error):
+                    Err(error)
+
+
+private pure func recurs(exit: CheckedExit) -> Bool:
+    match exit:
+        RecurWith(_, _): True
+        ReturnExpression(_): False
+
+
+private pure func body_recurs(body: CheckedBody) -> Bool:
+    match body:
+        CheckedValueBody(exit):
+            exit.recurs()
+        CheckedMatchBody(matched):
+            var found: Bool = False
+
+            for arm in matched.arms:
+                found = match found:
+                    True: True
+                    False: arm.body.recurs()
+
+            found
+
+
+record CheckedExecution {
+    execution: FunctionExecution,
+    body: CheckedBody
+}
+
+
+pure func check_execution(
+    function: ParsedFunction,
+    parameters: List[TypeParameterId],
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    current: FunctionId,
+    traits: AcceptedTraits
+) -> Result[CheckedExecution, CheckError]:
+    match function.tail_recursion_mark():
+        None:
+            Ok({ execution = OrdinaryCalls, body = body })
+        Some(annotation):
+            if parameters.is_empty():
+                match (
+                    statements
+                        .statement_expressions()
+                        .reject_self_calls(current, traits)
+                ):
+                    Ok(prefix):
+
+                        tail_body: Result[CheckedBody, CheckError] = match body:
+                            CheckedValueBody(value):
+                                match value.tail_exit(current, traits):
+                                    Ok(exit): Ok(CheckedValueBody(exit))
+                                    Err(error): Err(error)
+                            CheckedMatchBody(matched):
+                                match reject_self_calls([matched.scrutinee], current, traits):
+                                    Ok(scrutinee):
+                                        match matched.arms.tail_arms(current, traits, []):
+                                            Ok(arms):
+                                                Ok(CheckedMatchBody({ matched | arms = arms }))
+                                            Err(error):
+                                                Err(error)
+                                    Err(error):
+                                        Err(error)
+
+                        match tail_body:
+                            Ok(loop_body):
+
+                                if loop_body.body_recurs():
+                                    Ok({ execution = SelfTailLoop(annotation), body = loop_body })
+                                else:
+                                    Err(recursion_error(annotation, NoSelfRecursion))
+                            Err(error):
+                                Err(error)
+                    Err(error):
+                        Err(error)
+            else:
+                Err(recursion_error(annotation, GenericTailRecursionUnsupported))
+
+
+-- A slot identifies an actual semantic constructor and ordered child. These
+-- are never declaration-number-only symbols or physical layout identities.
+private fixed union ConstructorSlot:
+    ListElement
+    NominalArgument(AggregateId, Int)
+    TupleElement(Int, Int)
+    CallableElement(Purity, Int, Int)
+
+
+private fixed union ConstructorOperation:
+    PushConstructor(ConstructorSlot)
+    PopConstructor(ConstructorSlot)
+
+
+private record ParameterDependency {
+    source: TypeParameterId,
+    target: TypeParameterId,
+    operations: List[ConstructorOperation],
+    trait_derived: Bool,
+    automatic: List[AggregateId],
+    span: Span
+}
+
+
+private pure func child_slot(value_type: TypeRef, position: Int) -> Option[ConstructorSlot]:
+    match value_type:
+        CallableType(purity, parameters, _):
+            Some(CallableElement(purity, parameters.length(), position))
+        TupleType(elements):
+            Some(TupleElement(elements.length(), position))
+        ListType(_):
+            Some(ListElement)
+        NominalType(owner, _):
+            Some(NominalArgument(owner, position))
+        _:
+            None
+
+
+private pure func append_dependencies(
+    dependencies: List[ParameterDependency],
+    argument: TypeRef,
+    target: TypeParameterId,
+    operations: List[ConstructorOperation],
+    trait_derived: Bool,
+    automatic: List[AggregateId],
+    span: Span
+) -> List[ParameterDependency]:
+    var collected = dependencies
+
+    match argument:
+        ParameterType(source):
+            collected = collected.append({
+                source = source,
+                target = target,
+                operations = operations,
+                trait_derived = trait_derived,
+                automatic = automatic,
+                span = span
+            })
+        _:
+            var position = 0
+
+            for child in argument.type_children():
+                match argument.child_slot(position):
+                    Some(constructor):
+                        -- A top-first written path is pushed inside-out.
+                        push: ConstructorOperation = PushConstructor(constructor)
+
+                        collected = collected.append_dependencies(
+                            child,
+                            target,
+                            [push].concat(operations),
+                            trait_derived,
+                            automatic,
+                            span
+                        )
+                    None:
+                        void
+
+                position = position + 1
+
+    collected
+
+
+pure func automatic_origin(implementation: AcceptedImplementation) -> List[AggregateId]:
+    var origin: List[AggregateId] = []
+
+    for member in implementation.methods:
+        match member.body:
+            StructuralEquality(aggregate, template):
+                if (
+                    template.signature.type_parameters
+                        .is_empty()
+                        .not()
+                ):
+                    origin = [aggregate]
+            _:
+                void
+
+    origin
+
+
+private pure func with_origins(
+    previous: List[AggregateId],
+    added: List[AggregateId]
+) -> List[AggregateId]:
+    var result = previous
+
+    for aggregate in added:
+        if (
+            result
+                .any_match(pure func(existing): existing == aggregate)
+                .not()
+        ):
+            result = result.append(aggregate)
+
+    result
+
+
+private union PatternSlotPath:
+    PatternSlotEntry(Int, List[ConstructorOperation])
+
+
+-- Collects outer-to-inner PopConstructor paths from `pattern` to every
+-- occurrence of a parameter owned by `owner`.
+private pure func collect_pattern_paths(
+    pattern: TypeRef,
+    owner: TypeParameterOwner,
+    pops: List[ConstructorOperation],
+    collected: List[PatternSlotPath]
+) -> List[PatternSlotPath]:
+    match pattern:
+        ParameterType(id):
+            if id.parameter_owner() == owner:
+                collected.append(PatternSlotEntry(id.parameter_position(), pops))
+            else:
+                collected
+        _:
+            var result = collected
+            var position = 0
+
+            for child in pattern.type_children():
+                match pattern.child_slot(position):
+                    Some(slot):
+                        result = child.collect_pattern_paths(
+                            owner,
+                            pops.append(PopConstructor(slot)),
+                            result
+                        )
+                    None:
+                        void
+
+                position = position + 1
+
+            result
+
+
+private pure func reverse_pushes(pops: List[ConstructorOperation]) -> List[ConstructorOperation]:
+    var pushes: List[ConstructorOperation] = []
+    var index = pops.length()
+
+    while index > 0:
+        index = index - 1
+
+        match pops.get(index):
+            Some(PopConstructor(slot)): pushes = pushes.append(PushConstructor(slot))
+            _: void
+
+    pushes
+
+
+private pure func append_method_dependencies(
+    previous: List[ParameterDependency],
+    method: AcceptedMethodCall,
+    traits: AcceptedTraits,
+    automatic: List[AggregateId],
+    span: Span
+) -> List[ParameterDependency]:
+    var dependencies = previous
+
+    match traits.method_body(method):
+        Some(selected):
+            var origins = automatic
+
+            match traits.match_implementation(
+                method
+                    .method_identity()
+                    .trait_method_owner(),
+                method.method_receiver()
+            ):
+                MatchedImplementation(implementation, _):
+                    origins = origins.with_origins(implementation.automatic_origin())
+                NoImplementationMatch:
+                    void
+
+            var position = 0
+
+            for argument in selected.arguments:
+                match selected.body:
+                    DeclaredBody(function):
+                        dependencies = dependencies.append_dependencies(
+                            argument,
+                            type_parameter_id(FunctionDeclaration(function), position),
+                            [],
+                            True,
+                            origins,
+                            span
+                        )
+                    DerivedEqualityBody(aggregate):
+                        dependencies = dependencies.append_dependencies(
+                            argument,
+                            type_parameter_id(aggregate.aggregate_owner(), position),
+                            [],
+                            True,
+                            origins,
+                            span
+                        )
+                    DerivedTupleEquality(arity):
+                        dependencies = dependencies.append_dependencies(
+                            argument,
+                            type_parameter_id(TupleDeclaration(arity), position),
+                            [],
+                            True,
+                            origins,
+                            span
+                        )
+                    LambdaBody(_) | DebugFormatBody | InitializerBody(_) | VariantConstructorBody(_):
+                        void
+
+                position = position + 1
+        None:
+            match method.method_receiver():
+                ParameterType(_):
+                    for implementation in traits.implementations.implementation_rows():
+                        if (
+                            implementation.parameter_bounds
+                                .is_empty()
+                                .not()
+                        ):
+                            for member in implementation.methods:
+                                if member.method == method.method_identity():
+                                    origins = automatic.with_origins(
+                                        implementation.automatic_origin()
+                                    )
+
+                                    paths = implementation.receiver_pattern.collect_pattern_paths(
+                                        implementation.pattern_owner,
+                                        [],
+                                        []
+                                    )
+
+                                    for entry in paths:
+                                        match entry:
+                                            PatternSlotEntry(entry_position, pops):
+                                                if (
+                                                    pops
+                                                        .is_empty()
+                                                        .not()
+                                                ):
+                                                    match member.body:
+                                                        AuthoredMethod(function):
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    FunctionDeclaration(function),
+                                                                    entry_position
+                                                                ),
+                                                                pops,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                                                        StructuralEquality(aggregate, _):
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    aggregate.aggregate_owner(),
+                                                                    entry_position
+                                                                ),
+                                                                pops,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                                                        TupleEquality(arity, _):
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    TupleDeclaration(arity),
+                                                                    entry_position
+                                                                ),
+                                                                pops,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                                                        TraitDefault(function):
+                                                            -- Keep complete Self after matching the nested pattern.
+                                                            round_trip = pops.concat(
+                                                                pops.reverse_pushes()
+                                                            )
+
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    FunctionDeclaration(function),
+                                                                    0
+                                                                ),
+                                                                round_trip,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                _:
+                    void
+
+    dependencies
+
+
+private pure func append_named_dependencies(
+    previous: List[ParameterDependency],
+    id: FunctionId,
+    types: List[TypeRef],
+    automatic: List[AggregateId],
+    span: Span
+) -> List[ParameterDependency]:
+    var dependencies = previous
+    var position = 0
+
+    for value in types:
+        dependencies = dependencies.append_dependencies(
+            value,
+            type_parameter_id(FunctionDeclaration(id), position),
+            [],
+            False,
+            automatic,
+            span
+        )
+
+        position = position + 1
+
+    dependencies
+
+
+private pure func append_choice_dependencies(
+    previous: List[ParameterDependency],
+    choice: CallableChoice,
+    traits: AcceptedTraits,
+    automatic: List[AggregateId],
+    span: Span
+) -> List[ParameterDependency]:
+    match choice:
+        MethodCallable(method):
+            previous.append_method_dependencies(method, traits, automatic, span)
+        NamedCallable(id, types):
+            previous.append_named_dependencies(id, types, automatic, span)
+        VariantCallable(_, _) | ForwardedCallable(_) | StoredCallable(_) | LambdaCallable(_, _):
+            previous
+
+
+private pure func append_call_dependencies(
+    previous: List[ParameterDependency],
+    calls: List[CheckedCall],
+    traits: AcceptedTraits,
+    automatic: List[AggregateId]
+) -> List[ParameterDependency]:
+    var dependencies = previous
+
+    for call in calls:
+        match call.target:
+            TraitMethod(method):
+                dependencies = dependencies.append_method_dependencies(
+                    method,
+                    traits,
+                    automatic,
+                    call.span
+                )
+            UserFunction(declaration, arguments):
+                dependencies = dependencies.append_named_dependencies(
+                    declaration,
+                    arguments,
+                    automatic,
+                    call.span
+                )
+            -- A task lambda's calls are its parent body's.
+            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_) | StartChannelBlock(_) | StartService(_) | ServiceHold(_) | ServiceRunLoop(_):
+                void
+
+        -- Callable creation is independent of the target accepting the callback.
+        for operand in call.operands:
+            match operand:
+                CallableOperand(_, choice, span):
+                    dependencies = dependencies.append_choice_dependencies(
+                        choice,
+                        traits,
+                        automatic,
+                        span
+                    )
+                ValueOperand(_):
+                    void
+
+    dependencies
+
+
+private pure func append_creation_dependencies(
+    previous: List[ParameterDependency],
+    requests: List[CheckedExpr],
+    traits: AcceptedTraits,
+    automatic: List[AggregateId]
+) -> List[ParameterDependency]:
+    var dependencies = previous
+
+    for value in requests:
+        match value.form:
+            MakeCallable(choice):
+                dependencies = dependencies.append_choice_dependencies(
+                    choice,
+                    traits,
+                    automatic,
+                    value.span
+                )
+            _:
+                void
+
+    dependencies
+
+
+private record IssuedDependency {
+    path: InstantiationPath,
+    trait_derived: Bool,
+    automatic: List[AggregateId],
+    span: Span
+}
+
+
+private record DependencyGraph {
+    controls: Int,
+    edges: List[IssuedDependency]
+}
+
+
+private pure func parameter_index(
+    parameters: List[TypeParameterId],
+    requested: TypeParameterId
+) -> Int:
+    var position = 0
+
+    for parameter in parameters:
+        if parameter == requested:
+            break
+
+        position = position + 1
+
+    position
+
+
+-- Each genuine parameter receives one control. Private intermediate controls
+-- belong to one written operation word; no semantic ID is manufactured.
+private pure func dependency_graph(dependencies: List[ParameterDependency]) -> DependencyGraph:
+    var parameters: List[TypeParameterId] = []
+
+    for dependency in dependencies:
+        for parameter in [dependency.source, dependency.target]:
+            if (
+                parameters
+                    .contains(parameter)
+                    .not()
+            ):
+                parameters = parameters.append(parameter)
+
+    var symbols: List[ConstructorSlot] = []
+    var controls = parameters.length()
+    var edges: List[IssuedDependency] = []
+
+    for dependency in dependencies:
+        var source = parameters.parameter_index(dependency.source)
+        target = parameters.parameter_index(dependency.target)
+
+        if dependency.operations.is_empty():
+            edges = edges.append({
+                path = { source = source, target = target, operation = KeepPath },
+                trait_derived = dependency.trait_derived,
+                automatic = dependency.automatic,
+                span = dependency.span
+            })
+        else:
+            var position = 0
+
+            for written in dependency.operations:
+                slot: ConstructorSlot = match written:
+                    PushConstructor(value): value
+                    PopConstructor(value): value
+
+                var symbol = 0
+
+                for existing in symbols:
+                    if existing == slot:
+                        break
+
+                    symbol = symbol + 1
+
+                if symbol == symbols.length():
+                    symbols = symbols.append(slot)
+
+                operation: PathOperation = match written:
+                    PushConstructor(_): PushPath(symbol)
+                    PopConstructor(_): PopPath(symbol)
+
+                position = position + 1
+                var next_control = target
+
+                if position < dependency.operations.length():
+                    next_control = controls
+                    controls = controls + 1
+
+                edges = edges.append({
+                    path = { source = source, target = next_control, operation = operation },
+                    trait_derived = dependency.trait_derived,
+                    automatic = dependency.automatic,
+                    span = dependency.span
+                })
+
+                source = next_control
+
+    { controls = controls, edges = edges }
+
+
+private pure func bound_dependencies(graph: DependencyGraph) -> Result[PathBoundedness, CheckError]:
+    paths: List[InstantiationPath] = graph.edges.map(pure func(edge): edge.path)
+
+    bound_instantiation_paths(graph.controls, paths).or_checker_invariant(
+        COMPILER_SPAN,
+        InvalidFunctionContract
+    )
+
+
+private pure func validate_base_dependencies(
+    dependencies: List[ParameterDependency]
+) -> Result[Void, CheckError]:
+    graph = dependencies.dependency_graph()
+
+    -- An ordinary word holds only pushes, so an ordinary pushing edge grows its
+    -- argument, and it repeats without bound exactly when its ends share a
+    -- component of the ordinary graph, the graph without trait-derived edges.
+    components = strong_components(
+        graph.controls,
+        graph.edges
+            .filter(pure func(edge): edge.trait_derived.not())
+            .map(pure func(edge): edge.path)
+    )
+
+    var growing: Option[Span] = None
+
+    for edge in graph.edges:
+        pushes: Bool = match edge.path.operation:
+            KeepPath: False
+            PushPath(_) | PopPath(_): True
+
+        if pushes.and(edge.trait_derived.not()):
+            if components.get_or(edge.path.source, 0) == components.get_or(edge.path.target, 0):
+                growing = Some(edge.span)
+                break
+
+    _: Void ?= match growing:
+        Some(span): Err(recursion_error(span, GrowingRecursiveInstantiation))
+        None: Ok(void)
+
+    -- Trait-free inputs need only the existing ordinary check, not closure.
+    if dependencies.any_match(pure func(dependency) -> Bool:
+        dependency.trait_derived
+    ):
+        match graph.bound_dependencies():
+            Err(error):
+                Err(error)
+            Ok(BoundedPaths):
+                Ok(void)
+            Ok(UnboundedPaths(marked)):
+                var failure: Option[Span] = None
+                var position = 0
+
+                for edge in graph.edges:
+                    edge_position = position
+
+                    if edge.trait_derived.and(
+                        marked.any_match(pure func(found): found == edge_position)
+                    ):
+                        failure = Some(edge.span)
+                        break
+
+                    position = position + 1
+
+                match failure:
+                    Some(span): Err(recursion_error(span, UnprovenTraitInstantiation))
+                    None: Err(checker_invariant(COMPILER_SPAN, InvalidFunctionContract))
+    else:
+        Ok(void)
+
+
+-- What one checked body calls and creates. Checking walks each elaborated
+-- body and structural-equality template once, for the bodies it reaches, and
+-- hands the walks here. `automatic` is a template's automatic origin, and
+-- empty for a declared body or a lambda.
+record BodyCalls {
+    calls: List[CheckedCall],
+    requests: List[CheckedExpr],
+    automatic: List[AggregateId]
+}
+
+
+-- Every parameter dependency the program's calls and creations, and the
+-- generated rows, give rise to.
+private pure func collect_dependencies(
+    bodies: List[BodyCalls],
+    traits: AcceptedTraits
+) -> List[ParameterDependency]:
+    var dependencies: List[ParameterDependency] = []
+
+    for body in bodies:
+        dependencies = dependencies.append_call_dependencies(body.calls, traits, body.automatic)
+
+        dependencies = dependencies.append_creation_dependencies(
+            body.requests,
+            traits,
+            body.automatic
+        )
+
+    for implementation in traits.implementations.implementation_rows():
+        for member in implementation.methods:
+            match member.body:
+                TupleEquality(arity, _):
+                    -- The template's body calls the member at each element, which is
+                    -- all the growth analysis needs of it.
+                    for position in 0..arity:
+                        element: TypeRef = ParameterType(
+                            type_parameter_id(TupleDeclaration(arity), position)
+                        )
+
+                        dependencies = dependencies.append_method_dependencies(
+                            accepted_method(member.method, element),
+                            traits,
+                            [],
+                            implementation.span
+                        )
+                AuthoredMethod(_) | TraitDefault(_) | StructuralEquality(_, _):
+                    void
+
+    dependencies
+
+
+private pure func touch_tuples(dependencies: List[ParameterDependency]) -> Bool:
+    dependencies.any_match(pure func(dependency) -> Bool:
+        owned: Bool = match dependency.target.parameter_owner():
+            TupleDeclaration(_): True
+            _: False
+
+        owned.or(
+            dependency.operations.any_match(pure func(operation) -> Bool:
+                match operation:
+                    PushConstructor(TupleElement(_, _)): True
+                    PopConstructor(TupleElement(_, _)): True
+                    _: False
+            )
+        )
+    )
+
+
+-- This returns only candidate-specific finite causes. Check's final use
+-- validation must consume them before publishing the pruned accepted rows.
+pure func validate_recursive_instantiation(
+    bodies: List[BodyCalls],
+    traits: AcceptedTraits
+) -> Result[List[AggregateId], CheckError]:
+    -- Tuple rows add an edge per element to every generic equality call, which a
+    -- program with no tuple in its dependencies never needs: read without them
+    -- first, and again with them only when a dependency touches a tuple.
+    first = bodies.collect_dependencies(traits.without_tuple_rows())
+
+    dependencies = if first.touch_tuples():
+        bodies.collect_dependencies(traits)
+    else:
+        first
+
+    base = dependencies.filter(pure func(dependency): dependency.automatic.is_empty())
+    _: Void ?= base.validate_base_dependencies()
+
+    if dependencies.any_match(
+        pure func(dependency): dependency.automatic
+            .is_empty()
+            .not()
+    ):
+        graph = dependencies.dependency_graph()
+
+        match graph.bound_dependencies():
+            Err(error):
+                Err(error)
+            Ok(BoundedPaths):
+                Ok([])
+            Ok(UnboundedPaths(marked)):
+                var unavailable: List[AggregateId] = []
+                var invalid: Option[CheckError] = None
+
+                for position in marked:
+                    match graph.edges.get(position):
+                        Some(edge):
+                            unavailable = unavailable.with_origins(edge.automatic)
+                        None:
+                            invalid = Some(
+                                checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+                            )
+
+                match invalid:
+                    Some(error): Err(error)
+                    None: Ok(unavailable)
+    else:
+        Ok([])
+
+
+-- Earlier Check already proved these obligations. This projection asks ONLY
+-- whether one reaches a newly unavailable automatic family, never reproves
+-- ordinary capability or infers an assumption on a rigid parameter.
+private pure func unavailable_goal(
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    required: TraitId,
+    receiver: TypeRef,
+    span: Span
+) -> Result[Bool, CheckError]:
+    var blocked: Bool = False
+    var invalid: Option[CheckError] = None
+
+    canonical: Bool = match traits.canonical.equality:
+        Some(owner): owner.canonical_owner() == required
+        None: False
+
+    -- A tuple names no aggregate, so only its elements can be blocked.
+    match receiver.type_head():
+        Some(head):
+            blocked = canonical.and(
+                unavailable.any_match(pure func(aggregate): head == aggregate.aggregate_head())
+            )
+        None:
+            void
+
+    if blocked.not():
+        match traits.match_implementation(required, receiver):
+            NoImplementationMatch:
+                void
+            MatchedImplementation(implementation, arguments):
+                var position = 0
+
+                for bounds in implementation.parameter_bounds:
+                    match arguments.get(position):
+                        None:
+                            invalid = Some(checker_invariant(span, InvalidFunctionContract))
+                        Some(argument):
+                            for bound in bounds:
+                                match traits.unavailable_goal(
+                                    unavailable,
+                                    bound.required_trait,
+                                    argument,
+                                    span
+                                ):
+                                    Ok(value): blocked = value
+                                    Err(error): invalid = Some(error)
+
+                                if blocked.or(invalid.is_some()):
+                                    break
+
+                    if blocked.or(invalid.is_some()):
+                        break
+
+                    position = position + 1
+
+    match invalid:
+        Some(error): Err(error)
+        None: Ok(blocked)
+
+
+private pure func unavailable_requirements(
+    requirements: List[TraitRequirement],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    arguments: List[TypeRef],
+    span: Span
+) -> Result[Bool, CheckError]:
+    var blocked: Bool = False
+    var invalid: Option[CheckError] = None
+
+    for required in requirements:
+        substitution: Substitution = {
+            owner = required.parameter.parameter_owner(),
+            values = arguments
+        }
+
+        match substitute_type(ParameterType(required.parameter), substitution, span):
+            Err(error):
+                invalid = Some(error)
+            Ok(receiver):
+                match traits.unavailable_goal(unavailable, required.required_trait, receiver, span):
+                    Ok(value): blocked = value
+                    Err(error): invalid = Some(error)
+
+        if blocked.or(invalid.is_some()):
+            break
+
+    match invalid:
+        Some(error): Err(error)
+        None: Ok(blocked)
+
+
+private pure func unavailable_named(
+    functions: List[CheckedFunction],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    id: FunctionId,
+    arguments: List[TypeRef],
+    span: Span
+) -> Result[Bool, CheckError]:
+    function ?= functions
+        .get(id.function_number())
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    function.signature.requirements.unavailable_requirements(traits, unavailable, arguments, span)
+
+
+private pure func unavailable_variant(
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    variant: VariantId,
+    arguments: List[TypeRef],
+    span: Span
+) -> Result[Bool, CheckError]:
+    declaration ?= unions
+        .get(
+            variant
+                .variant_owner()
+                .union_number()
+        )
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    declaration.requirements.unavailable_requirements(traits, unavailable, arguments, span)
+
+
+private pure func unavailable_choice(
+    functions: List[CheckedFunction],
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    choice: CallableChoice,
+    span: Span
+) -> Result[Bool, CheckError]:
+    match choice:
+        MethodCallable(method):
+            traits.unavailable_goal(
+                unavailable,
+                method
+                    .method_identity()
+                    .trait_method_owner(),
+                method.method_receiver(),
+                span
+            )
+        NamedCallable(id, arguments):
+            functions.unavailable_named(traits, unavailable, id, arguments, span)
+        VariantCallable(variant, arguments):
+            unions.unavailable_variant(traits, unavailable, variant, arguments, span)
+        ForwardedCallable(_) | StoredCallable(_) | LambdaCallable(_, _):
+            Ok(False)
+
+
+private pure func earlier_unproven(previous: Option[CheckError], span: Span) -> Option[CheckError]:
+    match previous:
+        None:
+            Some(recursion_error(span, UnprovenTraitInstantiation))
+        Some(error):
+            if (error.span.source == span.source).and(span.start < error.span.start):
+                Some(recursion_error(span, UnprovenTraitInstantiation))
+            else:
+                previous
+
+
+private pure func unavailable_uses(
+    functions: List[CheckedFunction],
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    body: BodyUses
+) -> Result[Option[CheckError], CheckError]:
+    var first: Option[CheckError] = None
+    var invalid: Option[CheckError] = None
+
+    for call in body.calls:
+        blocked: Result[Bool, CheckError] = match call.target:
+            UserFunction(id, arguments):
+                functions.unavailable_named(traits, unavailable, id, arguments, call.span)
+            TraitMethod(method):
+                traits.unavailable_goal(
+                    unavailable,
+                    method
+                        .method_identity()
+                        .trait_method_owner(),
+                    method.method_receiver(),
+                    call.span
+                )
+            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_) | StartChannelBlock(_) | StartService(_) | ServiceHold(_) | ServiceRunLoop(_):
+                Ok(False)
+
+        match blocked:
+            Err(error): invalid = Some(error)
+            Ok(True): first = first.earlier_unproven(call.span)
+            Ok(False): void
+
+        for operand in call.operands:
+            match operand:
+                ValueOperand(_):
+                    void
+                CallableOperand(_, choice, span):
+                    match functions.unavailable_choice(unions, traits, unavailable, choice, span):
+                        Err(error): invalid = Some(error)
+                        Ok(True): first = first.earlier_unproven(span)
+                        Ok(False): void
+
+    for value in body.requests:
+        match value.form:
+            MakeCallable(choice):
+                match functions.unavailable_choice(unions, traits, unavailable, choice, value.span):
+                    Err(error): invalid = Some(error)
+                    Ok(True): first = first.earlier_unproven(value.span)
+                    Ok(False): void
+            _:
+                void
+
+    match invalid:
+        Some(error): Err(error)
+        None: Ok(first)
+
+
+-- The surviving implementations and the removed automatic equalities. Only
+-- finalize_trait_instances builds one; supertraits.brp says why that matters.
+private record FinalTraitContents {
+    traits: AcceptedTraits,
+    removed: List[AggregateId]
+}
+
+
+union FinalTraits:
+    private Underlying(FinalTraitContents)
+
+
+pure func final_traits(final: FinalTraits) -> AcceptedTraits:
+    match final:
+        FinalTraits.Underlying(contents): contents.traits
+
+
+pure func removed_equalities(final: FinalTraits) -> List[AggregateId]:
+    match final:
+        FinalTraits.Underlying(contents): contents.removed
+
+
+private pure func blocked_by_unavailable_equality(
+    implementation: AcceptedImplementation,
+    unavailable: List[AggregateId]
+) -> Bool:
+    implementation.methods.any_match(pure func(member) -> Bool:
+        match member.body:
+            StructuralEquality(aggregate, _):
+                unavailable.any_match(pure func(existing): existing == aggregate)
+            _:
+                False
+    )
+
+
+private pure func unavailable_type_bounds(
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    value_type: TypeRef,
+    span: Span
+) -> Result[Bool, CheckError]:
+    var blocked: Result[Bool, CheckError] = match value_type:
+        NominalType(RecordAggregate(id), arguments):
+            match records.get(id.record_number()):
+                Some(record_decl):
+                    record_decl.requirements.unavailable_requirements(
+                        traits,
+                        unavailable,
+                        arguments,
+                        span
+                    )
+                None:
+                    Ok(False)
+        NominalType(UnionAggregate(id), arguments):
+            match unions.get(id.union_number()):
+                Some(union_decl):
+                    union_decl.requirements.unavailable_requirements(
+                        traits,
+                        unavailable,
+                        arguments,
+                        span
+                    )
+                None:
+                    Ok(False)
+        _:
+            Ok(False)
+
+    for child in value_type.type_children():
+        match blocked:
+            Ok(False):
+                blocked = unavailable_type_bounds(records, unions, traits, unavailable, child, span)
+            _:
+                break
+
+    blocked
+
+
+private pure func unavailable_mock_binding(
+    functions: List[CheckedFunction],
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    binding: CheckedMockBinding
+) -> Result[Bool, CheckError]:
+    match binding.kind:
+        MockService(_, _):
+            Ok(False)
+        MockFunction(body, arguments):
+            var blocked: Result[Bool, CheckError] = match body:
+                DerivedEqualityBody(aggregate):
+                    match traits.canonical.equality:
+                        Some(canonical):
+                            traits.unavailable_goal(
+                                unavailable,
+                                canonical.canonical_owner(),
+                                NominalType(aggregate, arguments),
+                                binding.span
+                            )
+                        None:
+                            Ok(unavailable.any_match(pure func(existing): existing == aggregate))
+                DerivedTupleEquality(_):
+                    match traits.canonical.equality:
+                        Some(canonical):
+                            traits.unavailable_goal(
+                                unavailable,
+                                canonical.canonical_owner(),
+                                TupleType(arguments),
+                                binding.span
+                            )
+                        None:
+                            Ok(False)
+                DeclaredBody(fn_id):
+                    if arguments.is_empty():
+                        Ok(False)
+                    else:
+                        functions.unavailable_named(
+                            traits,
+                            unavailable,
+                            fn_id,
+                            arguments,
+                            binding.span
+                        )
+                _:
+                    Ok(False)
+
+            for arg in arguments:
+                match blocked:
+                    Ok(False):
+                        blocked = unavailable_type_bounds(
+                            records,
+                            unions,
+                            traits,
+                            unavailable,
+                            arg,
+                            binding.span
+                        )
+                    _:
+                        break
+
+            blocked
+
+
+private pure func collect_expr_frames(
+    expr: CheckedExpr,
+    collected: List[FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]]
+) -> List[FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]]:
+    var out = collected
+
+    match expr.form:
+        FrameScope(scope):
+            out = out.append(scope.bindings)
+            out = collect_stmt_frames(scope.setup, out)
+            out = collect_stmt_frames(scope.statements, out)
+            out = collect_expr_frames(scope.value, out)
+        PermissionScope(scope):
+            out = collect_stmt_frames(scope.statements, out)
+            out = collect_expr_frames(scope.value, out)
+        Match(join):
+            out = collect_expr_frames(join.scrutinee, out)
+
+            for arm in join.arms:
+                out = collect_stmt_frames(arm.statements, out)
+                out = collect_expr_frames(arm.value, out)
+        _:
+            for child in expr.form.child_expressions():
+                out = collect_expr_frames(child, out)
+
+    out
+
+
+private pure func collect_stmt_frames(
+    statements: List[CheckedStatement],
+    collected: List[FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]]
+) -> List[FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]]:
+    var out = collected
+
+    for statement in statements:
+        match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                out = collect_expr_frames(value, out)
+            ScopedStatements(scope):
+                out = collect_stmt_frames(scope.statements, out)
+            FrameStatements(scope):
+                out = out.append(scope.bindings)
+                out = collect_stmt_frames(scope.setup, out)
+                out = collect_stmt_frames(scope.statements, out)
+            RunWhile(loop):
+                out = collect_expr_frames(loop.condition, out)
+                out = collect_stmt_frames(loop.body, out)
+            RunFor(loop):
+                out = match loop.iteration:
+                    ListIteration(iterable, _) | ChannelReceiverIteration(iterable, _, _):
+                        collect_expr_frames(iterable, out)
+                    AscendingIntRange(start, end, _):
+                        collect_expr_frames(end, collect_expr_frames(start, out))
+
+                out = collect_stmt_frames(loop.body, out)
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                void
+
+    out
+
+
+private pure func collect_body_frames(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    collected: List[FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]]
+) -> List[FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]]:
+    var out = collect_stmt_frames(statements, collected)
+
+    match body:
+        CheckedValueBody(ReturnExpression(value)):
+            collect_expr_frames(value, out)
+        CheckedValueBody(RecurWith(args, _)):
+            for arg in args:
+                out = collect_expr_frames(arg, out)
+
+            out
+        CheckedMatchBody(matched):
+            out = collect_expr_frames(matched.scrutinee, out)
+
+            for arm in matched.arms:
+                out = collect_stmt_frames(arm.statements, out)
+
+                match arm.body:
+                    ReturnExpression(value):
+                        out = collect_expr_frames(value, out)
+                    RecurWith(args, _):
+                        for arg in args:
+                            out = collect_expr_frames(arg, out)
+
+            out
+
+
+-- The bindings of every mock and guard frame in the listed functions' and
+-- lambdas' bodies, each with the function whose body, or whose lambda's
+-- body, holds it.
+pure func collect_scoped_frames(
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    scoped_functions: List[FunctionId],
+    scoped_lambdas: List[LambdaId]
+) -> List[(FunctionId, FrameBindings[CheckedMockBinding, GuardBinding[BindingId]])]:
+    var frames: List[(FunctionId, FrameBindings[CheckedMockBinding, GuardBinding[BindingId]])] = []
+
+    for fn_id in scoped_functions:
+        match functions.get(fn_id.function_number()):
+            Some(function):
+                match function.elaboration:
+                    ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                        for bindings in collect_body_frames(
+                            elaborated.statements,
+                            elaborated.body,
+                            []
+                        ):
+                            frames = frames.append((fn_id, bindings))
+                    BodyNotReached:
+                        void
+            None:
+                void
+
+    for lam_id in scoped_lambdas:
+        match lambdas.get(lam_id.lambda_number()):
+            Some(lambda):
+                match lambda.root:
+                    FunctionRoot(fn_id):
+                        for bindings in collect_body_frames(lambda.statements, lambda.body, []):
+                            frames = frames.append((fn_id, bindings))
+                    -- A constant cannot hold a mock or permission scope.
+                    InitializerRoot(_):
+                        void
+            None:
+                void
+
+    frames
+
+
+-- Complete the new-auto availability once, then validate source uses before
+-- sealing. Generated templates propagate failure privately; authored/default
+-- bodies, constants and lambdas remain checked even without a reachable caller.
+pure func finalize_trait_instances(
+    constants: List[CheckedConstant],
+    functions: List[CheckedFunction],
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    lambdas: List[CheckedLambda],
+    mock_scoped_functions: List[FunctionId],
+    mock_scoped_lambdas: List[LambdaId],
+    traits: AcceptedTraits,
+    initially_unavailable: List[AggregateId]
+) -> Result[FinalTraits, CheckError]:
+    var unavailable = initially_unavailable
+    var invalid: Option[CheckError] = None
+
+    var changed: Bool = initially_unavailable
+        .is_empty()
+        .not()
+
+    while changed.and(invalid.is_none()):
+        changed = False
+
+        for implementation in traits.implementations.implementation_rows():
+            for member in implementation.methods:
+                match member.body:
+                    StructuralEquality(aggregate, template):
+                        if (
+                            unavailable
+                                .any_match(pure func(existing): existing == aggregate)
+                                .not()
+                        ):
+                            match functions.unavailable_uses(
+                                unions,
+                                traits,
+                                unavailable,
+                                body_uses([], template.body)
+                            ):
+                                Err(error):
+                                    invalid = Some(error)
+                                Ok(Some(_)):
+                                    unavailable = unavailable.append(aggregate)
+                                    changed = True
+                                Ok(None):
+                                    void
+                    _:
+                        void
+
+    _: Void ?= match invalid:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    var first: Option[CheckError] = None
+
+    if (
+        unavailable
+            .is_empty()
+            .not()
+    ):
+        for constant in constants:
+            if first.is_none():
+                match functions.unavailable_uses(
+                    unions,
+                    traits,
+                    unavailable,
+                    constant.value.expression_uses()
+                ):
+                    Err(error): invalid = Some(error)
+                    Ok(error): first = error
+
+        for function in functions:
+            if first.is_none():
+                match functions.unavailable_uses(
+                    unions,
+                    traits,
+                    unavailable,
+                    function.function_uses()
+                ):
+                    Err(error): invalid = Some(error)
+                    Ok(error): first = error
+
+        for lambda in lambdas:
+            if first.is_none():
+                match functions.unavailable_uses(
+                    unions,
+                    traits,
+                    unavailable,
+                    lambda.statements.body_uses(lambda.body)
+                ):
+                    Err(error): invalid = Some(error)
+                    Ok(error): first = error
+
+        if (
+            first
+                .is_none()
+                .and(invalid.is_none())
+                .and(
+                    mock_scoped_functions
+                        .is_empty()
+                        .not()
+                        .or(
+                            mock_scoped_lambdas
+                                .is_empty()
+                                .not()
+                        )
+                )
+        ):
+            var mock_bindings: List[CheckedMockBinding] = []
+
+            for (_, frame) in collect_scoped_frames(
+                functions,
+                lambdas,
+                mock_scoped_functions,
+                mock_scoped_lambdas
+            ):
+                match frame:
+                    MockBindings(bindings): mock_bindings = mock_bindings.concat(bindings)
+                    GuardBindings(_): void
+
+            for binding in mock_bindings:
+                if invalid.is_none():
+                    match unavailable_mock_binding(
+                        functions,
+                        records,
+                        unions,
+                        traits,
+                        unavailable,
+                        binding
+                    ):
+                        Err(error): invalid = Some(error)
+                        Ok(True): first = first.earlier_unproven(binding.span)
+                        Ok(False): void
+
+    _: Void ?= match invalid:
+        Some(error):
+            Err(error)
+        None:
+            match first:
+                Some(error): Err(error)
+                None: Ok(void)
+
+    final_unavailable = unavailable
+
+    implementations: ImplementationTable ?= if final_unavailable.is_empty():
+        Ok(traits.implementations)
+    else:
+        checked_implementation_table(
+            traits.implementations
+                .implementation_rows()
+                .filter(
+                    pure func(implementation): implementation
+                        .blocked_by_unavailable_equality(final_unavailable)
+                        .not()
+                )
+        )
+
+    Ok(
+        FinalTraits.Underlying({
+            traits = { traits | implementations = implementations },
+            removed = final_unavailable
+        })
+    )

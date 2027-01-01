@@ -1,0 +1,212 @@
+---
+Tests for the case table generator's pure steps: reading UnicodeData.txt and
+SpecialCasing.txt lines, finding runs, letting special mappings replace simple
+ones, and packing the tables. The files themselves are not in the repository,
+so these tests use small lines in their format; the checked-in module is proved
+by running the generator on the pinned files.
+---
+import:
+    testing: TestFailure
+    ../../scripts/generate_case_tables:
+        CaseRun,
+        LOWERCASE_COLUMNS,
+        SimpleMapping,
+        SpecialMapping,
+        UPPERCASE_COLUMNS,
+        direction_table,
+        render_tables,
+        simple_mappings,
+        special_mappings
+
+
+private HASH: String = "1234567890123456789012345678901234567890123456789012345678901234"
+
+private LICENSE: String = "UNICODE LICENSE V3\n\nCopyright \u{A9} 1991-2026 Unicode, Inc.\n"
+
+
+private ALL_CHECKSUMS: String = "${HASH}  18.0.0/UnicodeData.txt\n${HASH}  18.0.0/SpecialCasing.txt\n${HASH}  license.txt\n"
+
+
+-- Fields 12 and 13 are the simple upper and lower case mappings: A has only a
+-- lower one, a has only an upper one (and a title one, field 14), U+00DF has
+-- neither, and the CJK range of names has none.
+private UNICODE_DATA: String = "0041;LATIN CAPITAL LETTER A;Lu;0;L;;;;;N;;;;0061;\n0061;LATIN SMALL LETTER A;Ll;0;L;;;;;N;;;0041;;0041\n00DF;LATIN SMALL LETTER SHARP S;Ll;0;L;;;;;N;;;;;\n4E00;<CJK Ideograph, First>;Lo;0;L;;;;;N;;;;;\n9FFF;<CJK Ideograph, Last>;Lo;0;L;;;;;N;;;;;\n"
+
+
+private SPECIAL_CASING: String = "# SpecialCasing\n\n00DF; 00DF; 0053 0073; 0053 0053; # LATIN SMALL LETTER SHARP S\n\n# Conditional\n03A3; 03C2; 03A3; 03A3; Final_Sigma; # GREEK CAPITAL LETTER SIGMA\n0130; 0069 0307; 0130; 0130; # LATIN CAPITAL LETTER I WITH DOT ABOVE\n"
+
+
+private pure func mapping(code_point: Int, mapped: Int) -> SimpleMapping:
+    { code_point = code_point, mapped = mapped }
+
+
+private pure func run(first: Int, last: Int, stride: Int, mapped_first: Int) -> CaseRun:
+    { first = first, last = last, stride = stride, mapped_first = mapped_first }
+
+
+-- The simple mappings of every `stride`th code point from first to last, each
+-- `shift` on.
+private pure func spaced(first: Int, last: Int, stride: Int, shift: Int) -> List[SimpleMapping]:
+    var mappings: List[SimpleMapping] = []
+
+    for code_point in first..last + 1:
+        if (code_point - first) % stride == 0:
+            mappings = mappings.append(mapping(code_point, code_point + shift))
+
+    mappings
+
+
+pure test "simple mappings are read from the column of their direction":
+    assert simple_mappings(UNICODE_DATA, LOWERCASE_COLUMNS) == Ok([mapping(65, 97)])
+    assert simple_mappings(UNICODE_DATA, UPPERCASE_COLUMNS) == Ok([mapping(97, 65)])
+
+
+pure test "a UnicodeData line with too few fields is rejected with its number":
+    result = simple_mappings("0041;LATIN CAPITAL LETTER A;Lu\n", UPPERCASE_COLUMNS)
+    assert result == Err("line 1: \"0041;LATIN CAPITAL LETTER A;Lu\" has 3 fields, not 15")
+
+
+pure test "lower case hex in UnicodeData is rejected":
+    result = simple_mappings("0041;A;Lu;0;L;;;;;N;;;;00e1;\n", LOWERCASE_COLUMNS)
+    assert result == Err("line 1: \"00e1\" is not an upper case hex number")
+
+
+pure test "special mappings keep the unconditional lines of their direction":
+    assert (
+        special_mappings(SPECIAL_CASING, UPPERCASE_COLUMNS)
+        == Ok([{ code_point = 223, mapped = [83, 83] }, { code_point = 304, mapped = [304] }])
+    )
+
+    assert (
+        special_mappings(SPECIAL_CASING, LOWERCASE_COLUMNS)
+        == Ok([{ code_point = 223, mapped = [223] }, { code_point = 304, mapped = [105, 775] }])
+    )
+
+
+pure test "a conditional special mapping is skipped":
+    -- U+03A3 would give the final sigma; it is not in the result.
+    result = special_mappings("03A3; 03C2; 03A3; 03A3; Final_Sigma; # SIGMA\n", LOWERCASE_COLUMNS)
+    assert result == Ok([])
+
+
+pure test "a locale special mapping is skipped":
+    result = special_mappings("0049; 0131; 0049; 0049; tr Not_Before_Dot; # I\n", LOWERCASE_COLUMNS)
+    assert result == Ok([])
+
+
+pure test "a special mapping of four code points is rejected":
+    result = special_mappings("0041; 0061; 0041; 0001 0002 0003 0004; # A\n", UPPERCASE_COLUMNS)
+    assert result == Err("line 1: \"0001 0002 0003 0004\" has more than 3 code points")
+
+
+pure test "a special line with too few fields is rejected":
+    result = special_mappings("0041; 0061; 0041;\n", UPPERCASE_COLUMNS)
+
+    assert (
+        result
+        == Err("line 1: \"0041; 0061; 0041;\" has 4 fields, not code; lower; title; upper;")
+    )
+
+
+pure test "a constant shift is one run":
+    table = direction_table(spaced(65, 90, 1, 32), [])
+    assert table.runs == [run(65, 90, 1, 97)]
+
+
+pure test "every second code point with the same shift is one run of stride 2":
+    -- U+0100, U+0102 and so on map to the code point after them.
+    table = direction_table(spaced(256, 262, 2, 1), [])
+    assert table.runs == [run(256, 262, 2, 257)]
+
+
+pure test "a change of shift or of spacing starts a new run":
+    simple = [
+        mapping(65, 97),
+        mapping(66, 98),
+        mapping(67, 100),
+        mapping(69, 101),
+        mapping(71, 103)
+    ]
+
+    table = direction_table(simple, [])
+    assert table.runs == [run(65, 66, 1, 97), run(67, 67, 1, 100), run(69, 71, 2, 101)]
+
+
+pure test "a mapping far from the last starts a new run even with the same shift":
+    table = direction_table([mapping(65, 97), mapping(70, 102)], [])
+    assert table.runs == [run(65, 65, 1, 97), run(70, 70, 1, 102)]
+
+
+pure test "runs come out in code point order whatever the input order":
+    table = direction_table([mapping(66, 98), mapping(65, 97), mapping(200, 201)], [])
+    assert table.runs == [run(65, 66, 1, 97), run(200, 200, 1, 201)]
+
+
+pure test "a special mapping replaces the simple one and splits its run":
+    -- U+0130 simple-maps to i, in the middle of a stride 2 run; the special
+    -- mapping to i and a combining dot above replaces it.
+    simple = spaced(300, 310, 2, 1)
+    special: List[SpecialMapping] = [{ code_point = 304, mapped = [105, 775] }]
+    table = direction_table(simple, special)
+
+    assert table.specials == special
+    assert table.runs == [run(300, 302, 2, 301), run(306, 310, 2, 307)]
+
+
+pure test "a special mapping with no simple one is kept":
+    special: List[SpecialMapping] = [{ code_point = 223, mapped = [83, 83] }]
+    table = direction_table([], special)
+    assert table.specials == special
+    assert table.runs == []
+
+
+pure test "a special mapping of a code point to itself is dropped":
+    -- U+00DF lowercases to itself, as every code point with no mapping does.
+    special: List[SpecialMapping] = [{ code_point = 223, mapped = [223] }]
+    table = direction_table([], special)
+    assert table.specials == []
+    assert table.runs == []
+
+
+pure test "a special mapping that repeats the simple one is dropped":
+    special: List[SpecialMapping] = [{ code_point = 65, mapped = [97] }]
+    table = direction_table([mapping(65, 97)], special)
+    assert table.specials == []
+    assert table.runs == [run(65, 65, 1, 97)]
+
+
+-- U+0041 to U+005A, six digits each: 000041 00005A, mapped first 000061, then
+-- stride 1. The special record is U+00DF, two code points, 000053 000053 and
+-- an unused 000000.
+pure test "render_tables packs each run and special mapping as fixed width hex":
+    uppercase = direction_table([mapping(65, 97)], [{ code_point = 223, mapped = [83, 83] }])
+    lowercase = direction_table(spaced(65, 90, 1, 32), [])
+
+    lines = match render_tables(uppercase, lowercase, ALL_CHECKSUMS, LICENSE):
+        Ok(text): text.lines()
+        Err(_): []
+
+    assert lines.contains("UPPERCASE_RUNS: String = \"0000410000410000611\"")
+    assert lines.contains("LOWERCASE_RUNS: String = \"00004100005A0000611\"")
+    assert lines.contains("UPPERCASE_SPECIALS: String = \"0000DF2000053000053000000\"")
+    assert lines.contains("LOWERCASE_SPECIALS: String = \"\"")
+    assert lines.contains("CODE_POINT_DIGITS: Int = 6")
+    assert lines.contains("RUN_DIGITS: Int = 19")
+    assert lines.contains("SPECIAL_DIGITS: Int = 25")
+
+
+pure test "render_tables repeats the licence and the pinned hashes in its header":
+    table = direction_table([], [])
+
+    text = match render_tables(table, table, ALL_CHECKSUMS, LICENSE):
+        Ok(rendered): rendered
+        Err(message): message
+
+    assert text.contains("-- UNICODE LICENSE V3\n--\n-- Copyright \u{A9} 1991-2026 Unicode, Inc.\n")
+    assert text.contains("--     18.0.0/SpecialCasing.txt  sha256 ${HASH}\n")
+
+
+pure test "render_tables names a missing checksum":
+    table = direction_table([], [])
+    result = render_tables(table, table, "aaaa  18.0.0/UnicodeData.txt\n", LICENSE)
+    assert result == Err("the checksum file has no SHA-256 line for 18.0.0/UnicodeData.txt")

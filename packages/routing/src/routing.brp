@@ -1,0 +1,200 @@
+---
+Routing for `network/http_server`. A program writes its routes as a `union` and
+one pure function from a path's segments to the methods that path answers, and
+`routed` derives 404, 405 with `Allow`, `HEAD` and `OPTIONS` from that function,
+so that the paths, the methods and the refusals cannot disagree.
+---
+import:
+    bytes: String methods
+    list: List methods
+    network/http:
+        Method,
+        GET,
+        HEAD,
+        OPTIONS,
+        Field,
+        NOT_FOUND,
+        METHOD_NOT_ALLOWED,
+        NO_CONTENT,
+        Response,
+        Status,
+        to_field,
+        is_server_wide
+    network/http_server: Request
+    string: String methods
+    url: path_segments
+
+
+---
+The methods one path answers, each with its route. Private to build, so that
+`on` and `and_on` keep each method named once, which `Allow` relies on.
+---
+private_create record Endpoint[route] {
+    -- In the order the methods were first named.
+    routes: List[(Method, route)]
+}
+
+
+---
+One of the program's routes, or the response the package answers itself: 404,
+405, or the 204 for `OPTIONS`. The program sees that response so that it can put
+its own page in it and keep `Allow`.
+---
+union Routed[route]:
+    Found(route)
+    Answered(Response)
+
+
+---
+An endpoint answering `method` with `route`.
+---
+pure func on(method: Method, route: route) -> Endpoint[route]:
+    { routes = [(method, route)] }
+
+
+---
+`endpoint` answering `method` too. A method already named takes the new route in
+its old place, as inserting a `Dict` key does, since a chain has no way to
+report the mistake.
+---
+pure func and_on(endpoint: Endpoint[route], method: Method, route: route) -> Endpoint[route]:
+    var routes: List[(Method, route)] = []
+    var replaced = False
+
+    for (named, existing) in endpoint.routes:
+        if named == method:
+            routes = routes.append((method, route))
+            replaced = True
+        else:
+            routes = routes.append((named, existing))
+
+    if replaced.not():
+        routes = routes.append((method, route))
+
+    { endpoint | routes = routes }
+
+
+---
+What `request` is for, by `endpoint_at`, which is given the target's path split
+at `/` and percent-decoded once. A path it gives `None` for is 404, as is one no
+program should be handed: escapes that are not UTF-8, a segment that is `.` or
+`..` or holds a decoded `/` or NUL, or an empty segment before the last. `HEAD`
+takes the `GET` route, and `OPTIONS` is 204, unless the endpoint names them.
+---
+pure func routed(
+    request: Request,
+    endpoint_at: pure (List[String]) -> Option[Endpoint[route]]
+) -> Routed[route]:
+    method = request.head.method
+
+    if is_server_wide(request.head):
+        Answered(answer(NO_CONTENT, []))
+    else:
+        match (
+            request.head.target
+                .path_segments()
+                .and_then(routable)
+                .and_then(endpoint_at)
+        ):
+            None:
+                Answered(answer(NOT_FOUND, []))
+            Some(endpoint):
+                match endpoint.route_for(method):
+                    Some(route):
+                        Found(route)
+                    None:
+                        status = if method == OPTIONS:
+                            NO_CONTENT
+                        else:
+                            METHOD_NOT_ALLOWED
+
+                        Answered(answer(status, endpoint.allow_field()))
+
+
+private pure func route_for(endpoint: Endpoint[route], method: Method) -> Option[route]:
+    match endpoint.route_of(method):
+        Some(route):
+            Some(route)
+        None:
+            if method == HEAD:
+                endpoint.route_of(GET)
+            else:
+                None
+
+
+-- What `endpoint_at` is handed. The root is `[]`, not `url`'s `[""]`, so that the
+-- pattern a program writes for it matches. An empty segment before the last is
+-- refused, so that `rest` never begins with one and joins as an absolute path.
+private pure func routable(segments: List[String]) -> Option[List[String]]:
+    if segments == [""]:
+        Some([])
+    else:
+        inner = segments.take(segments.length() - 1)
+
+        if (
+            inner
+                .contains("")
+                .or(segments.any_match(is_refused))
+        ):
+            None
+        else:
+            Some(segments)
+
+
+-- Decoding can hand a program a segment that walks out of a directory (`.`, `..`,
+-- a `/` written as `%2F`) or that ends a name early in C (NUL).
+private pure func is_refused(segment: String) -> Bool:
+    (segment == ".")
+        .or(segment == "..")
+        .or(segment.contains("/"))
+        .or(segment.contains("\0"))
+
+
+private pure func route_of(endpoint: Endpoint[route], method: Method) -> Option[route]:
+    var found: Option[route] = None
+
+    for (named, route) in endpoint.routes:
+        if named == method:
+            found = Some(route)
+            break
+
+    found
+
+
+-- `HEAD` and `OPTIONS` are answered without being named, so they are listed
+-- without being named: `HEAD` where `GET` is, `OPTIONS` last.
+private pure func allow_field(endpoint: Endpoint[route]) -> List[Field]:
+    var methods: List[Method] = []
+
+    for (method, _) in endpoint.routes:
+        methods = methods.append(method)
+
+        if (method == GET).and(
+            endpoint
+                .route_of(HEAD)
+                .is_none()
+        ):
+            methods = methods.append(HEAD)
+
+    if (
+        endpoint
+            .route_of(OPTIONS)
+            .is_none()
+    ):
+        methods = methods.append(OPTIONS)
+
+    names = methods
+        .map(pure func(method: Method) -> String:
+            "${method}"
+        )
+        .join(", ")
+
+    -- `to_field` cannot give `None` here: a method is a token, and tokens joined by
+    -- ", " are visible ASCII with inner spaces, under a name the writer does not own.
+    match to_field("allow", names):
+        Some(field): [field]
+        None: []
+
+
+private pure func answer(status: Status, fields: List[Field]) -> Response:
+    { status = status, fields = fields, body = "".to_bytes() }

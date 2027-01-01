@@ -1,0 +1,493 @@
+-- The e2e program for `serve_http_streamed` over loopback. It serves on a free port with
+-- small limits, and clients of its own, in turn, print the raw bytes each connection gave
+-- them, without the date, each line end as ` | ` and the connection's end as `<end>`.
+-- `on_rejection` prints before the connection closes, so its line comes before its client's.
+--
+-- A request's path chooses how its handler answers (`answer`); the content limit is
+-- BODY_LIMIT bytes, a request must arrive within REQUEST_TIMEOUT, and a response must be
+-- taken within SEND_TIMEOUT.
+import:
+    bytes: Bytes, from_list, to_bytes, to_list, to_text
+    console/output: print
+    first: First(Finished, Timeout)
+    list: List methods, repeat
+    network/http: DEFAULT_LIMITS, OK, POST, Rejection, RequestHead, Response
+    network/http_server:
+        Answer(Whole),
+        DEFAULT_SERVER_SETTINGS,
+        HttpExchange,
+        Request,
+        ServerSettings,
+        answer_whole,
+        serve_http_streamed,
+        serve_http_streamed_at
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        ListenError,
+        Listener,
+        Received(Chunk, EndOfInput),
+        connection,
+        listener_on_any_port,
+        local_port,
+        receive,
+        send
+    service: ActionStep(Reply)
+    string: String methods
+    time: Duration, milliseconds, seconds, sleep
+
+
+private BODY_LIMIT: Int = 16
+
+private REQUEST_TIMEOUT: Duration = milliseconds(1_000)
+
+-- Longer than REQUEST_TIMEOUT.
+private LONG_WORK: Duration = milliseconds(1_500)
+
+-- Less than REQUEST_TIMEOUT once, and more than it twice.
+private SLOW_PART: Duration = milliseconds(700)
+
+private SEND_TIMEOUT: Duration = milliseconds(400)
+
+-- Longer than SEND_TIMEOUT.
+private STOPPED_READING: Duration = milliseconds(800)
+
+-- More than the sockets hold unread, so that a client that stops reading stops the send.
+private LARGE_BYTES: Int = 16_777_216
+
+-- `x`.
+private LARGE_FILL: UInt8 = 120
+
+-- An upload too large to arrive before its response has been sent.
+private UNREAD_BYTES: Int = 1_500_000
+
+private STARTED: String = "started"
+
+-- Longer than RACE_LIMIT, so that only the server's closing ends it.
+private UNTIL_CLOSING: Duration = seconds(120)
+
+private PATIENCE: Duration = seconds(5)
+private RACE_LIMIT: Duration = seconds(60)
+private HANDLERS: Int = 4
+
+-- Rounds of a GET and a POST on one connection.
+private KEPT_ROUNDS: Int = 200
+
+
+-- An `Answer` can be kept, since it is a plain value.
+union Keeping:
+    Keep(Answer)
+    GiveBack
+
+
+service KeptAnswer():
+    workers = 1
+
+    init = func() -> Answer:
+        Whole(text_response("none was kept"))
+
+    on action = func(kept: Answer, action: Keeping) -> ActionStep[Answer, Answer]:
+        match action:
+            Keep(given): Reply(given, given)
+            GiveBack: Reply(kept, kept)
+
+
+pure func text_response(text: String) -> Response:
+    { status = OK, fields = [], body = text.to_bytes() }
+
+
+func echo(request: Request) -> Response:
+    if request.head.method == POST:
+        text_response("echo ${request.body.to_text().get_or("not text")}")
+    else:
+        text_response("hello")
+
+
+func answer(head: RequestHead, exchange: HttpExchange, kept: KeptAnswer) -> Answer:
+    match head.target.path:
+        "/after-work":
+            sleep(LONG_WORK)
+            exchange.answer_whole(echo)
+        "/unread":
+            Whole(text_response("did not read it"))
+        "/twice":
+            -- A handler that forgets its first answer.
+            first_answer = exchange.answer_whole(echo)
+            exchange.answer_whole(echo)
+        "/first-of-two":
+            -- What the handler returns is sent, whatever it made besides.
+            first_answer = exchange.answer_whole(echo)
+            second_answer = exchange.answer_whole(echo)
+            first_answer
+        "/until-closing":
+            started = kept.call(Keep(Whole(text_response(STARTED))))
+            sleep(UNTIL_CLOSING)
+            exchange.answer_whole(echo)
+        "/large":
+            Whole({ status = OK, fields = [], body = from_list(repeat(LARGE_FILL, LARGE_BYTES)) })
+        "/refused-then-answered":
+            refusal = exchange.answer_whole(echo)
+            Whole(text_response("after the refusal"))
+        "/refused-twice":
+            refusal = exchange.answer_whole(echo)
+            exchange.answer_whole(echo)
+        "/inside-itself":
+            exchange.answer_whole(func(request: Request) -> Response:
+                inner = exchange.answer_whole(echo)
+                echo(request)
+            )
+        "/keep":
+            kept
+                .call(Keep(exchange.answer_whole(echo)))
+                .get_or(Whole(text_response("lost")))
+        "/give-back":
+            kept
+                .call(GiveBack)
+                .get_or(Whole(text_response("lost")))
+        _:
+            exchange.answer_whole(echo)
+
+
+func report_rejection(rejection: Rejection, _: IpAddress) -> Void:
+    print("rejected: ${rejection}")
+
+
+private SETTINGS: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+    limits = { DEFAULT_LIMITS | body_bytes = BODY_LIMIT },
+    request_timeout = REQUEST_TIMEOUT,
+    send_timeout = SEND_TIMEOUT,
+    on_rejection = report_rejection
+}
+
+
+-- What a client sends, and then how far it reads before its next step.
+union Wait:
+    -- Until this text has arrived since the step began.
+    Until(String)
+    -- For this long, reading nothing.
+    Pause(Duration)
+    ToEnd
+
+
+func read_to(conn: Connection, wait: Wait, so_far: String) -> String:
+    done = match wait:
+        Until(text): so_far.contains(text)
+        Pause(_): True
+        ToEnd: False
+
+    if done:
+        so_far
+    else:
+        match conn.receive(PATIENCE):
+            Ok(Chunk(data)):
+                conn.read_to(
+                    wait,
+                    (
+                        so_far
+                        + data
+                            .to_text()
+                            .get_or("not text")
+                    )
+                )
+            Ok(EndOfInput):
+                so_far + "<end>"
+            Ok(_):
+                so_far + "<nothing in time>"
+            Err(error):
+                so_far + "<${error}>"
+
+
+-- `text` without its date lines, and with each line end as ` | `.
+pure func shown(text: String) -> String:
+    text
+        .split("\r\n")
+        .filter(pure func(line: String) -> Bool:
+            line
+                .starts_with("date: ")
+                .not()
+        )
+        .join(" | ")
+
+
+-- What `steps` gave, as it came.
+func talk(port: Int, steps: List[(String, Wait)]) -> String:
+    outcome = connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        pure func(error: ConnectError) -> String:
+            "${error}"
+        ,
+        func(conn: Connection) -> Result[String, String]:
+            var received = ""
+
+            for (sent, wait) in steps:
+                outcome = conn.send(sent.to_bytes(), PATIENCE)
+
+                match wait:
+                    Pause(length): sleep(length)
+                    _: received = received + conn.read_to(wait, "")
+
+            Ok(shown(received))
+    )
+
+    match outcome:
+        Ok(text): text
+        Err(text): "failed: ${text}"
+
+
+pure func get(path: String) -> String:
+    "GET ${path} HTTP/1.1\r\nhost: h\r\n\r\n"
+
+
+pure func last_get(path: String) -> String:
+    "GET ${path} HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n"
+
+
+pure func post(path: String, content: String) -> String:
+    "POST ${path} HTTP/1.1\r\nhost: h\r\ncontent-length: ${content.byte_length()}\r\n\r\n${content}"
+
+
+pure func expecting_post(path: String, length: Int) -> String:
+    "POST ${path} HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: ${length}\r\n\r\n"
+
+
+pure func chunked_post(path: String, chunks: String) -> String:
+    "POST ${path} HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n${chunks}"
+
+
+private NO_CONTENT_POST: String = "POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 0\r\n\r\n"
+private LAST_GET: String = last_get("/")
+
+
+-- One connection of many requests, with and without content; the strict run's report
+-- shows that none of them leaks.
+func many_requests(port: Int) -> String:
+    var steps: List[(String, Wait)] = []
+
+    for round in 0..KEPT_ROUNDS:
+        steps = steps
+            .append((get("/"), Until("hello")))
+            .append((post("/", "${round}"), Until("echo ${round}")))
+
+    text = talk(port, steps.append((LAST_GET, ToEnd)))
+
+    "${text.split("200 OK").length() - 1} answered"
+
+
+-- One deadline is for the head and the content, each of which alone is in time. Only
+-- whether it was answered is told: a busy machine can reset the connection or not.
+func slow_request(port: Int) -> String:
+    text = talk(port, [
+        ("POST / HTTP/1.1\r\nhost: h\r\n", Pause(SLOW_PART)),
+        ("content-length: 5\r\n\r\n", Pause(SLOW_PART)),
+        ("hello" + LAST_GET, ToEnd)
+    ])
+
+    if text.contains("200 OK"):
+        "answered"
+    else:
+        "not answered"
+
+
+-- The server gives up on the response part way. Its head has come first, so the pause is
+-- longer than what the server still waits; the request behind must not be answered in the
+-- middle of the content.
+func stopped_reading(port: Int) -> String:
+    text = talk(port, [
+        (get("/large"), Until("\r\n\r\n")),
+        (LAST_GET, Pause(STOPPED_READING)),
+        ("", ToEnd)
+    ])
+
+    sent = if text.byte_length() < LARGE_BYTES:
+        "part"
+    else:
+        "all"
+
+    "${sent} of ${text.split("HTTP/1.1 ").length() - 1} response, ended ${text.ends_with("<end>")}"
+
+
+-- Wins its race once the handler of `/until-closing` has started.
+func handler_started(kept: KeptAnswer) -> Void:
+    while True:
+        match (
+            kept
+                .call(GiveBack)
+                .get_or(Whole(text_response("")))
+        ):
+            Whole(response):
+                if response.body == STARTED.to_bytes():
+                    break
+            _:
+                void
+
+        sleep(milliseconds(1))
+
+    void
+
+
+-- The client connects and asks before the server starts, and reads once it has closed.
+func closed_during_a_handler(listener: Listener, kept: KeptAnswer) -> String:
+    outcome = connection(
+        LOOPBACK_IPV4,
+        listener.local_port(),
+        PATIENCE,
+        pure func(error: ConnectError) -> String:
+            "${error}"
+        ,
+        func(conn: Connection) -> Result[String, String]:
+            asked = conn.send((get("/until-closing") + LAST_GET).to_bytes(), PATIENCE)
+
+            served: First[Void] = first:
+                timeout(RACE_LIMIT)
+
+                listener.serve_http_streamed(
+                    HANDLERS,
+                    SETTINGS,
+                    func(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+                        answer(head, exchange, kept)
+                )
+
+                handler_started(kept)
+
+            Ok(shown(conn.read_to(ToEnd, "")))
+    )
+
+    match outcome:
+        Ok(text): text
+        Err(text): "failed: ${text}"
+
+
+func ask_all(port: Int) -> Void:
+    print("get: ${talk(port, [(LAST_GET, ToEnd)])}")
+
+    print(
+        "pipelined: ${talk(port, [(post("/", "a") + get("/") + post("/", "b") + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "content in chunks, sent apart: ${talk(port, [(chunked_post("/", ""), Until("")), ("2\r\nab\r\n", Until("")), ("1\r\nc\r\n0\r\n\r\n" + LAST_GET, ToEnd)])}"
+    )
+
+    -- The client waits for the 100, which the handler asks for only after its work.
+    print(
+        "work longer than the timeout: ${talk(port, [(expecting_post("/after-work", 5), Until("100 Continue\r\n\r\n")), ("after" + LAST_GET, ToEnd)])}"
+    )
+
+    print("content never sent: ${talk(port, [(expecting_post("/", 5), ToEnd)])}")
+    print("slow head, then slow content: ${slow_request(port)}")
+
+    print(
+        "unread content: ${talk(port, [(expecting_post("/unread", LAST_GET.byte_length()) + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "a large upload, unread: ${talk(port, [(post("/unread", repeat("x", UNREAD_BYTES).join("")), ToEnd)])}"
+    )
+
+    print("no content to leave unread: ${talk(port, [(get("/unread") + LAST_GET, ToEnd)])}")
+
+    print("length over the limit: ${talk(port, [(expecting_post("/", BODY_LIMIT + 1), ToEnd)])}")
+    print("length at the limit: ${talk(port, [(post("/", "0123456789abcdef") + LAST_GET, ToEnd)])}")
+
+    print(
+        "chunks over the limit: ${talk(port, [(chunked_post("/", "11\r\n0123456789abcdefg\r\n0\r\n\r\n") + LAST_GET, ToEnd)])}"
+    )
+
+    print("a second answer: ${talk(port, [(post("/twice", "a") + LAST_GET, ToEnd)])}")
+
+    print(
+        "the first of two answers: ${talk(port, [(post("/first-of-two", "a") + LAST_GET, ToEnd)])}"
+    )
+
+    print("a second answer to a GET: ${talk(port, [(get("/twice") + LAST_GET, ToEnd)])}")
+
+    print(
+        "an answer inside an answer: ${talk(port, [(post("/inside-itself", "a") + LAST_GET, ToEnd)])}"
+    )
+
+    over = "0123456789abcdefg"
+
+    print(
+        "an answer after a refusal: ${talk(port, [(post("/refused-then-answered", over) + LAST_GET, ToEnd)])}"
+    )
+
+    print("a second refusal: ${talk(port, [(post("/refused-twice", over) + LAST_GET, ToEnd)])}")
+
+    print("an answer to keep: ${talk(port, [(post("/keep", over), ToEnd)])}")
+
+    print(
+        "an answer kept for later: ${talk(port, [(get("/") + get("/give-back") + LAST_GET, ToEnd)])}"
+    )
+
+    print("and with content: ${talk(port, [(post("/give-back", "a") + LAST_GET, ToEnd)])}")
+
+    print("content-length 0, the next whole: ${talk(port, [(NO_CONTENT_POST + LAST_GET, ToEnd)])}")
+
+    print(
+        "content-length 0, the next split: ${talk(port, [(NO_CONTENT_POST + "GET / HTTP/1.1\r\nho", Until("echo ")), ("st: h\r\nconnection: close\r\n\r\n", ToEnd)])}"
+    )
+
+    print(
+        "a malformed head after a kept response: ${talk(port, [(get("/"), Until("hello")), ("GARBAGE\r\n\r\n", ToEnd)])}"
+    )
+
+    print(
+        "a malformed head behind content: ${talk(port, [(post("/", "a") + "GARBAGE\r\n\r\n", ToEnd)])}"
+    )
+
+    print("many requests: ${many_requests(port)}")
+    print("a client that stops reading: ${stopped_reading(port)}")
+
+
+func serve_and_ask(listener: Listener) -> Result[Void, String]:
+    port = listener.local_port()
+
+    KeptAnswer.start(func(kept: KeptAnswer) -> Result[Void, String]:
+        outcome: First[Void] = first:
+            timeout(RACE_LIMIT)
+
+            listener.serve_http_streamed(
+                HANDLERS,
+                SETTINGS,
+                func(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+                    answer(head, exchange, kept)
+            )
+
+            ask_all(port)
+
+        match outcome:
+            Finished(_):
+                Ok(print("closing during a handler: ${closed_during_a_handler(listener, kept)}"))
+            Timeout:
+                Err("timed out")
+    )
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+func main() -> Int:
+    allow Network, Console, Clock:
+        refused = serve_http_streamed_at(
+            LOOPBACK_IPV4,
+            0,
+            HANDLERS,
+            SETTINGS,
+            func(_: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+                exchange.answer_whole(echo)
+        )
+
+        match refused:
+            Ok(_): print("listened on port 0")
+            Err(error): print("port 0: ${error}")
+
+        match listener_on_any_port(LOOPBACK_IPV4, listen_text, serve_and_ask):
+            Ok(_):
+                0
+            Err(text):
+                print("failed: ${text}")
+                1

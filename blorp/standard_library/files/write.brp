@@ -1,0 +1,241 @@
+---
+Writing a file, as text or as bytes, with one error type for every way it can
+fail.
+
+`write_text` and `write_bytes` replace a whole file; `atomic_writer` and
+`write_all` replace it piece by piece; `append_text` and `append_bytes` add to
+its end.
+---
+-- A native reports a failure as an Int code, which the decoder below turns into
+-- the error union of every operation of this module.
+import:
+    _base: Int, UInt8, String, Void, List, Option(Some), Result(Ok, Err), Stringable
+    _native_errors: NativeErrorKind, native_error_kind, other_os_number
+    bytes: Bytes, to_list
+    int64: Int methods
+    path: Path
+
+
+---
+Why a file could not be written.
+
+`AlreadyExists` and `DirectoryNotEmpty` can only occur if another process swaps
+a directory into place concurrently.
+---
+fixed union WriteError:
+    NotFound
+    PermissionDenied
+    AlreadyExists
+    NotADirectory
+    IsADirectory
+    DirectoryNotEmpty
+    NotARegularFile
+    ReadOnlyFilesystem
+    -- ENOSPC and EDQUOT.
+    NoSpace
+    -- EFBIG and EOVERFLOW.
+    FileTooLarge
+    -- Any other errno, such as ELOOP, ENAMETOOLONG, EBUSY or ETXTBSY.
+    OtherOs(Int)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as _native_errors does.
+pure func decode_write_error(code: Int) -> WriteError:
+    match native_error_kind(code):
+        Some(NativeErrorKind.NotFound): NotFound
+        Some(NativeErrorKind.PermissionDenied): PermissionDenied
+        Some(NativeErrorKind.AlreadyExists): AlreadyExists
+        Some(NativeErrorKind.NotADirectory): NotADirectory
+        Some(NativeErrorKind.IsADirectory): IsADirectory
+        Some(NativeErrorKind.DirectoryNotEmpty): DirectoryNotEmpty
+        Some(NativeErrorKind.NotARegularFile): NotARegularFile
+        Some(NativeErrorKind.ReadOnlyFilesystem): ReadOnlyFilesystem
+        Some(NativeErrorKind.NoSpace): NoSpace
+        Some(NativeErrorKind.FileTooLarge): FileTooLarge
+        _: OtherOs(other_os_number(code))
+
+
+implements Stringable for WriteError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotFound: "no such file"
+            PermissionDenied: "permission denied"
+            AlreadyExists: "already exists"
+            NotADirectory: "not a directory"
+            IsADirectory: "is a directory"
+            DirectoryNotEmpty: "directory not empty"
+            NotARegularFile: "not a regular file"
+            ReadOnlyFilesystem: "read-only file system"
+            NoSpace: "no space left on device"
+            FileTooLarge: "file too large"
+            OtherOs(number): "operating system error ${number}"
+
+
+private func native_write_text(path: String, text: String) -> Result[Void, Int]:
+    builtin("fs.write_text")
+
+
+---
+Atomically replaces `path` with UTF-8 `text` by writing a sibling temporary file,
+flushing, and renaming into place, so readers see the old contents or the new,
+never a mix, even after a crash.
+
+A symlink is written through and stays a symlink; a dangling symlink fails with
+`NotFound` without creating anything. New files use mode `0666` masked by umask,
+and replaced files preserve their mode (and owner/group where permitted). An
+`Err` before the rename leaves the target unchanged; an `Err` after it (from
+directory flush, e.g., on an unreadable parent directory) means the target holds
+either the old contents or the new. Trailing `/` paths fail rather than
+replacing directories.
+
+Limits: sibling creation requires write permission on the parent directory, and
+a crash can leave a hidden `.blorp-tmp-*` file there; hard links to the old file
+retain old contents; extended attributes and ACLs are not copied; a symlink
+re-pointed between resolution and rename is not detected; and writing past
+`RLIMIT_FSIZE` raises `SIGXFSZ` (ending the process unless ignored).
+---
+func write_text(path: Path, text: String) -> Result[Void, WriteError]:
+    guarded by FileWrite(path) else WriteError.PermissionDenied
+
+    path
+        .to_string()
+        .native_write_text(text)
+        .map_err(decode_write_error)
+
+
+private func native_write_bytes(path: String, data: List[UInt8]) -> Result[Void, Int]:
+    builtin("fs.write_bytes")
+
+
+---
+Atomically replaces `path` with raw `data` (including NUL bytes), using the
+same atomicity, permissions, limits, and errors as `write_text`.
+---
+func write_bytes(path: Path, data: Bytes) -> Result[Void, WriteError]:
+    guarded by FileWrite(path) else WriteError.PermissionDenied
+
+    path
+        .to_string()
+        .native_write_bytes(data.to_list())
+        .map_err(decode_write_error)
+
+
+private func native_append_text(path: String, text: String) -> Result[Void, Int]:
+    builtin("fs.append_text")
+
+
+---
+Adds UTF-8 `text` to the end of the file at `path`, creating the file if it does
+not exist.
+
+The file is changed in place, so it keeps its inode, mode, attributes and hard
+links, although the kernel may clear set-id bits on a write by a process that is
+not the owner. A symlink is written through; a dangling one fails with `NotFound`
+without creating anything. A new file gets mode `0666` masked by umask, and
+empty `text` still creates a missing file. Only a regular file is appended to.
+
+The data is not flushed to stable storage, nor is the parent directory when the
+file is created. An append is not atomic: a reader or a crash can see part of
+the data, and an `Err` can leave some or all of the data at the end of the file,
+so a retry may repeat it. The bytes of two appends running at once can
+interleave when either takes more than one write.
+---
+func append_text(path: Path, text: String) -> Result[Void, WriteError]:
+    guarded by FileWrite(path) else WriteError.PermissionDenied
+
+    path
+        .to_string()
+        .native_append_text(text)
+        .map_err(decode_write_error)
+
+
+private func native_append_bytes(path: String, data: List[UInt8]) -> Result[Void, Int]:
+    builtin("fs.append_bytes")
+
+
+---
+Adds raw `data` (including NUL bytes) to the end of the file at `path`, with the
+same rules, limits, and errors as `append_text`.
+---
+func append_bytes(path: Path, data: Bytes) -> Result[Void, WriteError]:
+    guarded by FileWrite(path) else WriteError.PermissionDenied
+
+    path
+        .to_string()
+        .native_append_bytes(data.to_list())
+        .map_err(decode_write_error)
+
+
+---
+A scoped synchronous handle for an atomic file replacement transaction lent by
+`atomic_writer`.
+---
+resource union Writer:
+    private Underlying(Int)
+
+
+private func native_writer_begin(path: String) -> Result[Int, Int]:
+    builtin("fs.writer_begin")
+
+
+private func native_writer_write_all(handle: Int, data: List[UInt8]) -> Result[Void, Int]:
+    builtin("fs.writer_write_all")
+
+
+private func native_writer_finish(handle: Int) -> Result[Void, Int]:
+    builtin("fs.writer_finish")
+
+
+private func native_writer_discard(handle: Int) -> Result[Void, Int]:
+    builtin("fs.writer_discard")
+
+
+---
+Opens an atomic file replacement transaction for `path` under `write_text`'s
+rules and lends a scoped `Writer` to `body`.
+
+Publishes on `Ok` only if every write, file flush, and close succeeded; a
+directory flush error can still follow the rename after output was published.
+Any caught write failure is sticky and prevents publication. Discards all
+temporary output on `Err`, with the body's error taking precedence over cleanup
+errors.
+---
+@with_compatible
+func atomic_writer(
+    path: Path,
+    on_error: pure (WriteError) -> e,
+    body: scoped (Writer) -> Result[t, e]
+) -> Result[t, e]:
+    guarded by FileWrite(path) else on_error(WriteError.PermissionDenied)
+
+    handle ?= path
+        .to_string()
+        .native_writer_begin()
+        .map_err(decode_write_error)
+        .map_err(on_error)
+
+    outcome = body(Writer.Underlying(handle))
+
+    match outcome:
+        Ok(value):
+            match native_writer_finish(handle):
+                Ok(_): Ok(value)
+                Err(code): Err(on_error(decode_write_error(code)))
+        Err(error):
+            discarded = native_writer_discard(handle)
+            Err(error)
+
+
+---
+Writes all bytes of `data` to `writer` before returning.
+
+Empty data succeeds on a healthy writer. The first write failure is sticky for
+the remainder of the scope, including later empty writes, so catching it cannot
+publish partial output.
+---
+func write_all(writer: Writer, data: Bytes) -> Result[Void, WriteError]:
+    match writer:
+        Writer.Underlying(handle):
+            native_writer_write_all(handle, data.to_list()).map_err(decode_write_error)

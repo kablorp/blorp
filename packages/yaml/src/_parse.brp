@@ -1,0 +1,941 @@
+-- YAML 1.2.2 parser (Token stream -> Serialization RawDocument/RawNode tree).
+-- Internal module of the `yaml` package. Uses a reusable heap frame stack
+-- `(frames, sp)` with O(1) push/pop/in-place updates and exact depth == `sp`
+-- (including flow single-pair mappings as their own stacked frame) so
+-- MAX_NESTING_DEPTH (512) uses O(1) native stack even under `-O0 -fsanitize=address`.
+import:
+    ./_scan:
+        ScalarStyle(Plain),
+        ScanError,
+        ScanErrorKind(
+            ExpectedFlowDelimiter,
+            ExpectedValue,
+            InvalidAnchor,
+            InvalidDirective,
+            InvalidTag
+        ),
+        Scanner,
+        TagToken,
+        Token,
+        TokenKind(
+            Anchor,
+            BlockEnd,
+            BlockEntry,
+            BlockMappingStart,
+            BlockSequenceStart,
+            DocumentEnd,
+            DocumentStart,
+            FlowEntry,
+            FlowMappingEnd,
+            FlowMappingStart,
+            FlowSequenceEnd,
+            FlowSequenceStart,
+            Key,
+            ReservedDirective,
+            StreamEnd,
+            StreamStart,
+            Tag,
+            TagDirective,
+            Value,
+            YamlDirective
+        ),
+        new_scanner,
+        next_token,
+        peek_token
+
+
+fixed union RawErrorKind:
+    Scan(ScanErrorKind)
+    ExpectedDocumentStart
+    DuplicateNodeProperty
+    MultipleDocuments
+    TrailingData
+    TooDeep
+
+
+fixed record RawError {
+    offset: Int,
+    kind: RawErrorKind
+}
+
+
+union RawTag:
+    ImplicitPlain
+    NonSpecific
+    Resolved(String)
+
+
+union RawNodeKind:
+    Scalar(String)
+    Sequence(List[RawNode])
+    Mapping(List[(RawNode, RawNode)])
+    Alias(String)
+
+
+record RawNode {
+    offset: Int,
+    anchor: Option[String],
+    tag: RawTag,
+    kind: RawNodeKind
+}
+
+
+record RawDocument {
+    offset: Int,
+    root: RawNode
+}
+
+
+private record Parser {
+    scanner: Scanner,
+    tag_handles: Dict[String, String],
+    max_depth: Int
+}
+
+
+private record NodeMeta {
+    offset: Int,
+    anchor: Option[String],
+    tag: RawTag
+}
+
+
+-- Each live frame in `frames[0..sp]` represents exactly one active container
+-- nesting level, so `sp` is always the exact container depth (flow single-pair
+-- mappings stack `FlowPairKey`/`FlowPairVal` on top of their enclosing `FlowSeq`).
+private union ParseFrame:
+    EmptySlot
+    BlockSeq(NodeMeta, Bool, List[RawNode])
+    BlockMap(NodeMeta, List[(RawNode, RawNode)])
+    BlockMapKey(NodeMeta, List[(RawNode, RawNode)])
+    BlockMapVal(NodeMeta, List[(RawNode, RawNode)], RawNode)
+    FlowSeq(NodeMeta, Bool, List[RawNode])
+    FlowPairKey
+    FlowPairVal(RawNode)
+    FlowMap(NodeMeta, Bool, List[(RawNode, RawNode)])
+    FlowMapKey(NodeMeta, List[(RawNode, RawNode)])
+    FlowMapVal(NodeMeta, List[(RawNode, RawNode)], RawNode)
+
+
+private union FrameAction:
+    NoPush(ParseStep)
+    Push1(ParseFrame, ParseStep)
+    Push2(ParseFrame, ParseFrame, ParseStep)
+
+
+private union ParseStep:
+    NeedNode(Bool)
+    StepContainer
+    Complete(RawNode)
+
+
+private CORE_TAG_PREFIX: String = "tag:yaml.org,2002:"
+
+
+private pure func default_tag_handles() -> Dict[String, String]:
+    { "!" => "!", "!!" => CORE_TAG_PREFIX }
+
+
+private pure func fail_raw(offset: Int, kind: RawErrorKind) -> Result[t, RawError]:
+    Err({ offset = offset, kind = kind })
+
+
+private pure func peek(parser: Parser) -> Result[(Parser, Token), RawError]:
+    match peek_token(parser.scanner):
+        Ok((s, tok)): Ok(({ parser | scanner = s }, tok))
+        Err(err): Err({ offset = err.offset, kind = RawErrorKind.Scan(err.kind) })
+
+
+private pure func consume(parser: Parser) -> Result[Parser, RawError]:
+    match next_token(parser.scanner):
+        Ok((s, _)): Ok({ parser | scanner = s })
+        Err(err): Err({ offset = err.offset, kind = RawErrorKind.Scan(err.kind) })
+
+
+private pure func empty_scalar_node(offset: Int) -> RawNode:
+    { offset = offset, anchor = None, tag = ImplicitPlain, kind = RawNodeKind.Scalar("") }
+
+
+private pure func single_pair_node(key: RawNode, val: RawNode) -> RawNode:
+    {
+        offset = key.offset,
+        anchor = None,
+        tag = NonSpecific,
+        kind = RawNodeKind.Mapping([(key, val)])
+    }
+
+
+private pure func finish_node(meta: NodeMeta, kind: RawNodeKind) -> RawNode:
+    { offset = meta.offset, anchor = meta.anchor, tag = meta.tag, kind = kind }
+
+
+private pure func is_directive(kind: TokenKind) -> Bool:
+    match kind:
+        YamlDirective(_, _) | TagDirective(_, _) | ReservedDirective(_): True
+        _: False
+
+
+private pure func is_empty_node_boundary(kind: TokenKind) -> Bool:
+    match kind:
+        BlockEnd | BlockEntry | Key | Value | FlowEntry | FlowSequenceEnd | FlowMappingEnd | DocumentStart | DocumentEnd | StreamEnd:
+            True
+        _:
+            False
+
+
+private pure func resolve_tag_token(
+    handles: Dict[String, String],
+    tag_tok: TagToken,
+    offset: Int
+) -> Result[RawTag, RawError]:
+    match tag_tok:
+        TagToken.NonSpecific:
+            Ok(RawTag.NonSpecific)
+        TagToken.Verbatim(uri):
+            Ok(RawTag.Resolved(uri))
+        TagToken.Shorthand(handle, suffix):
+            match handles.get(handle):
+                Some(prefix): Ok(RawTag.Resolved(prefix + suffix))
+                None: fail_raw(offset, RawErrorKind.Scan(InvalidTag))
+
+
+private record NodeProperties {
+    offset: Int,
+    anchor: Option[String],
+    tag: Option[RawTag],
+    present: Bool
+}
+
+
+private pure func parse_properties(parser: Parser) -> Result[(Parser, NodeProperties), RawError]:
+    var p = parser
+    var props: NodeProperties = { offset = -1, anchor = None, tag = None, present = False }
+    var failure: Option[RawError] = None
+
+    while True:
+        match peek(p):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok((p1, tok)):
+                p = p1
+
+                match tok.kind:
+                    Anchor(name):
+                        if props.anchor.is_some():
+                            failure = Some({ offset = tok.offset, kind = DuplicateNodeProperty })
+                            break
+
+                        match consume(p):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(p2):
+                                p = p2
+
+                                off = if props.present:
+                                    props.offset
+                                else:
+                                    tok.offset
+
+                                props = { props |
+                                    offset = off,
+                                    anchor = Some(name),
+                                    present = True
+                                }
+                    Tag(tag_tok):
+                        if props.tag.is_some():
+                            failure = Some({ offset = tok.offset, kind = DuplicateNodeProperty })
+                            break
+
+                        match resolve_tag_token(p.tag_handles, tag_tok, tok.offset):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(resolved):
+                                match consume(p):
+                                    Err(err):
+                                        failure = Some(err)
+                                        break
+                                    Ok(p2):
+                                        p = p2
+
+                                        off = if props.present:
+                                            props.offset
+                                        else:
+                                            tok.offset
+
+                                        props = { props |
+                                            offset = off,
+                                            tag = Some(resolved),
+                                            present = True
+                                        }
+                    _:
+                        break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok((p, props))
+
+
+private pure func check_value_colon(parser: Parser) -> Result[(Parser, Option[Int]), RawError]:
+    peeked ?= peek(parser)
+    (p1, tok) = peeked
+
+    match tok.kind:
+        Value:
+            match consume(p1):
+                Ok(p2): Ok((p2, None))
+                Err(err): Err(err)
+        _:
+            Ok((p1, Some(tok.offset)))
+
+
+private pure func is_flow_end(kind: TokenKind, end_is_map: Bool) -> Bool:
+    match kind:
+        FlowMappingEnd: end_is_map
+        FlowSequenceEnd: end_is_map.not()
+        _: False
+
+
+private pure func consume_flow_comma(
+    parser: Parser,
+    end_is_map: Bool
+) -> Result[(Parser, Bool), RawError]:
+    p2 ?= consume(parser)
+    after ?= peek(p2)
+    (p3, after_tok) = after
+
+    if is_flow_end(after_tok.kind, end_is_map):
+        match consume(p3):
+            Ok(p4): Ok((p4, True))
+            Err(err): Err(err)
+    else:
+        Ok((p3, False))
+
+
+private pure func step_flow_delimiter(
+    parser: Parser,
+    first: Bool,
+    end_is_map: Bool
+) -> Result[(Parser, Bool), RawError]:
+    peeked ?= peek(parser)
+    (p1, tok) = peeked
+
+    if is_flow_end(tok.kind, end_is_map):
+        match consume(p1):
+            Ok(p2): Ok((p2, True))
+            Err(err): Err(err)
+    else if first:
+        Ok((p1, False))
+    else:
+        match tok.kind:
+            FlowEntry: consume_flow_comma(p1, end_is_map)
+            _: fail_raw(tok.offset, RawErrorKind.Scan(ExpectedFlowDelimiter))
+
+
+private pure func step_need_node(
+    parser: Parser,
+    depth: Int,
+    allow_indentless: Bool
+) -> Result[(Parser, FrameAction), RawError]:
+    props_res ?= parse_properties(parser)
+    (p1, props) = props_res
+    peeked ?= peek(p1)
+    (p2, tok) = peeked
+
+    node_offset = if props.present:
+        props.offset
+    else:
+        tok.offset
+
+    meta: NodeMeta = {
+        offset = node_offset,
+        anchor = props.anchor,
+        tag = props.tag.get_or(NonSpecific)
+    }
+
+    match tok.kind:
+        TokenKind.Alias(name):
+            if props.present:
+                fail_raw(tok.offset, RawErrorKind.Scan(InvalidAnchor))
+            else:
+                match consume(p2):
+                    Err(err):
+                        Err(err)
+                    Ok(p3):
+                        node: RawNode = {
+                            offset = tok.offset,
+                            anchor = None,
+                            tag = NonSpecific,
+                            kind = RawNodeKind.Alias(name)
+                        }
+
+                        Ok((p3, NoPush(Complete(node))))
+        TokenKind.Scalar(style, text):
+            match consume(p2):
+                Err(err):
+                    Err(err)
+                Ok(p3):
+                    eff_tag = match props.tag:
+                        Some(explicit):
+                            explicit
+                        None:
+                            match style:
+                                Plain: RawTag.ImplicitPlain
+                                _: RawTag.NonSpecific
+
+                    node: RawNode = {
+                        offset = node_offset,
+                        anchor = props.anchor,
+                        tag = eff_tag,
+                        kind = RawNodeKind.Scalar(text)
+                    }
+
+                    Ok((p3, NoPush(Complete(node))))
+        BlockSequenceStart | BlockMappingStart | FlowSequenceStart | FlowMappingStart:
+            if depth + 1 > p2.max_depth:
+                fail_raw(tok.offset, TooDeep)
+            else:
+                match consume(p2):
+                    Err(err):
+                        Err(err)
+                    Ok(p3):
+                        frame: ParseFrame = match tok.kind:
+                            BlockSequenceStart: BlockSeq(meta, False, [])
+                            BlockMappingStart: BlockMap(meta, [])
+                            FlowSequenceStart: FlowSeq(meta, True, [])
+                            _: FlowMap(meta, True, [])
+
+                        Ok((p3, Push1(frame, StepContainer)))
+        BlockEntry:
+            if allow_indentless.not():
+                empty: RawNode = {
+                    offset = node_offset,
+                    anchor = props.anchor,
+                    tag = props.tag.get_or(ImplicitPlain),
+                    kind = RawNodeKind.Scalar("")
+                }
+
+                Ok((p2, NoPush(Complete(empty))))
+            else if depth + 1 > p2.max_depth:
+                fail_raw(tok.offset, TooDeep)
+            else:
+                Ok((p2, Push1(BlockSeq(meta, True, []), StepContainer)))
+        _:
+            if is_empty_node_boundary(tok.kind):
+                empty: RawNode = {
+                    offset = node_offset,
+                    anchor = props.anchor,
+                    tag = props.tag.get_or(ImplicitPlain),
+                    kind = RawNodeKind.Scalar("")
+                }
+
+                Ok((p2, NoPush(Complete(empty))))
+            else:
+                fail_raw(tok.offset, RawErrorKind.Scan(ExpectedValue))
+
+
+private pure func step_block_seq(
+    parser: Parser,
+    meta: NodeMeta,
+    indentless: Bool,
+    items: List[RawNode]
+) -> Result[(Parser, FrameAction), RawError]:
+    peeked ?= peek(parser)
+    (p1, tok) = peeked
+
+    match tok.kind:
+        BlockEntry:
+            match consume(p1):
+                Err(err): Err(err)
+                Ok(p2): Ok((p2, Push1(BlockSeq(meta, indentless, items), NeedNode(False))))
+        BlockEnd:
+            if indentless:
+                Ok((p1, NoPush(Complete(finish_node(meta, RawNodeKind.Sequence(items))))))
+            else:
+                match consume(p1):
+                    Err(err):
+                        Err(err)
+                    Ok(p2):
+                        Ok((p2, NoPush(Complete(finish_node(meta, RawNodeKind.Sequence(items))))))
+        _:
+            if indentless:
+                Ok((p1, NoPush(Complete(finish_node(meta, RawNodeKind.Sequence(items))))))
+            else:
+                fail_raw(tok.offset, RawErrorKind.Scan(ExpectedValue))
+
+
+private pure func step_block_map(
+    parser: Parser,
+    meta: NodeMeta,
+    entries: List[(RawNode, RawNode)]
+) -> Result[(Parser, FrameAction), RawError]:
+    peeked ?= peek(parser)
+    (p1, tok) = peeked
+
+    match tok.kind:
+        BlockEnd:
+            match consume(p1):
+                Err(err): Err(err)
+                Ok(p2): Ok((p2, NoPush(Complete(finish_node(meta, RawNodeKind.Mapping(entries))))))
+        Key:
+            match consume(p1):
+                Err(err): Err(err)
+                Ok(p2): Ok((p2, Push1(BlockMapKey(meta, entries), NeedNode(True))))
+        Value:
+            match consume(p1):
+                Err(err):
+                    Err(err)
+                Ok(p2):
+                    frame: ParseFrame = BlockMapVal(meta, entries, empty_scalar_node(tok.offset))
+                    Ok((p2, Push1(frame, NeedNode(True))))
+        _:
+            fail_raw(tok.offset, RawErrorKind.Scan(ExpectedValue))
+
+
+private pure func step_flow_seq(
+    parser: Parser,
+    rest_depth: Int,
+    meta: NodeMeta,
+    first: Bool,
+    items: List[RawNode]
+) -> Result[(Parser, FrameAction), RawError]:
+    delim ?= step_flow_delimiter(parser, first, False)
+    (p1, ended) = delim
+
+    if ended:
+        Ok((p1, NoPush(Complete(finish_node(meta, RawNodeKind.Sequence(items))))))
+    else:
+        match peek(p1):
+            Err(err):
+                Err(err)
+            Ok((p2, tok)):
+                match tok.kind:
+                    FlowEntry:
+                        fail_raw(tok.offset, RawErrorKind.Scan(ExpectedValue))
+                    FlowMappingEnd | BlockEnd | DocumentStart | DocumentEnd | StreamEnd:
+                        fail_raw(tok.offset, RawErrorKind.Scan(ExpectedFlowDelimiter))
+                    Key:
+                        -- Single-pair mapping adds a second stacked frame on top of `FlowSeq`.
+                        if rest_depth + 2 > p2.max_depth:
+                            fail_raw(tok.offset, TooDeep)
+                        else:
+                            match consume(p2):
+                                Err(err):
+                                    Err(err)
+                                Ok(p3):
+                                    Ok(
+                                        (
+                                            p3,
+                                            Push2(
+                                                FlowSeq(meta, False, items),
+                                                FlowPairKey,
+                                                NeedNode(False)
+                                            )
+                                        )
+                                    )
+                    Value:
+                        if rest_depth + 2 > p2.max_depth:
+                            fail_raw(tok.offset, TooDeep)
+                        else:
+                            match consume(p2):
+                                Err(err):
+                                    Err(err)
+                                Ok(p3):
+                                    Ok(
+                                        (
+                                            p3,
+                                            Push2(
+                                                FlowSeq(meta, False, items),
+                                                FlowPairVal(empty_scalar_node(tok.offset)),
+                                                NeedNode(False)
+                                            )
+                                        )
+                                    )
+                    _:
+                        Ok((p2, Push1(FlowSeq(meta, False, items), NeedNode(False))))
+
+
+private pure func step_flow_map(
+    parser: Parser,
+    meta: NodeMeta,
+    first: Bool,
+    entries: List[(RawNode, RawNode)]
+) -> Result[(Parser, FrameAction), RawError]:
+    delim ?= step_flow_delimiter(parser, first, True)
+    (p1, ended) = delim
+
+    if ended:
+        Ok((p1, NoPush(Complete(finish_node(meta, RawNodeKind.Mapping(entries))))))
+    else:
+        match peek(p1):
+            Err(err):
+                Err(err)
+            Ok((p2, tok)):
+                match tok.kind:
+                    FlowEntry:
+                        fail_raw(tok.offset, RawErrorKind.Scan(ExpectedValue))
+                    FlowSequenceEnd | BlockEnd | DocumentStart | DocumentEnd | StreamEnd:
+                        fail_raw(tok.offset, RawErrorKind.Scan(ExpectedFlowDelimiter))
+                    Value:
+                        match consume(p2):
+                            Err(err):
+                                Err(err)
+                            Ok(p3):
+                                frame: ParseFrame = FlowMapVal(
+                                    meta,
+                                    entries,
+                                    empty_scalar_node(tok.offset)
+                                )
+
+                                Ok((p3, Push1(frame, NeedNode(False))))
+                    Key:
+                        match consume(p2):
+                            Err(err): Err(err)
+                            Ok(p3): Ok((p3, Push1(FlowMapKey(meta, entries), NeedNode(False))))
+                    _:
+                        Ok((p2, Push1(FlowMapKey(meta, entries), NeedNode(False))))
+
+
+private pure func step_complete(
+    parser: Parser,
+    frame: ParseFrame,
+    node: RawNode
+) -> Result[(Parser, FrameAction), RawError]:
+    match frame:
+        BlockSeq(meta, indentless, items):
+            Ok((parser, Push1(BlockSeq(meta, indentless, items.append(node)), StepContainer)))
+        BlockMapKey(meta, entries):
+            match check_value_colon(parser):
+                Err(err):
+                    Err(err)
+                Ok((p2, Some(off))):
+                    updated = entries.append((node, empty_scalar_node(off)))
+                    Ok((p2, Push1(BlockMap(meta, updated), StepContainer)))
+                Ok((p2, None)):
+                    Ok((p2, Push1(BlockMapVal(meta, entries, node), NeedNode(True))))
+        BlockMapVal(meta, entries, key):
+            Ok((parser, Push1(BlockMap(meta, entries.append((key, node))), StepContainer)))
+        FlowSeq(meta, _, items):
+            Ok((parser, Push1(FlowSeq(meta, False, items.append(node)), StepContainer)))
+        FlowPairKey:
+            match check_value_colon(parser):
+                Err(err):
+                    Err(err)
+                Ok((p2, Some(off))):
+                    Ok((p2, NoPush(Complete(single_pair_node(node, empty_scalar_node(off))))))
+                Ok((p2, None)):
+                    Ok((p2, Push1(FlowPairVal(node), NeedNode(False))))
+        FlowPairVal(key):
+            Ok((parser, NoPush(Complete(single_pair_node(key, node)))))
+        FlowMapKey(meta, entries):
+            match check_value_colon(parser):
+                Err(err):
+                    Err(err)
+                Ok((p2, Some(off))):
+                    updated = entries.append((node, empty_scalar_node(off)))
+                    Ok((p2, Push1(FlowMap(meta, False, updated), StepContainer)))
+                Ok((p2, None)):
+                    Ok((p2, Push1(FlowMapVal(meta, entries, node), NeedNode(False))))
+        FlowMapVal(meta, entries, key):
+            Ok((parser, Push1(FlowMap(meta, False, entries.append((key, node))), StepContainer)))
+        _:
+            fail_raw(node.offset, RawErrorKind.Scan(ExpectedValue))
+
+
+private pure func parse_root_node(parser: Parser) -> Result[(Parser, RawNode), RawError]:
+    var p = parser
+    var frames: List[ParseFrame] = []
+    var sp = 0
+    var step: ParseStep = NeedNode(False)
+    var done: Option[RawNode] = None
+    var failure: Option[RawError] = None
+
+    while True:
+        var action_res: Result[(Parser, FrameAction), RawError] = fail_raw(
+            0,
+            RawErrorKind.Scan(ExpectedValue)
+        )
+
+        var finished = False
+
+        match step:
+            NeedNode(allow_indentless):
+                action_res = step_need_node(p, sp, allow_indentless)
+            StepContainer:
+                if sp == 0:
+                    action_res = fail_raw(0, RawErrorKind.Scan(ExpectedValue))
+                else:
+                    sp = sp - 1
+                    top = frames.get(sp)
+                    frames = frames.set(sp, EmptySlot)
+
+                    action_res = match top:
+                        Some(BlockSeq(meta, indentless, items)):
+                            step_block_seq(p, meta, indentless, items)
+                        Some(BlockMap(meta, entries)):
+                            step_block_map(p, meta, entries)
+                        Some(FlowSeq(meta, first, items)):
+                            step_flow_seq(p, sp, meta, first, items)
+                        Some(FlowMap(meta, first, entries)):
+                            step_flow_map(p, meta, first, entries)
+                        _:
+                            fail_raw(0, RawErrorKind.Scan(ExpectedValue))
+            Complete(node):
+                if sp == 0:
+                    done = Some(node)
+                    finished = True
+                else:
+                    sp = sp - 1
+                    top = frames.get(sp)
+                    frames = frames.set(sp, EmptySlot)
+
+                    action_res = match top:
+                        Some(frame): step_complete(p, frame, node)
+                        None: fail_raw(node.offset, RawErrorKind.Scan(ExpectedValue))
+
+        if finished:
+            break
+
+        match action_res:
+            Err(err):
+                failure = Some(err)
+                break
+            Ok((p1, NoPush(next_step))):
+                p = p1
+                step = next_step
+            Ok((p1, Push1(f1, next_step))):
+                p = p1
+
+                if sp < frames.length():
+                    frames = frames.set(sp, f1)
+                else:
+                    frames = frames.append(f1)
+
+                sp = sp + 1
+                step = next_step
+            Ok((p1, Push2(f1, f2, next_step))):
+                p = p1
+
+                if sp < frames.length():
+                    frames = frames.set(sp, f1)
+                else:
+                    frames = frames.append(f1)
+
+                sp = sp + 1
+
+                if sp < frames.length():
+                    frames = frames.set(sp, f2)
+                else:
+                    frames = frames.append(f2)
+
+                sp = sp + 1
+                step = next_step
+
+    match failure:
+        Some(err):
+            Err(err)
+        None:
+            match done:
+                Some(root): Ok((p, root))
+                None: fail_raw(0, RawErrorKind.Scan(ExpectedValue))
+
+
+private pure func parse_directives(
+    parser: Parser
+) -> Result[(Parser, Dict[String, String]), RawError]:
+    var p = parser
+    var yaml_seen = False
+    var declared_handles: Dict[String, String] = {}
+    var handles = default_tag_handles()
+    var failure: Option[RawError] = None
+
+    while True:
+        match peek(p):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok((p1, tok)):
+                p = p1
+
+                match tok.kind:
+                    YamlDirective(major, _):
+                        if yaml_seen.or(major != 1):
+                            failure = Some({
+                                offset = tok.offset,
+                                kind = RawErrorKind.Scan(InvalidDirective)
+                            })
+
+                            break
+
+                        yaml_seen = True
+
+                        match consume(p):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(p2):
+                                p = p2
+                    TagDirective(handle, prefix):
+                        if declared_handles.contains(handle):
+                            failure = Some({
+                                offset = tok.offset,
+                                kind = RawErrorKind.Scan(InvalidDirective)
+                            })
+
+                            break
+
+                        declared_handles = declared_handles.set(handle, prefix)
+                        handles = handles.set(handle, prefix)
+
+                        match consume(p):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(p2):
+                                p = p2
+                    ReservedDirective(_):
+                        match consume(p):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(p2):
+                                p = p2
+                    _:
+                        break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok((p, handles))
+
+
+private pure func parse_directive_header(parser: Parser) -> Result[Parser, RawError]:
+    dirs ?= parse_directives(parser)
+    (p1, handles) = dirs
+    p2 = { p1 | tag_handles = handles }
+    ds ?= peek(p2)
+    (p3, ds_tok) = ds
+
+    match ds_tok.kind:
+        DocumentStart: consume(p3)
+        _: fail_raw(ds_tok.offset, ExpectedDocumentStart)
+
+
+private pure func parse_document_header(
+    parser: Parser,
+    tok: Token,
+    has_prev: Bool,
+    saw_doc_end: Bool
+) -> Result[Parser, RawError]:
+    if is_directive(tok.kind):
+        if has_prev.and(saw_doc_end.not()):
+            fail_raw(tok.offset, RawErrorKind.Scan(InvalidDirective))
+        else:
+            parse_directive_header(parser)
+    else:
+        p1 = { parser | tag_handles = default_tag_handles() }
+
+        match tok.kind:
+            DocumentStart:
+                consume(p1)
+            _:
+                if has_prev.and(saw_doc_end.not()):
+                    fail_raw(tok.offset, TrailingData)
+                else:
+                    Ok(p1)
+
+
+private pure func parse_one_document(
+    parser: Parser,
+    tok: Token,
+    has_prev: Bool,
+    saw_doc_end: Bool
+) -> Result[(Parser, RawDocument, Bool), RawError]:
+    doc_offset = tok.offset
+    p1 ?= parse_document_header(parser, tok, has_prev, saw_doc_end)
+    root_peek ?= peek(p1)
+    (p2, root_tok) = root_peek
+
+    root_try: Result[(Parser, RawNode), RawError] = match root_tok.kind:
+        DocumentStart | DocumentEnd | StreamEnd:
+            Ok((p2, empty_scalar_node(root_tok.offset)))
+        FlowSequenceEnd | FlowMappingEnd | FlowEntry | BlockEnd:
+            fail_raw(root_tok.offset, RawErrorKind.Scan(ExpectedValue))
+        _:
+            parse_root_node(p2)
+
+    root_res ?= root_try
+    (p3, root_node) = root_res
+    end_peek ?= peek(p3)
+    (p4, end_tok) = end_peek
+
+    match end_tok.kind:
+        DocumentEnd:
+            match consume(p4):
+                Ok(p5): Ok((p5, { offset = doc_offset, root = root_node }, True))
+                Err(err): Err(err)
+        DocumentStart | StreamEnd:
+            Ok((p4, { offset = doc_offset, root = root_node }, False))
+        YamlDirective(_, _) | TagDirective(_, _) | ReservedDirective(_):
+            fail_raw(end_tok.offset, RawErrorKind.Scan(InvalidDirective))
+        _:
+            fail_raw(end_tok.offset, TrailingData)
+
+
+pure func parse_stream(
+    source: String,
+    single_document: Bool,
+    max_depth: Int
+) -> Result[List[RawDocument], RawError]:
+    start_parser: Parser = {
+        scanner = new_scanner(source),
+        tag_handles = default_tag_handles(),
+        max_depth = max_depth
+    }
+
+    p0 ?= consume(start_parser)
+    var p = p0
+    var docs: List[RawDocument] = []
+    var has_prev = False
+    var saw_doc_end = True
+    var failure: Option[RawError] = None
+
+    while True:
+        match peek(p):
+            Err(err):
+                failure = Some(err)
+                break
+            Ok((p1, tok)):
+                p = p1
+
+                match tok.kind:
+                    StreamEnd:
+                        break
+                    DocumentEnd:
+                        saw_doc_end = True
+
+                        match consume(p):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(p2):
+                                p = p2
+                    _:
+                        if single_document.and(docs.length() >= 1):
+                            failure = Some({ offset = tok.offset, kind = MultipleDocuments })
+                            break
+
+                        match parse_one_document(p, tok, has_prev, saw_doc_end):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok((p2, doc, ended)):
+                                p = p2
+                                docs = docs.append(doc)
+                                has_prev = True
+                                saw_doc_end = ended
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(docs)

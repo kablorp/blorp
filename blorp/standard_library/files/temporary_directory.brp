@@ -1,0 +1,159 @@
+---
+A directory that exists only while a body runs: `temporary_directory`
+creates it, lends it to the body and removes it afterwards.
+---
+-- A native reports a failure as an Int code, which the decoder below turns into
+-- the one error union for both creating and removing the directory.
+import:
+    _base: Int, UInt8, String, Void, Bool(True, False), Option(Some), Result(Ok, Err), Stringable
+    _native_errors: NativeErrorKind, native_error_kind, other_os_number, native_error_code
+    int64: Int methods
+    path: Path, to_path
+    string: String methods
+
+
+---
+Why a temporary directory could not be created or removed.
+---
+fixed union TemporaryDirectoryError:
+    NotFound
+    PermissionDenied
+    NotADirectory
+    IsADirectory
+    DirectoryNotEmpty
+    ReadOnlyFilesystem
+    -- ENOSPC and EDQUOT.
+    NoSpace
+    CrossesDevices
+    ChangedDuringRemoval
+    -- The prefix contains a NUL byte or a `/`.
+    InvalidPrefix
+    -- Any other errno, as the platform numbers it.
+    OtherOs(Int)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as _native_errors does.
+pure func decode_temporary_directory_error(code: Int) -> TemporaryDirectoryError:
+    match native_error_kind(code):
+        Some(NativeErrorKind.NotFound): NotFound
+        Some(NativeErrorKind.PermissionDenied): PermissionDenied
+        Some(NativeErrorKind.NotADirectory): NotADirectory
+        Some(NativeErrorKind.IsADirectory): IsADirectory
+        Some(NativeErrorKind.DirectoryNotEmpty): DirectoryNotEmpty
+        Some(NativeErrorKind.ReadOnlyFilesystem): ReadOnlyFilesystem
+        Some(NativeErrorKind.NoSpace): NoSpace
+        Some(NativeErrorKind.CrossesDevices): CrossesDevices
+        Some(NativeErrorKind.ChangedDuringRemoval): ChangedDuringRemoval
+        Some(NativeErrorKind.PathContainsNul): InvalidPrefix
+        _: OtherOs(other_os_number(code))
+
+
+implements Stringable for TemporaryDirectoryError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotFound: "no such file"
+            PermissionDenied: "permission denied"
+            NotADirectory: "not a directory"
+            IsADirectory: "is a directory"
+            DirectoryNotEmpty: "directory not empty"
+            ReadOnlyFilesystem: "read-only file system"
+            NoSpace: "no space left on device"
+            CrossesDevices: "crosses devices"
+            ChangedDuringRemoval: "changed during removal"
+            InvalidPrefix: "the prefix contains a NUL byte or a /"
+            OtherOs(number): "operating system error ${number}"
+
+
+private SEPARATOR_BYTE: UInt8 = 47
+
+
+-- The native refuses a `/` too, but as an errno that cannot be told from
+-- mkdtemp's own EINVAL, so the library names it first.
+private pure func has_separator(text: String) -> Bool:
+    var found: Bool = False
+
+    for position in 0..text.byte_length():
+        if text.byte_at(position) == Some(SEPARATOR_BYTE):
+            found = True
+            break
+
+    found
+
+
+private func native_create_temporary_directory(
+    parent: String,
+    prefix: String
+) -> Result[String, Int]:
+    builtin("fs.create_temporary_directory")
+
+
+private func native_remove_directory_tree(path: String) -> Result[Void, Int]:
+    builtin("fs.remove_directory_tree")
+
+
+-- The directory's whole life: made, handed to the body, removed. `prefix` has
+-- passed temporary_directory's separator check.
+private func run_in_new_directory(
+    parent: Path,
+    prefix: String,
+    body: scoped (Path) -> Result[t, e],
+    on_error: pure (TemporaryDirectoryError) -> e
+) -> Result[t, e]:
+    created ?= parent
+        .to_string()
+        .native_create_temporary_directory(prefix)
+        .map_err(decode_temporary_directory_error)
+        .map_err(on_error)
+
+    -- The native joins a non-empty parent, the prefix and six letters, and
+    -- a C path holds no NUL, so `to_path` cannot fail on its reply. If it
+    -- ever did, remove the directory just made before reporting the mismatch.
+    directory: Path ?= match created.to_path():
+        Ok(path):
+            Ok(path)
+        Err(_):
+            cleaned = created.native_remove_directory_tree()
+            mismatch = native_error_code(NativeErrorKind.PathContainsNul)
+            Err(on_error(OtherOs(other_os_number(mismatch))))
+
+    outcome = body(directory)
+
+    removed = created
+        .native_remove_directory_tree()
+        .map_err(decode_temporary_directory_error)
+
+    value ?= outcome
+    _ ?= removed.map_err(on_error)
+    Ok(value)
+
+
+---
+Creates a fresh private directory (`0700`) directly inside `parent` whose name
+begins with `prefix`, runs `body` with its `Path`, and removes the directory
+tree before returning.
+
+A `prefix` containing NUL or `/` fails with `InvalidPrefix` (note: macOS
+replaces trailing `X` characters in `prefix`). Creation and removal failures
+are converted via `on_error`.
+
+Result precedence: a `body` `Err` wins over a removal `Err` (so a failed removal
+is silently hidden and the directory may be left behind); otherwise a removal
+`Err` wins over a `body` `Ok`. Removing the directory inside `body` causes
+cleanup to fail with `NotFound`. Cleanup always runs on normal control flow,
+though signals or aborts may still leave the directory behind.
+---
+@with_compatible
+func temporary_directory(
+    parent: Path,
+    prefix: String,
+    on_error: pure (TemporaryDirectoryError) -> e,
+    body: scoped (Path) -> Result[t, e]
+) -> Result[t, e]:
+    guarded by FileWrite(parent) else on_error(TemporaryDirectoryError.PermissionDenied)
+
+    if prefix.has_separator():
+        Err(on_error(InvalidPrefix))
+    else:
+        parent.run_in_new_directory(prefix, body, on_error)

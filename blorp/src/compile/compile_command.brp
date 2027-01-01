@@ -1,0 +1,492 @@
+---
+`blorp compile`: reads its options into a request, and runs the request:
+load the program, generate its C and publish the file.
+---
+import:
+    console/output: print
+    files/write: write_text
+    path: Path, normalize
+    time: Duration, elapsed
+    ../common/analysis/assemble: ParsedProgram
+    ../common/analysis/check/check: check, checked_names
+    ../common/analysis/check/render: render_failure
+    ../common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        EMBEDDED_LIBRARY_FILES,
+        embedded_library_text,
+        library_source,
+        load_manifest_program,
+        load_program,
+        load_target_suite,
+        load_test_program
+    ../common/cli/library_import_hint: with_import_hints
+    ../common/cli/library_modules:
+        LibraryModule,
+        embedded_modules,
+        library_import_name,
+        quiet_directory_modules
+    ../common/cli/report: report_failure
+    ../common/cli/timing: print_duration
+    ../common/cli/usage:
+        EXIT_PATH,
+        error_message,
+        given_twice,
+        path_argument,
+        single_option_value,
+        source_name,
+        unknown_option
+    ../common/codegen/emit/emit: emit_program
+    ../common/codegen/generate_c: evaluate_constants, generate_c_with_release, verify_within_policy
+    ../common/codegen/lower/lower: lower
+    ../common/codegen/own/own: own
+    ../common/codegen/specialize/specialize: specialize_program
+    ../common/syntax/source: SourceInputs
+    ../common/syntax/syntax: Diagnostics, singleton_diagnostic
+    ../common/utils/results: translated_list
+
+
+record CompileRequest {
+    inputs: CompileInputs,
+    output: Path,
+    library: LibrarySource,
+    release: Bool,
+    timings: Bool
+}
+
+
+-- A suite list is never empty: the first suite owns the entry, and the rest
+-- follow it in command-line order. A target suite first names the `[tests.NAME]`
+-- whose `restrict_to` and `dependencies` it compiles under.
+union CompileInputs:
+    ProgramInput(String)
+    SuiteInputs(String, List[String])
+    TargetSuiteInputs(String, String, List[String])
+    ManifestProgramInput(String)
+
+
+COMPILE_HELP: String =
+    |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--timings] [--library-root DIRECTORY]
+    |       blorp compile --program NAME [-o OUTPUT.c] [--release] [--timings] [--library-root DIRECTORY]
+    |       blorp compile --test-suite FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c [--release] [--timings] [--library-root DIRECTORY]
+    |       blorp compile --test-target NAME FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c [--release] [--timings] [--library-root DIRECTORY]
+    |
+    |Writes the C for INPUT.brp (or `[programs.NAME]` from blorp.toml) and the
+    |modules it imports. Without -o the C goes to the input's name (or NAME) with
+    |.c, in the current directory: blorp compile src/main.brp writes ./main.c.
+    |Link manually with -lm -lpthread (plus -framework AudioToolbox on macOS or
+    |-ldl on older Linux when using audio, and -framework Security -framework
+    |CoreFoundation on macOS when using certificates; blorp run passes
+    |platform link flags automatically).
+    |
+    |options:
+    |  --program NAME            compile `[programs.NAME]` declared in blorp.toml
+    |  -o OUTPUT.c               where to write the C (required with --test-suite and
+    |                            --test-target)
+    |  --release                 elide debug.log calls
+    |  --timings                 print how long loading and each phase took
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --test-suite              compile the listed test files into one program
+    |  --test-target NAME        the same, under `[tests.NAME]` in blorp.toml: its
+    |                            restrict_to and its dependencies
+    |  -h, --help                show this help
+
+
+-- What `blorp compile` read from its words, before the rules that join them.
+private record CompileOptions {
+    paths: List[String],
+    program: Option[String],
+    output: Option[String],
+    library_root: Option[String],
+    test_suite: Bool,
+    test_target: Option[String],
+    release: Bool,
+    timings: Bool
+}
+
+
+private pure func read_compile_options(
+    words: List[String],
+    options: CompileOptions
+) -> Result[CompileOptions, String]:
+    match words:
+        []:
+            Ok(options)
+        ["--program", ...following]:
+            single_option_value("--program", "NAME", options.program, following).and_then(
+                pure func(name: String): following
+                    .drop(1)
+                    .read_compile_options({ options | program = Some(name) })
+            )
+        ["-o", ...following]:
+            single_option_value("-o", "OUTPUT.c", options.output, following).and_then(
+                pure func(path: String): following
+                    .drop(1)
+                    .read_compile_options({ options | output = Some(path) })
+            )
+        ["--library-root", ...following]:
+            single_option_value("--library-root", "DIRECTORY", options.library_root, following).and_then(
+                pure func(root: String): following
+                    .drop(1)
+                    .read_compile_options({ options | library_root = Some(root) })
+            )
+        ["--test-suite", ...following]:
+            if options.test_suite:
+                Err(given_twice("--test-suite"))
+            else:
+                following.read_compile_options({ options | test_suite = True })
+        ["--test-target", ...following]:
+            single_option_value("--test-target", "NAME", options.test_target, following).and_then(
+                pure func(name: String): following
+                    .drop(1)
+                    .read_compile_options({ options | test_target = Some(name) })
+            )
+        ["--release", ...following]:
+            if options.release:
+                Err(given_twice("--release"))
+            else:
+                following.read_compile_options({ options | release = True })
+        ["--timings", ...following]:
+            if options.timings:
+                Err(given_twice("--timings"))
+            else:
+                following.read_compile_options({ options | timings = True })
+        [word, ...following]:
+            if word.starts_with("-"):
+                Err(unknown_option(word, "compile"))
+            else:
+                following.read_compile_options({ options | paths = options.paths.append(word) })
+
+
+private pure func output_is_input(output: Path, inputs: List[Path]) -> Result[Void, String]:
+    if inputs.any_match(pure func(input: Path): input.normalize() == output.normalize()):
+        Err(
+            error_message(
+                "the output `${output}` is also an input",
+                "write the C to a different file with -o"
+            )
+        )
+    else:
+        Ok(void)
+
+
+private pure func suite_request(
+    target: Option[String],
+    suites: List[String],
+    output: Option[String],
+    library: LibrarySource,
+    release: Bool,
+    timings: Bool
+) -> Result[CompileRequest, String]:
+    (option, example) = match target:
+        Some(_): ("--test-target", "--test-target unit")
+        None: ("--test-suite", "--test-suite")
+
+    written ?= output.to_result(
+        error_message(
+            "blorp compile ${option} needs -o",
+            "pass -o OUTPUT.c, the C file for the test program"
+        )
+    )
+
+    output_path ?= written.path_argument()
+    sources ?= suites.translated_list(path_argument)
+    _ ?= sources.translated_list(source_name)
+    _ ?= output_path.output_is_input(sources)
+
+    inputs: CompileInputs ?= match (target, suites):
+        (_, []):
+            Err(
+                error_message(
+                    "blorp compile ${option} needs at least one test file",
+                    "list the test files, such as ${example} a.test.brp b.test.brp"
+                )
+            )
+        (None, [first, ...later]):
+            Ok(SuiteInputs(first, later))
+        (Some(name), [first, ...later]):
+            Ok(TargetSuiteInputs(name, first, later))
+
+    Ok({
+        inputs = inputs,
+        output = output_path,
+        library = library,
+        release = release,
+        timings = timings
+    })
+
+
+private pure func single_input(inputs: List[String]) -> Result[String, String]:
+    match inputs:
+        []:
+            Err(
+                error_message(
+                    "blorp compile needs an input file",
+                    "run blorp compile INPUT.brp, or blorp help compile"
+                )
+            )
+        [input]:
+            Ok(input)
+        [_, extra, ..._]:
+            Err(
+                error_message(
+                    "blorp compile takes one input file, but `${extra}` follows it",
+                    "pass one INPUT.brp, or use --test-suite to compile several test files into one program"
+                )
+            )
+
+
+private pure func program_request(
+    paths: List[String],
+    output: Option[String],
+    library: LibrarySource,
+    release: Bool,
+    timings: Bool
+) -> Result[CompileRequest, String]:
+    input ?= single_input(paths)
+    source ?= input.path_argument()
+    stem ?= source.source_name()
+
+    written ?= output
+        .get_or(stem + OBJECT_SUFFIX)
+        .path_argument()
+
+    _ ?= written.output_is_input([source])
+
+    Ok({
+        inputs = ProgramInput(input),
+        output = written,
+        library = library,
+        release = release,
+        timings = timings
+    })
+
+
+private pure func manifest_program_request(
+    name: String,
+    paths: List[String],
+    output: Option[String],
+    library: LibrarySource,
+    release: Bool,
+    timings: Bool
+) -> Result[CompileRequest, String]:
+    _: Void ?= match paths:
+        []:
+            Ok(void)
+        [first, ..._]:
+            Err(
+                error_message(
+                    "`--program ${name}` takes no input files, but `${first}` was given",
+                    "remove `${first}`; `--program ${name}` reads its main file from blorp.toml"
+                )
+            )
+
+    written ?= output
+        .get_or(name + OBJECT_SUFFIX)
+        .path_argument()
+
+    Ok({
+        inputs = ManifestProgramInput(name),
+        output = written,
+        library = library,
+        release = release,
+        timings = timings
+    })
+
+
+-- Each of these options says what to compile, so a command line gives one.
+private pure func one_input_option(options: CompileOptions) -> Result[Void, String]:
+    match (options.program, options.test_target, options.test_suite):
+        (Some(_), Some(_), _):
+            Err(
+                error_message(
+                    "cannot combine `--program` with `--test-target`",
+                    "use `--program NAME` to compile a program from blorp.toml, or `--test-target NAME` to compile test files under a manifest test target"
+                )
+            )
+        (Some(_), None, True):
+            Err(
+                error_message(
+                    "cannot combine `--program` with `--test-suite`",
+                    "use `--program NAME` to compile a program from blorp.toml, or `blorp test --target NAME` to run a manifest test target"
+                )
+            )
+        (None, Some(name), True):
+            Err(
+                error_message(
+                    "cannot combine `--test-target` with `--test-suite`",
+                    "`--test-target ${name}` already compiles a test suite; remove `--test-suite`"
+                )
+            )
+        _:
+            Ok(void)
+
+
+pure func parse_compile(words: List[String]) -> Result[CompileRequest, String]:
+    options ?= words.read_compile_options({
+        paths = [],
+        program = None,
+        output = None,
+        library_root = None,
+        test_suite = False,
+        test_target = None,
+        release = False,
+        timings = False
+    })
+
+    _ ?= options.one_input_option()
+
+    library = library_source(options.library_root)
+
+    match options.program:
+        Some(name):
+            manifest_program_request(
+                name,
+                options.paths,
+                options.output,
+                library,
+                options.release,
+                options.timings
+            )
+        None:
+            if options.test_suite.or(options.test_target.is_some()):
+                suite_request(
+                    options.test_target,
+                    options.paths,
+                    options.output,
+                    library,
+                    options.release,
+                    options.timings
+                )
+            else:
+                program_request(
+                    options.paths,
+                    options.output,
+                    library,
+                    options.release,
+                    options.timings
+                )
+
+
+private OBJECT_SUFFIX: String = ".c"
+
+
+-- write_text replaces the output atomically, so a failed or interrupted
+-- compile never leaves a truncated C file behind.
+private func publish(path: Path, generated_c: String) -> Int:
+    match path.write_text(generated_c):
+        Err(error):
+            print_error(
+                error_message(
+                    "could not write ${path}: ${error}",
+                    "provide a writable output path"
+                )
+            )
+
+            EXIT_PATH
+        Ok(_):
+            0
+
+
+-- Prints how long `step` took, which began at `began`, and returns when it
+-- ended. The printing itself falls in the next step's time.
+private func print_step(began: Duration, step: String) -> Duration:
+    ended = elapsed()
+    print_duration(step, ended - began)
+    ended
+
+
+-- `generate_program_with_release`'s phases, run one at a time so that the
+-- clock is read between them. The pipeline is pure and cannot read it, so the
+-- order is written here a second time; each phase takes the product of the
+-- one before, so the types hold the two to one order. `started` is when
+-- loading began; the total runs from there to the end of emit.
+private func generate_c_timed(
+    program: ParsedProgram,
+    sources: SourceInputs,
+    release: Bool,
+    started: Duration
+) -> Result[String, Diagnostics]:
+    loaded_at = started.print_step("load")
+
+    checked ?= program
+        .check()
+        .map_err(render_failure)
+
+    checked_at = loaded_at.print_step("check")
+
+    specialized ?= checked
+        .specialize_program(release)
+        .map_err(singleton_diagnostic)
+
+    names = checked.checked_names()
+    specialized_at = checked_at.print_step("specialize")
+
+    lowered ?= specialized
+        .lower()
+        .map_err(singleton_diagnostic)
+
+    lowered_at = specialized_at.print_step("lower")
+
+    owned ?= lowered
+        .own()
+        .map_err(singleton_diagnostic)
+
+    owned_at = lowered_at.print_step("own")
+    verified ?= owned.verify_within_policy(program, specialized)
+    verified_at = owned_at.print_step("verify")
+    values ?= verified.evaluate_constants(names, specialized)
+    evaluated_at = verified_at.print_step("evaluate")
+
+    emitted ?= verified
+        .emit_program(values, sources)
+        .map_err(singleton_diagnostic)
+
+    emitted_at = evaluated_at.print_step("emit")
+    print_duration("total", emitted_at - started)
+    Ok(emitted.c_source)
+
+
+func compile_request(request: CompileRequest) -> Int:
+    -- Read before loading, which `--timings` reports; unused without it.
+    started = elapsed()
+
+    loaded = match request.inputs:
+        ProgramInput(input):
+            input.load_program(request.library)
+        SuiteInputs(first, later):
+            first.load_test_program(later, request.library)
+        TargetSuiteInputs(target, first, later):
+            target.load_target_suite(first, later, request.library)
+        ManifestProgramInput(name):
+            name.load_manifest_program(request.library)
+
+    match loaded:
+        Err(failure):
+            failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
+        Ok(program):
+            generated = if request.timings:
+                program.program.generate_c_timed(program.sources, request.release, started)
+            else:
+                program.program.generate_c_with_release(program.sources, request.release)
+
+            match generated:
+                Err(errors):
+                    program.sources.report_failure(
+                        errors.with_import_hints(func() -> List[LibraryModule]:
+                            request.library.hint_modules()
+                        )
+                    )
+                Ok(generated_c):
+                    request.output.publish(generated_c)
+
+
+-- The modules the import hint searches. `launch_program` has the same match, since the
+-- layer rules let no shared module see both `LibrarySource`, in `analysis/`, and the
+-- directory walk, in `cli/`; and `compile/` may not import `common/launch/`.
+private func hint_modules(library: LibrarySource) -> List[LibraryModule]:
+    match library:
+        EmbeddedLibrary:
+            EMBEDDED_LIBRARY_FILES.embedded_modules(embedded_library_text, library_import_name)
+        LibraryDirectory(written):
+            written.quiet_directory_modules(library_import_name)

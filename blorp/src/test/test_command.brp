@@ -1,0 +1,797 @@
+---
+`blorp test`: reads its options into a request, and runs the request: find the test
+files, and for each directory that holds some load them as one program, link it with
+memory diagnostics, or take the one kept from an earlier run, and run it on this
+terminal under the leak check. The program shows the tests that fail and reports
+every test to a file, from which blorp counts them and names one that ended the
+program.
+---
+import:
+    bytes: String methods
+    console/output: flush
+    environment/current_directory: get_current_directory
+    environment/variables: get_variable
+    files/entry: entry_kind
+    files/read: ReadError(NotFound), read_text
+    path: Path, is_absolute, is_within, parent, to_path
+    sha256: sha256
+    terminal/run: RunExit
+    time: Duration, elapsed
+    ../common/analysis/assemble: ListedTest, listed_tests
+    ../common/analysis/load/load:
+        LibrarySource,
+        LoadedProgram,
+        library_source,
+        load_manifest_test_directory,
+        load_test_program,
+        resolve_all_manifest_tests_at,
+        resolve_manifest_test_at
+    ../common/analysis/load/manifest: MANIFEST_FILENAME, ResolvedManifestTest
+    ../common/cli/source_walk:
+        CURRENT_DIRECTORY,
+        normalized_paths,
+        report_unreadable,
+        validate_exclusions,
+        walk_sources
+    ../common/cli/timing: milliseconds_text, print_duration
+    ../common/cli/usage:
+        EXIT_PATH,
+        EXIT_REJECTED,
+        EXIT_USAGE,
+        error_message,
+        given_twice,
+        option_value,
+        single_option_value,
+        unknown_option
+    ../common/launch/launch:
+        CommandFailure,
+        Keeping,
+        LaunchOptions,
+        NO_LAUNCH_OPTIONS,
+        RunOutcome(ExitWith, StopWith, Interrupted),
+        TEMPORARY_PARENT,
+        command_status,
+        file_in,
+        LaunchTimes,
+        launch_program,
+        read_launch_options,
+        report_load_failure,
+        unambiguous_text
+    ../common/syntax/source: is_test_file
+    ./directory_end:
+        DirectoryEnd,
+        EndedTest,
+        NO_COUNTS,
+        Remark(NoRemark, CutShort, Fault),
+        TestCounts,
+        TestReport,
+        UNCOMPILED,
+        directory_end,
+        plus,
+        read_report,
+        summary
+
+
+union TestSelection:
+    -- Explicit PATH ... arguments (always non-empty), normalized: raw walk.
+    PathSelection(List[Path])
+    -- Neither PATH nor --target: runs all `[tests.*]` from ./blorp.toml when
+    -- present, otherwise walks the current directory.
+    DefaultSelection
+    -- `--target NAME`: runs `[tests.NAME]` from ./blorp.toml.
+    ManifestTargetSelection(String)
+
+
+-- `excluded` and any explicit path roots are normalized.
+record TestRequest {
+    selection: TestSelection,
+    excluded: List[Path],
+    -- What a test's file and description must contain for the test to be selected.
+    filter: Option[String],
+    list_only: Bool,
+    -- How long one test may run, where 0 is for ever.
+    limit_seconds: Int,
+    verbose: Bool,
+    -- Whether to list each test that ended with the time it took.
+    timings: Bool,
+    -- Whether each directory's program is kept in the user's cache for the next run.
+    keeps_programs: Bool,
+    c_compiler: Option[Path],
+    library: LibrarySource,
+    release: Bool
+}
+
+
+TEST_HELP: String =
+    |usage: blorp test [OPTION ...] [PATH ...]
+    |       blorp test --target NAME [OPTION ...]
+    |
+    |Runs the tests of .test.brp files. Each PATH is a file or a directory, which is
+    |searched recursively. With --target NAME, runs `[tests.NAME]` from ./blorp.toml
+    |with its declared paths, dependencies and `restrict_to` ceiling. With no PATH
+    |and no --target, runs every `[tests.*]` target in ./blorp.toml if present, or
+    |searches the current directory otherwise. While searching, names that begin
+    |with a dot and symbolic links are skipped.
+    |
+    |The test files of one directory and the modules they import become one program,
+    |which runs on this terminal. It is kept in ~/.cache/blorp/test, so that the next
+    |run from the same directory links it only if its C, the C compiler or the flags,
+    |such as --release, have changed. A directory that does not compile is reported,
+    |and the others still run. A run also fails when a program leaks memory.
+    |
+    |A run shows each test that fails, a line for each directory when there are several,
+    |and the total. A test that crashes or runs too long ends its program, so the tests
+    |after it in that directory do not run. The processes that a test started go on.
+    |
+    |options:
+    |  --target NAME             run `[tests.NAME]` declared in ./blorp.toml
+    |  --filter TEXT             run only the tests whose FILE "DESCRIPTION" contains TEXT,
+    |                            in the same case, or the one whose --list line is TEXT
+    |  --list                    list the tests as FILE:LINE:COLUMN "DESCRIPTION" and
+    |                            run none
+    |  --verbose                 show each test that passes or is skipped too
+    |  --timings                 list each directory's tests with the time each took,
+    |                            the slowest first, and then how long the directory
+    |                            took to load, compile, link and run
+    |  --timeout SECONDS         stop a test that runs longer (default 60; 0 is no limit)
+    |  --exclude PATH            skip a file, or a directory and everything below it;
+    |                            repeat it for several paths
+    |  --no-cache                link each program in a temporary directory, and keep
+    |                            none
+    |  --cc PATH                 the C compiler to link with (default: cc on PATH)
+    |  --release                 elide debug.log calls and link at -O2, not -O0
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  -h, --help                show this help
+    |
+    |exit status: 0 every test passed or was skipped; 1 a test failed, crashed or ran
+    |too long, memory leaked, the code needs fixing or no test was selected; 2 bad
+    |usage; 3 a path could not be read or written, or no C compiler was found; 4 a
+    |fault in blorp (report it). With several directories it is the highest. Ctrl-C
+    |ends blorp by that signal
+
+
+private record TestOptions {
+    launch: LaunchOptions,
+    paths: List[String],
+    target: Option[String],
+    excluded: List[String],
+    filter: Option[String],
+    list_only: Bool,
+    limit_seconds: Option[Int],
+    verbose: Bool,
+    timings: Bool,
+    keeps_programs: Bool
+}
+
+
+private DEFAULT_LIMIT_SECONDS: Int = 60
+
+
+-- A day: alarm(2) takes no more than some systems' own limit.
+private MAXIMUM_LIMIT_SECONDS: Int = 86400
+
+
+private pure func limit_argument(text: String) -> Result[Int, String]:
+    seconds = text
+        .parse_int()
+        .get_or(-1)
+
+    if (seconds >= 0).and(seconds <= MAXIMUM_LIMIT_SECONDS):
+        Ok(seconds)
+    else:
+        Err(
+            error_message(
+                "`--timeout` takes whole seconds, not `${text}`",
+                "write 0 for no limit, or at most ${MAXIMUM_LIMIT_SECONDS}"
+            )
+        )
+
+
+-- Options may stand before, between and after the paths, since a test takes no
+-- arguments of its own.
+private pure func read_test_options(
+    words: List[String],
+    options: TestOptions
+) -> Result[TestOptions, String]:
+    read ?= words.read_launch_options(options.launch)
+    (launch, following) = read
+
+    match following:
+        []:
+            Ok({ options | launch = launch })
+        ["--target", ...later]:
+            single_option_value("--target", "NAME", options.target, later).and_then(
+                pure func(name: String): later
+                    .drop(1)
+                    .read_test_options({ options | launch = launch, target = Some(name) })
+            )
+        ["--exclude", ...later]:
+            option_value("--exclude", "PATH", later).and_then(
+                pure func(path: String): later
+                    .drop(1)
+                    .read_test_options(
+                        { options | launch = launch, excluded = options.excluded.append(path) }
+                    )
+            )
+        ["--filter", ...later]:
+            single_option_value("--filter", "TEXT", options.filter, later).and_then(
+                pure func(text: String): later
+                    .drop(1)
+                    .read_test_options({ options | launch = launch, filter = Some(text) })
+            )
+        ["--list", ...later]:
+            if options.list_only:
+                Err(given_twice("--list"))
+            else:
+                later.read_test_options({ options | launch = launch, list_only = True })
+        ["--verbose", ...later]:
+            if options.verbose:
+                Err(given_twice("--verbose"))
+            else:
+                later.read_test_options({ options | launch = launch, verbose = True })
+        ["--timings", ...later]:
+            if options.timings:
+                Err(given_twice("--timings"))
+            else:
+                later.read_test_options({ options | launch = launch, timings = True })
+        ["--no-cache", ...later]:
+            if options.keeps_programs:
+                later.read_test_options({ options | launch = launch, keeps_programs = False })
+            else:
+                Err(given_twice("--no-cache"))
+        ["--timeout", ...later]:
+            single_option_value("--timeout", "SECONDS", options.limit_seconds, later)
+                .and_then(limit_argument)
+                .and_then(
+                    pure func(seconds: Int): later
+                        .drop(1)
+                        .read_test_options(
+                            { options | launch = launch, limit_seconds = Some(seconds) }
+                        )
+                )
+        [word, ...later]:
+            if word.starts_with("-"):
+                Err(unknown_option(word, "test"))
+            else:
+                later.read_test_options(
+                    { options | launch = launch, paths = options.paths.append(word) }
+                )
+
+
+pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
+    options ?= words.read_test_options({
+        launch = NO_LAUNCH_OPTIONS,
+        paths = [],
+        target = None,
+        excluded = [],
+        filter = None,
+        list_only = False,
+        limit_seconds = None,
+        verbose = False,
+        timings = False,
+        keeps_programs = True
+    })
+
+    selection: TestSelection ?= match options.target:
+        Some(name):
+            if options.paths.is_empty():
+                Ok(ManifestTargetSelection(name))
+            else:
+                Err(
+                    error_message(
+                        "cannot combine `--target ${name}` with positional test paths",
+                        "pass either `--target ${name}` to use paths from blorp.toml, or explicit PATH arguments"
+                    )
+                )
+        None:
+            if options.paths.is_empty():
+                Ok(DefaultSelection)
+            else:
+                options.paths
+                    .normalized_paths()
+                    .map(pure func(roots: List[Path]): PathSelection(roots))
+
+    excluded ?= options.excluded.normalized_paths()
+    launch = options.launch
+    library = library_source(launch.library_root)
+
+    Ok({
+        selection = selection,
+        excluded = excluded,
+        filter = options.filter,
+        list_only = options.list_only,
+        limit_seconds = options.limit_seconds.get_or(DEFAULT_LIMIT_SECONDS),
+        verbose = options.verbose,
+        timings = options.timings,
+        keeps_programs = options.keeps_programs,
+        c_compiler = launch.c_compiler,
+        library = library,
+        release = launch.release
+    })
+
+
+-- The test files of one directory, which become one program.
+private record DirectoryTests {
+    directory: Path,
+    first: String,
+    later: List[String]
+}
+
+
+-- Directories come in the order of their first file, and each keeps the order of its
+-- files.
+private pure func by_directory(files: List[Path]) -> List[DirectoryTests]:
+    var directories: Dict[Path, DirectoryTests] = {}
+
+    for file in files:
+        directory = file.parent()
+
+        tests: DirectoryTests = match directories.get(directory):
+            Some(found): { found | later = found.later.append("${file}") }
+            None: { directory = directory, first = "${file}", later = [] }
+
+        directories = directories.set(directory, tests)
+
+    directories.values()
+
+
+-- A whole line of --list selects its test. Part of one does not, since a number would
+-- then match positions.
+private pure func is_selected(test: ListedTest, filter: Option[String]) -> Bool:
+    match filter:
+        Some(text):
+            "${test.path} \"${test.description}\""
+                .contains(text)
+                .or(test.shown == text)
+        None:
+            True
+
+
+private REPORT_FILE: String = "report"
+
+
+-- A program that ended before its first test may have left no report.
+private func directory_report(directory: Path, selected: Int) -> Result[TestReport, CommandFailure]:
+    path ?= directory.file_in(REPORT_FILE)
+
+    match path.read_text():
+        Ok(text):
+            Ok(text.read_report(selected))
+        Err(NotFound):
+            Ok("".read_report(selected))
+        Err(error):
+            Err({
+                outcome = StopWith(EXIT_PATH),
+                message = error_message(
+                    "could not read ${path}: ${error}",
+                    "make ${TEMPORARY_PARENT} readable"
+                )
+            })
+
+
+-- In the user's cache directory, beside the package cache, and never in the project:
+-- blorp must not start a file that came with a project.
+private USER_CACHE_SUBPATH: String = ".cache/blorp/test"
+
+private HOME_VARIABLE: String = "HOME"
+
+
+-- None without an absolute HOME.
+private func user_home() -> Option[Path]:
+    variable ?= get_variable(HOME_VARIABLE).to_option()
+    text ?= variable
+
+    home ?= text
+        .to_path()
+        .to_option()
+
+    if home.is_absolute():
+        Some(home)
+    else:
+        None
+
+
+-- Where the program of `directory` is kept: under a digest of the current directory,
+-- the path (which may be relative to it) and the manifest target of a `[tests.*]` run.
+-- None when there is nowhere to keep it, so that the program is linked in a temporary
+-- directory instead.
+private func kept_in(directory: Path, target_name: Option[String]) -> Option[Keeping]:
+    home ?= user_home()
+    current ?= get_current_directory().to_option()
+
+    scope = match target_name:
+        Some(name): "target:${name}"
+        None: "raw"
+
+    cache_key = [scope, "${current}", "${directory}"].unambiguous_text()
+
+    directory_digest = cache_key
+        .to_bytes()
+        .sha256()
+
+    kept ?= "${home}/${USER_CACHE_SUBPATH}/${directory_digest}"
+        .to_path()
+        .to_option()
+
+    Some({ directory = kept, started_sign = REPORT_FILE })
+
+
+-- Runs the program of `tests`, with the selected tests' numbers or with none, which
+-- runs them all, and shows what it could not show itself. `load_time` is how long reading
+-- the directory's files and selecting its tests took, for `--timings`.
+private func run_directory(
+    request: TestRequest,
+    tests: DirectoryTests,
+    program: LoadedProgram,
+    selected: List[ListedTest],
+    target_name: Option[String],
+    load_time: Duration
+) -> (RunOutcome, TestCounts):
+    shown = if request.verbose:
+        "verbose"
+    else:
+        "quiet"
+
+    numbers = match request.filter:
+        Some(_):
+            selected.map(pure func(test) -> String:
+                "${test.number}"
+            )
+        None:
+            []
+
+    keeping = if request.keeps_programs:
+        tests.directory.kept_in(target_name)
+    else:
+        None
+
+    launched = program.launch_program(
+        {
+            command_word = "test",
+            c_compiler = request.c_compiler,
+            library = request.library,
+            release = request.release,
+            memory_diagnostics = True,
+            -- `read_request` of standard_library/_test_runner.brp reads these.
+            arguments = pure func(directory: Path) -> List[String]:
+                ["--blorp-test", "${directory}/${REPORT_FILE}", "${request.limit_seconds}", shown].concat(
+                    numbers
+                )
+            ,
+            -- Not strict, which writes its report even when nothing leaked.
+            environment = { "BLORP_LEAK_CHECK" => Some("quiet") },
+            keeping = keeping
+        },
+        func(
+            exit: RunExit,
+            directory: Path
+        ) -> Result[(DirectoryEnd, List[EndedTest]), CommandFailure]:
+            directory
+                .directory_report(selected.length())
+                .map(pure func(report: TestReport) -> (DirectoryEnd, List[EndedTest]):
+                    (
+                        exit.directory_end(report, tests.directory, request.limit_seconds),
+                        report.ended
+                    )
+                )
+    )
+
+    match launched:
+        Err(outcome):
+            (outcome, UNCOMPILED)
+        Ok(((end, ended), times)):
+            match end.remark:
+                NoRemark: void
+                CutShort(test): print(test)
+                Fault(message): print_error(message)
+
+            if request.timings:
+                ended.print_slowest_first()
+                print_duration("load", load_time)
+                print_duration("compile", times.compile)
+                print_duration("link", times.link)
+
+                match times.run:
+                    Some(ran): print_duration("run", ran)
+                    None: void
+
+                flush()
+
+            (end.outcome, end.counts)
+
+
+-- Lists each test with the milliseconds it took. A test that did not reach its end
+-- has no time, and is not listed.
+private func print_slowest_first(ended: List[EndedTest]) -> Void:
+    slowest_first = ended.sort_by(pure func(test: EndedTest) -> Int:
+        0 - test.microseconds
+    )
+
+    for test in slowest_first:
+        print("${test.test} ${test.microseconds.milliseconds_text()} ms")
+
+    flush()
+
+
+-- Flushed, so that when both streams go to one file, the errors of the next directory
+-- come after it.
+private func show_directory(label: String, counts: TestCounts) -> Void:
+    if counts.uncompiled > 0:
+        print("${label}: did not compile, so its tests did not run")
+    else:
+        print("${label}: ${counts.summary()}")
+
+    flush()
+
+
+-- None when the filter selects none of the directory's tests.
+private func test_directory(
+    request: TestRequest,
+    tests: DirectoryTests,
+    manifest_test: Option[ResolvedManifestTest]
+) -> Option[(RunOutcome, TestCounts)]:
+    began = elapsed()
+
+    loaded = match manifest_test:
+        Some(resolved):
+            tests.first.load_manifest_test_directory(tests.later, resolved.context, request.library)
+        None:
+            tests.first.load_test_program(tests.later, request.library)
+
+    target_name: Option[String] = manifest_test.map(
+        pure func(resolved: ResolvedManifestTest): resolved.target_name
+    )
+
+    match loaded:
+        Err(failure):
+            Some((ExitWith(failure.report_load_failure()), UNCOMPILED))
+        Ok(program):
+            selected = program.program
+                .listed_tests()
+                .filter(pure func(test): test.is_selected(request.filter))
+
+            if (
+                selected
+                    .is_empty()
+                    .and(request.filter.is_some())
+            ):
+                None
+            else if request.list_only:
+                for test in selected:
+                    print(test.shown)
+
+                Some((ExitWith(0), NO_COUNTS))
+            else:
+                Some(
+                    request.run_directory(tests, program, selected, target_name, elapsed() - began)
+                )
+
+
+private pure func nothing_selected(
+    request: TestRequest,
+    roots: List[Path],
+    had_files: Bool
+) -> String:
+    match (had_files, request.filter):
+        (True, Some(text)):
+            error_message(
+                "no test matches `${text}`",
+                "list the tests with blorp test --list, and give part of a file name or description, in the same case"
+            )
+        _:
+            searched = roots.map(pure func(root) -> String:
+                "${root}"
+            )
+
+            error_message(
+                "found no test files in ${searched.join(", ")}",
+                "a test file's name ends in .test.brp, as in prices.test.brp; write one, or pass another path"
+            )
+
+
+private fixed record WalkOutcome {
+    status: Int,
+    selected: Bool,
+    had_files: Bool,
+    stopped: Bool,
+    total: TestCounts
+}
+
+
+private func run_single_walk(
+    request: TestRequest,
+    roots: List[Path],
+    excluded: List[Path],
+    manifest_test: Option[ResolvedManifestTest],
+    always_show_directories: Bool
+) -> Result[WalkOutcome, String]:
+    walk ?= roots.walk_sources(excluded, is_test_file)
+    var status: Int = walk.report_unreadable()
+    var selected: Bool = False
+    var stopped: Bool = False
+    var total: TestCounts = NO_COUNTS
+
+    directories = walk.files.by_directory()
+
+    shows_directories = always_show_directories
+        .or(directories.length() > 1)
+        .and(request.list_only.not())
+
+    for tests in directories:
+        match request.test_directory(tests, manifest_test):
+            None:
+                void
+            Some((outcome, counts)):
+                selected = True
+                status = status.max(outcome.command_status())
+                total = total.plus(counts)
+
+                match outcome:
+                    ExitWith(_):
+                        if shows_directories:
+                            label = match manifest_test:
+                                Some(resolved):
+                                    if always_show_directories:
+                                        "[${resolved.target_name}] ${tests.directory}"
+                                    else:
+                                        "${tests.directory}"
+                                None:
+                                    "${tests.directory}"
+
+                            label.show_directory(counts)
+                    StopWith(_) | Interrupted:
+                        stopped = True
+                        break
+
+    Ok({
+        status = status,
+        selected = selected,
+        had_files = walk.files
+            .is_empty()
+            .not(),
+        stopped = stopped,
+        total = total
+    })
+
+
+private func run_walk_group(
+    request: TestRequest,
+    roots: List[Path],
+    manifest_test: Option[ResolvedManifestTest]
+) -> Int:
+    match request.run_single_walk(roots, request.excluded, manifest_test, False):
+        Err(usage):
+            print_error(usage)
+            EXIT_USAGE
+        Ok(result):
+            if (
+                result.selected
+                    .and(result.stopped.not())
+                    .and(request.list_only.not())
+            ):
+                print("total: ${result.total.summary()}")
+
+            if result.selected.or(result.status != 0):
+                result.status
+            else:
+                print_error(request.nothing_selected(roots, result.had_files))
+                EXIT_REJECTED
+
+
+private func run_manifest_targets(request: TestRequest, targets: List[ResolvedManifestTest]) -> Int:
+    match targets:
+        [single]:
+            request.run_walk_group(single.paths, Some(single))
+        _:
+            var all_roots: List[Path] = []
+
+            for target in targets:
+                all_roots = all_roots.concat(target.paths)
+
+            match validate_exclusions(all_roots, request.excluded):
+                Err(usage):
+                    print_error(usage)
+                    EXIT_USAGE
+                Ok(_):
+                    var status: Int = 0
+                    var selected: Bool = False
+                    var had_files: Bool = False
+                    var stopped: Bool = False
+                    var total: TestCounts = NO_COUNTS
+
+                    for target in targets:
+                        target_excluded = request.excluded.filter(
+                            pure func(ex: Path): target.paths.any_match(
+                                pure func(root: Path): ex.is_within(root)
+                            )
+                        )
+
+                        match request.run_single_walk(
+                            target.paths,
+                            target_excluded,
+                            Some(target),
+                            True
+                        ):
+                            Err(usage):
+                                print_error(usage)
+                                status = status.max(EXIT_USAGE)
+                                stopped = True
+                                break
+                            Ok(result):
+                                status = status.max(result.status)
+                                selected = selected.or(result.selected)
+                                had_files = had_files.or(result.had_files)
+                                total = total.plus(result.total)
+
+                                if (
+                                    result.had_files
+                                        .not()
+                                        .and(result.status == 0)
+                                        .and(request.filter.is_none())
+                                ):
+                                    print_error(request.nothing_selected(target.paths, False))
+                                    status = status.max(EXIT_REJECTED)
+
+                                if result.stopped:
+                                    stopped = True
+                                    break
+
+                    if (
+                        selected
+                            .and(stopped.not())
+                            .and(request.list_only.not())
+                    ):
+                        print("total: ${total.summary()}")
+
+                    if selected.or(status != 0):
+                        status
+                    else:
+                        print_error(request.nothing_selected(all_roots, had_files))
+                        EXIT_REJECTED
+
+
+private func run_default_selection(request: TestRequest) -> Int:
+    default_roots: List[Path] = match CURRENT_DIRECTORY.to_path():
+        Ok(path): [path]
+        Err(_): []
+
+    match MANIFEST_FILENAME.to_path():
+        Err(_):
+            request.run_walk_group(default_roots, None)
+        Ok(manifest_path):
+            match manifest_path.entry_kind():
+                Ok(None):
+                    request.run_walk_group(default_roots, None)
+                Err(error):
+                    print_error(
+                        error_message(
+                            "could not inspect ${MANIFEST_FILENAME}: ${error}",
+                            "make ${MANIFEST_FILENAME} readable or pass explicit PATH arguments"
+                        )
+                    )
+
+                    EXIT_PATH
+                Ok(Some(_)):
+                    match resolve_all_manifest_tests_at(MANIFEST_FILENAME):
+                        Err(failure):
+                            failure.report_load_failure()
+                        Ok(targets):
+                            if targets.is_empty():
+                                request.run_walk_group(default_roots, None)
+                            else:
+                                request.run_manifest_targets(targets)
+
+
+-- Every directory is tested, whatever happens to the others. The status is the most
+-- severe one any of them had.
+func test_request(request: TestRequest) -> Int:
+    match request.selection:
+        PathSelection(roots):
+            request.run_walk_group(roots, None)
+        DefaultSelection:
+            request.run_default_selection()
+        ManifestTargetSelection(name):
+            match resolve_manifest_test_at(MANIFEST_FILENAME, name):
+                Err(failure): failure.report_load_failure()
+                Ok(resolved): request.run_walk_group(resolved.paths, Some(resolved))

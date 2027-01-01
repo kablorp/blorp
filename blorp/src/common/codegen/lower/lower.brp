@@ -1,0 +1,4260 @@
+import:
+    ../../analysis/check/model:
+        BindingId,
+        BindingOrigin(ParameterBinding),
+        binding_id,
+        MatchArmId,
+        DecisionNodeId,
+        FrameBindings(MockBindings, GuardBindings),
+        GuardBinding,
+        ListLengthTest,
+        match_arm_id,
+        decision_node_id,
+        decision_node_number
+    ../../analysis/ids: ServiceId
+    ../../analysis/namespace/builtins as builtins:
+        DesignatedBoolean,
+        DesignatedOption,
+        GuardQuery,
+        RuntimeOperation(IntegerLessThan)
+    ../../syntax/source: FunctionLabel
+    ../../syntax/syntax:
+        PlainOperation(IntegerAdd, IntegerSubtract),
+        IntegerFormat(Int64Format),
+        FloatFormat,
+        Diagnostic,
+        Entrypoint,
+        FunctionExecution(OrdinaryCalls, SelfTailLoop),
+        LiteralPattern,
+        Span,
+        COMPILER_SPAN,
+        internal_error,
+        or_internal_error
+    ../../utils/results: translated_list
+    ../specialize/specialize as specialized:
+        CarriedBinding,
+        ConcreteArm,
+        ConcreteBinding,
+        ConcreteBody(ConcreteValueBody, ConcreteMatchBody),
+        CallTarget,
+        ConcreteCall,
+        ConcreteExit(ReturnExpression, RecurWith),
+        ConcreteExpr,
+        ConcreteForm(
+            LiteralVoid,
+            LiteralInteger,
+            LiteralFloat,
+            LiteralString,
+            ReadBinding,
+            ConstructVariant,
+            ConstructRecord,
+            ConstructList,
+            Match,
+            FrameScope,
+            UpdateRecord,
+            InvokeFunction,
+            InvokeCallable,
+            FreeCallable,
+            CapturedCallable,
+            ReadRecordField,
+            ReadConstant
+        ),
+        ConcreteFunction,
+        ConcreteJoin,
+        ConcreteMatch,
+        ConcreteMockBinding,
+        ConcreteMockTarget,
+        ConcretePatternPlace,
+        ConcreteSelection,
+        ConcreteRecord,
+        ConcreteRecordField,
+        ConcreteRecordUpdate,
+        ConcreteStatement(
+            InitializeBinding,
+            ReassignBinding,
+            DiscardExpression,
+            FrameStatements,
+            RunWhile,
+            RunFor,
+            BreakSourceLoop,
+            ContinueSourceLoop
+        ),
+        ConcreteWhile,
+        ConcreteFor,
+        ConcreteIteration(ListIteration, AscendingIntRange, ChannelReceiverIteration),
+        ConcreteUnion,
+        ConcreteConstant,
+        ConstantInstanceId,
+        VariantFieldInstanceId,
+        FieldInstanceId,
+        FunctionInstanceId,
+        FunctionSignature,
+        RecordInstanceId,
+        SpecializedProgram,
+        TypeRef(IntegerType, FloatType, VoidType),
+        VariantInstanceId
+
+
+-- A value identity belongs to one lowered function, including its branches.
+fixed union ValueId:
+    private Underlying(Int)
+
+
+pure func value_number(id: ValueId) -> Int:
+    match id:
+        ValueId.Underlying(number): number
+
+
+-- A loop's existing primary result identifies its lexical transfer target.
+fixed union LoopTarget:
+    private Underlying(ValueId)
+
+
+pure func loop_target(result: ValueId) -> LoopTarget:
+    LoopTarget.Underlying(result)
+
+
+pure func loop_target_value(target: LoopTarget) -> ValueId:
+    match target:
+        LoopTarget.Underlying(contents): contents
+
+
+-- The values an operation reads. A join reads, at its own position, every
+-- value its scrutinee and arms read from outside its arms.
+pure func value_reads(operation: ValueOperation) -> List[ValueId]:
+    match operation:
+        ConstructRecordValue(_, fields):
+            var values: List[ValueId] = []
+
+            for field in fields:
+                values = values.append(field.value)
+
+            values
+        ReadRecordFieldValue(_, value):
+            [value]
+        CallValue(_, arguments):
+            arguments
+        InvokeCallableValue(callee, arguments):
+            [callee].concat(arguments)
+        CapturedCallableValue(_, environment):
+            [environment]
+        FreeCallableValue(_):
+            []
+        ConstructValue(_, arguments):
+            arguments
+        ConstructListValue(elements):
+            elements
+        PayloadValue(_, value):
+            [value]
+        ListElementValue(_, value):
+            [value]
+        IndexedElementValue(list, index):
+            [list, index]
+        ListSuffixValue(value, _):
+            [value]
+        ParameterValue(_) | VoidValue | IntegerValue(_, _) | FloatValue(_, _) | StringValue(_) | ReadConstantValue(_):
+            []
+
+
+fixed record RecordFieldValue {
+    field: FieldInstanceId,
+    value: ValueId
+}
+
+
+union ValueOperation:
+    ConstructRecordValue(RecordInstanceId, List[RecordFieldValue])
+    ReadRecordFieldValue(FieldInstanceId, ValueId)
+    ParameterValue(Int)
+    VoidValue
+    -- The format repeats the value's type so that verification and emission
+    -- read it from the operation, as they read every other definition's.
+    IntegerValue(IntegerFormat, Int)
+    FloatValue(FloatFormat, Float)
+    StringValue(String)
+    CallValue(CallTarget, List[ValueId])
+    InvokeCallableValue(ValueId, List[ValueId])
+    FreeCallableValue(FunctionInstanceId)
+    CapturedCallableValue(FunctionInstanceId, ValueId)
+    ConstructValue(VariantInstanceId, List[ValueId])
+    ConstructListValue(List[ValueId])
+    -- Selected member identity is retained for verification and C projection.
+    PayloadValue(VariantFieldInstanceId, ValueId)
+    ListElementValue(Int, ValueId)
+    -- A `for` loop's element: the list's item at the loop's index, which the
+    -- iteration's TestListIndex proved in bounds. It borrows the list.
+    IndexedElementValue(ValueId, ValueId)
+    ListSuffixValue(ValueId, Int)
+    -- The only form a constant read takes.
+    ReadConstantValue(ConstantInstanceId)
+
+
+record ValueDefinition {
+    id: ValueId,
+    value_type: TypeRef,
+    operation: ValueOperation,
+    span: Span
+}
+
+
+record ValueParameter {
+    id: ValueId,
+    value_type: TypeRef,
+    span: Span
+}
+
+
+record MockPushBinding {
+    target: ConcreteMockTarget,
+    handler: ValueId,
+    span: Span
+}
+
+
+union LoweredStep:
+    Define(ValueDefinition)
+    Join(LoweredJoin)
+    Loop(LoweredLoop)
+    PushFrame(FrameBindings[MockPushBinding, GuardBinding[ValueId]])
+    PopFrame(List[ValueId])
+
+
+record LoopHeader {
+    parameter: ValueParameter,
+    initial: ValueId
+}
+
+
+record LoopOutputs {
+    value: ValueId,
+    carried: List[ValueId],
+    span: Span
+}
+
+
+union LoopExit:
+    Break(LoopOutputs)
+    Recur(List[ValueId], Span)
+
+
+record JoinOutputs {
+    value: ValueId,
+    carried: List[ValueId]
+}
+
+
+union JoinExit:
+    Yield(JoinOutputs)
+    TransferLoop(LoopTarget, LoopTail)
+
+
+-- Only yielding arms publish the join's continuation outputs.
+record JoinArm {
+    id: MatchArmId,
+    inputs: List[ValueParameter],
+    steps: List[LoweredStep],
+    exit: JoinExit
+}
+
+
+-- Each block's values are one consecutive interval. A join's arms follow the
+-- whole block that defines it, in join and arm order, each arm's own interval
+-- followed by its joins' arms. `reads` are the values the scrutinee and arms
+-- read from outside the arms, published with the join, inner joins first,
+-- so use analysis never walks its arms. A value may repeat: a repeated read
+-- rewrites the same last-use slot, so no deduplication is needed.
+record LoweredJoin {
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    selection: LoweredSelection,
+    arms: List[JoinArm],
+    reads: List[ValueId]
+}
+
+
+record LoopArm {
+    id: MatchArmId,
+    inputs: List[ValueParameter],
+    body: LoopBlock
+}
+
+
+record LoopMatch {
+    selection: LoweredSelection,
+    arms: List[LoopArm]
+}
+
+
+-- Successful selection edges can only borrow guarded fields. User effects
+-- belong to the single arm body reached through its canonical inputs.
+union SelectionDefinition:
+    BorrowUnionField(ValueParameter, VariantFieldInstanceId, ValueId)
+    BorrowRecordField(ValueParameter, specialized.FieldInstanceId, ValueId)
+    BorrowListElement(ValueParameter, Int, ValueId)
+    CopyListSuffix(ValueParameter, ValueId, Int)
+
+
+record SelectionEdge {
+    arm: MatchArmId,
+    definitions: List[SelectionDefinition],
+    arguments: List[ValueId]
+}
+
+
+union LoweredDecisionNode:
+    TestVariant(ConcretePatternPlace, VariantInstanceId, DecisionNodeId, DecisionNodeId)
+    TestListLength(ConcretePatternPlace, ListLengthTest, DecisionNodeId, DecisionNodeId)
+    TestLiteral(ConcretePatternPlace, LiteralPattern, DecisionNodeId, DecisionNodeId)
+    -- Whether the index value lies in the scrutinee list's bounds, 0 included.
+    TestListIndex(ValueId, DecisionNodeId, DecisionNodeId)
+    EnterArm(SelectionEdge)
+
+
+-- One field of a tuple literal that a match does not build, and the value
+-- that stands for it.
+record UnbuiltField[operand] {
+    field: FieldInstanceId,
+    value: operand
+}
+
+
+-- What a selection's places start from: a value after lowering, and an
+-- `OwnedArgument` after ownership insertion. A tuple literal scrutinee, as in
+-- `match (left, right):`, is not built when its fields hold distinct values
+-- (`lower_unbuilt_record`): the value of each field, in written order, stands
+-- for the place `RecordField(MatchRoot, field)`. No pattern binds a whole
+-- scrutinee (the language guide's "Pattern matching"), so no place names an
+-- unbuilt record itself, and every consumer rejects one that does. OCaml's
+-- `for_multiple_match` likewise never allocates a matched tuple literal.
+union SelectionRoot[operand]:
+    ScrutineeValue(operand)
+    UnbuiltRecord(RecordInstanceId, List[UnbuiltField[operand]])
+
+
+-- Every value a selection reads at its root, in written order.
+pure func root_values(root: SelectionRoot[operand]) -> List[operand]:
+    match root:
+        ScrutineeValue(value):
+            [value]
+        UnbuiltRecord(_, fields):
+            fields.map(pure func(field) -> operand:
+                field.value
+            )
+
+
+-- The value that is `place` itself: the scrutinee for `MatchRoot`, or an
+-- unbuilt record's value for one of its fields. None for every other place,
+-- which projects from its parent, and for `MatchRoot` of an unbuilt record,
+-- which each consumer rejects.
+pure func root_place_value(
+    root: SelectionRoot[operand],
+    place: ConcretePatternPlace
+) -> Option[operand]:
+    match root:
+        ScrutineeValue(value):
+            match place.route:
+                specialized.MatchRoot: Some(value)
+                _: None
+        UnbuiltRecord(_, fields):
+            match place.route:
+                specialized.RecordField(parent, field):
+                    match parent.route:
+                        specialized.MatchRoot:
+                            fields
+                                .find(pure func(each) -> Bool:
+                                    each.field == field
+                                )
+                                .map(pure func(each) -> operand:
+                                    each.value
+                                )
+                        _:
+                            None
+                _:
+                    None
+
+
+record LoweredSelection {
+    root: SelectionRoot[ValueId],
+    nodes: List[LoweredDecisionNode],
+    entry: DecisionNodeId
+}
+
+
+union LoopTail:
+    ExitLoop(LoopExit)
+    MatchLoop(LoopMatch)
+
+
+record LoopBlock {
+    steps: List[LoweredStep],
+    tail: LoopTail
+}
+
+
+-- `body_reads` are the values the body reads from outside the loop, published
+-- with it so use analysis never walks the body. Header initials are not body
+-- reads: they are read once, at entry, and ownership insertion tells the two
+-- apart to decide whether a header may take its initial's obligation.
+record LoweredLoop {
+    headers: List[LoopHeader],
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    body: LoopBlock,
+    body_reads: List[ValueId]
+}
+
+
+record LoweredFunction {
+    label: FunctionLabel,
+    signature: FunctionSignature,
+    steps: List[LoweredStep],
+    result: ValueId
+}
+
+
+pure func step_reads(step: LoweredStep) -> List[ValueId]:
+    match step:
+        Define(definition):
+            definition.operation.value_reads()
+        Join(join):
+            join.reads
+        Loop(loop):
+            loop.headers
+                .map(pure func(header): header.initial)
+                .concat(loop.body_reads)
+        PushFrame(MockBindings(bindings)):
+            bindings.map(pure func(binding): binding.handler)
+        PushFrame(GuardBindings(bindings)):
+            bindings.map(pure func(binding): binding.predicate)
+        PopFrame(handlers):
+            handlers
+
+
+-- Where a frame was written: its first binding's span.
+pure func frame_span(frame: FrameBindings[MockPushBinding, GuardBinding[ValueId]]) -> Span:
+    spans: List[Span] = match frame:
+        MockBindings(mocks):
+            mocks.map(pure func(binding) -> Span:
+                binding.span
+            )
+        GuardBindings(guards):
+            guards.map(pure func(binding) -> Span:
+                binding.span
+            )
+
+    spans.get_or(0, COMPILER_SPAN)
+
+
+pure func step_span(step: LoweredStep) -> Span:
+    match step:
+        Define(definition): definition.span
+        Join(join): join.result.span
+        Loop(loop): loop.result.span
+        PushFrame(bindings): bindings.frame_span()
+        PopFrame(_): COMPILER_SPAN
+
+
+pure func step_value_count(step: LoweredStep) -> Int:
+    match step:
+        Define(_): 1
+        Join(join): 1 + join.carried.length()
+        Loop(loop): 1 + loop.carried.length()
+        PushFrame(_) | PopFrame(_): 0
+
+
+pure func block_value_count(steps: List[LoweredStep]) -> Int:
+    var count = 0
+
+    for step in steps:
+        count = count + step.step_value_count()
+
+    count
+
+
+-- Value ordinals index introductions, never execution steps. Resolve a local
+-- operand's span once at the block boundary, including every join output.
+pure func value_span(steps: List[LoweredStep], value: ValueId) -> Option[Span]:
+    var found: Option[Span] = None
+
+    for step in steps:
+        match step:
+            Define(definition):
+                if definition.id == value:
+                    found = Some(definition.span)
+            Join(join):
+                if join.result.id == value:
+                    found = Some(join.result.span)
+
+                for parameter in join.carried:
+                    if parameter.id == value:
+                        found = Some(parameter.span)
+            Loop(loop):
+                if loop.result.id == value:
+                    found = Some(loop.result.span)
+
+                for parameter in loop.carried:
+                    if parameter.id == value:
+                        found = Some(parameter.span)
+            PushFrame(_) | PopFrame(_):
+                void
+
+        if found.is_some():
+            break
+
+    found
+
+
+record LoweredFunctions {
+    records: List[ConcreteRecord],
+    unions: List[ConcreteUnion],
+    -- Each reached constant, dense by ConstantInstanceId, and the order
+    -- evaluation computes them in.
+    constants: List[ConcreteConstant],
+    evaluation_order: List[ConstantInstanceId],
+    functions: List[LoweredFunction],
+    mocked_functions: List[FunctionInstanceId],
+    mocked_services: List[ServiceId],
+    guard_tests: List[GuardQuery[VariantInstanceId, TypeRef]],
+    entrypoint: Entrypoint[FunctionInstanceId]
+}
+
+
+-- Only lowering can publish ordered definitions with resolved value uses.
+union LoweredProgram:
+    private Underlying(LoweredFunctions)
+
+
+pure func lowered_functions(program: LoweredProgram) -> LoweredFunctions:
+    match program:
+        LoweredProgram.Underlying(contents): contents
+
+
+-- A join whose arms are lowered once its block is complete, so they can be
+-- numbered after it. Its value `id` is defined in the block; its arms match
+-- on `root` and see `bindings`.
+private record PendingJoin {
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    root: SelectionRoot[ValueId],
+    join: PreparedSelection,
+    bindings: List[Option[ValueId]],
+    context: Option[SourceLoopContext]
+}
+
+
+-- Backedges prepend a for cursor's next value; while backedges have no prefix.
+-- The mutable source bindings themselves are read at the exact outgoing edge.
+-- `active_frames` tracks the frames' handlers or predicates pushed inside this
+-- loop so `break` and `continue` emit LIFO `PopFrame` steps before transferring.
+private record SourceLoopContext {
+    target: LoopTarget,
+    carried: List[CarriedBinding],
+    next: List[ValueId],
+    result: ValueId,
+    active_frames: Option[List[List[ValueId]]]
+}
+
+
+-- The turn number of a loop whose header carries no index it could name: the
+-- binding and the zero it starts from.
+private record TurnCounter {
+    binding: BindingId,
+    initial: ValueId
+}
+
+
+-- A block's definitions while it is built: complete ones, and joins whose
+-- definitions complete_joins builds once their arms are lowered.
+private record PendingWhile {
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    loop: ConcreteWhile,
+    counter: Option[TurnCounter],
+    bindings: List[Option[ValueId]]
+}
+
+
+-- A loop walked by an index its header carries.
+private union IndexedInput:
+    -- The list, its element type and the index's initial value.
+    ListInput(ValueId, TypeRef, ValueId)
+    RangeInput(ValueId, ValueId, DesignatedBoolean[VariantInstanceId])
+
+
+-- What a loop reads: the receiver, the element type and the option that
+-- `receive` returns. Each turn calls `receive`, so there is no index.
+private record ReceiverInput {
+    receiver: ValueId,
+    element: TypeRef,
+    option: DesignatedOption[VariantInstanceId],
+    counter: Option[TurnCounter]
+}
+
+
+-- An indexed loop's turn number comes from its header's index, so it needs
+-- only the binding; a receiving loop counts turns in a header of its own.
+private union ForInput:
+    IndexedFor(IndexedInput, Option[BindingId])
+    ReceivingFor(ReceiverInput)
+
+
+private record PendingFor {
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    iteration: ForInput,
+    item: Option[BindingId],
+    body: PreparedBlock,
+    source_carried: List[CarriedBinding],
+    bindings: List[Option[ValueId]],
+    span: Span
+}
+
+
+private union BlockEntry:
+    Defined(ValueDefinition)
+    AwaitingArms(PendingJoin)
+    AwaitingWhile(PendingWhile)
+    AwaitingFor(PendingFor)
+    FramePushEntry(FrameBindings[MockPushBinding, GuardBinding[ValueId]])
+    FramePopEntry(List[ValueId])
+
+
+-- This builder is confined to one expression; read-only bindings are separate.
+-- Its inherited traversal still shares a growing vector, without a block prefix.
+private record ExpressionBuilder {
+    next_value: Int,
+    entries: List[BlockEntry]
+}
+
+
+private record BuiltValue {
+    builder: ExpressionBuilder,
+    value: ValueId
+}
+
+
+-- Only block positions can change binding versions. Ordinary expression
+-- children keep BuiltValue and never publish a continuation binding map.
+private record BuiltBlockValue {
+    builder: ExpressionBuilder,
+    value: ValueId,
+    bindings: List[Option[ValueId]]
+}
+
+
+-- A match's scrutinee as its selection reads it, in block position.
+private record BuiltScrutinee {
+    builder: ExpressionBuilder,
+    root: SelectionRoot[ValueId],
+    bindings: List[Option[ValueId]]
+}
+
+
+private pure func invalid_binding(span: Span) -> Diagnostic:
+    internal_error(span, "invalid checked binding identity")
+
+
+private pure func define_value(
+    builder: ExpressionBuilder,
+    operation: ValueOperation,
+    value_type: TypeRef,
+    span: Span
+) -> BuiltValue:
+    id = ValueId.Underlying(builder.next_value)
+
+    {
+        builder = { builder |
+            next_value = builder.next_value + 1,
+            entries = builder.entries.append(
+                Defined({ id = id, operation = operation, value_type = value_type, span = span })
+            )
+        },
+        value = id
+    }
+
+
+private pure func read_binding(
+    bindings: List[Option[ValueId]],
+    id: BindingId,
+    span: Span
+) -> Result[ValueId, Diagnostic]:
+    match bindings.get(id.binding_number()):
+        Some(Some(value)): Ok(value)
+        _: Err(invalid_binding(span))
+
+
+private record BuiltArguments {
+    builder: ExpressionBuilder,
+    values: List[ValueId]
+}
+
+
+private pure func lower_arguments(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    arguments: List[ConcreteExpr],
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltArguments, Diagnostic]:
+    var current = builder
+    var values: List[ValueId] = []
+    var failure: Option[Diagnostic] = None
+
+    for argument in arguments:
+        match current.lower_value(bindings, base_projections, argument, binding_facts):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(built):
+                current = built.builder
+                values = values.append(built.value)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ builder = current, values = values })
+
+
+private record BuiltFields {
+    builder: ExpressionBuilder,
+    values: List[RecordFieldValue]
+}
+
+
+-- Written fields in written order. Emission names each field, so the order of
+-- a record's field values is evaluation order, not declaration order.
+private pure func lower_record_fields(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    fields: List[ConcreteRecordField],
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltFields, Diagnostic]:
+    var current = builder
+    var values: List[RecordFieldValue] = []
+    var failure: Option[Diagnostic] = None
+
+    for field in fields:
+        match current.lower_value(bindings, base_projections, field.value, binding_facts):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(child):
+                current = child.builder
+                values = values.append({ field = field.field, value = child.value })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ builder = current, values = values })
+
+
+-- A projection of one base field, made before the replacements run. Identified
+-- by the base's value and the field, so a replacement's read of that field of
+-- that value resolves to it without matching spellings.
+private fixed record BaseProjection {
+    base: ValueId,
+    field: FieldInstanceId,
+    value: ValueId
+}
+
+
+-- Equal field numbers name one field because the base value is compared too:
+-- one base `ValueId` has one record type, and a field number is its position
+-- in that record.
+private pure func find_projection(
+    projections: List[BaseProjection],
+    base: ValueId,
+    field: FieldInstanceId
+) -> Option[ValueId]:
+    var found: Option[ValueId] = None
+
+    for projection in projections:
+        match (projection.base == base).and(projection.field == field):
+            True:
+                found = Some(projection.value)
+                break
+            False:
+                void
+
+    found
+
+
+private record ProjectedField {
+    builder: ExpressionBuilder,
+    projections: List[BaseProjection],
+    value: ValueId
+}
+
+
+-- The projection of `field` of `base`, defined here unless one exists. Every
+-- field the update reads is projected through this, so it is read once.
+private pure func project_once(
+    builder: ExpressionBuilder,
+    projections: List[BaseProjection],
+    base: ValueId,
+    field: FieldInstanceId,
+    value_type: TypeRef,
+    span: Span
+) -> ProjectedField:
+    match projections.find_projection(base, field):
+        Some(existing):
+            { builder = builder, projections = projections, value = existing }
+        None:
+            read = builder.define_value(ReadRecordFieldValue(field, base), value_type, span)
+
+            {
+                builder = read.builder,
+                projections = projections.append({
+                    base = base,
+                    field = field,
+                    value = read.value
+                }),
+                value = read.value
+            }
+
+
+-- A read of a base field by a replacement; the first read gives the projection
+-- its type and span.
+private record BaseRead {
+    field: FieldInstanceId,
+    value_type: TypeRef,
+    span: Span
+}
+
+
+-- The reads of the base binding's fields in `expression`, in evaluation order,
+-- added to `found`; a field read twice is listed twice. A read is
+-- `ReadRecordField` of the base binding. The scan does not enter a `Match`,
+-- whose arms are blocks that may reassign the binding, or a captured callable,
+-- whose body is a separate function. The checker accepts neither inside a
+-- replacement yet, so these arms are not reachable today. A path base such as
+-- `s.inner` is not a binding, so it is never scanned or hoisted.
+private pure func collect_base_reads(
+    found: List[BaseRead],
+    expression: ConcreteExpr,
+    base: BindingId
+) -> List[BaseRead]:
+    match expression.form:
+        ReadRecordField(receiver, field):
+            match receiver.form:
+                ReadBinding(read):
+                    match read == base:
+                        True:
+                            found.append({
+                                field = field,
+                                value_type = expression.value_type,
+                                span = expression.span
+                            })
+                        False:
+                            found
+                _:
+                    found.collect_base_reads(receiver, base)
+        ConstructVariant(_, elements) | ConstructList(elements) | InvokeFunction(_, elements):
+            found.collect_base_reads_in(elements, base)
+        ConstructRecord(_, fields):
+            found.collect_base_reads_in(fields.field_values(), base)
+        UpdateRecord(_, update):
+            found
+                .collect_base_reads(update.base, base)
+                .collect_base_reads_in(update.replacements.field_values(), base)
+        InvokeCallable(callee, arguments):
+            found
+                .collect_base_reads(callee, base)
+                .collect_base_reads_in(arguments, base)
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | Match(_) | FrameScope(_) | FreeCallable(_) | CapturedCallable(_, _) | ReadConstant(_):
+            found
+
+
+private pure func field_values(fields: List[ConcreteRecordField]) -> List[ConcreteExpr]:
+    fields.map(pure func(field: ConcreteRecordField) -> ConcreteExpr:
+        field.value
+    )
+
+
+private pure func collect_base_reads_in(
+    found: List[BaseRead],
+    expressions: List[ConcreteExpr],
+    base: BindingId
+) -> List[BaseRead]:
+    var reads = found
+
+    for expression in expressions:
+        reads = reads.collect_base_reads(expression, base)
+
+    reads
+
+
+-- The base, then every base field the update reads, each projected once: first
+-- the fields the replacements read, then the inherited fields, which the
+-- update itself reads. Then the replacements in written order, whose reads of
+-- a projected field resolve to its projection. Projecting first lets ownership
+-- drop the base before the first replacement runs, so a field accumulator
+-- reaches its in-place operand uniquely. Sound because the base is immutable
+-- and a projection has no effect. A replacement can name only a base that is a
+-- binding read, so any other base, such as the path `s.inner` in
+-- `{ s.inner | x = s.inner.x }`, hoists nothing from the replacements: a
+-- limit of this design.
+private pure func lower_record_update(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    update: ConcreteRecordUpdate,
+    owner: RecordInstanceId,
+    value_type: TypeRef,
+    span: Span,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltValue, Diagnostic]:
+    base ?= builder.lower_value(bindings, base_projections, update.base, binding_facts)
+
+    replacement_reads = match update.base.form:
+        ReadBinding(base_binding):
+            [].collect_base_reads_in(update.replacements.field_values(), base_binding)
+        _:
+            []
+
+    var current = base.builder
+    var projections = base_projections
+
+    for read in replacement_reads:
+        projected = current.project_once(
+            projections,
+            base.value,
+            read.field,
+            read.value_type,
+            read.span
+        )
+
+        current = projected.builder
+        projections = projected.projections
+
+    var inherited: List[RecordFieldValue] = []
+
+    for field in update.inherited:
+        projected = current.project_once(
+            projections,
+            base.value,
+            field.field,
+            field.value_type,
+            update.base_expression_span
+        )
+
+        current = projected.builder
+        projections = projected.projections
+        inherited = inherited.append({ field = field.field, value = projected.value })
+
+    replaced ?= current.lower_record_fields(
+        bindings,
+        projections,
+        update.replacements,
+        binding_facts
+    )
+
+    Ok(
+        replaced.builder.define_value(
+            ConstructRecordValue(owner, replaced.values.concat(inherited)),
+            value_type,
+            span
+        )
+    )
+
+
+private pure func lower_value(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    value: ConcreteExpr,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltValue, Diagnostic]:
+    match value.form:
+        LiteralVoid:
+            Ok(builder.define_value(VoidValue, value.value_type, value.span))
+        LiteralInteger(integer):
+            match value.value_type:
+                IntegerType(format):
+                    Ok(
+                        builder.define_value(
+                            IntegerValue(format, integer),
+                            value.value_type,
+                            value.span
+                        )
+                    )
+                _:
+                    Err(internal_error(value.span, "integer literal has a non-integer type"))
+        LiteralFloat(number):
+            match value.value_type:
+                FloatType(format):
+                    Ok(
+                        builder.define_value(
+                            FloatValue(format, number),
+                            value.value_type,
+                            value.span
+                        )
+                    )
+                _:
+                    Err(internal_error(value.span, "Float literal has a non-Float type"))
+        LiteralString(bytes):
+            Ok(builder.define_value(StringValue(bytes), value.value_type, value.span))
+        ReadConstant(id):
+            Ok(builder.define_value(ReadConstantValue(id), value.value_type, value.span))
+        ReadBinding(id):
+            match bindings.read_binding(id, value.span):
+                Ok(bound): Ok({ builder = builder, value = bound })
+                Err(error): Err(error)
+        ConstructVariant(variant, values):
+            match builder.lower_arguments(bindings, base_projections, values, binding_facts):
+                Ok(children):
+                    Ok(
+                        children.builder.define_value(
+                            ConstructValue(variant, children.values),
+                            value.value_type,
+                            value.span
+                        )
+                    )
+                Err(error):
+                    Err(error)
+        ConstructRecord(owner, fields):
+            match builder.lower_record_fields(bindings, base_projections, fields, binding_facts):
+                Ok(built):
+                    Ok(
+                        built.builder.define_value(
+                            ConstructRecordValue(owner, built.values),
+                            value.value_type,
+                            value.span
+                        )
+                    )
+                Err(error):
+                    Err(error)
+        ConstructList(elements):
+            match builder.lower_arguments(bindings, base_projections, elements, binding_facts):
+                Ok(children):
+                    Ok(
+                        children.builder.define_value(
+                            ConstructListValue(children.values),
+                            value.value_type,
+                            value.span
+                        )
+                    )
+                Err(error):
+                    Err(error)
+        UpdateRecord(owner, update):
+            builder.lower_record_update(
+                bindings,
+                base_projections,
+                update,
+                owner,
+                value.value_type,
+                value.span,
+                binding_facts
+            )
+        FreeCallable(body):
+            Ok(builder.define_value(FreeCallableValue(body), value.value_type, value.span))
+        CapturedCallable(body, environment):
+            match builder.lower_value(bindings, base_projections, environment, binding_facts):
+                Err(error):
+                    Err(error)
+                Ok(read):
+                    Ok(
+                        read.builder.define_value(
+                            CapturedCallableValue(body, read.value),
+                            value.value_type,
+                            value.span
+                        )
+                    )
+        InvokeCallable(callee, arguments):
+            builder.lower_invocation(
+                bindings,
+                base_projections,
+                callee,
+                arguments,
+                binding_facts,
+                value.value_type,
+                value.span
+            )
+        InvokeFunction(call, arguments):
+            chained: Option[CallLink] = match call.target:
+                specialized.RaceTasks(_): None
+                _: arguments.chained_argument()
+
+            match chained:
+                Some(first):
+                    builder.lower_call_chain(
+                        bindings,
+                        base_projections,
+                        value,
+                        call,
+                        arguments,
+                        first,
+                        binding_facts
+                    )
+                None:
+                    builder.lower_call(
+                        bindings,
+                        base_projections,
+                        value,
+                        call,
+                        arguments,
+                        None,
+                        binding_facts
+                    )
+        ReadRecordField(receiver, field):
+            match builder.lower_value(bindings, base_projections, receiver, binding_facts):
+                Ok(read):
+                    match base_projections.find_projection(read.value, field):
+                        Some(projected):
+                            Ok({ builder = read.builder, value = projected })
+                        None:
+                            Ok(
+                                read.builder.define_value(
+                                    ReadRecordFieldValue(field, read.value),
+                                    value.value_type,
+                                    value.span
+                                )
+                            )
+                Err(error):
+                    Err(error)
+        Match(join):
+            builder
+                .lower_join_value(bindings, join, value.value_type, value.span, binding_facts, None)
+                .map(pure func(result) -> BuiltValue:
+                    { builder = result.builder, value = result.value }
+                )
+        FrameScope(_):
+            Err(internal_error(value.span, "frame scope outside block position"))
+
+
+-- A call and the value it forms: one link of a left-nested chain of calls,
+-- such as a long `+` sum, which lowering walks in a loop rather than
+-- recursing once per link.
+private record CallLink {
+    value: ConcreteExpr,
+    call: ConcreteCall,
+    arguments: List[ConcreteExpr]
+}
+
+
+-- The link a call's first argument forms when that argument is itself a call.
+private pure func chained_argument(arguments: List[ConcreteExpr]) -> Option[CallLink]:
+    match arguments:
+        [first, ..._]:
+            match first.form:
+                InvokeFunction(call, inner):
+                    match call.target:
+                        specialized.RaceTasks(_): None
+                        _: Some({ value = first, call = call, arguments = inner })
+                _:
+                    None
+        []:
+            None
+
+
+-- A chain lowers from its innermost link outward, each link taking the value
+-- the link below defined as its first argument, so lowering's stack does not
+-- grow with the chain. Definitions keep evaluation order: a first argument
+-- completes before the rest.
+private pure func lower_call_chain(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    value: ConcreteExpr,
+    call: ConcreteCall,
+    arguments: List[ConcreteExpr],
+    first: CallLink,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltValue, Diagnostic]:
+    -- The links between `value` and the innermost one, outermost first.
+    var links: List[CallLink] = []
+    var innermost = first
+
+    while True:
+        match innermost.arguments.chained_argument():
+            None:
+                break
+            Some(next):
+                links = links.append(innermost)
+                innermost = next
+
+    var current = builder.lower_call(
+        bindings,
+        base_projections,
+        innermost.value,
+        innermost.call,
+        innermost.arguments,
+        None,
+        binding_facts
+    )
+
+    var position = links.length()
+
+    while (position > 0).and(current.is_ok()):
+        position = position - 1
+
+        current = match links.get(position):
+            Some(link):
+                current.and_then(
+                    pure func(below): below.builder.lower_call(
+                        bindings,
+                        base_projections,
+                        link.value,
+                        link.call,
+                        link.arguments,
+                        Some(below.value),
+                        binding_facts
+                    )
+                )
+            None:
+                Err(internal_error(value.span, "call chain link is missing"))
+
+    match current:
+        Ok(below):
+            below.builder.lower_call(
+                bindings,
+                base_projections,
+                value,
+                call,
+                arguments,
+                Some(below.value),
+                binding_facts
+            )
+        Err(error):
+            Err(error)
+
+
+-- `first` is the value of the call's first argument when the chain loop has
+-- already lowered it.
+private pure func lower_call(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    value: ConcreteExpr,
+    call: ConcreteCall,
+    arguments: List[ConcreteExpr],
+    first: Option[ValueId],
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltValue, Diagnostic]:
+    match call.target:
+        specialized.RaceTasks(race):
+            builder.lower_race(
+                bindings,
+                base_projections,
+                call,
+                arguments,
+                race.has_deadline,
+                value.value_type,
+                binding_facts
+            )
+        _:
+            remaining = match first:
+                Some(_): arguments.drop(1)
+                None: arguments
+
+            match builder.lower_arguments(bindings, base_projections, remaining, binding_facts):
+                Ok(children):
+                    values = match first:
+                        Some(lowered): [lowered].concat(children.values)
+                        None: children.values
+
+                    -- A call's definition is anchored at its callee, not at the whole occurrence.
+                    Ok(
+                        children.builder.define_value(
+                            CallValue(call.target, values),
+                            value.value_type,
+                            call.span
+                        )
+                    )
+                Err(error):
+                    Err(error)
+
+
+-- A race ends call chains: its deadline completes before any environment
+-- is constructed, but the published arguments keep environments first.
+private pure func lower_race(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    call: ConcreteCall,
+    arguments: List[ConcreteExpr],
+    has_deadline: Bool,
+    value_type: TypeRef,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltValue, Diagnostic]:
+    deadline: BuiltArguments ?= if has_deadline:
+        arguments
+            .get(arguments.length() - 1)
+            .or_internal_error(call.span, "a race is missing its deadline")
+            .and_then(pure func(value) -> Result[BuiltArguments, Diagnostic]:
+                builder
+                    .lower_value(bindings, base_projections, value, binding_facts)
+                    .map(pure func(read) -> BuiltArguments:
+                        { builder = read.builder, values = [read.value] }
+                    )
+            )
+    else:
+        Ok({ builder = builder, values = [] })
+
+    environments = if has_deadline:
+        arguments.take(arguments.length() - 1)
+    else:
+        arguments
+
+    children ?= deadline.builder.lower_arguments(
+        bindings,
+        base_projections,
+        environments,
+        binding_facts
+    )
+
+    Ok(
+        children.builder.define_value(
+            CallValue(call.target, children.values.concat(deadline.values)),
+            value_type,
+            call.span
+        )
+    )
+
+
+private pure func lower_invocation(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    base_projections: List[BaseProjection],
+    callee: ConcreteExpr,
+    arguments: List[ConcreteExpr],
+    binding_facts: List[ConcreteBinding],
+    value_type: TypeRef,
+    span: Span
+) -> Result[BuiltValue, Diagnostic]:
+    read ?= builder.lower_value(bindings, base_projections, callee, binding_facts)
+    children ?= read.builder.lower_arguments(bindings, base_projections, arguments, binding_facts)
+
+    Ok(
+        children.builder.define_value(
+            InvokeCallableValue(read.value, children.values),
+            value_type,
+            span
+        )
+    )
+
+
+private pure func lower_join_value(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    join: ConcreteJoin,
+    value_type: TypeRef,
+    span: Span,
+    binding_facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    match join.prepare_selection(value_type, span):
+        ContinuingBranch(selection):
+            builder.lower_prepared_join(bindings, selection, binding_facts, context)
+        AbruptBranch(_):
+            Err(internal_error(span, "abrupt selection used as a value"))
+
+
+private pure func lower_prepared_join(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    join: PreparedSelection,
+    binding_facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    scrutinee ?= builder.lower_block_scrutinee(bindings, join.scrutinee, binding_facts)
+
+    straight ?= join.straight_line_arm()
+
+    match straight:
+        Some(arm): scrutinee.lower_straight_line_join(arm, binding_facts, context)
+        None: scrutinee.lower_pending_join(join, binding_facts, context)
+
+
+-- A join whose selection has no test continues the block with its one arm,
+-- whose value is the join's.
+private pure func lower_straight_line_join(
+    scrutinee: BuiltScrutinee,
+    arm: PreparedArm,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    block ?= scrutinee.lower_straight_line_arm(arm, facts, context)
+
+    value: PreparedValue ?= match arm.body.tail:
+        ProducesValue(value): Ok(value)
+        _: Err(internal_error(arm.span, "join arm yields no value"))
+
+    lower_prepared_value(
+        { next_value = block.next_value, entries = block.entries },
+        block.bindings,
+        value,
+        facts,
+        context
+    )
+
+
+private pure func lower_pending_join(
+    scrutinee: BuiltScrutinee,
+    join: PreparedSelection,
+    binding_facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    reserved ?= reserve_outputs(
+        scrutinee.builder.next_value,
+        scrutinee.bindings,
+        join.carried,
+        join.value_type,
+        join.span,
+        binding_facts
+    )
+
+    pending: PendingJoin = {
+        result = reserved.result,
+        carried = reserved.carried,
+        root = scrutinee.root,
+        join = join,
+        bindings = scrutinee.bindings,
+        context = context
+    }
+
+    Ok({
+        builder = {
+            next_value = reserved.next_value,
+            entries = scrutinee.builder.entries.append(AwaitingArms(pending))
+        },
+        value = reserved.result.id,
+        bindings = reserved.bindings
+    })
+
+
+private pure func lower_block_value(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    value: ConcreteExpr,
+    binding_facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    match value.form:
+        Match(join):
+            builder.lower_join_value(
+                bindings,
+                join,
+                value.value_type,
+                value.span,
+                binding_facts,
+                context
+            )
+        FrameScope(scope):
+            prepared: PreparedFrame = {
+                bindings = scope.bindings,
+                setup = scope.setup,
+                body = scope.statements.prepare_source_block(Some(scope.value)),
+                span = scope.span
+            }
+
+            builder.lower_prepared_frame_value(bindings, prepared, binding_facts, context)
+        _:
+            match builder.lower_value(bindings, [], value, binding_facts):
+                Ok(lowered):
+                    Ok({ builder = lowered.builder, value = lowered.value, bindings = bindings })
+                Err(error):
+                    Err(error)
+
+
+-- A tuple literal scrutinee's fields in written order, each a root value of
+-- its own, as building the tuple would evaluate them. Two fields that hold one
+-- value would give that value two places, which verification could not tell
+-- apart, so such a literal is built as usual.
+private pure func lower_unbuilt_record(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    owner: RecordInstanceId,
+    fields: List[ConcreteRecordField],
+    scrutinee: ConcreteExpr,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltScrutinee, Diagnostic]:
+    built ?= builder.lower_record_fields(bindings, [], fields, binding_facts)
+    var distinct: List[ValueId] = []
+
+    for field in built.values:
+        if (
+            distinct
+                .contains(field.value)
+                .not()
+        ):
+            distinct = distinct.append(field.value)
+
+    if distinct.length() == built.values.length():
+        unbuilt = built.values.map(pure func(field) -> UnbuiltField[ValueId]:
+            { field = field.field, value = field.value }
+        )
+
+        Ok({ builder = built.builder, root = UnbuiltRecord(owner, unbuilt), bindings = bindings })
+    else:
+        constructed = built.builder.define_value(
+            ConstructRecordValue(owner, built.values),
+            scrutinee.value_type,
+            scrutinee.span
+        )
+
+        Ok({
+            builder = constructed.builder,
+            root = ScrutineeValue(constructed.value),
+            bindings = bindings
+        })
+
+
+-- A join's scrutinee in block position.
+private pure func lower_block_scrutinee(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    scrutinee: ConcreteExpr,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltScrutinee, Diagnostic]:
+    match scrutinee.form:
+        ConstructRecord(owner, fields):
+            builder.lower_unbuilt_record(bindings, owner, fields, scrutinee, binding_facts)
+        _:
+            builder
+                .lower_block_value(bindings, scrutinee, binding_facts, None)
+                .map(pure func(built) -> BuiltScrutinee:
+                    {
+                        builder = built.builder,
+                        root = ScrutineeValue(built.value),
+                        bindings = built.bindings
+                    }
+                )
+
+
+private record BuiltBlock {
+    next_value: Int,
+    entries: List[BlockEntry],
+    bindings: List[Option[ValueId]],
+    completion: BlockCompletion
+}
+
+
+private union BlockCompletion:
+    Continuing
+    Abrupt(PendingLoopTail)
+
+
+private record PendingLoopMatch {
+    join: PreparedSelection,
+    root: SelectionRoot[ValueId],
+    bindings: List[Option[ValueId]],
+    context: SourceLoopContext
+}
+
+
+private union PendingLoopTail:
+    SourceExit(LoopExit)
+    SourceMatch(PendingLoopMatch)
+
+
+private record BuiltExit {
+    next_value: Int,
+    entries: List[BlockEntry],
+    exit: LoopExit
+}
+
+
+private record BuiltMatch {
+    steps: List[LoweredStep],
+    matched: LoopMatch
+}
+
+
+private record BuiltTail {
+    steps: List[LoweredStep],
+    tail: LoopTail
+}
+
+
+private record BuiltArm {
+    arm: LoopArm,
+    next_value: Int
+}
+
+
+-- A lowered join arm, the values it reads from outside its own interval and
+-- the next value after it and its joins.
+private record BuiltJoinArm {
+    arm: JoinArm,
+    reads: List[ValueId],
+    next_value: Int
+}
+
+
+private pure func binding_slot(
+    bindings: List[Option[ValueId]],
+    id: BindingId,
+    span: Span
+) -> Result[Int, Diagnostic]:
+    position = id.binding_number()
+
+    match bindings.get(position):
+        Some(_): Ok(position)
+        None: Err(invalid_binding(span))
+
+
+private pure func exit_span(exit: ConcreteExit) -> Span:
+    match exit:
+        ReturnExpression(value): value.span
+        RecurWith(_, span): span
+
+
+private pure func lower_exit(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    exit: ConcreteExit,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltExit, Diagnostic]:
+    match exit:
+        ReturnExpression(value):
+            match lower_block_value(
+                { next_value = next_value, entries = [] },
+                bindings,
+                value,
+                binding_facts,
+                None
+            ):
+                Ok(result):
+                    Ok({
+                        next_value = result.builder.next_value,
+                        entries = result.builder.entries,
+                        exit = Break({ value = result.value, carried = [], span = value.span })
+                    })
+                Err(error):
+                    Err(error)
+        RecurWith(arguments, span):
+            match lower_arguments(
+                { next_value = next_value, entries = [] },
+                bindings,
+                [],
+                arguments,
+                binding_facts
+            ):
+                Err(error):
+                    Err(error)
+                Ok(result):
+                    Ok({
+                        next_value = result.builder.next_value,
+                        entries = result.builder.entries,
+                        exit = Recur(result.values, span)
+                    })
+
+
+-- What a join or loop hands to the block after it: its result, the carried
+-- bindings that block reads, and the binding map without the others.
+private record ReservedOutputs {
+    next_value: Int,
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    bindings: List[Option[ValueId]]
+}
+
+
+-- Reserve the parent outputs now; arms, headers and the complete local interval
+-- are numbered only after the containing block has published all its definitions.
+private pure func reserve_outputs(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    carried_bindings: List[CarriedBinding],
+    value_type: TypeRef,
+    span: Span,
+    facts: List[ConcreteBinding]
+) -> Result[ReservedOutputs, Diagnostic]:
+    result: ValueParameter = {
+        id = ValueId.Underlying(next_value),
+        value_type = value_type,
+        span = span
+    }
+
+    var cursor = next_value + 1
+    var carried: List[ValueParameter] = []
+    var values = bindings
+    var failure: Option[Diagnostic] = None
+
+    for outgoing in carried_bindings:
+        position = outgoing.binding.binding_number()
+
+        match facts.get(position):
+            None:
+                failure = Some(invalid_binding(span))
+                break
+            Some(fact):
+                if outgoing.read_after:
+                    parameter: ValueParameter = {
+                        id = ValueId.Underlying(cursor),
+                        value_type = fact.value_type,
+                        span = fact.span
+                    }
+
+                    carried = carried.append(parameter)
+                    values = values.set(position, Some(parameter.id))
+                    cursor = cursor + 1
+                else:
+                    -- A read before the next assignment would be an error here,
+                    -- not a stale value.
+                    values = values.set(position, None)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ next_value = cursor, result = result, carried = carried, bindings = values })
+
+
+private record PreparedCounter {
+    builder: ExpressionBuilder,
+    counter: Option[TurnCounter]
+}
+
+
+-- A counted loop's zero, defined before the loop.
+private pure func prepare_counter(
+    builder: ExpressionBuilder,
+    index: Option[BindingId],
+    span: Span
+) -> PreparedCounter:
+    match index:
+        None:
+            { builder = builder, counter = None }
+        Some(binding):
+            zero = builder.define_value(
+                IntegerValue(Int64Format, 0),
+                IntegerType(Int64Format),
+                span
+            )
+
+            { builder = zero.builder, counter = Some({ binding = binding, initial = zero.value }) }
+
+
+private pure func prepare_while(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    loop: ConcreteWhile,
+    facts: List[ConcreteBinding]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    counted = builder.prepare_counter(loop.index, loop.span)
+
+    reserved ?= reserve_outputs(
+        counted.builder.next_value,
+        bindings,
+        loop.carried,
+        VoidType,
+        loop.span,
+        facts
+    )
+
+    pending: PendingWhile = {
+        result = reserved.result,
+        carried = reserved.carried,
+        loop = loop,
+        counter = counted.counter,
+        bindings = bindings
+    }
+
+    Ok({
+        builder = {
+            next_value = reserved.next_value,
+            entries = counted.builder.entries.append(AwaitingWhile(pending))
+        },
+        value = reserved.result.id,
+        bindings = reserved.bindings
+    })
+
+
+private record PreparedForInput {
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    iteration: ForInput
+}
+
+
+private pure func prepare_list_input(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    iterable: ConcreteExpr,
+    element: TypeRef,
+    index: Option[BindingId],
+    facts: List[ConcreteBinding]
+) -> Result[PreparedForInput, Diagnostic]:
+    list ?= builder.lower_block_value(bindings, iterable, facts, None)
+
+    zero = list.builder.define_value(
+        IntegerValue(Int64Format, 0),
+        IntegerType(Int64Format),
+        iterable.span
+    )
+
+    Ok({
+        builder = zero.builder,
+        bindings = list.bindings,
+        iteration = IndexedFor(ListInput(list.value, element, zero.value), index)
+    })
+
+
+private pure func prepare_range_input(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    start: ConcreteExpr,
+    end: ConcreteExpr,
+    boolean: DesignatedBoolean[VariantInstanceId],
+    index: Option[BindingId],
+    facts: List[ConcreteBinding]
+) -> Result[PreparedForInput, Diagnostic]:
+    first ?= builder.lower_block_value(bindings, start, facts, None)
+    last ?= first.builder.lower_block_value(first.bindings, end, facts, None)
+
+    Ok({
+        builder = last.builder,
+        bindings = last.bindings,
+        iteration = IndexedFor(RangeInput(first.value, last.value, boolean), index)
+    })
+
+
+private pure func prepare_receiver_input(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    receiver: ConcreteExpr,
+    element: TypeRef,
+    option: DesignatedOption[VariantInstanceId],
+    index: Option[BindingId],
+    span: Span,
+    facts: List[ConcreteBinding]
+) -> Result[PreparedForInput, Diagnostic]:
+    received ?= builder.lower_block_value(bindings, receiver, facts, None)
+    counted = received.builder.prepare_counter(index, span)
+
+    Ok({
+        builder = counted.builder,
+        bindings = received.bindings,
+        iteration = ReceivingFor({
+            receiver = received.value,
+            element = element,
+            option = option,
+            counter = counted.counter
+        })
+    })
+
+
+private pure func prepare_for_input(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    loop: ConcreteFor,
+    facts: List[ConcreteBinding]
+) -> Result[PreparedForInput, Diagnostic]:
+    match loop.iteration:
+        ListIteration(iterable, element):
+            builder.prepare_list_input(bindings, iterable, element, loop.index, facts)
+        AscendingIntRange(start, end, boolean):
+            builder.prepare_range_input(bindings, start, end, boolean, loop.index, facts)
+        ChannelReceiverIteration(receiver, element, option):
+            builder.prepare_receiver_input(
+                bindings,
+                receiver,
+                element,
+                option,
+                loop.index,
+                loop.span,
+                facts
+            )
+
+
+private pure func prepare_for(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    loop: ConcreteFor,
+    facts: List[ConcreteBinding]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    input ?= builder.prepare_for_input(bindings, loop, facts)
+
+    reserved ?= reserve_outputs(
+        input.builder.next_value,
+        input.bindings,
+        loop.carried,
+        VoidType,
+        loop.span,
+        facts
+    )
+
+    pending: PendingFor = {
+        result = reserved.result,
+        carried = reserved.carried,
+        iteration = input.iteration,
+        item = loop.item,
+        body = loop.body.prepare_source_block(None),
+        source_carried = loop.carried,
+        bindings = input.bindings,
+        span = loop.span
+    }
+
+    Ok({
+        builder = {
+            next_value = reserved.next_value,
+            entries = input.builder.entries.append(AwaitingFor(pending))
+        },
+        value = reserved.result.id,
+        bindings = reserved.bindings
+    })
+
+
+private pure func lower_statement(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    statement: ConcreteStatement,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    match statement:
+        InitializeBinding(_, value):
+            builder.lower_block_value(bindings, value, facts, context)
+        ReassignBinding(_, value):
+            builder.lower_block_value(bindings, value, facts, context)
+        DiscardExpression(value):
+            builder.lower_block_value(bindings, value, facts, context)
+        FrameStatements(scope):
+            Err(internal_error(scope.span, "frame statement was not normalized into a block"))
+        RunWhile(loop):
+            builder.prepare_while(bindings, loop, facts)
+        RunFor(loop):
+            builder.prepare_for(bindings, loop, facts)
+        BreakSourceLoop(span):
+            Err(internal_error(span, "source loop control was not normalized into a block tail"))
+        ContinueSourceLoop(span):
+            Err(internal_error(span, "source loop control was not normalized into a block tail"))
+
+
+private record PreparedFrame {
+    bindings: FrameBindings[ConcreteMockBinding, GuardBinding[BindingId]],
+    setup: List[ConcreteStatement],
+    body: PreparedBlock,
+    span: Span
+}
+
+
+-- consume_loop_control in Parse rejects ValueInLoop: initializers,
+-- scrutinees and other value operands cannot export a source transfer.
+-- Normalize statement selections and mock blocks once, retaining the complete
+-- terminal tree. A nested loop's body is normalized when that loop is lowered.
+private union PreparedStatement:
+    StatementValue(ConcreteStatement)
+    SelectStatement(PreparedSelection)
+    FrameStatement(PreparedFrame)
+
+
+private union PreparedValue:
+    SourceValue(ConcreteExpr)
+    SelectedValue(PreparedSelection)
+    FrameValue(PreparedFrame)
+
+
+private union PreparedTail:
+    ContinuesBlock
+    ProducesValue(PreparedValue)
+    TransfersControl(SourceControl, Span)
+    SelectsTerminal(PreparedSelection)
+    FrameTerminal(PreparedFrame)
+
+
+private record PreparedBlock {
+    statements: List[PreparedStatement],
+    tail: PreparedTail
+}
+
+
+private record PreparedArm {
+    id: MatchArmId,
+    span: Span,
+    inputs: List[BindingId],
+    body: PreparedBlock
+}
+
+
+private record PreparedSelection {
+    scrutinee: ConcreteExpr,
+    selection: ConcreteSelection,
+    arms: List[PreparedArm],
+    carried: List[CarriedBinding],
+    value_type: TypeRef,
+    span: Span
+}
+
+
+private union PreparedBranch:
+    ContinuingBranch(PreparedSelection)
+    AbruptBranch(PreparedSelection)
+
+
+private pure func prepare_selection(
+    join: ConcreteJoin,
+    value_type: TypeRef,
+    span: Span
+) -> PreparedBranch:
+    var arms: List[PreparedArm] = []
+    var yielding = 0
+
+    for arm in join.arms:
+        body = arm.statements.prepare_source_block(Some(arm.value))
+        arms = arms.append({ id = arm.id, span = arm.value.span, inputs = arm.inputs, body = body })
+
+        match body.tail:
+            ProducesValue(_): yielding = yielding + 1
+            _: void
+
+    prepared: PreparedSelection = {
+        scrutinee = join.scrutinee,
+        selection = join.selection,
+        arms = arms,
+        carried = join.carried,
+        value_type = value_type,
+        span = span
+    }
+
+    if yielding == 0:
+        AbruptBranch(prepared)
+    else:
+        ContinuingBranch(prepared)
+
+
+private pure func prepare_frame_block(
+    bindings: FrameBindings[ConcreteMockBinding, GuardBinding[BindingId]],
+    setup: List[ConcreteStatement],
+    statements: List[ConcreteStatement],
+    final_value: Option[ConcreteExpr],
+    span: Span
+) -> PreparedFrame:
+    {
+        bindings = bindings,
+        setup = setup,
+        body = statements.prepare_source_block(final_value),
+        span = span
+    }
+
+
+private pure func prepare_value_tail(value: ConcreteExpr) -> PreparedTail:
+    match value.form:
+        Match(join):
+            match join.prepare_selection(value.value_type, value.span):
+                ContinuingBranch(selection): ProducesValue(SelectedValue(selection))
+                AbruptBranch(selection): SelectsTerminal(selection)
+        FrameScope(scope):
+            prepared = prepare_frame_block(
+                scope.bindings,
+                scope.setup,
+                scope.statements,
+                Some(scope.value),
+                scope.span
+            )
+
+            match prepared.body.tail:
+                ProducesValue(_): ProducesValue(FrameValue(prepared))
+                _: FrameTerminal(prepared)
+        _:
+            ProducesValue(SourceValue(value))
+
+
+private pure func prepare_source_block(
+    statements: List[ConcreteStatement],
+    final_value: Option[ConcreteExpr]
+) -> PreparedBlock:
+    var prepared: List[PreparedStatement] = []
+    var tail: PreparedTail = ContinuesBlock
+
+    for statement in statements:
+        match statement:
+            BreakSourceLoop(span):
+                tail = TransfersControl(BreakSource, span)
+            ContinueSourceLoop(span):
+                tail = TransfersControl(ContinueSource, span)
+            FrameStatements(scope):
+                frame_body = prepare_frame_block(
+                    scope.bindings,
+                    scope.setup,
+                    scope.statements,
+                    None,
+                    scope.span
+                )
+
+                match frame_body.body.tail:
+                    ContinuesBlock | ProducesValue(_):
+                        prepared = prepared.append(FrameStatement(frame_body))
+                    TransfersControl(_, _) | SelectsTerminal(_) | FrameTerminal(_):
+                        tail = FrameTerminal(frame_body)
+            DiscardExpression(value):
+                match value.form:
+                    Match(join):
+                        match join.prepare_selection(value.value_type, value.span):
+                            ContinuingBranch(selection):
+                                prepared = prepared.append(SelectStatement(selection))
+                            AbruptBranch(selection):
+                                tail = SelectsTerminal(selection)
+                    FrameScope(scope):
+                        frame_body = prepare_frame_block(
+                            scope.bindings,
+                            scope.setup,
+                            scope.statements,
+                            Some(scope.value),
+                            scope.span
+                        )
+
+                        match frame_body.body.tail:
+                            ContinuesBlock | ProducesValue(_):
+                                prepared = prepared.append(FrameStatement(frame_body))
+                            TransfersControl(_, _) | SelectsTerminal(_) | FrameTerminal(_):
+                                tail = FrameTerminal(frame_body)
+                    _:
+                        prepared = prepared.append(StatementValue(statement))
+            _:
+                prepared = prepared.append(StatementValue(statement))
+
+        match tail:
+            TransfersControl(_, _) | SelectsTerminal(_) | FrameTerminal(_): break
+            _: void
+
+    completed: PreparedTail = match tail:
+        ContinuesBlock:
+            match final_value:
+                None: ContinuesBlock
+                Some(value): value.prepare_value_tail()
+        _:
+            tail
+
+    { statements = prepared, tail = completed }
+
+
+private fixed union SourceControl:
+    BreakSource
+    ContinueSource
+
+
+private pure func source_edge(
+    context: SourceLoopContext,
+    bindings: List[Option[ValueId]],
+    control: SourceControl,
+    span: Span
+) -> Result[LoopExit, Diagnostic]:
+    leaving = match control:
+        BreakSource: context.carried.handed_out()
+        ContinueSource: context.carried
+
+    carried ?= bindings.carried_values(leaving, span)
+
+    match control:
+        BreakSource: Ok(Break({ value = context.result, carried = carried, span = span }))
+        ContinueSource: Ok(Recur(context.next.concat(carried), span))
+
+
+private pure func enclosing_loop(
+    context: Option[SourceLoopContext],
+    span: Span,
+    message: String
+) -> Result[SourceLoopContext, Diagnostic]:
+    match context:
+        Some(loop): Ok(loop)
+        None: Err(internal_error(span, message))
+
+
+private pure func lower_control(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    control: SourceControl,
+    span: Span,
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    loop ?= context.enclosing_loop(span, "source control has no enclosing loop")
+    exit ?= loop.source_edge(bindings, control, span)
+    var pops: List[BlockEntry] = []
+
+    match loop.active_frames:
+        None:
+            void
+        Some(active_frames):
+            var index = active_frames.length() - 1
+
+            while index >= 0:
+                match active_frames.get(index):
+                    Some(handlers): pops = pops.append(FramePopEntry(handlers))
+                    None: void
+
+                index = index - 1
+
+    Ok({
+        next_value = next_value,
+        entries = pops,
+        bindings = bindings,
+        completion = Abrupt(SourceExit(exit))
+    })
+
+
+private record FrameOpening {
+    next_value: Int,
+    entries: List[BlockEntry],
+    bindings: List[Option[ValueId]],
+    frame: Option[List[ValueId]],
+    inner_context: Option[SourceLoopContext]
+}
+
+
+private pure func open_frame(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    frame_block: PreparedFrame,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[FrameOpening, Diagnostic]:
+    setup ?= lower_statements(
+        next_value,
+        bindings,
+        frame_block.setup.prepare_source_block(None),
+        facts,
+        context
+    )
+
+    _: Void ?= match setup.completion:
+        Continuing: Ok(void)
+        Abrupt(_): Err(internal_error(frame_block.span, "frame setup exited abruptly"))
+
+    pushed ?= frame_block.bindings.frame_push(setup.bindings)
+
+    match pushed:
+        -- Elide PushFrame/PopFrame completely when every binding was elided, so
+        -- we never emit zero-length frame arrays in C.
+        None:
+            Ok({
+                next_value = setup.next_value,
+                entries = setup.entries,
+                bindings = setup.bindings,
+                frame = None,
+                inner_context = context
+            })
+        Some(push):
+            -- The values a frame holds until its pop are what its push reads.
+            handlers = PushFrame(push).step_reads()
+
+            inner_context = match context:
+                Some(loop):
+                    next_frames = match loop.active_frames:
+                        Some(frames): frames.append(handlers)
+                        None: [handlers]
+
+                    Some({ loop | active_frames = Some(next_frames) })
+                None:
+                    None
+
+            Ok({
+                next_value = setup.next_value,
+                entries = setup.entries.append(FramePushEntry(push)),
+                bindings = setup.bindings,
+                frame = Some(handlers),
+                inner_context = inner_context
+            })
+
+
+-- What a frame pushes, or None when it has no binding left.
+private pure func frame_push(
+    frame: FrameBindings[ConcreteMockBinding, GuardBinding[BindingId]],
+    bindings: List[Option[ValueId]]
+) -> Result[Option[FrameBindings[MockPushBinding, GuardBinding[ValueId]]], Diagnostic]:
+    match frame:
+        MockBindings([]) | GuardBindings([]):
+            Ok(None)
+        MockBindings(mocks):
+            mocks
+                .translated_list(pure func(binding) -> Result[MockPushBinding, Diagnostic]:
+                    bindings
+                        .read_binding(binding.handler, binding.span)
+                        .map(pure func(handler) -> MockPushBinding:
+                            { target = binding.target, handler = handler, span = binding.span }
+                        )
+                )
+                .map(MockBindings)
+                .map(Some)
+        GuardBindings(guards):
+            guards
+                .translated_list(pure func(binding) -> Result[GuardBinding[ValueId], Diagnostic]:
+                    bindings
+                        .read_binding(binding.predicate, binding.span)
+                        .map(pure func(predicate) -> GuardBinding[ValueId]:
+                            {
+                                gateway = binding.gateway,
+                                predicate = predicate,
+                                span = binding.span
+                            }
+                        )
+                )
+                .map(GuardBindings)
+                .map(Some)
+
+
+private pure func append_frame_pop(
+    entries: List[BlockEntry],
+    frame: Option[List[ValueId]]
+) -> List[BlockEntry]:
+    match frame:
+        None: entries
+        Some(handlers): entries.append(FramePopEntry(handlers))
+
+
+private pure func lower_prepared_frame_statement(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    frame_block: PreparedFrame,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    opened ?= open_frame(next_value, bindings, frame_block, facts, context)
+
+    body ?= lower_statements(
+        opened.next_value,
+        opened.bindings,
+        frame_block.body,
+        facts,
+        opened.inner_context
+    )
+
+    match body.completion:
+        Abrupt(_):
+            Err(internal_error(frame_block.span, "continuing frame statement exited abruptly"))
+        Continuing:
+            match frame_block.body.tail:
+                ProducesValue(value):
+                    match lower_prepared_value(
+                        { next_value = body.next_value, entries = [] },
+                        body.bindings,
+                        value,
+                        facts,
+                        opened.inner_context
+                    ):
+                        Err(error):
+                            Err(error)
+                        Ok(result):
+                            Ok({
+                                next_value = result.builder.next_value,
+                                entries = opened.entries
+                                    .concat(body.entries)
+                                    .concat(result.builder.entries)
+                                    .append_frame_pop(opened.frame),
+                                bindings = result.bindings,
+                                completion = Continuing
+                            })
+                _:
+                    Ok({
+                        next_value = body.next_value,
+                        entries = opened.entries
+                            .concat(body.entries)
+                            .append_frame_pop(opened.frame),
+                        bindings = body.bindings,
+                        completion = Continuing
+                    })
+
+
+private pure func lower_prepared_frame_terminal(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    frame_block: PreparedFrame,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    opened ?= open_frame(next_value, bindings, frame_block, facts, context)
+
+    body ?= lower_statements(
+        opened.next_value,
+        opened.bindings,
+        frame_block.body,
+        facts,
+        opened.inner_context
+    )
+
+    -- Every abrupt exit path popped `opened.frame` inside `lower_control`.
+    Ok({ body | entries = opened.entries.concat(body.entries) })
+
+
+private pure func lower_prepared_frame_value(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    frame_block: PreparedFrame,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    opened ?= open_frame(builder.next_value, bindings, frame_block, facts, context)
+
+    body ?= lower_statements(
+        opened.next_value,
+        opened.bindings,
+        frame_block.body,
+        facts,
+        opened.inner_context
+    )
+
+    _: Void ?= match body.completion:
+        Continuing: Ok(void)
+        Abrupt(_): Err(internal_error(frame_block.span, "value frame block exited abruptly"))
+
+    value: PreparedValue ?= match frame_block.body.tail:
+        ProducesValue(tail_value): Ok(tail_value)
+        _: Err(internal_error(frame_block.span, "value frame block yields no value"))
+
+    result ?= lower_prepared_value(
+        { next_value = body.next_value, entries = [] },
+        body.bindings,
+        value,
+        facts,
+        opened.inner_context
+    )
+
+    Ok({
+        builder = {
+            next_value = result.builder.next_value,
+            entries = builder.entries
+                .concat(opened.entries)
+                .concat(body.entries)
+                .concat(result.builder.entries)
+                .append_frame_pop(opened.frame)
+        },
+        value = result.value,
+        bindings = result.bindings
+    })
+
+
+private pure func prepare_terminal_match(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    join: PreparedSelection,
+    span: Span,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    loop ?= context.enclosing_loop(span, "source control has no enclosing loop")
+
+    scrutinee ?= lower_block_scrutinee(
+        { next_value = next_value, entries = [] },
+        bindings,
+        join.scrutinee,
+        facts
+    )
+
+    straight ?= join.straight_line_arm()
+
+    match straight:
+        Some(arm):
+            scrutinee.lower_straight_line_arm(arm, facts, context)
+        None:
+            Ok({
+                next_value = scrutinee.builder.next_value,
+                entries = scrutinee.builder.entries,
+                bindings = scrutinee.bindings,
+                completion = Abrupt(
+                    SourceMatch({
+                        join = join,
+                        root = scrutinee.root,
+                        bindings = scrutinee.bindings,
+                        context = loop
+                    })
+                )
+            })
+
+
+private pure func lower_continuing_statement(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    statement: ConcreteStatement,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    result ?= lower_statement(
+        { next_value = next_value, entries = [] },
+        bindings,
+        statement,
+        facts,
+        context
+    )
+
+    var values = result.bindings
+
+    assigned: Option[BindingId] = match statement:
+        InitializeBinding(id, _): Some(id)
+        ReassignBinding(id, _): Some(id)
+        _: None
+
+    updated: List[Option[ValueId]] ?= match assigned:
+        None:
+            Ok(values)
+        Some(id):
+            match values.binding_slot(id, statement.statement_span()):
+                Err(error): Err(error)
+                Ok(position): Ok(values.set(position, Some(result.value)))
+
+    Ok({
+        next_value = result.builder.next_value,
+        entries = result.builder.entries,
+        bindings = updated,
+        completion = Continuing
+    })
+
+
+private pure func statement_span(statement: ConcreteStatement) -> Span:
+    match statement:
+        InitializeBinding(_, value): value.span
+        ReassignBinding(_, value): value.span
+        DiscardExpression(value): value.span
+        FrameStatements(scope): scope.span
+        RunWhile(loop): loop.span
+        RunFor(loop): loop.span
+        BreakSourceLoop(span): span
+        ContinueSourceLoop(span): span
+
+
+private pure func lower_prepared_statement(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    statement: PreparedStatement,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    match statement:
+        StatementValue(value):
+            lower_continuing_statement(next_value, bindings, value, facts, context)
+        SelectStatement(selection):
+            match lower_prepared_join(
+                { next_value = next_value, entries = [] },
+                bindings,
+                selection,
+                facts,
+                context
+            ):
+                Err(error):
+                    Err(error)
+                Ok(result):
+                    Ok({
+                        next_value = result.builder.next_value,
+                        entries = result.builder.entries,
+                        bindings = result.bindings,
+                        completion = Continuing
+                    })
+        FrameStatement(frame_block):
+            lower_prepared_frame_statement(next_value, bindings, frame_block, facts, context)
+
+
+private pure func lower_statements(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    block: PreparedBlock,
+    binding_facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    var current: BuiltBlock = {
+        next_value = next_value,
+        entries = [],
+        bindings = bindings,
+        completion = Continuing
+    }
+
+    var failure: Option[Diagnostic] = None
+
+    for statement in block.statements:
+        match lower_prepared_statement(
+            current.next_value,
+            current.bindings,
+            statement,
+            binding_facts,
+            context
+        ):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(result):
+                current = { result | entries = current.entries.concat(result.entries) }
+
+    ready: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    ending: BuiltBlock ?= match block.tail:
+        ContinuesBlock | ProducesValue(_):
+            Ok(current)
+        TransfersControl(control, span):
+            match lower_control(current.next_value, current.bindings, control, span, context):
+                Err(error): Err(error)
+                Ok(result): Ok({ result | entries = current.entries.concat(result.entries) })
+        SelectsTerminal(selection):
+            match prepare_terminal_match(
+                current.next_value,
+                current.bindings,
+                selection,
+                selection.span,
+                binding_facts,
+                context
+            ):
+                Err(error): Err(error)
+                Ok(result): Ok({ result | entries = current.entries.concat(result.entries) })
+        FrameTerminal(frame_block):
+            match lower_prepared_frame_terminal(
+                current.next_value,
+                current.bindings,
+                frame_block,
+                binding_facts,
+                context
+            ):
+                Err(error): Err(error)
+                Ok(result): Ok({ result | entries = current.entries.concat(result.entries) })
+
+    Ok(ending)
+
+
+-- Arm inputs have their own ordinary value identities. Alternative-specific
+-- projections live in selection edges and transfer to these shared parameters.
+private record BoundInputs {
+    next_value: Int,
+    inputs: List[ValueParameter],
+    bindings: List[Option[ValueId]]
+}
+
+
+private pure func bind_inputs(
+    initial_value: Int,
+    outer: List[Option[ValueId]],
+    inputs: List[BindingId],
+    span: Span,
+    bindings: List[ConcreteBinding]
+) -> Result[BoundInputs, Diagnostic]:
+    var next_value = initial_value
+    var values = outer
+    var parameters: List[ValueParameter] = []
+    var failure: Option[Diagnostic] = None
+
+    for id in inputs:
+        match bindings.get(id.binding_number()):
+            None:
+                failure = Some(invalid_binding(span))
+                break
+            Some(binding):
+                parameter: ValueParameter = {
+                    id = ValueId.Underlying(next_value),
+                    value_type = binding.value_type,
+                    span = binding.span
+                }
+
+                parameters = parameters.append(parameter)
+                values = values.set(id.binding_number(), Some(parameter.id))
+                next_value = next_value + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ next_value = next_value, inputs = parameters, bindings = values })
+
+
+private record ProjectedPlace {
+    next_value: Int,
+    definitions: List[SelectionDefinition],
+    value: ValueId
+}
+
+
+-- The projected value's id is the next one; `parameter` carries it.
+private pure func projection_parameter(
+    parent: ProjectedPlace,
+    value_type: TypeRef,
+    span: Span
+) -> ValueParameter:
+    { id = ValueId.Underlying(parent.next_value), value_type = value_type, span = span }
+
+
+private pure func extend_projection(
+    parent: ProjectedPlace,
+    parameter: ValueParameter,
+    definition: SelectionDefinition
+) -> ProjectedPlace:
+    {
+        next_value = parent.next_value + 1,
+        definitions = parent.definitions.append(definition),
+        value = parameter.id
+    }
+
+
+private pure func project_place(
+    place: ConcretePatternPlace,
+    root: SelectionRoot[ValueId],
+    next_value: Int,
+    span: Span
+) -> Result[ProjectedPlace, Diagnostic]:
+    match root.root_place_value(place):
+        Some(value):
+            Ok({ next_value = next_value, definitions = [], value = value })
+        None:
+            match place.route:
+                specialized.MatchRoot:
+                    Err(internal_error(span, "a pattern place reads an unbuilt record whole"))
+                specialized.UnionField(parent, _) | specialized.RecordField(parent, _) | specialized.ListElement(parent, _):
+                    match parent.project_place(root, next_value, span):
+                        Err(error): Err(error)
+                        Ok(projected): projected.borrow_child(place, span)
+
+
+-- `place` borrowed from its parent's projection.
+private pure func borrow_child(
+    parent: ProjectedPlace,
+    place: ConcretePatternPlace,
+    span: Span
+) -> Result[ProjectedPlace, Diagnostic]:
+    parameter = parent.projection_parameter(place.value_type, span)
+
+    definition: SelectionDefinition ?= match place.route:
+        specialized.UnionField(_, field):
+            Ok(BorrowUnionField(parameter, field, parent.value))
+        specialized.RecordField(_, field):
+            Ok(BorrowRecordField(parameter, field, parent.value))
+        specialized.ListElement(_, index):
+            Ok(BorrowListElement(parameter, index, parent.value))
+        specialized.MatchRoot:
+            Err(internal_error(span, "the match root has no parent to borrow from"))
+
+    Ok(parent.extend_projection(parameter, definition))
+
+
+private pure func project_argument(
+    argument: specialized.ConcretePatternArgument,
+    root: SelectionRoot[ValueId],
+    next_value: Int,
+    span: Span
+) -> Result[ProjectedPlace, Diagnostic]:
+    match argument:
+        specialized.BorrowPlace(place):
+            place.project_place(root, next_value, span)
+        specialized.CopyListSuffix(place, skipped):
+            match place.project_place(root, next_value, span):
+                Err(error):
+                    Err(error)
+                Ok(projected):
+                    parameter = projected.projection_parameter(place.value_type, span)
+
+                    Ok(
+                        projected.extend_projection(
+                            parameter,
+                            CopyListSuffix(parameter, projected.value, skipped)
+                        )
+                    )
+
+
+private record BuiltSelection {
+    next_value: Int,
+    selection: LoweredSelection
+}
+
+
+private pure func lower_selection(
+    selection: ConcreteSelection,
+    root: SelectionRoot[ValueId],
+    next_value: Int,
+    span: Span
+) -> Result[BuiltSelection, Diagnostic]:
+    var nodes: List[LoweredDecisionNode] = []
+    var cursor = next_value
+    var failure: Option[Diagnostic] = None
+
+    for node in selection.nodes:
+        match node:
+            specialized.TestVariant(place, variant, yes, no):
+                nodes = nodes.append(TestVariant(place, variant, yes, no))
+            specialized.TestListLength(place, test, yes, no):
+                nodes = nodes.append(TestListLength(place, test, yes, no))
+            specialized.TestLiteral(place, literal, yes, no):
+                nodes = nodes.append(TestLiteral(place, literal, yes, no))
+            specialized.EnterArm(arm, arguments):
+                var definitions: List[SelectionDefinition] = []
+                var values: List[ValueId] = []
+
+                for argument in arguments:
+                    match argument.project_argument(root, cursor, span):
+                        Ok(projected):
+                            cursor = projected.next_value
+                            definitions = definitions.concat(projected.definitions)
+                            values = values.append(projected.value)
+                        Err(error):
+                            failure = Some(error)
+                            break
+
+                nodes = nodes.append(
+                    EnterArm({ arm = arm, definitions = definitions, arguments = values })
+                )
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                next_value = cursor,
+                selection = { root = root, nodes = nodes, entry = selection.entry }
+            })
+
+
+-- A selection whose entry enters an arm has no test: it always enters that
+-- arm. When the arm's pattern binds nothing or only the scrutinee itself, every
+-- argument of the edge borrows the root place and the edge defines nothing.
+-- That holds for `_`, `(_, _)`, a payload-free `Unit.Only`, an all-wildcard
+-- pattern on a tagged union and any pattern on an erased union, whose payload
+-- is the scrutinee (specialize's `translate_place`). Lower then continues the
+-- enclosing block with the arm, its inputs bound to the scrutinee's value, so
+-- the match costs what a plain binding does (union destructuring removal,
+-- landing 2). An edge that reads a payload or a field keeps its selection: own
+-- borrows a payload only within its edge. A self-tail function's final match
+-- (`lower_match`) keeps its selection too: with one arm, that arm must be the
+-- self call, so the loop never ends and there is nothing to gain. Flattening
+-- skips verify's check that an edge passes one argument per arm input, so the
+-- count is checked here.
+private pure func straight_line_arm(
+    join: PreparedSelection
+) -> Result[Option[PreparedArm], Diagnostic]:
+    match join.selection.nodes.get(join.selection.entry.decision_node_number()):
+        Some(specialized.EnterArm(entered, arguments)):
+            if arguments.all_match(borrows_root):
+                join.arms
+                    .find(pure func(arm: PreparedArm) -> Bool:
+                        arm.id == entered
+                    )
+                    .or_internal_error(join.span, "a selection enters an arm it does not have")
+                    .and_then(
+                        pure func(arm: PreparedArm) -> Result[Option[PreparedArm], Diagnostic]:
+                            if arm.inputs.length() == arguments.length():
+                                Ok(Some(arm))
+                            else:
+                                Err(
+                                    internal_error(
+                                        arm.span,
+                                        "selection edge argument count does not match its arm inputs"
+                                    )
+                                )
+                    )
+            else:
+                Ok(None)
+        _:
+            Ok(None)
+
+
+private pure func borrows_root(argument: specialized.ConcretePatternArgument) -> Bool:
+    match argument:
+        specialized.BorrowPlace(place):
+            match place.route:
+                specialized.MatchRoot: True
+                _: False
+        specialized.CopyListSuffix(_, _):
+            False
+
+
+-- The block that continues with a straight-line arm, its inputs bound to the
+-- scrutinee's value rather than to the parameters `bind_inputs` makes.
+private pure func lower_straight_line_arm(
+    scrutinee: BuiltScrutinee,
+    arm: PreparedArm,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlock, Diagnostic]:
+    var values = scrutinee.bindings
+    var failure: Option[Diagnostic] = None
+
+    for id in arm.inputs:
+        match values.binding_slot(id, arm.span):
+            Ok(slot):
+                match scrutinee.root:
+                    ScrutineeValue(value):
+                        values = values.set(slot, Some(value))
+                    -- No place of an unbuilt record's selection borrows its root.
+                    UnbuiltRecord(_, _):
+                        failure = Some(
+                            internal_error(arm.span, "a straight-line arm binds an unbuilt record")
+                        )
+
+                        break
+            Err(error):
+                failure = Some(error)
+                break
+
+    bound: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    block ?= lower_statements(scrutinee.builder.next_value, values, arm.body, facts, context)
+
+    Ok({ block | entries = scrutinee.builder.entries.concat(block.entries) })
+
+
+-- One complete block: its definitions, with its joins' arms numbered after
+-- them from `next_value`.
+private record CompletedBlock {
+    next_value: Int,
+    steps: List[LoweredStep]
+}
+
+
+-- Builds each join's definition once its block is complete: its arms are
+-- lowered after the block, in join and arm order.
+private pure func complete_joins(
+    entries: List[BlockEntry],
+    next_value: Int,
+    bindings: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    var steps: List[LoweredStep] = []
+    var cursor = next_value
+    var failure: Option[Diagnostic] = None
+
+    for entry in entries:
+        match entry:
+            Defined(definition):
+                steps = steps.append(Define(definition))
+            FramePushEntry(frame_bindings):
+                steps = steps.append(PushFrame(frame_bindings))
+            FramePopEntry(handlers):
+                steps = steps.append(PopFrame(handlers))
+            AwaitingWhile(loop):
+                match loop.complete_while(cursor, bindings, unions):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(completed):
+                        steps = steps.concat(completed.steps)
+                        cursor = completed.next_value
+            AwaitingFor(loop):
+                match loop.complete_for(cursor, bindings, unions):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(completed):
+                        steps = steps.concat(completed.steps)
+                        cursor = completed.next_value
+            AwaitingArms(join):
+                match join.join.selection.lower_selection(join.root, cursor, join.result.span):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(selected):
+                        cursor = selected.next_value
+                        var arms: List[JoinArm] = []
+                        var reads = join.root.root_values()
+
+                        for arm in join.join.arms:
+                            match lower_join_arm(
+                                cursor,
+                                join.bindings,
+                                arm,
+                                join.join.carried,
+                                bindings,
+                                unions,
+                                join.context
+                            ):
+                                Err(error):
+                                    failure = Some(error)
+                                    break
+                                Ok(lowered):
+                                    arms = arms.append(lowered.arm)
+                                    reads = reads.concat(lowered.reads)
+                                    cursor = lowered.next_value
+
+                        if failure.is_some():
+                            break
+
+                        steps = steps.append(
+                            Join({
+                                result = join.result,
+                                carried = join.carried,
+                                selection = selected.selection,
+                                arms = arms,
+                                reads = reads
+                            })
+                        )
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ next_value = cursor, steps = steps })
+
+
+private pure func carried_values(
+    bindings: List[Option[ValueId]],
+    carried: List[CarriedBinding],
+    span: Span
+) -> Result[List[ValueId], Diagnostic]:
+    carried.translated_list(pure func(each: CarriedBinding) -> Result[ValueId, Diagnostic]:
+        bindings.read_binding(each.binding, span)
+    )
+
+
+-- Those a loop or match arm hands out, in the order `reserve_outputs` gave.
+private pure func handed_out(carried: List[CarriedBinding]) -> List[CarriedBinding]:
+    carried.filter(pure func(each: CarriedBinding) -> Bool:
+        each.read_after
+    )
+
+
+private pure func boolean_selection(
+    scrutinee: ValueId,
+    true_variant: VariantInstanceId
+) -> LoweredSelection:
+    place: ConcretePatternPlace = {
+        value_type = specialized.UnionType(true_variant.variant_owner()),
+        route = specialized.MatchRoot
+    }
+
+    {
+        root = ScrutineeValue(scrutinee),
+        nodes = [
+            EnterArm({ arm = match_arm_id(0), definitions = [], arguments = [] }),
+            EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
+            TestVariant(place, true_variant, decision_node_id(0), decision_node_id(1))
+        ],
+        entry = decision_node_id(2)
+    }
+
+
+private record BuiltHeaders {
+    next_value: Int,
+    headers: List[LoopHeader],
+    bindings: List[Option[ValueId]]
+}
+
+
+private pure func build_headers(
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    carried: List[CarriedBinding],
+    span: Span,
+    facts: List[ConcreteBinding]
+) -> Result[BuiltHeaders, Diagnostic]:
+    var cursor = next_value
+    var headers: List[LoopHeader] = []
+    var values = bindings
+    var failure: Option[Diagnostic] = None
+
+    for each in carried:
+        position = each.binding.binding_number()
+
+        match facts.get(position):
+            None:
+                failure = Some(invalid_binding(span))
+                break
+            Some(fact):
+                match bindings.read_binding(each.binding, span):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(initial):
+                        parameter: ValueParameter = {
+                            id = ValueId.Underlying(cursor),
+                            value_type = fact.value_type,
+                            span = fact.span
+                        }
+
+                        headers = headers.append({ parameter = parameter, initial = initial })
+                        values = values.set(position, Some(parameter.id))
+                        cursor = cursor + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ next_value = cursor, headers = headers, bindings = values })
+
+
+private pure func complete_source_body(
+    block: BuiltBlock,
+    context: SourceLoopContext,
+    span: Span,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedLoopBlock, Diagnostic]:
+    match block.completion:
+        Abrupt(_):
+            block.complete_abrupt_block(facts, unions, span)
+        Continuing:
+            match context.source_edge(block.bindings, ContinueSource, span):
+                Err(error):
+                    Err(error)
+                Ok(exit):
+                    match block.entries.complete_joins(block.next_value, facts, unions):
+                        Err(error):
+                            Err(error)
+                        Ok(completed):
+                            Ok({
+                                next_value = completed.next_value,
+                                body = { steps = completed.steps, tail = ExitLoop(exit) }
+                            })
+
+
+private pure func source_loop_step(
+    headers: List[LoopHeader],
+    result: ValueParameter,
+    carried: List[ValueParameter],
+    body: LoopBlock,
+    first: Int,
+    after: Int
+) -> CompletedBlock:
+    var body_reads: List[ValueId] = []
+
+    for value in body.loop_block_reads():
+        if value.outside_arm(first, after):
+            body_reads = body_reads.append(value)
+
+    {
+        next_value = after,
+        steps = [
+            Loop({
+                headers = headers,
+                result = result,
+                carried = carried,
+                body = body,
+                body_reads = body_reads
+            })
+        ]
+    }
+
+
+-- The value one turn past `counter`, which `continue` and the body's end
+-- pass back to the loop's header.
+private pure func step_counter(
+    builder: ExpressionBuilder,
+    counter: ValueId,
+    span: Span
+) -> BuiltValue:
+    one = builder.define_value(IntegerValue(Int64Format, 1), IntegerType(Int64Format), span)
+
+    increment: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.PlainCall(
+        IntegerAdd(Int64Format)
+    )
+
+    one.builder.define_value(
+        CallValue(specialized.RuntimeFunction(increment), [counter, one.value]),
+        IntegerType(Int64Format),
+        span
+    )
+
+
+-- What a turn counter adds to its loop: a header before the carried ones, the
+-- step its body runs first and the value its back edges pass. All are empty
+-- for a loop that counts nothing.
+private record CountedTurn {
+    headers: List[LoopHeader],
+    builder: ExpressionBuilder,
+    next: List[ValueId],
+    bindings: List[Option[ValueId]]
+}
+
+
+-- `header_id` is the counter's, reserved before the carried headers took
+-- theirs; the step is numbered from `next_value`, where the body starts.
+private pure func count_turn(
+    counter: Option[TurnCounter],
+    header_id: Int,
+    next_value: Int,
+    bindings: List[Option[ValueId]],
+    span: Span
+) -> CountedTurn:
+    empty: ExpressionBuilder = { next_value = next_value, entries = [] }
+
+    match counter:
+        None:
+            { headers = [], builder = empty, next = [], bindings = bindings }
+        Some(counting):
+            turn: ValueParameter = {
+                id = ValueId.Underlying(header_id),
+                value_type = IntegerType(Int64Format),
+                span = span
+            }
+
+            step = empty.step_counter(turn.id, span)
+
+            {
+                headers = [{ parameter = turn, initial = counting.initial }],
+                builder = step.builder,
+                next = [step.value],
+                bindings = bindings.set(counting.binding.binding_number(), Some(turn.id))
+            }
+
+
+-- How many value ids a counter's header takes before the carried ones.
+private pure func header_count(counter: Option[TurnCounter]) -> Int:
+    match counter:
+        Some(_): 1
+        None: 0
+
+
+private pure func complete_while(
+    pending: PendingWhile,
+    initial_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    loop = pending.loop
+
+    headers ?= build_headers(
+        initial_value + pending.counter.header_count(),
+        pending.bindings,
+        loop.carried,
+        loop.span,
+        facts
+    )
+
+    empty = define_value(
+        { next_value = headers.next_value, entries = [] },
+        VoidValue,
+        VoidType,
+        loop.span
+    )
+
+    condition ?= empty.builder.lower_block_value(headers.bindings, loop.condition, facts, None)
+    -- Both the final False edge and the True body consume the condition's map.
+    false_values ?= condition.bindings.carried_values(loop.carried.handed_out(), loop.span)
+
+    condition_block ?= condition.builder.entries.complete_joins(
+        condition.builder.next_value,
+        facts,
+        unions
+    )
+
+    turn = pending.counter.count_turn(
+        initial_value,
+        condition_block.next_value,
+        condition.bindings,
+        loop.span
+    )
+
+    context: SourceLoopContext = {
+        target = loop_target(pending.result.id),
+        carried = loop.carried,
+        next = turn.next,
+        result = empty.value,
+        active_frames = None
+    }
+
+    body ?= lower_statements(
+        turn.builder.next_value,
+        turn.bindings,
+        loop.body.prepare_source_block(None),
+        facts,
+        Some(context)
+    )
+
+    prefixed = { body | entries = turn.builder.entries.concat(body.entries) }
+    true_block ?= prefixed.complete_source_body(context, loop.span, facts, unions)
+
+    arms: List[LoopArm] = [
+        { id = match_arm_id(0), inputs = [], body = true_block.body },
+        {
+            id = match_arm_id(1),
+            inputs = [],
+            body = {
+                steps = [],
+                tail = ExitLoop(
+                    Break({ value = empty.value, carried = false_values, span = loop.span })
+                )
+            }
+        }
+    ]
+
+    Ok(
+        source_loop_step(
+            turn.headers.concat(headers.headers),
+            pending.result,
+            pending.carried,
+            {
+                steps = condition_block.steps,
+                tail = MatchLoop({
+                    selection = boolean_selection(condition.value, loop.boolean.true_variant),
+                    arms = arms
+                })
+            },
+            initial_value,
+            true_block.next_value
+        )
+    )
+
+
+private pure func for_initial(iteration: IndexedInput) -> ValueId:
+    match iteration:
+        ListInput(_, _, initial): initial
+        RangeInput(initial, _, _): initial
+
+
+private pure func for_condition(
+    builder: ExpressionBuilder,
+    iteration: IndexedInput,
+    index: ValueId,
+    span: Span
+) -> BuiltValue:
+    match iteration:
+        -- A list loop's selection tests its index against the list itself, so
+        -- the list stands as the condition and nothing is computed.
+        ListInput(iterable, _, _):
+            { builder = builder, value = iterable }
+        RangeInput(_, end, boolean):
+            builder.define_value(
+                CallValue(specialized.RuntimeFunction(IntegerLessThan(Int64Format, boolean)), [
+                    index,
+                    end
+                ]),
+                specialized.UnionType(boolean.true_variant.variant_owner()),
+                span
+            )
+
+
+private pure func list_selection(list: ValueId, index: ValueId, next_value: Int) -> BuiltSelection:
+    {
+        next_value = next_value,
+        selection = {
+            root = ScrutineeValue(list),
+            nodes = [
+                EnterArm({ arm = match_arm_id(0), definitions = [], arguments = [] }),
+                EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
+                TestListIndex(index, decision_node_id(0), decision_node_id(1))
+            ],
+            entry = decision_node_id(2)
+        }
+    }
+
+
+private pure func for_selection(
+    condition: ValueId,
+    iteration: IndexedInput,
+    index: ValueId,
+    next_value: Int
+) -> BuiltSelection:
+    match iteration:
+        ListInput(list, _, _):
+            list.list_selection(index, next_value)
+        RangeInput(_, _, boolean):
+            {
+                next_value = next_value,
+                selection = boolean_selection(condition, boolean.true_variant)
+            }
+
+
+private record ForItem {
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]]
+}
+
+
+-- Binds an indexed loop's turn number. A list loop's header index is that
+-- number. A range loop's header index is its item, so the number is the
+-- distance from the start, which spares a second header.
+private pure func bind_turn(
+    item: ForItem,
+    turn: Option[BindingId],
+    iteration: IndexedInput,
+    index: ValueId,
+    span: Span
+) -> ForItem:
+    match turn:
+        None:
+            item
+        Some(id):
+            match iteration:
+                ListInput(_, _, _):
+                    { item | bindings = item.bindings.set(id.binding_number(), Some(index)) }
+                RangeInput(start, _, _):
+                    subtract: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.PlainCall(
+                        IntegerSubtract(Int64Format)
+                    )
+
+                    distance = item.builder.define_value(
+                        CallValue(specialized.RuntimeFunction(subtract), [index, start]),
+                        IntegerType(Int64Format),
+                        span
+                    )
+
+                    {
+                        builder = distance.builder,
+                        bindings = item.bindings.set(id.binding_number(), Some(distance.value))
+                    }
+
+
+-- A loop binds its variable without an arm input: a range loop to the index,
+-- and a list loop to the element at the index, which its body borrows from
+-- the list before anything else.
+private pure func bind_item(
+    pending: PendingFor,
+    iteration: IndexedInput,
+    bindings: List[Option[ValueId]],
+    index: ValueId,
+    next_value: Int
+) -> ForItem:
+    empty: ExpressionBuilder = { next_value = next_value, entries = [] }
+
+    match (iteration, pending.item):
+        (_, None):
+            { builder = empty, bindings = bindings }
+        (ListInput(list, element, _), Some(id)):
+            read = empty.define_value(IndexedElementValue(list, index), element, pending.span)
+
+            {
+                builder = read.builder,
+                bindings = bindings.set(id.binding_number(), Some(read.value))
+            }
+        (RangeInput(_, _, _), Some(id)):
+            { builder = empty, bindings = bindings.set(id.binding_number(), Some(index)) }
+
+
+private pure func complete_for(
+    pending: PendingFor,
+    initial_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    match pending.iteration:
+        IndexedFor(iteration, turn):
+            pending.complete_indexed_for(iteration, turn, initial_value, facts, unions)
+        ReceivingFor(input):
+            pending.complete_receiving_for(input, initial_value, facts, unions)
+
+
+-- What the Some arm of a receiving loop takes from the received option.
+private record ReceivedItem {
+    next_value: Int,
+    edge: SelectionEdge,
+    inputs: List[ValueParameter],
+    bindings: List[Option[ValueId]]
+}
+
+
+-- Each turn calls `receive` as a `while` over it would, and its selection
+-- enters the Some arm with the payload as the item, or leaves the loop for
+-- None. A `_` item takes no payload.
+private pure func complete_receiving_for(
+    pending: PendingFor,
+    input: ReceiverInput,
+    initial_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    headers ?= build_headers(
+        initial_value + input.counter.header_count(),
+        pending.bindings,
+        pending.source_carried,
+        pending.span,
+        facts
+    )
+
+    empty = define_value(
+        { next_value = headers.next_value, entries = [] },
+        VoidValue,
+        VoidType,
+        pending.span
+    )
+
+    receive: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.ChannelCall(
+        builtins.ChannelReceive(input.option),
+        input.element
+    )
+
+    option_type = specialized.UnionType(input.option.some.variant_owner())
+
+    received = empty.builder.define_value(
+        CallValue(specialized.RuntimeFunction(receive), [input.receiver]),
+        option_type,
+        pending.span
+    )
+
+    condition_block ?= received.builder.entries.complete_joins(
+        received.builder.next_value,
+        facts,
+        unions
+    )
+
+    -- The edge's projection takes the next id, and the arm's payload input the one after.
+    projection: ValueParameter = {
+        id = ValueId.Underlying(condition_block.next_value),
+        value_type = input.element,
+        span = pending.span
+    }
+
+    payload: ValueParameter = { projection |
+        id = ValueId.Underlying(condition_block.next_value + 1)
+    }
+
+    chosen: Result[ReceivedItem, Diagnostic] = match pending.item:
+        None:
+            Ok({
+                next_value = condition_block.next_value,
+                edge = { arm = match_arm_id(0), definitions = [], arguments = [] },
+                inputs = [],
+                bindings = headers.bindings
+            })
+        Some(id):
+            specialized
+                .variant_field(input.option.some, 0, unions, pending.span)
+                .map(pure func(field) -> ReceivedItem:
+                    {
+                        next_value = condition_block.next_value + 2,
+                        edge = {
+                            arm = match_arm_id(0),
+                            definitions = [BorrowUnionField(projection, field, received.value)],
+                            arguments = [projection.id]
+                        },
+                        inputs = [payload],
+                        bindings = headers.bindings.set(id.binding_number(), Some(payload.id))
+                    }
+                )
+
+    taken ?= chosen
+    turn = input.counter.count_turn(initial_value, taken.next_value, taken.bindings, pending.span)
+
+    context: SourceLoopContext = {
+        target = loop_target(pending.result.id),
+        carried = pending.source_carried,
+        next = turn.next,
+        result = empty.value,
+        active_frames = None
+    }
+
+    body ?= lower_statements(
+        turn.builder.next_value,
+        turn.bindings,
+        pending.body,
+        facts,
+        Some(context)
+    )
+
+    prefixed = { body | entries = turn.builder.entries.concat(body.entries) }
+    true_block ?= prefixed.complete_source_body(context, pending.span, facts, unions)
+
+    false_values ?= headers.bindings.carried_values(
+        pending.source_carried.handed_out(),
+        pending.span
+    )
+
+    place: ConcretePatternPlace = { value_type = option_type, route = specialized.MatchRoot }
+
+    selection: LoweredSelection = {
+        root = ScrutineeValue(received.value),
+        nodes = [
+            EnterArm(taken.edge),
+            EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
+            TestVariant(place, input.option.some, decision_node_id(0), decision_node_id(1))
+        ],
+        entry = decision_node_id(2)
+    }
+
+    arms: List[LoopArm] = [
+        { id = match_arm_id(0), inputs = taken.inputs, body = true_block.body },
+        {
+            id = match_arm_id(1),
+            inputs = [],
+            body = {
+                steps = [],
+                tail = ExitLoop(
+                    Break({ value = empty.value, carried = false_values, span = pending.span })
+                )
+            }
+        }
+    ]
+
+    Ok(
+        source_loop_step(
+            turn.headers.concat(headers.headers),
+            pending.result,
+            pending.carried,
+            {
+                steps = condition_block.steps,
+                tail = MatchLoop({ selection = selection, arms = arms })
+            },
+            initial_value,
+            true_block.next_value
+        )
+    )
+
+
+private pure func complete_indexed_for(
+    pending: PendingFor,
+    iteration: IndexedInput,
+    turn: Option[BindingId],
+    initial_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    index: ValueParameter = {
+        id = ValueId.Underlying(initial_value),
+        value_type = IntegerType(Int64Format),
+        span = pending.span
+    }
+
+    headers ?= build_headers(
+        initial_value + 1,
+        pending.bindings,
+        pending.source_carried,
+        pending.span,
+        facts
+    )
+
+    empty = define_value(
+        { next_value = headers.next_value, entries = [] },
+        VoidValue,
+        VoidType,
+        pending.span
+    )
+
+    condition = empty.builder.for_condition(iteration, index.id, pending.span)
+
+    condition_block ?= condition.builder.entries.complete_joins(
+        condition.builder.next_value,
+        facts,
+        unions
+    )
+
+    selected = condition.value.for_selection(iteration, index.id, condition_block.next_value)
+
+    item = pending
+        .bind_item(iteration, headers.bindings, index.id, selected.next_value)
+        .bind_turn(turn, iteration, index.id, pending.span)
+
+    next = item.builder.step_counter(index.id, pending.span)
+
+    context: SourceLoopContext = {
+        target = loop_target(pending.result.id),
+        carried = pending.source_carried,
+        next = [next.value],
+        result = empty.value,
+        active_frames = None
+    }
+
+    body ?= lower_statements(
+        next.builder.next_value,
+        item.bindings,
+        pending.body,
+        facts,
+        Some(context)
+    )
+
+    prefixed = { body | entries = next.builder.entries.concat(body.entries) }
+    true_block ?= prefixed.complete_source_body(context, pending.span, facts, unions)
+
+    false_values ?= headers.bindings.carried_values(
+        pending.source_carried.handed_out(),
+        pending.span
+    )
+
+    arms: List[LoopArm] = [
+        { id = match_arm_id(0), inputs = [], body = true_block.body },
+        {
+            id = match_arm_id(1),
+            inputs = [],
+            body = {
+                steps = [],
+                tail = ExitLoop(
+                    Break({ value = empty.value, carried = false_values, span = pending.span })
+                )
+            }
+        }
+    ]
+
+    all_headers: List[LoopHeader] = [{ parameter = index, initial = iteration.for_initial() }].concat(
+        headers.headers
+    )
+
+    Ok(
+        source_loop_step(
+            all_headers,
+            pending.result,
+            pending.carried,
+            {
+                steps = condition_block.steps,
+                tail = MatchLoop({ selection = selected.selection, arms = arms })
+            },
+            initial_value,
+            true_block.next_value
+        )
+    )
+
+
+private pure func lower_arm(
+    initial_value: Int,
+    outer: List[Option[ValueId]],
+    arm: ConcreteArm,
+    bindings: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[BuiltArm, Diagnostic]:
+    captures ?= bind_inputs(initial_value, outer, arm.inputs, arm.body.exit_span(), bindings)
+
+    prefix ?= lower_statements(
+        captures.next_value,
+        captures.bindings,
+        arm.statements.prepare_source_block(None),
+        bindings,
+        None
+    )
+
+    result ?= lower_exit(prefix.next_value, prefix.bindings, arm.body, bindings)
+
+    completed ?= prefix.entries
+        .concat(result.entries)
+        .complete_joins(result.next_value, bindings, unions)
+
+    Ok({
+        arm = {
+            id = arm.id,
+            inputs = captures.inputs,
+            body = { steps = completed.steps, tail = ExitLoop(result.exit) }
+        },
+        next_value = completed.next_value
+    })
+
+
+private pure func lower_prepared_value(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    value: PreparedValue,
+    facts: List[ConcreteBinding],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltBlockValue, Diagnostic]:
+    match value:
+        SourceValue(expression):
+            builder.lower_block_value(bindings, expression, facts, context)
+        SelectedValue(selection):
+            builder.lower_prepared_join(bindings, selection, facts, context)
+        FrameValue(frame_block):
+            builder.lower_prepared_frame_value(bindings, frame_block, facts, context)
+
+
+private record CompletedLoopBlock {
+    next_value: Int,
+    body: LoopBlock
+}
+
+
+private record CompletedLoopTail {
+    next_value: Int,
+    tail: LoopTail
+}
+
+
+private pure func complete_source_tail(
+    tail: PendingLoopTail,
+    next_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedLoopTail, Diagnostic]:
+    match tail:
+        SourceExit(exit): Ok({ next_value = next_value, tail = ExitLoop(exit) })
+        SourceMatch(pending): pending.complete_terminal_selection(next_value, facts, unions)
+
+
+private pure func complete_abrupt_block(
+    block: BuiltBlock,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion],
+    span: Span
+) -> Result[CompletedLoopBlock, Diagnostic]:
+    completed ?= block.entries.complete_joins(block.next_value, facts, unions)
+
+    pending: PendingLoopTail ?= match block.completion:
+        Abrupt(tail): Ok(tail)
+        Continuing: Err(internal_error(span, "terminal selection arm continues"))
+
+    ending ?= pending.complete_source_tail(completed.next_value, facts, unions)
+
+    Ok({ next_value = ending.next_value, body = { steps = completed.steps, tail = ending.tail } })
+
+
+private pure func complete_terminal_arm(
+    next_value: Int,
+    pending: PendingLoopMatch,
+    arm: PreparedArm,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[BuiltArm, Diagnostic]:
+    inputs ?= bind_inputs(next_value, pending.bindings, arm.inputs, pending.join.span, facts)
+
+    block ?= lower_statements(
+        inputs.next_value,
+        inputs.bindings,
+        arm.body,
+        facts,
+        Some(pending.context)
+    )
+
+    completed ?= block.complete_abrupt_block(facts, unions, pending.join.span)
+
+    Ok({
+        next_value = completed.next_value,
+        arm = { id = arm.id, inputs = inputs.inputs, body = completed.body }
+    })
+
+
+private pure func complete_terminal_selection(
+    pending: PendingLoopMatch,
+    next_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedLoopTail, Diagnostic]:
+    selected ?= pending.join.selection.lower_selection(pending.root, next_value, pending.join.span)
+
+    var cursor = selected.next_value
+    var arms: List[LoopArm] = []
+    var failure: Option[Diagnostic] = None
+
+    for arm in pending.join.arms:
+        match complete_terminal_arm(cursor, pending, arm, facts, unions):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(completed):
+                cursor = completed.next_value
+                arms = arms.append(completed.arm)
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                next_value = cursor,
+                tail = MatchLoop({ selection = selected.selection, arms = arms })
+            })
+
+
+private pure func loop_exit_reads(exit: LoopExit) -> List[ValueId]:
+    match exit:
+        Recur(values, _): values
+        Break(outputs): [outputs.value].concat(outputs.carried)
+
+
+private pure func loop_tail_reads(tail: LoopTail) -> List[ValueId]:
+    match tail:
+        ExitLoop(exit):
+            exit.loop_exit_reads()
+        MatchLoop(selection):
+            var reads = selection.selection.selection_reads()
+
+            for arm in selection.arms:
+                reads = reads.concat(arm.body.loop_block_reads())
+
+            reads
+
+
+-- A selection reads its root values and every index a node tests.
+private pure func selection_reads(selection: LoweredSelection) -> List[ValueId]:
+    var reads = selection.root.root_values()
+
+    for node in selection.nodes:
+        match node:
+            TestListIndex(index, _, _):
+                reads = reads.append(index)
+            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _) | EnterArm(_):
+                void
+
+    reads
+
+
+private pure func loop_block_reads(block: LoopBlock) -> List[ValueId]:
+    var reads: List[ValueId] = []
+
+    for step in block.steps:
+        reads = reads.concat(step.step_reads())
+
+    reads.concat(block.tail.loop_tail_reads())
+
+
+private pure func join_arm_reads(
+    steps: List[LoweredStep],
+    exit: JoinExit,
+    first: Int,
+    after: Int
+) -> List[ValueId]:
+    var all: List[ValueId] = []
+
+    for step in steps:
+        all = all.concat(step.step_reads())
+
+    ending = match exit:
+        Yield(outputs): [outputs.value].concat(outputs.carried)
+        TransferLoop(_, tail): tail.loop_tail_reads()
+
+    all = all.concat(ending)
+    var reads: List[ValueId] = []
+
+    for value in all:
+        if value.outside_arm(first, after):
+            reads = reads.append(value)
+
+    reads
+
+
+private pure func lower_yielding_arm(
+    first: Int,
+    inputs: BoundInputs,
+    prefix: BuiltBlock,
+    arm: PreparedArm,
+    carried: List[CarriedBinding],
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltJoinArm, Diagnostic]:
+    value: PreparedValue ?= match arm.body.tail:
+        ProducesValue(value): Ok(value)
+        _: Err(internal_error(arm.span, "join arm yields no value"))
+
+    result ?= lower_prepared_value(
+        { next_value = prefix.next_value, entries = [] },
+        prefix.bindings,
+        value,
+        facts,
+        context
+    )
+
+    outgoing ?= result.bindings.carried_values(carried.handed_out(), arm.span)
+
+    completed ?= prefix.entries
+        .concat(result.builder.entries)
+        .complete_joins(result.builder.next_value, facts, unions)
+
+    exit: JoinExit = Yield({ value = result.value, carried = outgoing })
+
+    Ok({
+        arm = { id = arm.id, inputs = inputs.inputs, steps = completed.steps, exit = exit },
+        reads = completed.steps.join_arm_reads(exit, first, completed.next_value),
+        next_value = completed.next_value
+    })
+
+
+private pure func lower_abrupt_arm(
+    first: Int,
+    inputs: BoundInputs,
+    prefix: BuiltBlock,
+    arm: PreparedArm,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltJoinArm, Diagnostic]:
+    span = arm.span
+    loop ?= context.enclosing_loop(span, "abrupt join arm has no enclosing loop")
+    completed ?= prefix.complete_abrupt_block(facts, unions, span)
+    exit: JoinExit = TransferLoop(loop.target, completed.body.tail)
+
+    Ok({
+        arm = { id = arm.id, inputs = inputs.inputs, steps = completed.body.steps, exit = exit },
+        reads = completed.body.steps.join_arm_reads(exit, first, completed.next_value),
+        next_value = completed.next_value
+    })
+
+
+private pure func lower_join_arm(
+    initial_value: Int,
+    outer: List[Option[ValueId]],
+    arm: PreparedArm,
+    carried: List[CarriedBinding],
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion],
+    context: Option[SourceLoopContext]
+) -> Result[BuiltJoinArm, Diagnostic]:
+    inputs ?= bind_inputs(initial_value, outer, arm.inputs, arm.span, facts)
+
+    prefix ?= lower_statements(inputs.next_value, inputs.bindings, arm.body, facts, context)
+
+    match prefix.completion:
+        Continuing:
+            lower_yielding_arm(initial_value, inputs, prefix, arm, carried, facts, unions, context)
+        Abrupt(_):
+            lower_abrupt_arm(initial_value, inputs, prefix, arm, facts, unions, context)
+
+
+private pure func outside_arm(value: ValueId, first: Int, after: Int) -> Bool:
+    ordinal = value.value_number()
+    (ordinal < first).or(ordinal >= after)
+
+
+-- The tail match's scrutinee ends the function's block, whose joins' arms
+-- precede the tail arms.
+private pure func lower_match(
+    block: BuiltBlock,
+    matched: ConcreteMatch,
+    bindings: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[BuiltMatch, Diagnostic]:
+    builder: ExpressionBuilder = { next_value = block.next_value, entries = [] }
+
+    -- `lower_block_scrutinee` without its block position: the tail arms see
+    -- `block.bindings`, and a scrutinee other than a tuple literal is lowered
+    -- by `lower_value`, as before tuple literals were left unbuilt, so a frame
+    -- scope here stays an internal error rather than a new block.
+    scrutinee ?= match matched.scrutinee.form:
+        ConstructRecord(owner, fields):
+            builder.lower_unbuilt_record(block.bindings, owner, fields, matched.scrutinee, bindings)
+        _:
+            builder
+                .lower_value(block.bindings, [], matched.scrutinee, bindings)
+                .map(pure func(built) -> BuiltScrutinee:
+                    {
+                        builder = built.builder,
+                        root = ScrutineeValue(built.value),
+                        bindings = block.bindings
+                    }
+                )
+
+    var entries = block.entries
+
+    for entry in scrutinee.builder.entries:
+        entries = entries.append(entry)
+
+    completed ?= entries.complete_joins(scrutinee.builder.next_value, bindings, unions)
+
+    selected ?= matched.selection.lower_selection(
+        scrutinee.root,
+        completed.next_value,
+        matched.scrutinee.span
+    )
+
+    var cursor = selected.next_value
+    var arms: List[LoopArm] = []
+    var failure: Option[Diagnostic] = None
+
+    for arm in matched.arms:
+        match lower_arm(cursor, block.bindings, arm, bindings, unions):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(lowered):
+                arms = arms.append(lowered.arm)
+                cursor = lowered.next_value
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                steps = completed.steps,
+                matched = { selection = selected.selection, arms = arms }
+            })
+
+
+private pure func lower_body(
+    function: ConcreteFunction,
+    next_value: Int,
+    values: List[Option[ValueId]],
+    unions: List[ConcreteUnion]
+) -> Result[BuiltTail, Diagnostic]:
+    prefix ?= lower_statements(
+        next_value,
+        values,
+        function.statements.prepare_source_block(None),
+        function.bindings,
+        None
+    )
+
+    body_result: Result[BuiltTail, Diagnostic] = match function.body:
+        ConcreteValueBody(value):
+            match lower_exit(prefix.next_value, prefix.bindings, value, function.bindings):
+                Ok(result):
+                    entries = prefix.entries.concat(result.entries)
+
+                    match entries.complete_joins(result.next_value, function.bindings, unions):
+                        Ok(completed): Ok({ steps = completed.steps, tail = ExitLoop(result.exit) })
+                        Err(error): Err(error)
+                Err(error):
+                    Err(error)
+        ConcreteMatchBody(matched):
+            prefix
+                .lower_match(matched, function.bindings, unions)
+                .map(pure func(result) -> BuiltTail:
+                    { steps = result.steps, tail = MatchLoop(result.matched) }
+                )
+
+    body_result
+
+
+-- Dense binding order is independent of ABI order: specialization appends
+-- callback environment bindings without renumbering existing body locals.
+-- This inverse exists only while lowering one function.
+private pure func runtime_parameter_order(
+    bindings: List[ConcreteBinding],
+    count: Int,
+    span: Span
+) -> Result[List[BindingId], Diagnostic]:
+    var order: List[Option[BindingId]] = []
+
+    for position in 0..count:
+        order = order.append(None)
+
+    var binding_position = 0
+    var failure: Option[Diagnostic] = None
+
+    for binding in bindings:
+        match binding.origin:
+            ParameterBinding(position):
+                match order.get(position):
+                    Some(None): order = order.set(position, Some(binding_id(binding_position)))
+                    _: failure = Some(invalid_binding(binding.span))
+            _:
+                void
+
+        if failure.is_some():
+            break
+
+        binding_position = binding_position + 1
+
+    filled: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    var ordered: List[BindingId] = []
+
+    for entry in order:
+        match entry:
+            Some(id): ordered = ordered.append(id)
+            None: failure = Some(invalid_binding(span))
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(ordered)
+
+
+private pure func lower_function(
+    function: ConcreteFunction,
+    unions: List[ConcreteUnion]
+) -> Result[LoweredFunction, Diagnostic]:
+    var next_value = 0
+    var parameter_definitions: List[ValueDefinition] = []
+
+    var values = function.bindings.map(pure func(_: ConcreteBinding) -> Option[ValueId]:
+        None
+    )
+
+    span = match function.body:
+        ConcreteValueBody(exit): exit.exit_span()
+        ConcreteMatchBody(matched): matched.scrutinee.span
+
+    parameter_order ?= function.bindings.runtime_parameter_order(
+        function.signature.parameters.length(),
+        span
+    )
+
+    var parameter_failure: Option[Diagnostic] = None
+
+    for id in parameter_order:
+        match function.bindings.get(id.binding_number()):
+            Some(binding):
+                index = parameter_definitions.length()
+
+                definition: ValueDefinition = {
+                    id = ValueId.Underlying(next_value),
+                    operation = ParameterValue(index),
+                    value_type = binding.value_type,
+                    span = binding.span
+                }
+
+                next_value = next_value + 1
+                parameter_definitions = parameter_definitions.append(definition)
+                values = values.set(id.binding_number(), Some(definition.id))
+            None:
+                parameter_failure = Some(invalid_binding(span))
+                break
+
+    parameters: Void ?= match parameter_failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    var steps: List[LoweredStep] = []
+
+    for definition in parameter_definitions:
+        steps = steps.append(Define(definition))
+
+    match function.execution:
+        OrdinaryCalls:
+            match function.lower_body(next_value, values, unions):
+                Err(error):
+                    Err(error)
+                Ok(body):
+                    match body.tail:
+                        ExitLoop(loop_exit):
+                            match loop_exit:
+                                Break(result):
+                                    Ok({
+                                        label = function.label,
+                                        signature = function.signature,
+                                        steps = steps.concat(body.steps),
+                                        result = result.value
+                                    })
+                                Recur(_, _):
+                                    Err(internal_error(span, "non-loop function has a loop tail"))
+                        MatchLoop(_):
+                            Err(internal_error(span, "non-loop function has a loop tail"))
+        SelfTailLoop(annotation):
+            -- ABI values and P complete the parent interval before H and all
+            -- body values, just as for a source loop in an ordinary block.
+            result: ValueParameter = {
+                id = ValueId.Underlying(next_value),
+                value_type = function.signature.return_type,
+                span = annotation
+            }
+
+            next_value = next_value + 1
+            var headers: List[LoopHeader] = []
+            var failure: Option[Diagnostic] = None
+            var ordinal = 0
+
+            for binding in function.bindings:
+                match binding.origin:
+                    ParameterBinding(_):
+                        match values.read_binding(binding_id(ordinal), binding.span):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(initial):
+                                parameter: ValueParameter = {
+                                    id = ValueId.Underlying(next_value),
+                                    value_type = binding.value_type,
+                                    span = binding.span
+                                }
+
+                                headers = headers.append({
+                                    parameter = parameter,
+                                    initial = initial
+                                })
+
+                                values = values.set(ordinal, Some(parameter.id))
+                                next_value = next_value + 1
+                    _:
+                        void
+
+                ordinal = ordinal + 1
+
+            match failure:
+                Some(error):
+                    Err(error)
+                None:
+                    match function.lower_body(next_value, values, unions):
+                        Err(error):
+                            Err(error)
+                        Ok(body):
+                            Ok({
+                                label = function.label,
+                                signature = function.signature,
+                                steps = steps.append(
+                                    Loop({
+                                        headers = headers,
+                                        result = result,
+                                        carried = [],
+                                        -- The body is the whole function: it reads nothing outside.
+                                        body_reads = [],
+                                        body = { steps = body.steps, tail = body.tail }
+                                    })
+                                ),
+                                result = result.id
+                            })
+
+
+pure func lower(program: SpecializedProgram) -> Result[LoweredProgram, Diagnostic]:
+    checked = program.specialized_contents()
+
+    functions ?= checked.functions.translated_list(
+        pure func(function: ConcreteFunction) -> Result[LoweredFunction, Diagnostic]:
+            function.lower_function(checked.unions)
+    )
+
+    Ok(
+        LoweredProgram.Underlying({
+            records = checked.records,
+            unions = checked.unions,
+            constants = checked.constants,
+            evaluation_order = checked.evaluation_order,
+            functions = functions,
+            mocked_functions = checked.mocked_functions,
+            mocked_services = checked.mocked_services,
+            guard_tests = checked.guard_tests,
+            entrypoint = checked.entrypoint
+        })
+    )

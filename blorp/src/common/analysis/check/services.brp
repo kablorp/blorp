@@ -1,0 +1,2690 @@
+---
+Declared `service` validation (Pass 1) and synthesized count/worker body
+elaboration (Pass 2). Validates the `on action` signature, service parameters, generic
+resource openers with optional `else Mapper` error unification, and
+`init` state/fallibility; synthesizes `<workers_count>` and `<worker>` with a
+single `ServiceRunLoop` call whose C loop and outer restart loop `emit.brp` emits.
+---
+import:
+    bool: and, not, or
+    ../../syntax/names: NameId, NameTable, name_spelling
+    ../../syntax/permissions: Permission(Clock)
+    ../../syntax/source: ModuleId
+    ../../syntax/syntax:
+        COMPILER_SPAN,
+        ExpressionBase(
+            DirectApplication,
+            LambdaExpression,
+            NameExpression,
+            QualifiedApplication,
+            QualifiedName,
+            VariantName
+        ),
+        IntegerFormat(Int64Format),
+        LambdaBody(BlockBody, InlineBody),
+        ParsedBinder(DiscardBinder, NamedBinder),
+        ParsedBlock,
+        ParsedLambda,
+        ParsedService,
+        ParsedServiceEvent,
+        ParsedServiceEventKind(OnActionEvent, OnIntervalEvent, OnReleaseEvent),
+        ParameterPromise,
+        is_scoped,
+        ParsedServiceResource,
+        Purity(Impure, Pure),
+        RecordVisibility(PrivateRecord),
+        Span,
+        TypeSyntax(AppliedType, QualifiedType),
+        UnionKind(FixedUnion, ResourceUnion),
+        ValueExpression,
+        VariantVisibility(PublicVariant),
+        Visibility(Public),
+        WrittenName,
+        binder_span,
+        is_promised,
+        lambda_value,
+        type_span
+    ../assemble: ParsedContents
+    ../ids:
+        DeclarationInventory,
+        FunctionId,
+        ServiceId,
+        ServiceRow,
+        UnionId,
+        VariantId,
+        function_number,
+        inventory_records,
+        inventory_services,
+        inventory_unions,
+        is_service_handle_union,
+        mark_service_handle_union,
+        record_number,
+        service_number,
+        union_number,
+        variant_number,
+        variant_owner
+    ../namespace/builtins: DesignatedOption, DesignatedResult, DesignatedUnions
+    ../namespace/namespace:
+        Namespace,
+        NamedValue(NamedConstructor, NamedFunction),
+        OfferedValue(OfferedConstructor, OfferedFunction),
+        TypeHead(UnionHead)
+    ./body_bindings: BodyBindings, body_bindings, declare, next_binding
+    ./callables: CallerOrigin(OrdinaryBody), ResolutionContext, accepted_function
+    ./declarations:
+        CheckedDeclarations,
+        ResolvedType(ResolvedTypeTerm),
+        TypeAccess(PrivateTypeUse),
+        TypeParameterContext(OrdinaryTypePosition),
+        TypeScope,
+        aliased_module,
+        resolve_type,
+        type_access
+    ./errors:
+        CheckError,
+        CheckerInvariant(
+            InvalidCheckedUnion,
+            InvalidDesignatedModule,
+            InvalidFunctionContract,
+            InvalidInferenceWorklist
+        ),
+        ExpectedTypeSite(SourceAnnotation),
+        ServiceError(ServiceActionReturn, ServiceStateMismatch),
+        LentType(ChannelEnd, DeclaredResource, ServiceHandle, WorkerGroupHandle),
+        TraitError(FunctionNotSendable),
+        checker_invariant,
+        or_checker_invariant,
+        service_error,
+        service_rejection,
+        trait_error
+    ./expressions:
+        ResolvedBody,
+        capture_operands,
+        check_service_handler,
+        check_value,
+        register_capture
+    ./model as model:
+        AggregateId(RecordAggregate, UnionAggregate),
+        BindingDefinition,
+        BindingId,
+        BindingOrigin(BodyLocal, ParameterBinding),
+        BodyOwner(DeclaredBody, LambdaBody),
+        BodyRoot(FunctionRoot),
+        BodyScopes,
+        CallTarget(ServiceRunLoop, UserFunction, ValueCall),
+        CallableChoice(LambdaCallable, NamedCallable, VariantCallable),
+        CheckedBody(CheckedValueBody),
+        CheckedCallOperand(CallableOperand, ValueOperand),
+        CheckedExit(ReturnExpression),
+        CheckedExpr,
+        CheckedForm(
+            ConstructVariant,
+            InvokeFunction,
+            LiteralInteger,
+            MakeCallable,
+            ReadBinding,
+            ReadCapture
+        ),
+        CheckedLambda,
+        CheckedService,
+        CheckedServiceResource,
+        CheckedStatement(InitializeBinding),
+        CheckedUnion,
+        CheckedVariant,
+        DesignatedService,
+        FunctionSignature,
+        LambdaId,
+        LambdaOrigin(WrittenLambda),
+        LambdaRow(CheckedLambdaRow, CollectingLambda),
+        NO_SCOPES,
+        OpenerContract,
+        ServiceRunLoopCall,
+        ServiceStartErrorInfo,
+        TypeParameterId,
+        TypeRef(
+            CallableType,
+            ChannelEndType,
+            FloatType,
+            IntegerType,
+            ListType,
+            NominalType,
+            ParameterType,
+            StringType,
+            TupleType,
+            VoidType
+        ),
+        TypeUse,
+        callable_parameter,
+        contains_parameter,
+        lambda_id,
+        lambda_number
+    ./name_uses: NameUse
+    ./openers: lent_resource, mapped_error_type, written_argument_count
+    ./resource_types: TypeRef methods
+    ./scope: ScopedValue, bind_local
+    ./signatures: AcceptedFunction, AcceptedGateway
+    ./traits: TraitAvailability
+
+
+-- Result of inline-elaborating a parsed handler block inside an enclosing body.
+record InlineBlockResult {
+    bindings: BodyBindings,
+    statements: List[CheckedStatement],
+    value: CheckedExpr,
+    lambdas: List[LambdaRow],
+    uses: List[NameUse],
+    scopes: BodyScopes
+}
+
+
+-- Result of Pass 1 (`validate_service_headers`).
+record ValidatedServices {
+    functions: List[AcceptedFunction],
+    services: List[CheckedService],
+    uses: List[NameUse]
+}
+
+
+private pure func svc_err(span: Span, msg: String, help: String) -> Result[t, CheckError]:
+    Err(service_error(span, msg, help))
+
+
+-- Designates `ActionStep` and `EventStep` from `blorp/standard_library/service.brp`.
+pure func designate_service(
+    parsed: ParsedContents,
+    home: ModuleId,
+    unions: List[CheckedUnion]
+) -> Result[DesignatedService, CheckError]:
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    need_name = pure func(spelling: String) -> Result[NameId, CheckError]:
+        parsed.names
+            .name_id(spelling)
+            .or_checker_invariant(home_row.end, InvalidDesignatedModule(home))
+
+    need_union = pure func(id: NameId) -> Result[CheckedUnion, CheckError]:
+        unions
+            .find(pure func(row): (row.module == home).and(row.name.id == id))
+            .or_checker_invariant(home_row.end, InvalidDesignatedModule(home))
+
+    need_variant = pure func(
+        u: CheckedUnion,
+        id: NameId,
+        arity: Int
+    ) -> Result[VariantId, CheckError]:
+        u.variants
+            .find(
+                pure func(v): (v.name.id == id)
+                    .and(v.visibility == PublicVariant)
+                    .and(v.fields.length() == arity)
+            )
+            .map(pure func(v): v.id)
+            .or_checker_invariant(u.name.span, InvalidCheckedUnion(u.id))
+
+    as_id ?= need_name("ActionStep")
+    es_id ?= need_name("EventStep")
+    reply_id ?= need_name("Reply")
+    rr_id ?= need_name("ReplyAndRestart")
+    cont_id ?= need_name("Continue")
+    rest_id ?= need_name("Restart")
+    action_step ?= need_union(as_id)
+    event_step ?= need_union(es_id)
+    reply ?= need_variant(action_step, reply_id, 2)
+    reply_restart ?= need_variant(action_step, rr_id, 1)
+    cont ?= need_variant(event_step, cont_id, 1)
+    restart ?= need_variant(event_step, rest_id, 0)
+
+    Ok({
+        action_step = action_step.id,
+        reply_variant = reply,
+        reply_and_restart_variant = reply_restart,
+        event_step = event_step.id,
+        continue_variant = cont,
+        restart_variant = restart
+    })
+
+
+-- Designates `time.Duration`'s single `Underlying(Int)` variant when `time.brp` is loaded.
+pure func designate_duration(
+    parsed: ParsedContents,
+    home: ModuleId,
+    unions: List[CheckedUnion]
+) -> Result[VariantId, CheckError]:
+    words = parsed.names.foundation_words()
+
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    duration ?= unions
+        .find(pure func(row): (row.module == home).and(row.name.id == words.duration_word))
+        .or_checker_invariant(home_row.end, InvalidDesignatedModule(home))
+
+    source ?= parsed.declarations
+        .inventory_unions()
+        .get(duration.id.union_number())
+        .or_checker_invariant(duration.name.span, InvalidCheckedUnion(duration.id))
+
+    match (source.kind, duration.type_parameters, duration.requirements, duration.variants):
+        (FixedUnion, [], [], [variant]):
+            if (
+                variant.fields.map(pure func(f: TypeUse) -> TypeRef:
+                    f.value_type
+                )
+                == [IntegerType(Int64Format)]
+            ):
+                Ok(variant.id)
+            else:
+                Err(checker_invariant(duration.name.span, InvalidCheckedUnion(duration.id)))
+        _:
+            Err(checker_invariant(duration.name.span, InvalidCheckedUnion(duration.id)))
+
+
+-- Designates `time.sleep`, the gateway a deadline waits like: a public bare
+-- `Clock` gateway, since a deadline calls nothing and so evaluates no predicate.
+pure func designate_deadline_gateway(
+    parsed: ParsedContents,
+    functions: List[AcceptedFunction]
+) -> Result[Option[FunctionId], CheckError]:
+    match parsed.time_home:
+        None:
+            Ok(None)
+        Some(home):
+            name = parsed.names.name_id("sleep")
+
+            functions
+                .find(
+                    pure func(row): (row.body_types.module == home)
+                        .and(Some(row.declaration.function_name.id) == name)
+                        .and(row.declaration.visibility == Public)
+                        .and(
+                            row.gateway
+                                .map(pure func(clause: AcceptedGateway) -> Bool:
+                                    (clause.domain.permission == Clock).and(
+                                        clause.refusal.is_none()
+                                    )
+                                )
+                                .get_or(False)
+                        )
+                )
+                .map(pure func(sleep): Some(sleep.id))
+                .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+
+-- Marks every `resource union` whose variants all wrap a service handle
+-- (transitively) as carrying the `ServiceHandle` capture class.
+pure func mark_service_wrappers(
+    inventory: DeclarationInventory,
+    unions: List[CheckedUnion]
+) -> DeclarationInventory:
+    if (
+        inventory
+            .inventory_services()
+            .is_empty()
+    ):
+        inventory
+    else:
+        var updated = inventory
+        union_rows = inventory.inventory_unions()
+        var changed = True
+
+        while changed:
+            changed = False
+
+            for checked in unions:
+                if (
+                    updated
+                        .is_service_handle_union(checked.id)
+                        .not()
+                ):
+                    match union_rows.get(checked.id.union_number()):
+                        Some(row):
+                            if (row.kind == ResourceUnion).and(
+                                checked.variants
+                                    .is_empty()
+                                    .not()
+                            ):
+                                var all_service_handles = True
+
+                                for variant in checked.variants:
+                                    var variant_holds_service = False
+
+                                    for field in variant.fields:
+                                        match field.value_type:
+                                            NominalType(UnionAggregate(inner), []):
+                                                if updated.is_service_handle_union(inner):
+                                                    variant_holds_service = True
+                                            _:
+                                                void
+
+                                    if variant_holds_service.not():
+                                        all_service_handles = False
+
+                                if all_service_handles:
+                                    updated = updated.mark_service_handle_union(checked.id)
+                                    changed = True
+                        None:
+                            void
+
+        updated
+
+
+private record ServiceCheckContext {
+    parsed: ParsedContents,
+    namespace: Namespace,
+    declarations: CheckedDeclarations,
+    traits: TraitAvailability,
+    designated: DesignatedUnions,
+    designated_service: Option[DesignatedService],
+    duration_variant: Option[VariantId],
+    collect_uses: Bool
+}
+
+
+-- Pass 1: validates every declared `service`'s `on action` signature, parameters,
+-- `resource` openers, `else Mapper`s, and `init` fallibility, and updates signatures
+-- of the synthesized count & worker functions.
+pure func validate_service_headers(
+    parsed: ParsedContents,
+    namespace: Namespace,
+    declarations: CheckedDeclarations,
+    functions: List[AcceptedFunction],
+    traits: TraitAvailability,
+    designated: DesignatedUnions,
+    designated_service: Option[DesignatedService],
+    duration_variant: Option[VariantId],
+    collect_uses: Bool
+) -> Result[ValidatedServices, CheckError]:
+    rows = parsed.declarations.inventory_services()
+
+    if rows.is_empty():
+        Ok({ functions = functions, services = [], uses = [] })
+    else:
+        sctx: ServiceCheckContext = {
+            parsed = parsed,
+            namespace = namespace,
+            declarations = declarations,
+            traits = traits,
+            designated = designated,
+            designated_service = designated_service,
+            duration_variant = duration_variant,
+            collect_uses = collect_uses
+        }
+
+        var updated_functions = functions
+        var checked_services: List[CheckedService] = []
+        var uses: List[NameUse] = []
+        var failure: Option[CheckError] = None
+
+        for row in rows:
+            match validate_one_service(row, updated_functions, sctx):
+                Err(error):
+                    failure = Some(error)
+                    break
+                Ok((next_fns, svc, svc_uses)):
+                    updated_functions = next_fns
+                    checked_services = checked_services.append(svc)
+
+                    if collect_uses:
+                        uses = uses.concat(svc_uses)
+
+        match failure:
+            Some(error): Err(error)
+            None: Ok({ functions = updated_functions, services = checked_services, uses = uses })
+
+
+private pure func validate_one_service(
+    row: ServiceRow,
+    functions: List[AcceptedFunction],
+    sctx: ServiceCheckContext
+) -> Result[(List[AcceptedFunction], CheckedService, List[NameUse]), CheckError]:
+    decl = row.declaration
+    inventory = sctx.parsed.declarations
+
+    designated_service: DesignatedService ?= match sctx.designated_service:
+        Some(designated):
+            Ok(designated)
+        None:
+            svc_err(
+                decl.keyword,
+                "a `service` declaration requires `ActionStep` and `EventStep` from the `service` module",
+                "add `service: ActionStep(Reply, ReplyAndRestart), EventStep(Continue, Restart)` to your `import:` block"
+            )
+
+    private_scope: TypeScope = {
+        self_binding = None,
+        inventory = inventory,
+        namespace = sctx.namespace,
+        module = decl.module,
+        access = PrivateTypeUse,
+        parameters = [],
+        parameter_context = OrdinaryTypePosition
+    }
+
+    public_scope: TypeScope = { private_scope | access = decl.visibility.type_access(decl.name.id) }
+    signature ?= read_action_signature(decl, designated_service, private_scope)
+    _: Void ?= check_service_sendable(signature.action, sctx)
+    _: Void ?= check_service_sendable(signature.reply, sctx)
+
+    public_protocol = (decl.visibility == Public)
+        .and(type_is_public(signature.action.value_type, inventory))
+        .and(type_is_public(signature.reply.value_type, inventory))
+
+    param_checked ?= validate_service_parameters(decl, public_scope, sctx)
+    (param_types, param_names, param_uses) = param_checked
+    var uses: List[NameUse] = param_uses
+    interval_span ?= validate_service_interval(decl, sctx.duration_variant)
+    res_checked ?= validate_service_resources(decl, param_names, functions, private_scope, sctx)
+    (checked_resources, error_sources) = res_checked
+    init_info ?= inspect_init_fallibility(decl, private_scope, sctx)
+
+    if sctx.collect_uses:
+        uses = uses.concat(init_info.uses)
+
+    all_errors = match init_info.error_type:
+        Some(pair): error_sources.append(pair)
+        None: error_sources
+
+    start_error ?= unify_start_errors(
+        all_errors,
+        inventory,
+        sctx.declarations,
+        sctx.designated,
+        sctx.parsed.names
+    )
+
+    _: Void ?= match (decl.visibility == Public, start_error):
+        (True, Some(info)):
+            if type_is_public(info.error_type, inventory):
+                Ok(void)
+            else:
+                svc_err(
+                    decl.name.span,
+                    "public service exposes a private startup error type",
+                    "make the startup error type public, map it to a public error with `else`, or make the service `private`"
+                )
+        _:
+            Ok(void)
+
+    count_index = row.workers_count_fn.function_number()
+    worker_index = row.worker_fn.function_number()
+
+    count_accepted ?= functions
+        .get(count_index)
+        .or_checker_invariant(decl.name.span, InvalidFunctionContract)
+
+    worker_accepted ?= functions
+        .get(worker_index)
+        .or_checker_invariant(decl.name.span, InvalidFunctionContract)
+
+    int_ty: TypeRef = IntegerType(Int64Format)
+
+    worker_return: TypeRef = match start_error:
+        None: int_ty
+        Some(info): worker_outcome_type(info)
+
+    count_sig: FunctionSignature = {
+        type_parameters = [],
+        requirements = [],
+        purity = Impure,
+        parameters = param_types,
+        return_type = { value_type = int_ty, span = decl.workers_keyword }
+    }
+
+    worker_sig: FunctionSignature = {
+        type_parameters = [],
+        requirements = [],
+        purity = Impure,
+        parameters = [{ value_type = int_ty, span = decl.name.span }].concat(param_types),
+        return_type = { value_type = worker_return, span = decl.name.span }
+    }
+
+    updated_functions = functions
+        .set(count_index, { count_accepted | signature = count_sig })
+        .set(worker_index, { worker_accepted | signature = worker_sig })
+
+    Ok(
+        (
+            updated_functions,
+            {
+                id = row.id,
+                union_id = row.union_id,
+                module = decl.module,
+                workers_count_fn = row.workers_count_fn,
+                worker_fn = row.worker_fn,
+                action_state = signature.state,
+                action_type = signature.action,
+                reply_type = signature.reply,
+                state_type = init_info.state_type,
+                parameters = param_types,
+                public_protocol = public_protocol,
+                resources = checked_resources,
+                init_fallible = init_info.fallible,
+                start_error = start_error,
+                has_interval = interval_span.is_some(),
+                interval_span = interval_span
+            },
+            uses
+        )
+    )
+
+
+private pure func worker_error_types(info: ServiceStartErrorInfo) -> (TypeRef, TypeRef):
+    opt_owner: AggregateId = UnionAggregate(info.option_some.variant_owner())
+    opt_err: TypeRef = NominalType(opt_owner, [info.error_type])
+    (opt_err, NominalType(opt_owner, [opt_err]))
+
+
+private pure func worker_outcome_type(info: ServiceStartErrorInfo) -> TypeRef:
+    (_, opt_opt_err) = worker_error_types(info)
+    NominalType(UnionAggregate(info.result_union), [VoidType, opt_opt_err])
+
+
+private pure func validate_service_interval(
+    decl: ParsedService,
+    duration_variant: Option[VariantId]
+) -> Result[Option[Span], CheckError]:
+    var interval_span: Option[Span] = None
+    var failure: Option[CheckError] = None
+
+    for event in decl.events:
+        match event.kind:
+            OnIntervalEvent(kw, _):
+                if duration_variant.is_none():
+                    failure = Some(
+                        service_error(
+                            kw,
+                            "`on interval(...)` requires `Duration` from the `time` module",
+                            "add `time: Duration` (or a duration constructor such as `seconds`) to your `import:` block"
+                        )
+                    )
+
+                    break
+
+                interval_span = Some(kw)
+            OnActionEvent(_) | OnReleaseEvent(_):
+                void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(interval_span)
+
+
+private pure func validate_service_parameters(
+    decl: ParsedService,
+    public_scope: TypeScope,
+    sctx: ServiceCheckContext
+) -> Result[(List[TypeUse], List[NameId], List[NameUse]), CheckError]:
+    var param_types: List[TypeUse] = []
+    var param_names: List[NameId] = []
+    var uses: List[NameUse] = []
+    var failure: Option[CheckError] = None
+
+    for param in decl.parameters:
+        match param.binder:
+            NamedBinder(written):
+                if param_names.contains(written.id):
+                    spelling = sctx.parsed.names
+                        .name_spelling(written.id)
+                        .get_or("parameter")
+
+                    failure = Some(
+                        service_error(
+                            written.span,
+                            "duplicate service parameter `${spelling}`",
+                            "give each service parameter a distinct name"
+                        )
+                    )
+
+                    break
+
+                param_names = param_names.append(written.id)
+            DiscardBinder(_):
+                void
+
+        match public_scope.resolve_type(param.type_name, []):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(ResolvedTypeTerm(param_ref, param_uses)):
+                if sctx.collect_uses:
+                    uses = uses.concat(param_uses)
+
+                span = param.type_name.type_span()
+
+                match validate_service_parameter_type(
+                    param_ref,
+                    span,
+                    sctx.parsed.declarations,
+                    sctx.declarations
+                ):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(_):
+                        param_types = param_types.append({ value_type = param_ref, span = span })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok((param_types, param_names, uses))
+
+
+private pure func validate_service_resources(
+    decl: ParsedService,
+    param_names: List[NameId],
+    functions: List[AcceptedFunction],
+    private_scope: TypeScope,
+    sctx: ServiceCheckContext
+) -> Result[(List[CheckedServiceResource], List[(TypeRef, Span)]), CheckError]:
+    var checked: List[CheckedServiceResource] = []
+    var seen_names = param_names
+    var errors: List[(TypeRef, Span)] = []
+    var failure: Option[CheckError] = None
+
+    for res in decl.resources:
+        if seen_names.contains(res.name.id):
+            spelling = sctx.parsed.names
+                .name_spelling(res.name.id)
+                .get_or("resource")
+
+            failure = Some(
+                service_error(
+                    res.name.span,
+                    "service resource `${spelling}` duplicates an earlier parameter or resource name",
+                    "choose a distinct name for this `resource` binding"
+                )
+            )
+
+            break
+
+        seen_names = seen_names.append(res.name.id)
+
+        match validate_service_resource(res, decl, functions, private_scope, sctx):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok((checked_res, mapped_err)):
+                checked = checked.append(checked_res)
+
+                match mapped_err:
+                    Some(pair): errors = errors.append(pair)
+                    None: void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok((checked, errors))
+
+
+private pure func check_service_sendable(
+    use: TypeUse,
+    sctx: ServiceCheckContext
+) -> Result[Void, CheckError]:
+    _: Void ?= use.value_type.resource_free(sctx.parsed.declarations, use.span)
+
+    match sctx.traits.accepted_traits().canonical.sendable:
+        Some(sendable):
+            sctx.traits.prove_trait(sendable, use.value_type, [], use.span)
+        None:
+            match find_callable_in_type(use.value_type, sctx.declarations, []):
+                Some(fn_type): Err(trait_error(use.span, FunctionNotSendable(fn_type)))
+                None: Ok(void)
+
+
+private pure func find_callable_in_type(
+    value_type: TypeRef,
+    declarations: CheckedDeclarations,
+    visited: List[AggregateId]
+) -> Option[TypeRef]:
+    match value_type:
+        CallableType(_, _, _):
+            Some(value_type)
+        ListType(element) | ChannelEndType(_, element):
+            find_callable_in_type(element, declarations, visited)
+        TupleType(elements):
+            find_callable_in_list(elements, declarations, visited)
+        NominalType(owner, args):
+            match find_callable_in_list(args, declarations, visited):
+                Some(found):
+                    Some(found)
+                None:
+                    if visited.contains(owner):
+                        None
+                    else:
+                        next = visited.append(owner)
+
+                        match owner:
+                            RecordAggregate(rid):
+                                declarations.records
+                                    .get(rid.record_number())
+                                    .and_then(
+                                        pure func(rec): find_callable_in_list(
+                                            rec.fields.map(pure func(f) -> TypeRef:
+                                                f.value_type.value_type
+                                            ),
+                                            declarations,
+                                            next
+                                        )
+                                    )
+                            UnionAggregate(uid):
+                                declarations.unions
+                                    .get(uid.union_number())
+                                    .and_then(pure func(u):
+                                        var types: List[TypeRef] = []
+
+                                        for variant in u.variants:
+                                            for field in variant.fields:
+                                                types = types.append(field.value_type)
+
+                                        find_callable_in_list(types, declarations, next)
+                                    )
+        VoidType | IntegerType(_) | FloatType(_) | StringType | ParameterType(_):
+            None
+
+
+private pure func find_callable_in_list(
+    types: List[TypeRef],
+    declarations: CheckedDeclarations,
+    visited: List[AggregateId]
+) -> Option[TypeRef]:
+    var found: Option[TypeRef] = None
+
+    for item in types:
+        match find_callable_in_type(item, declarations, visited):
+            Some(hit):
+                found = Some(hit)
+                break
+            None:
+                void
+
+    found
+
+
+private pure func type_is_public(value_type: TypeRef, inventory: DeclarationInventory) -> Bool:
+    match value_type:
+        VoidType | IntegerType(_) | FloatType(_) | StringType | ParameterType(_):
+            True
+        ListType(element) | ChannelEndType(_, element):
+            type_is_public(element, inventory)
+        TupleType(elements):
+            elements.all_match(pure func(e): type_is_public(e, inventory))
+        CallableType(_, params, ret):
+            params
+                .all_match(pure func(p): type_is_public(p, inventory))
+                .and(type_is_public(ret, inventory))
+        NominalType(owner, args):
+            own_public: Bool = match owner:
+                RecordAggregate(rid):
+                    match (
+                        inventory
+                            .inventory_records()
+                            .get(rid.record_number())
+                    ):
+                        Some(row):
+                            match row.declaration.visibility:
+                                PrivateRecord(_): False
+                                _: True
+                        None:
+                            False
+                UnionAggregate(uid):
+                    match (
+                        inventory
+                            .inventory_unions()
+                            .get(uid.union_number())
+                    ):
+                        Some(row): row.visibility == Public
+                        None: False
+
+            own_public.and(args.all_match(pure func(a): type_is_public(a, inventory)))
+
+
+private pure func validate_service_parameter_type(
+    value_type: TypeRef,
+    span: Span,
+    inventory: DeclarationInventory,
+    declarations: CheckedDeclarations
+) -> Result[Void, CheckError]:
+    lent ?= value_type.as_resource(inventory, span)
+
+    match lent:
+        Some(ServiceHandle(_)):
+            Ok(void)
+        Some(DeclaredResource(_)):
+            svc_err(
+                span,
+                "a service parameter cannot be a single-fiber resource",
+                "open per-worker resources with a `resource name = opener(...)` clause inside the service instead"
+            )
+        Some(ChannelEnd(_, _)):
+            svc_err(
+                span,
+                "a service parameter cannot be a channel end",
+                "service workers cannot capture outer channels; pass plain values or outer service handles instead"
+            )
+        Some(WorkerGroupHandle(_)):
+            svc_err(
+                span,
+                "a service parameter cannot be a `WorkerGroup`",
+                "use `WorkerGroup` in callers outside the service, or open a local `workers(...)` pool inside a handler"
+            )
+        None:
+            value_type
+                .resource_free(inventory, span)
+                .and_then(pure func(_) -> Result[Void, CheckError]:
+                    match find_callable_in_type(value_type, declarations, []):
+                        Some(_):
+                            svc_err(
+                                span,
+                                "a service parameter cannot contain a function value",
+                                "pass plain data or an outer service handle; call functions directly inside the service clauses"
+                            )
+                        None:
+                            Ok(void)
+                )
+
+
+private fixed union ResolvedValueRef:
+    ResolvedFn(FunctionId)
+    ResolvedCtor(VariantId)
+
+
+-- Resolves a plain or module-qualified name/application head into a function or constructor.
+private pure func resolve_value_ref(
+    module: ModuleId,
+    namespace: Namespace,
+    maybe_qual: Option[WrittenName],
+    name: WrittenName
+) -> Result[Option[ResolvedValueRef], CheckError]:
+    match maybe_qual:
+        None:
+            match namespace.named_value(module, name.id):
+                Some(NamedFunction(fn_id, _)): Ok(Some(ResolvedFn(fn_id)))
+                Some(NamedConstructor(vid)): Ok(Some(ResolvedCtor(vid)))
+                _: Ok(None)
+        Some(alias_name):
+            namespace
+                .aliased_module(module, alias_name)
+                .map(pure func(aliased) -> Option[ResolvedValueRef]:
+                    match namespace.offered_value(aliased.target, name.id, aliased.opens_private):
+                        Ok(OfferedFunction(fn_id)): Some(ResolvedFn(fn_id))
+                        Ok(OfferedConstructor(vid)): Some(ResolvedCtor(vid))
+                        _: None
+                )
+
+
+private pure func validate_service_resource(
+    res: ParsedServiceResource,
+    decl: ParsedService,
+    functions: List[AcceptedFunction],
+    private_scope: TypeScope,
+    sctx: ServiceCheckContext
+) -> Result[(CheckedServiceResource, Option[(TypeRef, Span)]), CheckError]:
+    opener_call = res.opener_call
+
+    _: Void ?= if opener_call.applications.is_empty():
+        Ok(void)
+    else:
+        svc_err(
+            opener_call.span,
+            "a `resource` clause must call an opener function directly",
+            "write `resource name = opener(args...)` without chained calls"
+        )
+
+    opener_parts: (FunctionId, List[ValueExpression]) ?= match opener_call.base:
+        DirectApplication(name, args):
+            resolve_value_ref(decl.module, sctx.namespace, None, name).and_then(
+                pure func(ref) -> Result[(FunctionId, List[ValueExpression]), CheckError]:
+                    match ref:
+                        Some(ResolvedFn(fn_id)):
+                            Ok((fn_id, args))
+                        _:
+                            spelling = sctx.parsed.names
+                                .name_spelling(name.id)
+                                .get_or("opener")
+
+                            svc_err(
+                                name.span,
+                                "`${spelling}` is not a resource opener function",
+                                "call a function marked `@with_compatible`"
+                            )
+            )
+        QualifiedApplication(q, args):
+            resolve_value_ref(decl.module, sctx.namespace, Some(q.module), q.name).and_then(
+                pure func(ref) -> Result[(FunctionId, List[ValueExpression]), CheckError]:
+                    match ref:
+                        Some(ResolvedFn(fn_id)):
+                            Ok((fn_id, args))
+                        _:
+                            spelling = sctx.parsed.names
+                                .name_spelling(q.name.id)
+                                .get_or("opener")
+
+                            svc_err(
+                                q.name.span,
+                                "`${spelling}` is not an exported resource opener function",
+                                "call a function marked `@with_compatible`"
+                            )
+            )
+        _:
+            svc_err(
+                opener_call.span,
+                "a `resource` clause must call an opener function",
+                "write `resource name = opener(args...)`"
+            )
+
+    (opener_id, written_args) = opener_parts
+    opener ?= accepted_function(opener_call.span, opener_id, functions)
+
+    name = sctx.parsed.names
+        .name_spelling(opener.declaration.function_name.id)
+        .get_or("opener")
+
+    contract ?= opener.opener.to_result(
+        service_error(
+            opener_call.span,
+            "a `resource` clause cannot open `${name}`, which is not marked `@with_compatible`",
+            "if `${name}` lends a value to its last parameter for the length of the call, put `@with_compatible` on the line above its declaration; otherwise open a marked function such as `connection`"
+        )
+    )
+
+    param_count = opener.signature.parameters.length()
+    arg_count = written_args.length()
+
+    _: Void ?= if arg_count == opener.written_argument_count(contract):
+        validate_opener_leading_params(opener, arg_count, sctx.declarations, opener_call.span)
+    else:
+        svc_err(
+            opener_call.span,
+            "resource opener takes ${param_count} parameters, which does not match ${arg_count} written arguments plus its trailing `scoped` body (and optional `pure` error mapper)",
+            "pass all leading arguments before the opener's trailing `scoped` body parameter"
+        )
+
+    classified ?= opener.service_resource(contract, name, opener_call.span)
+
+    lent ?= classified.resource_type.as_resource(sctx.parsed.declarations, res.span)
+
+    _: Void ?= match lent:
+        Some(DeclaredResource(_)):
+            Ok(void)
+        None:
+            classified.resource_type.resource_free(sctx.parsed.declarations, res.span)
+        Some(ChannelEnd(_, _)) | Some(WorkerGroupHandle(_)) | Some(ServiceHandle(_)):
+            svc_err(
+                res.span,
+                "a `resource` clause cannot open a channel, `WorkerGroup`, or nested service handle",
+                "pass outer service handles as service parameters; use `resource` only for per-worker resources such as connections, files, or temporary directories"
+            )
+
+    mapped_error: Option[(TypeRef, Span)] ?= match (
+        classified.opener_error_type,
+        res.error_mapper,
+        res.else_keyword
+    ):
+        (None, Some(_), Some(else_kw)):
+            svc_err(
+                else_kw,
+                "this resource opener cannot fail, so it cannot have an `else` error mapper",
+                "remove the `else` clause"
+            )
+        (None, _, _):
+            Ok(None)
+        (Some(raw_err), None, _):
+            raw_err
+                .resource_free(sctx.parsed.declarations, res.span)
+                .map(pure func(_): Some((raw_err, res.span)))
+        (Some(raw_err), Some(mapper), _):
+            inspect_error_mapper(mapper, raw_err, decl.module, functions, private_scope, sctx).and_then(
+                pure func(target_err):
+                    target_err
+                        .resource_free(sctx.parsed.declarations, mapper.span)
+                        .map(pure func(_): Some((target_err, mapper.span)))
+            )
+
+    Ok((classified, mapped_error))
+
+
+-- A `resource` line is stricter than `with`: each worker opens it before it
+-- has any type to choose but the opening's own.
+private pure func service_resource(
+    opener: AcceptedFunction,
+    contract: OpenerContract,
+    name: String,
+    span: Span
+) -> Result[CheckedServiceResource, CheckError]:
+    lent ?= opener.lent_resource(span)
+    (purity, resource_type) = lent
+    error_type ?= opener.mapped_error_type(contract, span)
+
+    scoped_body = opener.declaration.parameters
+        .last()
+        .map(pure func(body) -> Bool:
+            body.promise.is_scoped()
+        )
+        .get_or(False)
+
+    concrete_error = error_type
+        .map(pure func(t) -> Bool:
+            t
+                .contains_parameter()
+                .not()
+        )
+        .get_or(True)
+
+    if (
+        scoped_body
+            .and(purity == Impure)
+            .and(
+                resource_type
+                    .contains_parameter()
+                    .not()
+            )
+            .and(concrete_error)
+    ):
+        Ok({
+            opener_fn = opener.id,
+            resource_type = resource_type,
+            opener_error_type = error_type,
+            t_param_index = contract.result_parameter
+        })
+    else:
+        svc_err(
+            span,
+            "a `resource` clause cannot open `${name}`: it needs a `scoped`, impure body and concrete resource and error types",
+            "call a function marked `@with_compatible` with that body and those types, such as `connection`, `temporary_directory` or `atomic_writer`"
+        )
+
+
+private pure func validate_opener_leading_params(
+    opener: AcceptedFunction,
+    leading_count: Int,
+    declarations: CheckedDeclarations,
+    span: Span
+) -> Result[Void, CheckError]:
+    if (
+        opener.signature.requirements
+            .is_empty()
+            .not()
+    ):
+        svc_err(
+            span,
+            "resource opener cannot require trait bounds on its type parameters",
+            "use an opener whose only generic parameters are its body return (and error) types"
+        )
+    else:
+        var failure: Option[CheckError] = None
+
+        for idx in 0..leading_count:
+            match (opener.signature.parameters.get(idx), opener.declaration.parameters.get(idx)):
+                (Some(param_ty), Some(param_decl)):
+                    if param_ty.value_type.contains_parameter():
+                        failure = Some(
+                            service_error(
+                                span,
+                                "resource opener leading parameters cannot depend on generic type parameters",
+                                "use an opener whose leading parameters have concrete types"
+                            )
+                        )
+
+                        break
+                    else if (
+                        param_decl.promise
+                            .is_promised()
+                            .or(
+                                find_callable_in_type(param_ty.value_type, declarations, []).is_some()
+                            )
+                    ):
+                        failure = Some(
+                            service_error(
+                                span,
+                                "resource opener leading parameters cannot take function values",
+                                "pass data arguments to the resource opener; only its trailing `scoped` body (and optional `pure` error mapper) may be functions"
+                            )
+                        )
+
+                        break
+                _:
+                    void
+
+        match failure:
+            Some(error): Err(error)
+            None: Ok(void)
+
+
+private pure func inspect_error_mapper(
+    mapper: ValueExpression,
+    raw_err: TypeRef,
+    module: ModuleId,
+    functions: List[AcceptedFunction],
+    scope: TypeScope,
+    sctx: ServiceCheckContext
+) -> Result[TypeRef, CheckError]:
+    bad_mapper = service_error(
+        mapper.span,
+        "`else` mapper must be a `pure` 1-argument function, lambda, or union variant constructor",
+        "write `else TargetError.Variant` or `else pure func(err: SourceError) -> TargetError: ...`"
+    )
+
+    if (
+        mapper.applications
+            .is_empty()
+            .not()
+    ):
+        Err(bad_mapper)
+    else:
+        match mapper.base:
+            LambdaExpression(lam):
+                if lam.purity != Pure:
+                    svc_err(
+                        mapper.span,
+                        "`else` error mapper must be `pure`",
+                        "mark the error mapper `pure func(err) -> TargetError: ...`"
+                    )
+                else if lam.parameters.length() != 1:
+                    svc_err(
+                        mapper.span,
+                        "`else` error mapper must take exactly 1 parameter",
+                        "write `else pure func(err) -> TargetError: ...`"
+                    )
+                else:
+                    match lam.return_type:
+                        Some(ret_syn):
+                            scope
+                                .resolve_type(ret_syn, [])
+                                .map(pure func(term):
+                                    match term:
+                                        ResolvedTypeTerm(ret_ty, _): ret_ty
+                                )
+                        None:
+                            svc_err(
+                                mapper.span,
+                                "`else` lambda mapper must annotate its return type",
+                                "write `else pure func(err) -> TargetError: ...` or `else TargetError.Variant`"
+                            )
+            VariantName(written):
+                match sctx.namespace.named_type(module, written.union_name.id):
+                    Some(named):
+                        match named.head:
+                            UnionHead(uid):
+                                match sctx.declarations.unions.get(uid.union_number()):
+                                    Some(u):
+                                        match u.variants.find(
+                                            pure func(v): v.name.id == written.variant.id
+                                        ):
+                                            Some(v):
+                                                validate_variant_mapper(u, v, raw_err, mapper.span)
+                                            None:
+                                                Err(bad_mapper)
+                                    None:
+                                        Err(bad_mapper)
+                            _:
+                                Err(bad_mapper)
+                    None:
+                        Err(bad_mapper)
+            NameExpression(name):
+                resolve_value_ref(module, sctx.namespace, None, name).and_then(pure func(ref):
+                    validate_resolved_mapper(
+                        ref,
+                        raw_err,
+                        sctx.declarations,
+                        functions,
+                        mapper.span,
+                        bad_mapper
+                    )
+                )
+            QualifiedName(q):
+                resolve_value_ref(module, sctx.namespace, Some(q.module), q.name).and_then(
+                    pure func(ref):
+                        validate_resolved_mapper(
+                            ref,
+                            raw_err,
+                            sctx.declarations,
+                            functions,
+                            mapper.span,
+                            bad_mapper
+                        )
+                )
+            _:
+                Err(bad_mapper)
+
+
+private pure func validate_resolved_mapper(
+    ref: Option[ResolvedValueRef],
+    raw_err: TypeRef,
+    declarations: CheckedDeclarations,
+    functions: List[AcceptedFunction],
+    span: Span,
+    bad_mapper: CheckError
+) -> Result[TypeRef, CheckError]:
+    match ref:
+        Some(ResolvedFn(fn_id)):
+            validate_function_mapper(fn_id, raw_err, functions, span)
+        Some(ResolvedCtor(vid)):
+            match declarations.unions.get(
+                vid
+                    .variant_owner()
+                    .union_number()
+            ):
+                Some(u):
+                    match u.variants.get(vid.variant_number()):
+                        Some(v): validate_variant_mapper(u, v, raw_err, span)
+                        None: Err(bad_mapper)
+                None:
+                    Err(bad_mapper)
+        None:
+            Err(bad_mapper)
+
+
+private pure func validate_variant_mapper(
+    u: CheckedUnion,
+    v: CheckedVariant,
+    raw_err: TypeRef,
+    span: Span
+) -> Result[TypeRef, CheckError]:
+    if (
+        u.type_parameters
+            .is_empty()
+            .and(v.fields.length() == 1)
+    ):
+        match v.fields.get(0):
+            Some(field):
+                if field.value_type == raw_err:
+                    Ok(NominalType(UnionAggregate(u.id), []))
+                else:
+                    svc_err(
+                        span,
+                        "`else` variant constructor does not accept this resource opener's error type",
+                        "use a variant whose payload matches the resource opener's error type, or write `else pure func(err) -> TargetError: ...`"
+                    )
+            None:
+                Err(checker_invariant(span, InvalidCheckedUnion(u.id)))
+    else:
+        svc_err(
+            span,
+            "`else` variant constructor must be a non-generic 1-field variant",
+            "write `else TargetError.Variant` or `else pure func(err) -> TargetError: ...`"
+        )
+
+
+private pure func validate_function_mapper(
+    fn_id: FunctionId,
+    raw_err: TypeRef,
+    functions: List[AcceptedFunction],
+    span: Span
+) -> Result[TypeRef, CheckError]:
+    accepted ?= accepted_function(span, fn_id, functions)
+    sig = accepted.signature
+
+    if sig.purity != Pure:
+        svc_err(
+            span,
+            "`else` error mapper must be a `pure` function",
+            "mark the mapper `pure` or use a union variant constructor such as `else TargetError.Variant`"
+        )
+    else if (sig.parameters.length() != 1).or(
+        sig.type_parameters
+            .is_empty()
+            .not()
+    ):
+        svc_err(
+            span,
+            "`else` error mapper must be a non-generic 1-argument `pure` function",
+            "write a `pure func(err: SourceError) -> TargetError` function or `else TargetError.Variant`"
+        )
+    else:
+        match sig.parameters.get(0):
+            Some(p0):
+                if p0.value_type == raw_err:
+                    Ok(sig.return_type.value_type)
+                else:
+                    svc_err(
+                        span,
+                        "`else` error mapper parameter type does not match this resource opener's error type",
+                        "accept the resource opener's error type as the mapper's parameter"
+                    )
+            None:
+                Err(checker_invariant(span, InvalidFunctionContract))
+
+
+private record InitFallibility {
+    fallible: Bool,
+    state_type: Option[TypeUse],
+    error_type: Option[(TypeRef, Span)],
+    uses: List[NameUse]
+}
+
+
+private ON_ACTION_HELP: String = "annotate the handler: `func(state: State, action: Action) -> ActionStep[State, Reply]`"
+
+
+private UNANNOTATED_INIT: InitFallibility = {
+    fallible = False,
+    state_type = None,
+    error_type = None,
+    uses = []
+}
+
+
+private pure func inspect_init_fallibility(
+    decl: ParsedService,
+    scope: TypeScope,
+    sctx: ServiceCheckContext
+) -> Result[InitFallibility, CheckError]:
+    lam = decl.init_handler
+
+    if (
+        lam.parameters
+            .is_empty()
+            .not()
+    ):
+        svc_err(
+            lam.span,
+            "`init` takes no parameters",
+            "write `init = func() -> State: ...` or `init = func() -> Result[State, StartError]: ...`"
+        )
+    else:
+        match lam.return_type:
+            None:
+                Ok(UNANNOTATED_INIT)
+            Some(ret_syn):
+                scope
+                    .resolve_type(ret_syn, [])
+                    .and_then(pure func(term):
+                        match term:
+                            ResolvedTypeTerm(ret_ty, ret_uses):
+                                classify_init_return(
+                                    ret_ty,
+                                    sctx.designated.result.ok.variant_owner(),
+                                    sctx.parsed.declarations,
+                                    sctx.declarations,
+                                    ret_syn.type_span(),
+                                    ret_uses
+                                )
+                    )
+
+
+-- The protocol an `on action` handler writes. Pass 1 needs it, since `call` and
+-- `hold` in other bodies are typed by it, so none of it is inferred. Pass 2
+-- checks the lambda, records the names its annotations use and holds
+-- `ActionStep`'s state to the worker's.
+private record ActionSignature {
+    state: TypeUse,
+    action: TypeUse,
+    reply: TypeUse
+}
+
+
+private pure func written_type(
+    scope: TypeScope,
+    written: TypeSyntax
+) -> Result[TypeUse, CheckError]:
+    scope
+        .resolve_type(written, [])
+        .map(pure func(term) -> TypeUse:
+            match term:
+                ResolvedTypeTerm(value_type, _):
+                    { value_type = value_type, span = written.type_span() }
+        )
+
+
+-- The annotations `on action` must write: the state, the action and the result.
+private pure func action_annotations(
+    lam: ParsedLambda
+) -> Result[(TypeSyntax, TypeSyntax, TypeSyntax), CheckError]:
+    written: Option[(TypeSyntax, TypeSyntax, TypeSyntax)] = match (lam.parameters, lam.return_type):
+        ([first, second], Some(returned)):
+            match (first.annotation, second.annotation):
+                (Some(state), Some(action)): Some((state, action, returned))
+                _: None
+        _:
+            None
+
+    match written:
+        Some(annotations): Ok(annotations)
+        None: svc_err(lam.span, "a service's `on action` must state its types", ON_ACTION_HELP)
+
+
+private pure func read_action_signature(
+    decl: ParsedService,
+    designated: DesignatedService,
+    scope: TypeScope
+) -> Result[ActionSignature, CheckError]:
+    var action_handler: Option[ParsedLambda] = None
+
+    for event in decl.events:
+        match event.kind:
+            OnActionEvent(_): action_handler = Some(event.handler)
+            OnIntervalEvent(_, _) | OnReleaseEvent(_): void
+
+    lam ?= action_handler.or_checker_invariant(decl.name.span, InvalidFunctionContract)
+    annotations ?= action_annotations(lam)
+    (state_syntax, action_syntax, return_syntax) = annotations
+    state ?= written_type(scope, state_syntax)
+    action ?= written_type(scope, action_syntax)
+    returned ?= written_type(scope, return_syntax)
+
+    reply_span = match return_syntax:
+        AppliedType(_, [_, reply_syntax], _) | QualifiedType(_, [_, reply_syntax], _):
+            reply_syntax.type_span()
+        _:
+            returned.span
+
+    match returned.value_type:
+        NominalType(UnionAggregate(owner), [_, reply_type]):
+            if owner == designated.action_step:
+                Ok({
+                    state = state,
+                    action = action,
+                    reply = { value_type = reply_type, span = reply_span }
+                })
+            else:
+                Err(service_rejection(returned.span, ServiceActionReturn(returned.value_type)))
+        _:
+            Err(service_rejection(returned.span, ServiceActionReturn(returned.value_type)))
+
+
+-- Run in Pass 2, where the state type is known whether `init` annotates it or
+-- not.
+private pure func check_action_state(taken: TypeUse, initial: TypeRef) -> Result[Void, CheckError]:
+    if initial == taken.value_type:
+        Ok(void)
+    else:
+        Err(service_rejection(taken.span, ServiceStateMismatch(initial, taken.value_type)))
+
+
+private pure func validate_state_type(
+    state_ty: TypeRef,
+    inventory: DeclarationInventory,
+    declarations: CheckedDeclarations,
+    span: Span
+) -> Result[Void, CheckError]:
+    _: Void ?= state_ty.resource_free(inventory, span)
+
+    match find_callable_in_type(state_ty, declarations, []):
+        Some(_):
+            svc_err(
+                span,
+                "service worker state cannot contain a function value",
+                "store plain data in worker state; call helper functions directly from service handlers instead"
+            )
+        None:
+            Ok(void)
+
+
+private pure func classify_init_return(
+    ret_ty: TypeRef,
+    result_owner: UnionId,
+    inventory: DeclarationInventory,
+    declarations: CheckedDeclarations,
+    span: Span,
+    uses: List[NameUse]
+) -> Result[InitFallibility, CheckError]:
+    split: Option[(TypeRef, TypeRef)] = match ret_ty:
+        NominalType(UnionAggregate(u), [ok_ty, err_ty]):
+            if u == result_owner:
+                Some((ok_ty, err_ty))
+            else:
+                None
+        _:
+            None
+
+    match split:
+        Some((ok_ty, err_ty)):
+            validate_state_type(ok_ty, inventory, declarations, span).map(
+                pure func(_) -> InitFallibility:
+                    {
+                        fallible = True,
+                        state_type = Some({ value_type = ok_ty, span = span }),
+                        error_type = Some((err_ty, span)),
+                        uses = uses
+                    }
+            )
+        None:
+            validate_state_type(ret_ty, inventory, declarations, span).map(
+                pure func(_) -> InitFallibility:
+                    {
+                        fallible = False,
+                        state_type = Some({ value_type = ret_ty, span = span }),
+                        error_type = None,
+                        uses = uses
+                    }
+            )
+
+
+private pure func unify_start_errors(
+    sources: List[(TypeRef, Span)],
+    inventory: DeclarationInventory,
+    declarations: CheckedDeclarations,
+    designated: DesignatedUnions,
+    names: NameTable
+) -> Result[Option[ServiceStartErrorInfo], CheckError]:
+    match sources:
+        []:
+            Ok(None)
+        [(first_err, first_span), ...rest]:
+            var mismatch: Option[Span] = None
+
+            for (err_ty, span) in rest:
+                if err_ty != first_err:
+                    mismatch = Some(span)
+                    break
+
+            match mismatch:
+                Some(span):
+                    first_name = short_type_label(first_err, inventory, names)
+
+                    svc_err(
+                        span,
+                        "startup error types in this service do not match (expected `${first_name}`)",
+                        "add `else TargetError.Variant` (or `else pure func(err) -> TargetError: ...`) on each `resource` clause so all startup errors share one type"
+                    )
+                None:
+                    first_err
+                        .resource_free(inventory, first_span)
+                        .and_then(pure func(_) -> Result[Option[ServiceStartErrorInfo], CheckError]:
+                            match find_callable_in_type(first_err, declarations, []):
+                                Some(_):
+                                    svc_err(
+                                        first_span,
+                                        "service startup error type cannot contain a function value",
+                                        "use a plain data error type for service startup errors"
+                                    )
+                                None:
+                                    Ok(
+                                        Some({
+                                            error_type = first_err,
+                                            result_union = designated.result.ok.variant_owner(),
+                                            ok_variant = designated.result.ok,
+                                            err_variant = designated.result.err,
+                                            option_some = designated.option.some,
+                                            option_none = designated.option.none
+                                        })
+                                    )
+                        )
+
+
+private pure func short_type_label(
+    value_type: TypeRef,
+    inventory: DeclarationInventory,
+    names: NameTable
+) -> String:
+    match value_type:
+        NominalType(UnionAggregate(uid), _):
+            inventory
+                .inventory_unions()
+                .get(uid.union_number())
+                .and_then(pure func(row) -> Option[String]:
+                    names.name_spelling(row.type_name.id)
+                )
+                .get_or("Error")
+        NominalType(RecordAggregate(rid), _):
+            inventory
+                .inventory_records()
+                .get(rid.record_number())
+                .and_then(pure func(row) -> Option[String]:
+                    names.name_spelling(row.declaration.type_name.id)
+                )
+                .get_or("Error")
+        StringType:
+            "String"
+        IntegerType(_):
+            "Int"
+        _:
+            "StartError"
+
+
+-- Pass 2: elaborates `<workers_count>(p0..pK) -> Int`.
+pure func elaborate_service_count(
+    service_id: ServiceId,
+    context: ResolutionContext,
+    lambdas: List[LambdaRow],
+    resolve_lambda_block: pure (List[ScopedValue], List[BindingDefinition], ParsedBlock, TypeUse, ResolutionContext, List[LambdaRow]) -> Result[ResolvedBody, CheckError]
+) -> Result[ResolvedBody, CheckError]:
+    row ?= context.inventory
+        .inventory_services()
+        .get(service_id.service_number())
+        .or_checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+
+    checked ?= context.services
+        .get(service_id.service_number())
+        .or_checker_invariant(row.declaration.name.span, InvalidFunctionContract)
+
+    decl = row.declaration
+
+    seeded ?= seed_service_params(
+        decl,
+        checked.parameters,
+        0,
+        DeclaredBody(row.workers_count_fn),
+        context
+    )
+
+    (scope, defs) = seeded
+
+    value ?= scope.check_value(
+        decl.workers_expr,
+        IntegerType(Int64Format),
+        SourceAnnotation(decl.workers_keyword),
+        context,
+        lambdas,
+        resolve_lambda_block
+    )
+
+    Ok({
+        bindings = body_bindings(defs),
+        statements = [],
+        body = CheckedValueBody(ReturnExpression(value.value)),
+        lambdas = value.lambdas,
+        uses = value.uses,
+        scopes = NO_SCOPES
+    })
+
+
+private pure func seed_service_params(
+    decl: ParsedService,
+    param_types: List[TypeUse],
+    start_offset: Int,
+    owner: BodyOwner,
+    context: ResolutionContext
+) -> Result[(List[ScopedValue], List[BindingDefinition]), CheckError]:
+    var scope: List[ScopedValue] = []
+    var definitions: List[BindingDefinition] = []
+    var idx = 0
+    var failure: Option[CheckError] = None
+
+    for param in decl.parameters:
+        match param_types.get(idx):
+            None:
+                failure = Some(checker_invariant(decl.name.span, InvalidFunctionContract))
+                break
+            Some(param_ty):
+                pos = start_offset + idx
+
+                is_named: Bool = match param.binder:
+                    NamedBinder(_): True
+                    DiscardBinder(_): False
+
+                def: BindingDefinition = {
+                    origin = ParameterBinding(pos),
+                    mutable = False,
+                    named = is_named,
+                    value_type = param_ty.value_type,
+                    span = param.binder.binder_span()
+                }
+
+                definitions = definitions.append(def)
+
+                match param.binder:
+                    NamedBinder(written):
+                        match scope.bind_local(
+                            context.namespace,
+                            context.module,
+                            owner,
+                            written,
+                            model.binding_id(pos),
+                            def
+                        ):
+                            Ok(bound):
+                                scope = scope.append(bound)
+                            Err(error):
+                                failure = Some(error)
+                                break
+                    DiscardBinder(_):
+                        void
+
+        idx = idx + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok((scope, definitions))
+
+
+-- Pass 2: synthesizes one worker attempt `<worker>(worker_raw: Int, p0..pK) -> outcome_ty`.
+-- The C trampolines in `emit.brp` drive both the inner event loop and outer restart loop.
+pure func elaborate_service_worker(
+    service_id: ServiceId,
+    designated_service: DesignatedService,
+    duration_variant: Option[VariantId],
+    context: ResolutionContext,
+    initial_lambdas: List[LambdaRow],
+    resolve_lambda_block: pure (List[ScopedValue], List[BindingDefinition], ParsedBlock, TypeUse, ResolutionContext, List[LambdaRow]) -> Result[ResolvedBody, CheckError],
+    resolve_inline_block: pure (List[ScopedValue], BodyBindings, ParsedBlock, Option[TypeUse], ResolutionContext, List[LambdaRow]) -> Result[InlineBlockResult, CheckError]
+) -> Result[ResolvedBody, CheckError]:
+    row ?= context.inventory
+        .inventory_services()
+        .get(service_id.service_number())
+        .or_checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+
+    service ?= context.services
+        .get(service_id.service_number())
+        .or_checker_invariant(row.declaration.name.span, InvalidFunctionContract)
+
+    decl = row.declaration
+    span = decl.name.span
+    worker_owner: BodyOwner = DeclaredBody(row.worker_fn)
+    int_ty: TypeRef = IntegerType(Int64Format)
+
+    worker_raw_def: BindingDefinition = {
+        origin = ParameterBinding(0),
+        mutable = False,
+        named = False,
+        value_type = int_ty,
+        span = span
+    }
+
+    seeded ?= seed_service_params(decl, service.parameters, 1, worker_owner, context)
+    (seeded_scope, seeded_defs) = seeded
+    var bindings = body_bindings([worker_raw_def].concat(seeded_defs))
+    var lambdas = initial_lambdas
+
+    var action_event_opt: Option[ParsedServiceEvent] = None
+    var interval_event_opt: Option[(Span, ValueExpression, ParsedLambda)] = None
+    var release_event_opt: Option[ParsedServiceEvent] = None
+
+    for ev in decl.events:
+        match ev.kind:
+            OnActionEvent(_): action_event_opt = Some(ev)
+            OnIntervalEvent(kw, dur_expr): interval_event_opt = Some((kw, dur_expr, ev.handler))
+            OnReleaseEvent(_): release_event_opt = Some(ev)
+
+    action_event ?= action_event_opt.or_checker_invariant(span, InvalidFunctionContract)
+
+    interval_built ?= match interval_event_opt:
+        Some((kw_span, dur_expr, _)):
+            elaborate_interval_value(
+                kw_span,
+                dur_expr,
+                duration_variant,
+                seeded_scope,
+                bindings,
+                lambdas,
+                worker_owner,
+                context,
+                resolve_lambda_block
+            )
+        None:
+            Ok({ bindings = bindings, statements = [], value = None, lambdas = lambdas, uses = [] })
+
+    outcome_ty: TypeRef = match service.start_error:
+        None: int_ty
+        Some(info): worker_outcome_type(info)
+
+    wctx: WorkerSynthesisContext = {
+        row = row,
+        service = service,
+        designated_service = designated_service,
+        action_event = action_event,
+        interval_event = interval_event_opt,
+        release_event = release_event_opt,
+        worker_raw = { owner = worker_owner, binding = model.binding_id(0) },
+        interval_val = interval_built.value,
+        outcome_type = outcome_ty,
+        context = context,
+        resolve_lambda_block = resolve_lambda_block,
+        resolve_inline_block = resolve_inline_block
+    }
+
+    chain ?= elaborate_resource_level(
+        0,
+        seeded_scope,
+        interval_built.bindings,
+        interval_built.lambdas,
+        worker_owner,
+        wctx
+    )
+
+    Ok({
+        bindings = chain.bindings,
+        statements = interval_built.statements.concat(chain.statements),
+        body = CheckedValueBody(ReturnExpression(chain.value)),
+        lambdas = chain.lambdas,
+        uses = interval_built.uses.concat(chain.uses),
+        scopes = chain.scopes
+    })
+
+
+private record IntervalBuilt {
+    bindings: BodyBindings,
+    statements: List[CheckedStatement],
+    value: Option[(model.ScopedBindingId, TypeRef, VariantId)],
+    lambdas: List[LambdaRow],
+    uses: List[NameUse]
+}
+
+
+private record WorkerSynthesisContext {
+    row: ServiceRow,
+    service: CheckedService,
+    designated_service: DesignatedService,
+    action_event: ParsedServiceEvent,
+    interval_event: Option[(Span, ValueExpression, ParsedLambda)],
+    release_event: Option[ParsedServiceEvent],
+    worker_raw: model.ScopedBindingId,
+    interval_val: Option[(model.ScopedBindingId, TypeRef, VariantId)],
+    outcome_type: TypeRef,
+    context: ResolutionContext,
+    resolve_lambda_block: pure (List[ScopedValue], List[BindingDefinition], ParsedBlock, TypeUse, ResolutionContext, List[LambdaRow]) -> Result[ResolvedBody, CheckError],
+    resolve_inline_block: pure (List[ScopedValue], BodyBindings, ParsedBlock, Option[TypeUse], ResolutionContext, List[LambdaRow]) -> Result[InlineBlockResult, CheckError]
+}
+
+
+private pure func elaborate_interval_value(
+    kw_span: Span,
+    dur_expr: ValueExpression,
+    duration_variant: Option[VariantId],
+    scope: List[ScopedValue],
+    initial_bindings: BodyBindings,
+    initial_lambdas: List[LambdaRow],
+    worker_owner: BodyOwner,
+    context: ResolutionContext,
+    resolve_lambda_block: pure (List[ScopedValue], List[BindingDefinition], ParsedBlock, TypeUse, ResolutionContext, List[LambdaRow]) -> Result[ResolvedBody, CheckError]
+) -> Result[IntervalBuilt, CheckError]:
+    dur_v ?= duration_variant.or_checker_invariant(kw_span, InvalidFunctionContract)
+    dur_ty: TypeRef = NominalType(UnionAggregate(dur_v.variant_owner()), [])
+
+    opt_dur_ty: TypeRef = NominalType(
+        UnionAggregate(context.designated.option.some.variant_owner()),
+        [dur_ty]
+    )
+
+    checked_dur ?= scope.check_value(
+        dur_expr,
+        opt_dur_ty,
+        SourceAnnotation(kw_span),
+        context,
+        initial_lambdas,
+        resolve_lambda_block
+    )
+
+    val_id = initial_bindings.next_binding()
+
+    bindings = initial_bindings.declare({
+        origin = BodyLocal,
+        mutable = False,
+        named = False,
+        value_type = opt_dur_ty,
+        span = kw_span
+    })
+
+    scoped_id: model.ScopedBindingId = { owner = worker_owner, binding = val_id }
+
+    Ok({
+        bindings = bindings,
+        statements = [InitializeBinding(val_id, checked_dur.value)],
+        value = Some((scoped_id, opt_dur_ty, dur_v)),
+        lambdas = checked_dur.lambdas,
+        uses = checked_dur.uses
+    })
+
+
+-- Reads a worker-level binding (`worker_raw` or `interval_val`), registering
+-- captures through any enclosing resource lambdas automatically.
+private pure func read_worker_val(
+    target: model.ScopedBindingId,
+    value_type: TypeRef,
+    name: NameId,
+    current_body: BodyOwner,
+    lambdas: List[LambdaRow],
+    span: Span
+) -> Result[(CheckedExpr, List[LambdaRow]), CheckError]:
+    if target.owner == current_body:
+        Ok((read_local(target.binding, value_type, span), lambdas))
+    else:
+        match current_body:
+            LambdaBody(owner):
+                lambdas
+                    .register_capture(owner, {
+                        binding = target,
+                        name = name,
+                        value_type = { value_type = value_type, span = span }
+                    })
+                    .map(pure func(reg) -> (CheckedExpr, List[LambdaRow]):
+                        (
+                            { form = ReadCapture(reg.id), value_type = value_type, span = span },
+                            reg.lambdas
+                        )
+                    )
+            _:
+                Err(checker_invariant(span, InvalidInferenceWorklist))
+
+
+-- Recursively nests resource `level`..`N-1` around `elaborate_worker_inner`.
+private pure func elaborate_resource_level(
+    level: Int,
+    scope: List[ScopedValue],
+    initial_bindings: BodyBindings,
+    initial_lambdas: List[LambdaRow],
+    current_body: BodyOwner,
+    wctx: WorkerSynthesisContext
+) -> Result[InlineBlockResult, CheckError]:
+    decl = wctx.row.declaration
+
+    match (decl.resources.get(level), wctx.service.resources.get(level)):
+        (None, _):
+            elaborate_worker_inner(scope, initial_bindings, initial_lambdas, current_body, wctx)
+        (Some(res), Some(checked_res)):
+            elaborate_one_resource(
+                level,
+                res,
+                checked_res,
+                scope,
+                initial_bindings,
+                initial_lambdas,
+                current_body,
+                wctx
+            )
+        _:
+            Err(checker_invariant(decl.name.span, InvalidFunctionContract))
+
+
+private pure func elaborate_one_resource(
+    level: Int,
+    res: ParsedServiceResource,
+    checked_res: CheckedServiceResource,
+    scope: List[ScopedValue],
+    initial_bindings: BodyBindings,
+    initial_lambdas: List[LambdaRow],
+    current_body: BodyOwner,
+    wctx: WorkerSynthesisContext
+) -> Result[InlineBlockResult, CheckError]:
+    opener ?= accepted_function(
+        res.opener_call.span,
+        checked_res.opener_fn,
+        wctx.context.signatures
+    )
+
+    written_args: List[ValueExpression] = match res.opener_call.base:
+        DirectApplication(_, args): args
+        QualifiedApplication(_, args): args
+        _: []
+
+    var lambdas = initial_lambdas
+    var uses: List[NameUse] = []
+    var operands: List[CheckedCallOperand] = []
+    var arg_idx = 0
+    var arg_failure: Option[CheckError] = None
+
+    for written_arg in written_args:
+        match opener.signature.parameters.get(arg_idx):
+            None:
+                arg_failure = Some(checker_invariant(written_arg.span, InvalidFunctionContract))
+                break
+            Some(param_ty):
+                match scope.check_value(
+                    written_arg,
+                    param_ty.value_type,
+                    SourceAnnotation(param_ty.span),
+                    wctx.context,
+                    lambdas,
+                    wctx.resolve_lambda_block
+                ):
+                    Err(error):
+                        arg_failure = Some(error)
+                        break
+                    Ok(checked_arg):
+                        lambdas = checked_arg.lambdas
+                        uses = uses.concat(checked_arg.uses)
+                        operands = operands.append(ValueOperand(checked_arg.value))
+
+        arg_idx = arg_idx + 1
+
+    _: Void ?= match arg_failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    body_lam_id = lambda_id(lambdas.length())
+    body_lam_owner: BodyOwner = LambdaBody(body_lam_id)
+
+    lambdas = lambdas.append(
+        CollectingLambda({ parent = current_body, captures = [], calls_impure = False })
+    )
+
+    res_param_def: BindingDefinition = {
+        origin = ParameterBinding(0),
+        mutable = False,
+        named = True,
+        value_type = checked_res.resource_type,
+        span = res.name.span
+    }
+
+    bound_res ?= scope.bind_local(
+        wctx.context.namespace,
+        wctx.context.module,
+        body_lam_owner,
+        res.name,
+        model.binding_id(0),
+        res_param_def
+    )
+
+    nested_wctx: WorkerSynthesisContext = { wctx |
+        context = { wctx.context |
+            caller = { body = body_lam_owner, purity = Impure, origin = OrdinaryBody }
+        }
+    }
+
+    inner_res ?= elaborate_resource_level(
+        level + 1,
+        scope.append(bound_res),
+        body_bindings([res_param_def]),
+        lambdas,
+        body_lam_owner,
+        nested_wctx
+    )
+
+    lambdas = inner_res.lambdas
+    uses = uses.concat(inner_res.uses)
+    body_captures ?= lambdas.lambda_captures_of(body_lam_id, res.span)
+
+    checked_body_lam: CheckedLambda = {
+        purity = Impure,
+        origin = WrittenLambda,
+        root = FunctionRoot(wctx.row.worker_fn),
+        parameters = [{ value_type = checked_res.resource_type, span = res.name.span }],
+        return_type = { value_type = wctx.outcome_type, span = res.span },
+        bindings = inner_res.bindings.definitions,
+        last_reads = inner_res.bindings.last_reads,
+        captures = body_captures,
+        statements = inner_res.statements,
+        body = CheckedValueBody(ReturnExpression(inner_res.value))
+    }
+
+    lambdas = lambdas.set(
+        body_lam_id.lambda_number(),
+        CheckedLambdaRow(checked_body_lam, inner_res.scopes)
+    )
+
+    body_cap_exprs ?= body_lam_id.capture_operands(current_body, lambdas, res.span)
+    body_choice: CallableChoice = LambdaCallable(body_lam_id, body_cap_exprs)
+
+    opener_built: (List[TypeRef], List[CheckedCallOperand], List[LambdaRow], List[NameUse]) ?= match checked_res.opener_error_type:
+        None:
+            Ok(
+                (
+                    [wctx.outcome_type],
+                    operands.append(
+                        CallableOperand(
+                            callable_parameter(checked_res.opener_fn, written_args.length()),
+                            body_choice,
+                            res.span
+                        )
+                    ),
+                    lambdas,
+                    uses
+                )
+            )
+        Some(raw_err_ty):
+            assemble_fallible_opener_call(
+                res,
+                checked_res,
+                raw_err_ty,
+                written_args.length(),
+                operands,
+                body_choice,
+                scope,
+                current_body,
+                lambdas,
+                uses,
+                wctx
+            )
+
+    (type_args, final_operands, lambdas_after, uses_after) = opener_built
+
+    Ok({
+        bindings = initial_bindings,
+        statements = [],
+        value = {
+            form = InvokeFunction({
+                target = UserFunction(checked_res.opener_fn, type_args),
+                operands = final_operands,
+                span = res.opener_call.span
+            }),
+            value_type = wctx.outcome_type,
+            span = res.span
+        },
+        lambdas = lambdas_after,
+        uses = uses_after,
+        scopes = NO_SCOPES
+    })
+
+
+private pure func assemble_fallible_opener_call(
+    res: ParsedServiceResource,
+    checked_res: CheckedServiceResource,
+    raw_err_ty: TypeRef,
+    arg_count: Int,
+    operands: List[CheckedCallOperand],
+    body_choice: CallableChoice,
+    scope: List[ScopedValue],
+    current_body: BodyOwner,
+    lambdas: List[LambdaRow],
+    uses: List[NameUse],
+    wctx: WorkerSynthesisContext
+) -> Result[(List[TypeRef], List[CheckedCallOperand], List[LambdaRow], List[NameUse]), CheckError]:
+    start_info ?= wctx.service.start_error.or_checker_invariant(res.span, InvalidFunctionContract)
+
+    (opt_err, worker_err_ty) = worker_error_types(start_info)
+
+    err_lam_res ?= synthesize_error_mapper_lambda(
+        res,
+        raw_err_ty,
+        start_info,
+        opt_err,
+        worker_err_ty,
+        scope,
+        current_body,
+        lambdas,
+        wctx
+    )
+
+    (err_choice, err_lambdas, err_uses) = err_lam_res
+
+    targs: List[TypeRef] = if checked_res.t_param_index == 0:
+        [VoidType, worker_err_ty]
+    else:
+        [worker_err_ty, VoidType]
+
+    err_op: CheckedCallOperand = CallableOperand(
+        callable_parameter(checked_res.opener_fn, arg_count),
+        err_choice,
+        res.span
+    )
+
+    body_op: CheckedCallOperand = CallableOperand(
+        callable_parameter(checked_res.opener_fn, arg_count + 1),
+        body_choice,
+        res.span
+    )
+
+    ordered_ops = operands
+        .append(err_op)
+        .append(body_op)
+
+    Ok((targs, ordered_ops, err_lambdas, uses.concat(err_uses)))
+
+
+private pure func synthesize_error_mapper_lambda(
+    res: ParsedServiceResource,
+    raw_err_ty: TypeRef,
+    start_info: ServiceStartErrorInfo,
+    opt_err_ty: TypeRef,
+    worker_err_ty: TypeRef,
+    scope: List[ScopedValue],
+    parent_body: BodyOwner,
+    initial_lambdas: List[LambdaRow],
+    wctx: WorkerSynthesisContext
+) -> Result[(CallableChoice, List[LambdaRow], List[NameUse]), CheckError]:
+    err_lam_id = lambda_id(initial_lambdas.length())
+    err_lam_owner: BodyOwner = LambdaBody(err_lam_id)
+
+    var lambdas = initial_lambdas.append(
+        CollectingLambda({ parent = parent_body, captures = [], calls_impure = False })
+    )
+
+    raw_def: BindingDefinition = {
+        origin = ParameterBinding(0),
+        mutable = False,
+        named = False,
+        value_type = raw_err_ty,
+        span = res.span
+    }
+
+    raw_read = read_local(model.binding_id(0), raw_err_ty, res.span)
+
+    mapped_pair: (CheckedExpr, List[LambdaRow], List[NameUse]) ?= match res.error_mapper:
+        None:
+            Ok((raw_read, lambdas, []))
+        Some(mapper):
+            pure_ctx: ResolutionContext = { wctx.context |
+                caller = { body = err_lam_owner, purity = Pure, origin = OrdinaryBody }
+            }
+
+            scope
+                .check_service_handler(
+                    mapper,
+                    Pure,
+                    [raw_err_ty],
+                    start_info.error_type,
+                    SourceAnnotation(mapper.span),
+                    pure_ctx,
+                    lambdas,
+                    wctx.resolve_lambda_block
+                )
+                .map(pure func(checked) -> (CheckedExpr, List[LambdaRow], List[NameUse]):
+                    applied: CheckedExpr = match checked.value.form:
+                        MakeCallable(NamedCallable(fn_id, targs)):
+                            {
+                                form = InvokeFunction({
+                                    target = UserFunction(fn_id, targs),
+                                    operands = [ValueOperand(raw_read)],
+                                    span = mapper.span
+                                }),
+                                value_type = start_info.error_type,
+                                span = mapper.span
+                            }
+                        MakeCallable(VariantCallable(vid, _)):
+                            ctor_expr(vid, [raw_read], start_info.error_type, mapper.span)
+                        _:
+                            {
+                                form = InvokeFunction({
+                                    target = ValueCall(checked.value),
+                                    operands = [ValueOperand(raw_read)],
+                                    span = mapper.span
+                                }),
+                                value_type = start_info.error_type,
+                                span = mapper.span
+                            }
+
+                    (applied, checked.lambdas, checked.uses)
+                )
+
+    (mapped_expr, lambdas_after, mapped_uses) = mapped_pair
+    lambdas = lambdas_after
+
+    wrapped = ctor_expr(
+        start_info.option_some,
+        [ctor_expr(start_info.option_some, [mapped_expr], opt_err_ty, res.span)],
+        worker_err_ty,
+        res.span
+    )
+
+    err_captures ?= lambdas.lambda_captures_of(err_lam_id, res.span)
+
+    checked_err_lam: CheckedLambda = {
+        purity = Pure,
+        origin = WrittenLambda,
+        root = FunctionRoot(wctx.row.worker_fn),
+        parameters = [{ value_type = raw_err_ty, span = res.span }],
+        return_type = { value_type = worker_err_ty, span = res.span },
+        bindings = [raw_def],
+        last_reads = [],
+        captures = err_captures,
+        statements = [],
+        body = CheckedValueBody(ReturnExpression(wrapped))
+    }
+
+    lambdas = lambdas.set(err_lam_id.lambda_number(), CheckedLambdaRow(checked_err_lam, NO_SCOPES))
+    cap_exprs ?= err_lam_id.capture_operands(parent_body, lambdas, res.span)
+    Ok((LambdaCallable(err_lam_id, cap_exprs), lambdas, mapped_uses))
+
+
+private pure func lambda_captures_of(
+    lambdas: List[LambdaRow],
+    id: LambdaId,
+    span: Span
+) -> Result[List[model.CheckedCapture], CheckError]:
+    row ?= lambdas
+        .get(id.lambda_number())
+        .or_checker_invariant(span, InvalidInferenceWorklist)
+
+    match row:
+        CollectingLambda(pending): Ok(pending.captures)
+        CheckedLambdaRow(checked, _): Ok(checked.captures)
+
+
+private pure func handler_operand(
+    worker_fn: FunctionId,
+    pos: Int,
+    expr: CheckedExpr
+) -> Result[CheckedCallOperand, CheckError]:
+    match expr.form:
+        -- Every handler is a written lambda, which checks to a callable.
+        MakeCallable(choice):
+            Ok(CallableOperand(callable_parameter(worker_fn, pos), choice, expr.span))
+        _:
+            Err(checker_invariant(expr.span, InvalidFunctionContract))
+
+
+private pure func elaborate_unannotated_init(
+    lam: ParsedLambda,
+    scope: List[ScopedValue],
+    initial_lambdas: List[LambdaRow],
+    current_body: BodyOwner,
+    wctx: WorkerSynthesisContext
+) -> Result[(TypeRef, CheckedCallOperand, List[LambdaRow], List[NameUse]), CheckError]:
+    init_lam_id = lambda_id(initial_lambdas.length())
+    init_lam_owner: BodyOwner = LambdaBody(init_lam_id)
+
+    var lambdas = initial_lambdas.append(
+        CollectingLambda({ parent = current_body, captures = [], calls_impure = False })
+    )
+
+    block: ParsedBlock = match lam.body:
+        BlockBody(b): b
+        InlineBody(expr): { statements = [], value = Some(expr), span = expr.span }
+
+    init_ctx: ResolutionContext = { wctx.context |
+        caller = { body = init_lam_owner, purity = lam.purity, origin = OrdinaryBody }
+    }
+
+    resolve_inline = wctx.resolve_inline_block
+    res ?= resolve_inline(scope, body_bindings([]), block, None, init_ctx, lambdas)
+
+    state_ty ?= validate_inferred_state_type(
+        res.value.value_type,
+        wctx.context.designated.result.ok.variant_owner(),
+        wctx.context.inventory,
+        { unions = wctx.context.unions, records = wctx.context.records },
+        lam.span
+    )
+
+    lambdas = res.lambdas
+    captures ?= lambdas.lambda_captures_of(init_lam_id, lam.span)
+
+    checked_lam: CheckedLambda = {
+        purity = lam.purity,
+        origin = WrittenLambda,
+        root = FunctionRoot(wctx.row.worker_fn),
+        parameters = [],
+        return_type = { value_type = state_ty, span = lam.span },
+        bindings = res.bindings.definitions,
+        last_reads = res.bindings.last_reads,
+        captures = captures,
+        statements = res.statements,
+        body = CheckedValueBody(ReturnExpression(res.value))
+    }
+
+    lambdas = lambdas.set(init_lam_id.lambda_number(), CheckedLambdaRow(checked_lam, res.scopes))
+    cap_exprs ?= init_lam_id.capture_operands(current_body, lambdas, lam.span)
+
+    Ok(
+        (
+            state_ty,
+            CallableOperand(
+                callable_parameter(wctx.row.worker_fn, 2),
+                LambdaCallable(init_lam_id, cap_exprs),
+                lam.span
+            ),
+            lambdas,
+            res.uses
+        )
+    )
+
+
+private pure func elaborate_annotated_init(
+    known: TypeUse,
+    scope: List[ScopedValue],
+    initial_lambdas: List[LambdaRow],
+    wctx: WorkerSynthesisContext
+) -> Result[(TypeRef, CheckedCallOperand, List[LambdaRow], List[NameUse]), CheckError]:
+    decl = wctx.row.declaration
+
+    init_ret: TypeRef ?= if wctx.service.init_fallible:
+        wctx.service.start_error
+            .or_checker_invariant(decl.init_keyword, InvalidFunctionContract)
+            .map(pure func(info) -> TypeRef:
+                NominalType(UnionAggregate(info.result_union), [known.value_type, info.error_type])
+            )
+    else:
+        Ok(known.value_type)
+
+    checked ?= scope.check_service_handler(
+        decl.init_handler.lambda_value(),
+        Impure,
+        [],
+        init_ret,
+        SourceAnnotation(decl.init_handler.span),
+        wctx.context,
+        initial_lambdas,
+        wctx.resolve_lambda_block
+    )
+
+    operand ?= handler_operand(wctx.row.worker_fn, 2, checked.value)
+
+    Ok((known.value_type, operand, checked.lambdas, checked.uses))
+
+
+private pure func elaborate_init_handler(
+    scope: List[ScopedValue],
+    initial_lambdas: List[LambdaRow],
+    current_body: BodyOwner,
+    wctx: WorkerSynthesisContext
+) -> Result[(TypeRef, CheckedCallOperand, List[LambdaRow], List[NameUse]), CheckError]:
+    match wctx.service.state_type:
+        Some(known):
+            elaborate_annotated_init(known, scope, initial_lambdas, wctx)
+        None:
+            elaborate_unannotated_init(
+                wctx.row.declaration.init_handler,
+                scope,
+                initial_lambdas,
+                current_body,
+                wctx
+            )
+
+
+private pure func validate_inferred_state_type(
+    inferred: TypeRef,
+    result_owner: UnionId,
+    inventory: DeclarationInventory,
+    declarations: CheckedDeclarations,
+    span: Span
+) -> Result[TypeRef, CheckError]:
+    _: Void ?= match inferred:
+        NominalType(UnionAggregate(u), _):
+            if u == result_owner:
+                svc_err(
+                    span,
+                    "fallible `init` returning `Result` must annotate its return type",
+                    "write `init = func() -> Result[State, StartError]: ...` so `Name.start` knows the startup error type"
+                )
+            else:
+                Ok(void)
+        _:
+            Ok(void)
+
+    _: Void ?= validate_state_type(inferred, inventory, declarations, span)
+    Ok(inferred)
+
+
+-- Type-checks `init`, `on action`, and optional `on release`/`on interval`/`stop`,
+-- then emits one `ServiceRunLoop` call whose C loop `emit.brp` generates.
+private pure func elaborate_worker_inner(
+    scope: List[ScopedValue],
+    initial_bindings: BodyBindings,
+    initial_lambdas: List[LambdaRow],
+    current_body: BodyOwner,
+    wctx: WorkerSynthesisContext
+) -> Result[InlineBlockResult, CheckError]:
+    decl = wctx.row.declaration
+    service = wctx.service
+    span = decl.name.span
+    int_ty: TypeRef = IntegerType(Int64Format)
+
+    init_built ?= elaborate_init_handler(scope, initial_lambdas, current_body, wctx)
+    (state_ty, init_op, lambdas_1, uses_1) = init_built
+    _: Void ?= check_action_state(service.action_state, state_ty)
+    var lambdas = lambdas_1
+    var uses = uses_1
+
+    action_step_ty: TypeRef = NominalType(UnionAggregate(wctx.designated_service.action_step), [
+        state_ty,
+        service.reply_type.value_type
+    ])
+
+    event_step_ty: TypeRef = NominalType(UnionAggregate(wctx.designated_service.event_step), [
+        state_ty
+    ])
+
+    act_checked ?= scope.check_service_handler(
+        wctx.action_event.handler.lambda_value(),
+        Impure,
+        [state_ty, service.action_type.value_type],
+        action_step_ty,
+        SourceAnnotation(wctx.action_event.span),
+        wctx.context,
+        lambdas,
+        wctx.resolve_lambda_block
+    )
+
+    lambdas = act_checked.lambdas
+    act_op ?= handler_operand(wctx.row.worker_fn, 3, act_checked.value)
+    uses = uses.concat(act_checked.uses)
+
+    w_read ?= read_worker_val(wctx.worker_raw, int_ty, decl.name.id, current_body, lambdas, span)
+    (worker_expr, lambdas_w) = w_read
+    lambdas = lambdas_w
+
+    interval_built: (CheckedExpr, Option[(DesignatedOption[VariantId], VariantId)], List[LambdaRow]) ?= match wctx.interval_val:
+        Some((target, opt_dur_ty, dur_v)):
+            read_worker_val(
+                target,
+                opt_dur_ty,
+                decl.name.id,
+                current_body,
+                lambdas,
+                service.interval_span.get_or(span)
+            ).map(
+                pure func(
+                    pair
+                ) -> (CheckedExpr, Option[(DesignatedOption[VariantId], VariantId)], List[LambdaRow]):
+                    (e, ls) = pair
+                    (e, Some((wctx.context.designated.option, dur_v)), ls)
+            )
+        None:
+            Ok((int_lit(0, span), None, lambdas))
+
+    (interval_expr, interval_opt, lambdas_i) = interval_built
+    lambdas = lambdas_i
+
+    var operands: List[CheckedCallOperand] = [
+        ValueOperand(worker_expr),
+        ValueOperand(interval_expr),
+        init_op,
+        act_op
+    ]
+
+    rel_spec = wctx.release_event.map(pure func(e) -> (Span, ValueExpression):
+        (e.span, e.handler.lambda_value())
+    )
+
+    int_spec = wctx.interval_event.map(pure func(t) -> (Span, ValueExpression):
+        (ispan, _, ihandler) = t
+        (ispan, ihandler.lambda_value())
+    )
+
+    stop_spec = decl.stop.map(pure func(s) -> (Span, ValueExpression):
+        (s.span, s.handler.lambda_value())
+    )
+
+    after_rel ?= append_opt_handler(
+        rel_spec,
+        [state_ty],
+        event_step_ty,
+        scope,
+        operands,
+        lambdas,
+        uses,
+        wctx
+    )
+
+    (ops1, lams1, uses1) = after_rel
+
+    after_int ?= append_opt_handler(
+        int_spec,
+        [state_ty],
+        event_step_ty,
+        scope,
+        ops1,
+        lams1,
+        uses1,
+        wctx
+    )
+
+    (ops2, lams2, uses2) = after_int
+
+    after_stop ?= append_opt_handler(
+        stop_spec,
+        [state_ty],
+        VoidType,
+        scope,
+        ops2,
+        lams2,
+        uses2,
+        wctx
+    )
+
+    (final_operands, final_lambdas, final_uses) = after_stop
+
+    loop_call: ServiceRunLoopCall = {
+        service = service.id,
+        action_type = service.action_type.value_type,
+        reply_type = service.reply_type.value_type,
+        state_type = state_ty,
+        designated_service = wctx.designated_service,
+        interval_option = interval_opt,
+        init_fallible = service.init_fallible,
+        start_error = service.start_error,
+        has_release = wctx.release_event.is_some(),
+        has_interval = wctx.interval_event.is_some(),
+        has_stop = decl.stop.is_some(),
+        interval_span = service.interval_span
+    }
+
+    Ok({
+        bindings = initial_bindings,
+        statements = [],
+        value = {
+            form = InvokeFunction({
+                target = ServiceRunLoop(loop_call),
+                operands = final_operands,
+                span = span
+            }),
+            value_type = wctx.outcome_type,
+            span = span
+        },
+        lambdas = final_lambdas,
+        uses = final_uses,
+        scopes = NO_SCOPES
+    })
+
+
+private pure func append_opt_handler(
+    maybe_handler: Option[(Span, ValueExpression)],
+    params: List[TypeRef],
+    ret_ty: TypeRef,
+    scope: List[ScopedValue],
+    operands: List[CheckedCallOperand],
+    lambdas: List[LambdaRow],
+    uses: List[NameUse],
+    wctx: WorkerSynthesisContext
+) -> Result[(List[CheckedCallOperand], List[LambdaRow], List[NameUse]), CheckError]:
+    match maybe_handler:
+        None:
+            Ok((operands, lambdas, uses))
+        Some((hspan, handler)):
+            scope
+                .check_service_handler(
+                    handler,
+                    Impure,
+                    params,
+                    ret_ty,
+                    SourceAnnotation(hspan),
+                    wctx.context,
+                    lambdas,
+                    wctx.resolve_lambda_block
+                )
+                .and_then(pure func(c):
+                    handler_operand(wctx.row.worker_fn, operands.length(), c.value).map(
+                        pure func(
+                            operand
+                        ) -> (List[CheckedCallOperand], List[LambdaRow], List[NameUse]):
+                            (operands.append(operand), c.lambdas, uses.concat(c.uses))
+                    )
+                )
+
+
+private pure func read_local(id: BindingId, value_type: TypeRef, span: Span) -> CheckedExpr:
+    { form = ReadBinding(id), value_type = value_type, span = span }
+
+
+private pure func int_lit(n: Int, span: Span) -> CheckedExpr:
+    { form = LiteralInteger(n), value_type = IntegerType(Int64Format), span = span }
+
+
+private pure func ctor_expr(
+    variant: VariantId,
+    args: List[CheckedExpr],
+    value_type: TypeRef,
+    span: Span
+) -> CheckedExpr:
+    { form = ConstructVariant(variant, args), value_type = value_type, span = span }

@@ -1,0 +1,376 @@
+---
+Unit tests for the shared content-addressed package cache: nested-child atomic
+installation, race handling (`DirectoryNotEmpty`), tamper/corruption vs I/O
+error separation, read-only cache hits with zero writes, cache path validation,
+and cache-root environment resolution.
+---
+import:
+    bool: and
+    files/create_directory: create_directories
+    files/list: list_directory
+    files/temporary_directory: temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    process: Exit(Exited), capture, command, find_program
+    ../../../../src/common/analysis/load/package_archive:
+        PackageFile,
+        collect_local_package,
+        encode_package_archive
+    ../../../../src/common/analysis/load/package_cache:
+        CacheVerifyError(CacheCorrupted, CacheMissing, CacheReadFailed),
+        cache_entry_path,
+        install_archive_to_cache,
+        resolve_package_cache_root_from,
+        verify_cached_package,
+        write_package_tree_atomically
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent_ok = if segments.length() <= 1:
+                True
+            else:
+                dir_rel = segments
+                    .take(segments.length() - 1)
+                    .join("/")
+
+                match dir_rel.to_path():
+                    Ok(dir_path):
+                        root
+                            .join(dir_path)
+                            .create_directories()
+                            .is_ok()
+                    Err(_):
+                        False
+
+            if parent_ok:
+                full
+                    .write_text(contents)
+                    .is_ok()
+            else:
+                False
+
+
+private func run_tool(tool: String, args: List[String]) -> Bool:
+    match find_program(tool):
+        Err(_):
+            False
+        Ok(bin):
+            match capture(command(bin, args)):
+                Ok(out):
+                    match out.exit:
+                        Exited(code): code == 0
+                        _: False
+                Err(_):
+                    False
+
+
+private func run_chmod(mode: String, target: Path) -> Bool:
+    run_tool("chmod", [mode, "${target}"])
+
+
+private func with_temp_dir(body: (Path) -> Bool) -> Bool:
+    allow Console, FileRead, FileWrite, Environment, Process:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match temporary_directory(
+                    parent,
+                    "blorp-pkg-cache-test-",
+                    pure func(_): "temp dir failed",
+                    func(dir: Path) -> Result[Bool, String]:
+                        Ok(body(dir))
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+
+test "install_archive_to_cache installs atomically, supports read-only hits, separates I/O from corruption, and detects tampering":
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        files: List[PackageFile] = [
+            { relpath = "README.md", text = "# demo\n" },
+            { relpath = "src/demo.brp", text = "pure func answer() -> Int:\n    42\n" }
+        ]
+
+        match (encode_package_archive(files), "cache".to_path()):
+            (Ok(arch), Ok(cache_rel)):
+                cache_root = dir.join(cache_rel)
+
+                match cache_entry_path(cache_root, arch.sha256_hex):
+                    Err(_):
+                        False
+                    Ok(entry_dir):
+                        -- Missing before install.
+                        missing_before = match verify_cached_package(entry_dir, arch.sha256_hex):
+                            Err(CacheMissing): True
+                            _: False
+
+                        -- Fresh atomic install succeeds and leaves no stray staging dir.
+                        installed_ok = match install_archive_to_cache(cache_root, arch):
+                            Ok(placed):
+                                verified_ok = match verify_cached_package(
+                                    entry_dir,
+                                    arch.sha256_hex
+                                ):
+                                    Ok(verified):
+                                        and(
+                                            verified.sha256_hex == arch.sha256_hex,
+                                            verified.files == arch.files
+                                        )
+                                    Err(_):
+                                        False
+
+                                no_staging_left = match "cache/sha256".to_path():
+                                    Ok(sha_rel):
+                                        match (
+                                            dir
+                                                .join(sha_rel)
+                                                .list_directory()
+                                        ):
+                                            Ok(entries): entries.length() == 1
+                                            Err(_): False
+                                    Err(_):
+                                        False
+
+                                and(and(placed == entry_dir, verified_ok), no_staging_left)
+                            Err(_):
+                                False
+
+                        -- Concurrent atomic write to existing directory returns Ok(False) cleanly.
+                        race_ok = match "cache/sha256".to_path():
+                            Ok(sha_rel):
+                                match write_package_tree_atomically(
+                                    dir.join(sha_rel),
+                                    entry_dir,
+                                    ".race-",
+                                    arch.files
+                                ):
+                                    Ok(placed): placed.not()
+                                    Err(_): False
+                            Err(_):
+                                False
+
+                        -- Read-only cache hit succeeds with zero writes (`chmod 555`).
+                        ro_hit_ok = match "cache/sha256".to_path():
+                            Ok(sha_rel):
+                                sha_dir = dir.join(sha_rel)
+                                locked = run_chmod("555", sha_dir)
+                                hit = install_archive_to_cache(cache_root, arch).is_ok()
+                                unlocked = run_chmod("755", sha_dir)
+                                and(and(locked, hit), unlocked)
+                            Err(_):
+                                False
+
+                        -- Unreadable subdir inside cache reports CacheReadFailed, not CacheCorrupted.
+                        io_err_ok = match "src".to_path():
+                            Ok(src_rel):
+                                src_dir = entry_dir.join(src_rel)
+                                locked = run_chmod("000", src_dir)
+
+                                reported_io = match verify_cached_package(
+                                    entry_dir,
+                                    arch.sha256_hex
+                                ):
+                                    Err(CacheReadFailed(_)): True
+                                    _: False
+
+                                unlocked = run_chmod("755", src_dir)
+                                and(and(locked, reported_io), unlocked)
+                            Err(_):
+                                False
+
+                        -- Tampered file in cache is detected as CacheCorrupted and install refuses to overwrite.
+                        tampered = match "src/demo.brp".to_path():
+                            Ok(src_rel):
+                                entry_dir
+                                    .join(src_rel)
+                                    .write_text("pure func answer() -> Int:\n    99\n")
+                                    .is_ok()
+                            Err(_):
+                                False
+
+                        corrupted_detected = match verify_cached_package(
+                            entry_dir,
+                            arch.sha256_hex
+                        ):
+                            Err(CacheCorrupted(msg)): msg.contains("mismatch")
+                            _: False
+
+                        install_refuses_corrupt = match install_archive_to_cache(cache_root, arch):
+                            Err(msg): and(msg.contains("SHA-256 mismatch"), msg.contains("remove"))
+                            Ok(_): False
+
+                        and(
+                            and(missing_before, and(installed_ok, race_ok)),
+                            and(
+                                and(ro_hit_ok, io_err_ok),
+                                and(tampered, and(corrupted_detected, install_refuses_corrupt))
+                            )
+                        )
+            _:
+                False
+    )
+
+
+test "cache rejects planted regular files, planted symlinks, traversal paths, and refreshes on local edits":
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        w1 = write_fixture(dir, "pkg/src/demo.brp", "pure func v() -> Int:\n    1\n")
+        w2 = write_fixture(dir, "pkg/src/demo.test.brp", "pure test \"t\":\n    assert True\n")
+        w3 = write_fixture(dir, "pkg/src/.DS_Store", "ignored")
+
+        match ("cache".to_path(), "pkg".to_path()):
+            (Ok(cache_rel), Ok(pkg_rel)):
+                cache_root = dir.join(cache_rel)
+                pkg_dir = dir.join(pkg_rel)
+
+                refresh_ok = match collect_local_package(pkg_dir):
+                    Ok(arch1):
+                        cached1 = install_archive_to_cache(cache_root, arch1).is_ok()
+
+                        w_edit = write_fixture(
+                            dir,
+                            "pkg/src/demo.brp",
+                            "pure func v() -> Int:\n    2\n"
+                        )
+
+                        match collect_local_package(pkg_dir):
+                            Ok(arch2):
+                                cached2 = install_archive_to_cache(cache_root, arch2).is_ok()
+
+                                and(
+                                    and(cached1, w_edit),
+                                    and(cached2, arch1.sha256_hex != arch2.sha256_hex)
+                                )
+                            Err(_):
+                                False
+                    Err(_):
+                        False
+
+                -- Regular file planted at `<cache>/sha256/<fake_hex>` is rejected as CacheCorrupted.
+                fake_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                planted = write_fixture(dir, "cache/sha256/${fake_hex}", "not a dir")
+
+                planted_rejected = match cache_entry_path(cache_root, fake_hex):
+                    Ok(entry):
+                        verify_bad = match verify_cached_package(entry, fake_hex):
+                            Err(CacheCorrupted(msg)): msg.contains("not a directory")
+                            _: False
+
+                        rename_bad = match "cache/sha256".to_path():
+                            Ok(sha_rel):
+                                match write_package_tree_atomically(
+                                    dir.join(sha_rel),
+                                    entry,
+                                    ".file-",
+                                    [
+                                        {
+                                            relpath = "src/a.brp",
+                                            text = "pure func a() -> Int:\n    1\n"
+                                        }
+                                    ]
+                                ):
+                                    Err(msg): msg.contains("not a directory")
+                                    Ok(_): False
+                            Err(_):
+                                False
+
+                        and(verify_bad, rename_bad)
+                    Err(_):
+                        False
+
+                -- Planted symlink at `<cache>/sha256/<sym_hex>` is rejected as CacheCorrupted.
+                sym_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+                sym_rejected = match cache_entry_path(cache_root, sym_hex):
+                    Ok(sym_entry):
+                        linked = run_tool("ln", ["-s", "${pkg_dir}", "${sym_entry}"])
+
+                        rejected = match verify_cached_package(sym_entry, sym_hex):
+                            Err(CacheCorrupted(msg)): msg.contains("symbolic link")
+                            _: False
+
+                        and(linked, rejected)
+                    Err(_):
+                        False
+
+                -- `write_package_tree_atomically` rejects unvalidated traversal relpaths.
+                traversal_rejected = match ("cache/sha256".to_path(), "cache/sha256/out".to_path()):
+                    (Ok(sha_rel), Ok(out_rel)):
+                        match write_package_tree_atomically(
+                            dir.join(sha_rel),
+                            dir.join(out_rel),
+                            ".bad-",
+                            [{ relpath = "../escape.brp", text = "x" }]
+                        ):
+                            Err(msg): msg.contains("relative traversal")
+                            Ok(_): False
+                    _:
+                        False
+
+                and(
+                    and(and(w1, w2), w3),
+                    and(
+                        and(refresh_ok, and(planted, planted_rejected)),
+                        and(sym_rejected, traversal_rejected)
+                    )
+                )
+            _:
+                False
+    )
+
+
+pure test "cache_entry_path validates hex digests and resolve_package_cache_root_from handles overrides and HOME":
+    match "/work/repo".to_path():
+        Err(_):
+            assert False
+        Ok(cwd):
+            -- `cache_entry_path` rejects path traversal and non-hex strings.
+            assert match cache_entry_path(cwd, "../../etc"):
+                Err(msg): msg.contains("64 lowercase hexadecimal")
+                Ok(_): False
+
+            assert match cache_entry_path(
+                cwd,
+                "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+            ):
+                Err(msg): msg.contains("64 lowercase hexadecimal")
+                Ok(_): False
+
+            assert match resolve_package_cache_root_from(Some("/custom/cache"), None, Some(cwd)):
+                Ok(p): "${p}" == "/custom/cache"
+                Err(_): False
+
+            assert match resolve_package_cache_root_from(Some("rel/cache"), None, Some(cwd)):
+                Ok(p): "${p}" == "/work/repo/rel/cache"
+                Err(_): False
+
+            assert match resolve_package_cache_root_from(Some("rel/cache"), None, None):
+                Err(msg): msg.contains("current directory")
+                Ok(_): False
+
+            assert match resolve_package_cache_root_from(Some(""), Some("/Users/dev"), Some(cwd)):
+                Ok(p): "${p}" == "/Users/dev/.cache/blorp/packages"
+                Err(_): False
+
+            assert match resolve_package_cache_root_from(None, Some("/Users/dev"), Some(cwd)):
+                Ok(p): "${p}" == "/Users/dev/.cache/blorp/packages"
+                Err(_): False
+
+            assert match resolve_package_cache_root_from(None, None, Some(cwd)):
+                Err(msg): and(msg.contains("HOME"), msg.contains("BLORP_PACKAGE_CACHE"))
+                Ok(_): False
+
+            assert match resolve_package_cache_root_from(None, Some(""), Some(cwd)):
+                Err(msg): and(msg.contains("empty"), msg.contains("BLORP_PACKAGE_CACHE"))
+                Ok(_): False
+
+            assert match resolve_package_cache_root_from(None, Some("relative/home"), Some(cwd)):
+                Err(msg): and(msg.contains("absolute"), msg.contains("BLORP_PACKAGE_CACHE"))
+                Ok(_): False

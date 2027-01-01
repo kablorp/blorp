@@ -1,0 +1,215 @@
+---
+CORS, the Fetch standard's protocol that lets a page of one origin read what a server of
+another answers. A `CorsPolicy` says who may call: `preflight_response` answers a
+browser's preflight, and `cors_fields` gives the fields to add to every other response.
+A browser, not this module, refuses what the policy does not allow, so neither function
+stops a request from reaching the server: CORS is no access control.
+
+Origins are compared exactly, as browsers write them: lowercase scheme and host, a port
+only when it is not the scheme's default, and no path or final `/`.
+
+Not here: origin patterns and private network access.
+
+Import it as `network/cors: CorsPolicy, Callers(Origins), cors_fields, preflight_response`.
+---
+import:
+    _base: Int, String, List, Bool, Option(Some, None)
+    bytes: String methods
+    list: List methods
+    network/http: Field, Method, NO_CONTENT, OPTIONS, RequestHead, Response, get_field, to_field
+    option: Option methods
+    time: Duration, to_nanoseconds
+
+
+---
+Who may call. Only a list of origins can be allowed credentials (cookies and HTTP
+authentication): there is no way to write any origin with them.
+
+List each origin exactly as the browser sends it, or its pages get only `vary: origin`.
+---
+union Callers:
+    -- Answers `*`, never with credentials.
+    AnyOrigin
+    -- These origins, such as `https://app.example`. `null` and `*` never match.
+    Origins(List[String])
+    -- The same, and their scripts may send credentials and read the answer.
+    OriginsWithCredentials(List[String])
+
+
+---
+Who may call, and what their scripts may do. A list holding a name that no field value
+can carry, such as one with a line end or non-ASCII text, leaves out the one field that
+would list it.
+
+`*` as a name is a wildcard without credentials, though it never covers `authorization`;
+with `OriginsWithCredentials` it is only a literal name, which is of no use.
+---
+record CorsPolicy {
+    callers: Callers,
+    -- Methods to allow besides `GET`, `HEAD` and `POST`, which browsers always may send.
+    methods: List[Method],
+    -- Request fields a script may set, such as `content-type` or `authorization`.
+    request_fields: List[String],
+    -- Response fields a script may read besides the few it always may.
+    exposed_fields: List[String],
+    -- How long a browser may keep a preflight's answer, in whole seconds, and a positive
+    -- age under one second is written as one; None leaves it to the browser, which keeps
+    -- it five seconds.
+    max_age: Option[Duration]
+}
+
+
+---
+Allows no origin and nothing else. Start from it and update what differs:
+`{ DEFAULT_CORS_POLICY | callers = AnyOrigin }`.
+---
+DEFAULT_CORS_POLICY: CorsPolicy = {
+    callers = Origins([]),
+    methods = [],
+    request_fields = [],
+    exposed_fields = [],
+    max_age = None
+}
+
+
+private NANOSECONDS_PER_SECOND: Int = 1_000_000_000
+
+-- Every answer may differ by the request's origin, so a cache must not give one origin's
+-- to another, nor the answer to a request with none to a script (Fetch, "CORS protocol
+-- and HTTP caches").
+private VARY_ORIGIN: (String, String) = ("vary", "origin")
+
+
+-- Whether `origin` is one the list names. Every sandboxed or local page sends `null`,
+-- and `*` would turn an echoed answer into the wildcard, so neither can be listed.
+private pure func is_listed(origin: String, listed: List[String]) -> Bool:
+    (origin != "null")
+        .and(origin != "*")
+        .and(listed.contains(origin))
+
+
+-- The fields that let the request's origin read the answer; empty when it may not, or
+-- the request names none.
+private pure func grant(callers: Callers, head: RequestHead) -> List[(String, String)]:
+    match head.get_field("origin"):
+        None:
+            []
+        Some(origin):
+            match callers:
+                AnyOrigin:
+                    [("access-control-allow-origin", "*")]
+                Origins(listed):
+                    if origin.is_listed(listed):
+                        [("access-control-allow-origin", origin)]
+                    else:
+                        []
+                OriginsWithCredentials(listed):
+                    if origin.is_listed(listed):
+                        [
+                            ("access-control-allow-origin", origin),
+                            ("access-control-allow-credentials", "true")
+                        ]
+                    else:
+                        []
+
+
+-- A list-valued field, left out when the list is empty.
+private pure func listing(name: String, items: List[String]) -> List[(String, String)]:
+    if items.is_empty():
+        []
+    else:
+        [(name, items.join(", "))]
+
+
+-- The fields these pairs make, without any whose value no field can carry. `vary: origin`
+-- is always one it can.
+private pure func buildable(pairs: List[(String, String)]) -> List[Field]:
+    var fields: List[Field] = []
+
+    for (name, value) in pairs:
+        match to_field(name, value):
+            Some(field): fields = fields.append(field)
+            None: void
+
+    fields
+
+
+---
+The fields to add to a response that answers any request but a preflight. Always
+`vary: origin`; the `access-control-` fields only when the request's `origin` may call.
+Add them to error responses too, or a script cannot read why its request failed.
+---
+pure func cors_fields(policy: CorsPolicy, head: RequestHead) -> List[Field]:
+    granted = grant(policy.callers, head)
+
+    pairs = if granted.is_empty():
+        [VARY_ORIGIN]
+    else:
+        [VARY_ORIGIN]
+            .concat(granted)
+            .concat(listing("access-control-expose-headers", policy.exposed_fields))
+
+    buildable(pairs)
+
+
+-- What a preflight from an allowed origin is told, whatever it asked for: the browser
+-- compares the two.
+private pure func permitted(policy: CorsPolicy) -> List[(String, String)]:
+    methods = policy.methods.map(pure func(method: Method) -> String:
+        "${method}"
+    )
+
+    max_age = match policy.max_age:
+        Some(age):
+            nanoseconds = age.to_nanoseconds()
+
+            -- As a cookie's: a positive age is never written as 0, which keeps nothing.
+            whole_seconds = if (nanoseconds > 0).and(nanoseconds < NANOSECONDS_PER_SECOND):
+                1
+            else:
+                nanoseconds / NANOSECONDS_PER_SECOND
+
+            [("access-control-max-age", "${whole_seconds}")]
+        None:
+            []
+
+    listing("access-control-allow-methods", methods)
+        .concat(listing("access-control-allow-headers", policy.request_fields))
+        .concat(max_age)
+
+
+---
+The whole answer to a preflight, which is an `OPTIONS` request with `origin` and
+`access-control-request-method`; None for any other request, a plain `OPTIONS` included.
+Call it before routing, so that a preflight, which carries no credentials, is answered
+before any check for them.
+
+The answer is always `204`. To an origin that may not call it carries only
+`vary: origin`, and the browser then refuses to send the request.
+---
+pure func preflight_response(policy: CorsPolicy, head: RequestHead) -> Option[Response]:
+    is_preflight = (head.method == OPTIONS)
+        .and(
+            head
+                .get_field("access-control-request-method")
+                .is_some()
+        )
+        .and(
+            head
+                .get_field("origin")
+                .is_some()
+        )
+
+    if is_preflight.not():
+        None
+    else:
+        granted = grant(policy.callers, head)
+
+        pairs = if granted.is_empty():
+            [VARY_ORIGIN]
+        else:
+            [VARY_ORIGIN]
+                .concat(granted)
+                .concat(permitted(policy))
+
+        Some({ status = NO_CONTENT, fields = buildable(pairs), body = "".to_bytes() })

@@ -1,0 +1,1201 @@
+---
+Completion: what may be written at a position of the root's text. The lexer's
+tokens around the cursor say what is being written, and the analysis's
+namespace says which names the module can write there. A value's members and
+the locals come from a completion probe: the editor's text checked up to a
+hole at the cursor. Pure: the transport runs the probe, and the server renders
+the items' ranges.
+---
+import:
+    bool: and, not, or
+    json: Json(Object, Text), integer
+    ../common/analysis/assemble: parsed_contents
+    ../common/analysis/check/check:
+        Analysis,
+        analysis_names,
+        analysis_namespace,
+        analyze_completion,
+        is_service_union,
+        unusable_without_probe,
+        variant_names
+    ../common/analysis/check/completion_facts:
+        CompletionFacts(NameFacts, MemberFacts, MockTargetFacts),
+        CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope),
+        NamesAtHole
+    ../common/analysis/check/render: render_failure
+    ../common/analysis/ids: FunctionId
+    ../common/analysis/load/load: LoadedProgram, SourceLoadFailure(LoadingFailed)
+    ../common/analysis/namespace/namespace:
+        Entity(Alias, Constant, Constructor, Function, Method, Template, Trait, Type),
+        Entry,
+        NamedValue(NamedAlias, NamedFunction),
+        Origin(Declared, Imported, Implicit),
+        TypeHead(ListHead, ChannelEndHead, ChannelHead, PrimitiveHead, RecordHead, UnionHead),
+        entry_value,
+        module_names,
+        named_type,
+        named_value,
+        offered_entries
+    ../common/syntax/lex: lex, lex_with_completion_hole
+    ../common/syntax/names:
+        NameId,
+        NameTable,
+        PROGRAM_NAMES,
+        contextual_words,
+        is_synthesized_name,
+        name_number,
+        name_spellings
+    ../common/syntax/permissions:
+        ALL_PERMISSIONS,
+        EMPTY_PERMISSIONS,
+        PermissionSet,
+        add_permission,
+        has_permission,
+        permission_from_name,
+        permission_name,
+        union_permissions
+    ../common/syntax/source: module_source, ROOT_MODULE_ID
+    ../common/syntax/syntax:
+        Comment,
+        CompletionHole,
+        Diagnostic,
+        DiagnosticKind(CompilerFault),
+        Keyword(
+            AllowKeyword,
+            AsKeyword,
+            DisallowKeyword,
+            ForKeyword,
+            FunctionKeyword,
+            IfKeyword,
+            ImportKeyword,
+            MockKeyword,
+            RecordKeyword,
+            TraitKeyword,
+            TypeKeyword,
+            UnionKeyword,
+            VarKeyword
+        ),
+        LexedProgram,
+        Span,
+        Spacing(Adjacent, Spaced),
+        Symbol(
+            Colon,
+            Comma,
+            Dedent,
+            Dot,
+            Indent,
+            LeftBrace,
+            LeftBracket,
+            LeftParen,
+            Newline,
+            RightBrace,
+            RightBracket,
+            RightParen
+        ),
+        Token,
+        TokenKind(
+            IdentifierToken,
+            KeywordToken,
+            SymbolToken,
+            IntegerLiteral,
+            FloatLiteral,
+            QuotedString,
+            PipeString,
+            StringStart,
+            StringSegment,
+            InterpolationClose,
+            StringEnd,
+            CharLiteral
+        ),
+        WrittenName,
+        COMPILER_SPAN,
+        internal_error
+
+
+-- What the editor's text says is being written at the cursor, read from its
+-- tokens.
+union CompletionSite:
+    -- Nothing completes here: in a comment, a string, a number or an import
+    -- block, after a word that declares a new name, or at or past where
+    -- lexing stopped.
+    NoCompletion
+    NameSite(Prefix)
+    -- A member, after a `.`.
+    MemberSite(MemberAt)
+    -- A permission name inside an `allow` or `disallow` header.
+    PermissionSite(PermissionAt)
+
+
+fixed record PermissionAt {
+    prefix: Prefix,
+    already_written: PermissionSet
+}
+
+
+-- The prefix an item replaces: the part before the cursor of the identifier
+-- or keyword the cursor is in or ends, else empty at the cursor. A probe's
+-- hole covers the whole word, to `word_end`, so no rest of it is left to parse.
+fixed record Prefix {
+    span: Span,
+    word_end: Int
+}
+
+
+record MemberAt {
+    -- The identifier written against the dot's left, if there is one: an
+    -- alias, a union or a value, as the namespace says.
+    qualifier: Option[WrittenName],
+    prefix: Prefix,
+    -- Whether an argument list already follows the word, as in `name.le()`.
+    called: Bool
+}
+
+
+-- A site that a probe of the editor's text answers: a name, whose locals it
+-- finds, or a value's member.
+union ProbedSite:
+    ProbedName(Prefix)
+    ProbedMember(MemberAt)
+
+
+-- What answers a completion: the analysis alone, or a probe.
+union CompletionPlan:
+    -- Nothing completes, or an alias's or a type's members, from the analysis.
+    Answered(Option[Completion])
+    Probing(ProbedSite)
+
+
+-- What a site allows: the items, each replacing `prefix`.
+record Completion {
+    prefix: Span,
+    items: List[Offered]
+}
+
+
+-- One item: the label it shows and inserts, its kind and its rank. A member
+-- call inserts the call, since `x.f` without parentheses reads a field.
+record Offered {
+    label: String,
+    kind: CompletionKind,
+    rank: ItemRank,
+    inserts_call: Bool
+}
+
+
+-- Where an offered name comes from, nearest first. An item's sortText leads
+-- with its rank's digit, then its label, so the order is total.
+fixed union ItemRank:
+    LocalRank
+    DeclaredRank
+    ImportedRank
+    ProvidedRank
+    KeywordRank
+
+
+-- The protocol's InsertTextFormat.Snippet.
+private SNIPPET_TEXT_FORMAT: Int = 2
+
+
+private pure func rank_digit(rank: ItemRank) -> String:
+    match rank:
+        LocalRank: "0"
+        DeclaredRank: "1"
+        ImportedRank: "2"
+        ProvidedRank: "3"
+        KeywordRank: "4"
+
+
+-- The protocol's CompletionItemKind of each item offered.
+fixed union CompletionKind:
+    MethodItem
+    FunctionItem
+    FieldItem
+    VariableItem
+    ClassItem
+    InterfaceItem
+    ModuleItem
+    EnumItem
+    KeywordItem
+    EnumMemberItem
+    ConstantItem
+    StructItem
+
+
+-- Each kind's number in LSP 3.17.
+private pure func kind_number(kind: CompletionKind) -> Int:
+    match kind:
+        MethodItem: 2
+        FunctionItem: 3
+        FieldItem: 5
+        VariableItem: 6
+        ClassItem: 7
+        InterfaceItem: 8
+        ModuleItem: 9
+        EnumItem: 13
+        KeywordItem: 14
+        EnumMemberItem: 20
+        ConstantItem: 21
+        StructItem: 22
+
+
+-- The keywords of ordinary application forms, as a writer spells them.
+-- `type` declares only foundation builtins; the native-body marker `builtin`
+-- and words reserved for unsupported forms are not offered. `word_kind` is
+-- the one spelling map: a test checks that each lexes as a keyword.
+private OFFERED_KEYWORDS: List[String] = [
+    "allow",
+    "as",
+    "assert",
+    "break",
+    "continue",
+    "disallow",
+    "else",
+    "for",
+    "func",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "match",
+    "mock",
+    "private",
+    "pure",
+    "record",
+    "resource",
+    "scoped",
+    "trait",
+    "union",
+    "var",
+    "void",
+    "while",
+    "with"
+]
+
+
+-- `test` is a name to the lexer, which the parser knows by its seeded id where a
+-- test or a `test func` starts. It is offered as `record`, `trait` and the other
+-- words that start a declaration are: wherever names are, since the list does not
+-- yet tell a declaration's place from a body's. The parser's other such names,
+-- `fixed`, `methods`, `tail_recursive`, `with_compatible` and `private_create`,
+-- are not offered.
+-- `LSP_PLAN.md` records both follow-ups.
+private OFFERED_CONTEXTUAL_WORDS: List[String] = ["test", "service"]
+
+
+-- What answers a completion at `offset` of `text`, the root as the editor
+-- shows it, given `analysis`, the root's latest that checked, if any. A
+-- qualifier the analysis names as an alias or a type is answered from it; a
+-- name, and any other member, waits for a probe.
+pure func completion_plan(text: String, offset: Int, analysis: Option[Analysis]) -> CompletionPlan:
+    names = match analysis:
+        Some(checked): checked.analysis_names()
+        None: PROGRAM_NAMES.names
+
+    match text.completion_site(names, offset):
+        NoCompletion:
+            Answered(None)
+        NameSite(prefix):
+            text.probing(names, ProbedName(prefix))
+        MemberSite(member):
+            qualified: Option[List[Offered]] = match (analysis, member.qualifier):
+                (Some(checked), Some(qualifier)): checked.qualified_items(qualifier.id)
+                _: None
+
+            match qualified:
+                Some(items): Answered(Some({ prefix = member.prefix.span, items = items }))
+                None: text.probing(names, ProbedMember(member))
+        PermissionSite(permission):
+            Answered(
+                Some({ prefix = permission.prefix.span, items = permission.permission_items() })
+            )
+
+
+-- A probe of `site`, where the lexer places its hole: it is the one judge of
+-- that. It reads a line's indentation, a symbol and a pipe String whole, so it
+-- refuses a hole inside them, and nothing completes there.
+private pure func probing(text: String, names: NameTable, site: ProbedSite) -> CompletionPlan:
+    match lex_with_completion_hole(module_source(ROOT_MODULE_ID), text, names, site.probe_hole()):
+        Err(refused):
+            match refused.kind:
+                CompilerFault: Answered(None)
+                _: Probing(site)
+        Ok(_):
+            Probing(site)
+
+
+-- What follows `alias.` or `Type.`: the names the module offers, a union's
+-- variants, or nothing for another type. None for a qualifier that is neither.
+private pure func qualified_items(analysis: Analysis, qualifier: NameId) -> Option[List[Offered]]:
+    namespace = analysis.analysis_namespace()
+
+    -- Spelled once: `name_spelling` copies the table's keys per call.
+    spellings = analysis
+        .analysis_names()
+        .name_spellings()
+
+    root = ROOT_MODULE_ID
+
+    match namespace.named_value(root, qualifier):
+        Some(NamedAlias(aliased)):
+            Some(
+                namespace
+                    .offered_entries(aliased.target, aliased.opens_private)
+                    .filter(pure func(entry: Entry) -> Bool:
+                        not(entry.entity.is_template())
+                    )
+                    .scope_items(analysis.unusable_without_probe(), spellings)
+            )
+        _:
+            match namespace.named_type(root, qualifier):
+                Some(named):
+                    match named.head:
+                        UnionHead(id):
+                            if analysis.is_service_union(id):
+                                Some([
+                                    {
+                                        label = "start",
+                                        kind = FunctionItem,
+                                        rank = DeclaredRank,
+                                        inserts_call = True
+                                    }
+                                ])
+                            else:
+                                Some(
+                                    analysis
+                                        .variant_names(id, root)
+                                        .map(pure func(variant: WrittenName) -> NameId:
+                                            variant.id
+                                        )
+                                        .named_items(
+                                            spellings,
+                                            EnumMemberItem,
+                                            DeclaredRank,
+                                            False
+                                        )
+                                )
+                        _:
+                            Some([])
+                None:
+                    None
+
+
+-- The hole a probe of `site` lexes: the whole word at the cursor, or nothing.
+pure func probe_hole(site: ProbedSite) -> CompletionHole:
+    prefix = match site:
+        ProbedName(written): written
+        ProbedMember(member): member.prefix
+
+    { start = prefix.span.start, end = prefix.word_end }
+
+
+-- What a probe found. A probe stops at an error in the program and leaves the
+-- fallbacks; a fault in blorp leaves them too, and the transport reports it.
+union ProbeOutcome:
+    -- The facts at the hole, and the probe's names that spell them.
+    Reached(CompletionFacts, List[String])
+    Stopped
+    Faulted(Diagnostic)
+
+
+-- What checking `loaded`, a probe, found at its hole.
+pure func probe_outcome(loaded: Result[LoadedProgram, SourceLoadFailure]) -> ProbeOutcome:
+    match loaded:
+        Ok(probe):
+            match analyze_completion(probe.program):
+                Ok(facts):
+                    names = probe.program.parsed_contents().names
+                    Reached(facts, names.name_spellings())
+                Err(failure):
+                    render_failure(failure).first.stop_or_fault()
+        Err(LoadingFailed(failure)):
+            failure.diagnostic.stop_or_fault()
+        -- The server names every path the probe loads.
+        Err(_):
+            Faulted(
+                internal_error(COMPILER_SPAN, "the language server gave a probe an unusable path")
+            )
+
+
+private pure func stop_or_fault(diagnostic: Diagnostic) -> ProbeOutcome:
+    match diagnostic.kind:
+        CompilerFault: Faulted(diagnostic)
+        _: Stopped
+
+
+private pure func permission_items(site: PermissionAt) -> List[Offered]:
+    var items: List[Offered] = []
+
+    for permission in ALL_PERMISSIONS:
+        if not(site.already_written.has_permission(permission)):
+            items = items.append({
+                label = permission.permission_name(),
+                kind = EnumMemberItem,
+                rank = ProvidedRank,
+                inserts_call = False
+            })
+
+    items
+
+
+-- Whether `word` is offered at a hole where a probe found `facts`. Without them,
+-- neither `mock` nor `assert` is.
+private pure func keyword_allowed_at(word: String, facts: Option[NamesAtHole]) -> Bool:
+    match facts:
+        Some(found):
+            match (word, found.permission_scope):
+                ("allow", UnscopedCompletionScope(_)): True
+                ("allow", AllowCompletionScope(active)): active != EMPTY_PERMISSIONS
+                ("allow", _): False
+                ("disallow", UnscopedCompletionScope(_)): True
+                ("disallow", AllowCompletionScope(_)): True
+                ("disallow", _): False
+                ("mock", UnscopedCompletionScope(_) | AllowCompletionScope(_)): found.may_mock
+                ("mock", _): False
+                ("assert", _): found.may_assert
+                _: True
+        None:
+            (word != "mock").and(word != "assert")
+
+
+-- The completion at a probed site from what the probe found and from
+-- `analysis`, the root's latest that checked: a name offers the locals first,
+-- then the module's names and the keywords; a member offers what follows the
+-- value's dot. A probe that stopped before its hole leaves a name the rest and
+-- a member nothing.
+pure func probed_completion(
+    site: ProbedSite,
+    outcome: ProbeOutcome,
+    analysis: Option[Analysis]
+) -> Completion:
+    probed: (Option[CompletionFacts], List[String]) = match outcome:
+        Reached(found, names): (Some(found), names)
+        Stopped | Faulted(_): (None, [])
+
+    (facts, spellings) = probed
+
+    match site:
+        ProbedName(prefix):
+            match facts:
+                Some(MockTargetFacts(targets)):
+                    {
+                        prefix = prefix.span,
+                        items = targets.aliases
+                            .named_items(spellings, ModuleItem, ImportedRank, False)
+                            .concat(
+                                targets.functions.named_items(
+                                    spellings,
+                                    FunctionItem,
+                                    DeclaredRank,
+                                    False
+                                )
+                            )
+                            .concat(
+                                targets.methods.named_items(
+                                    spellings,
+                                    MethodItem,
+                                    DeclaredRank,
+                                    False
+                                )
+                            )
+                            .concat(
+                                targets.provided_methods.named_items(
+                                    spellings,
+                                    MethodItem,
+                                    ProvidedRank,
+                                    False
+                                )
+                            )
+                            .concat(
+                                targets.services.named_items(
+                                    spellings,
+                                    EnumItem,
+                                    DeclaredRank,
+                                    False
+                                )
+                            )
+                    }
+                _:
+                    -- A probe at its hole has the module's names as the text has them;
+                    -- else they come from the last analysis that checked.
+                    named: (List[Offered], List[Offered], Option[NamesAtHole]) = match facts:
+                        Some(NameFacts(found)):
+                            (
+                                found.locals.named_items(spellings, VariableItem, LocalRank, False),
+                                found.namespace
+                                    .module_names(ROOT_MODULE_ID)
+                                    .scope_items(found.unusable, spellings),
+                                Some(found)
+                            )
+                        _:
+                            ([], analysis.checked_module_items(), None)
+
+                    (locals, module_items, at_hole) = named
+
+                    keywords = OFFERED_KEYWORDS
+                        .concat(OFFERED_CONTEXTUAL_WORDS)
+                        .filter(pure func(word: String) -> Bool:
+                            word.keyword_allowed_at(at_hole)
+                        )
+                        .map(pure func(word: String) -> Offered:
+                            {
+                                label = word,
+                                kind = KeywordItem,
+                                rank = KeywordRank,
+                                inserts_call = False
+                            }
+                        )
+
+                    {
+                        prefix = prefix.span,
+                        items = locals
+                            .concat(module_items)
+                            .concat(keywords)
+                    }
+        ProbedMember(member):
+            -- A call inserts its parentheses unless they are written already.
+            items: List[Offered] = match facts:
+                Some(MemberFacts(members)):
+                    members.fields
+                        .named_items(spellings, FieldItem, DeclaredRank, False)
+                        .concat(
+                            members.calls.named_items(
+                                spellings,
+                                MethodItem,
+                                DeclaredRank,
+                                member.called.not()
+                            )
+                        )
+                Some(MockTargetFacts(targets)):
+                    targets.functions
+                        .named_items(spellings, FunctionItem, DeclaredRank, False)
+                        .concat(
+                            targets.methods.named_items(spellings, MethodItem, DeclaredRank, False)
+                        )
+                        .concat(
+                            targets.services.named_items(spellings, EnumItem, DeclaredRank, False)
+                        )
+                _:
+                    []
+
+            { prefix = member.prefix.span, items = items }
+
+
+-- The module's names from `analysis`, the root's last that checked, if any.
+private pure func checked_module_items(analysis: Option[Analysis]) -> List[Offered]:
+    match analysis:
+        Some(checked):
+            checked
+                .analysis_namespace()
+                .module_names(ROOT_MODULE_ID)
+                .scope_items(
+                    checked.unusable_without_probe(),
+                    checked
+                        .analysis_names()
+                        .name_spellings()
+                )
+        None:
+            []
+
+
+-- The site at `offset`, from the tokens `names` lexes `text` to. `names` is
+-- the analysis's table, so a qualifier the analysis knows keeps its id.
+pure func completion_site(text: String, names: NameTable, offset: Int) -> CompletionSite:
+    source = module_source(ROOT_MODULE_ID)
+
+    -- A text that does not lex keeps the tokens before its first error, which
+    -- say nothing about what follows it.
+    read: (LexedProgram, Option[Int]) = match lex(source, text, names):
+        Ok(whole): (whole, None)
+        Err(failure): (failure.prefix, Some(failure.error.span.start))
+
+    (lexed, stopped) = read
+    tokens = lexed.tokens
+    -- How many tokens start before the cursor: the last of them is the one the
+    -- cursor is in or follows.
+    var reached = 0
+
+    for token in tokens:
+        if token.span.start >= offset:
+            break
+
+        reached = reached + 1
+
+    beyond: Bool = match stopped:
+        Some(start): offset >= start
+        None: False
+
+    -- Comments are not tokens; a comment's span stops before its LF.
+    commented = lexed.comments.any_match(pure func(comment: Comment) -> Bool:
+        and(comment.span.start < offset, offset <= comment.span.end)
+    )
+
+    if or(or(beyond, commented), tokens.in_import_block(reached)):
+        NoCompletion
+    else:
+        empty: Span = { source = source, start = offset, end = offset }
+
+        -- The whole word at the cursor, which a probe's hole covers: the one the
+        -- cursor is in or ends, or one that starts at it; then what follows.
+        starts_word: Bool = match tokens.get(reached):
+            Some(next): and(next.span.start == offset, next.kind.is_word())
+            None: False
+
+        after = if starts_word:
+            reached + 1
+        else:
+            reached
+
+        word_end: Int = match tokens.get(after - 1):
+            Some(word):
+                if and(word.kind.is_word(), word.span.end >= offset):
+                    word.span.end
+                else:
+                    offset
+            None:
+                offset
+
+        called: Bool = match tokens.get(after):
+            Some(next):
+                match next.kind:
+                    SymbolToken(LeftParen): True
+                    _: False
+            None:
+                False
+
+        -- The prefix when the cursor follows no word.
+        at_cursor: Prefix = { span = empty, word_end = word_end }
+        words = names.contextual_words()
+        block_words = [words.pipeline_word, words.ensemble_word]
+
+        match tokens.get(reached - 1):
+            None:
+                NameSite(at_cursor)
+            Some(last):
+                if last.span.end < offset:
+                    -- A space or a line break separates the cursor from `last`.
+                    tokens.site_after(text, reached - 1, after, at_cursor, called, block_words)
+                else:
+                    match last.kind:
+                        IdentifierToken(_, _) | KeywordToken(_):
+                            tokens.site_after(
+                                text,
+                                reached - 2,
+                                after,
+                                { span = { last.span | end = offset }, word_end = word_end },
+                                called,
+                                block_words
+                            )
+                        IntegerLiteral(_) | FloatLiteral(_):
+                            NoCompletion
+                        _:
+                            if last.in_string(offset):
+                                NoCompletion
+                            else:
+                                -- A symbol, such as `.`, `..` or `${`, or a closing
+                                -- quote, ends at the cursor.
+                                tokens.site_after(
+                                    text,
+                                    reached - 1,
+                                    after,
+                                    at_cursor,
+                                    called,
+                                    block_words
+                                )
+
+
+-- The site whose prefix is `prefix`, when `tokens[index]` is written right
+-- before it: a permission name inside an `allow`/`disallow` header, a member
+-- after a dot, nothing after a word that declares a new name, a channel
+-- block's word among them when it starts a line, else a name.
+-- Newline, Indent and Dedent are tokens, so a dot that ends the line above is
+-- not right before the prefix.
+private pure func site_after(
+    tokens: List[Token],
+    text: String,
+    index: Int,
+    after: Int,
+    prefix: Prefix,
+    called: Bool,
+    block_words: List[NameId]
+) -> CompletionSite:
+    match tokens.permission_header_site(text, index, after, prefix):
+        Some(site):
+            site
+        None:
+            match tokens.get(index):
+                None:
+                    NameSite(prefix)
+                Some(written):
+                    match written.kind:
+                        SymbolToken(Dot):
+                            in_mock_target = tokens.in_mock_target_before(index - 1)
+
+                            qualifier: Option[WrittenName] = if in_mock_target:
+                                None
+                            else:
+                                match tokens.get(index - 1):
+                                    Some(left):
+                                        match (left.kind, written.spacing):
+                                            (IdentifierToken(id, _), Adjacent):
+                                                Some({ id = id, span = left.span })
+                                            _:
+                                                None
+                                    None:
+                                        None
+
+                            MemberSite({ qualifier = qualifier, prefix = prefix, called = called })
+                        KeywordToken(FunctionKeyword | VarKeyword | ForKeyword | RecordKeyword | UnionKeyword | TraitKeyword | TypeKeyword | AsKeyword):
+                            NoCompletion
+                        IdentifierToken(word, _):
+                            starts_line: Bool = match tokens.get(index - 1):
+                                Some(before):
+                                    match before.kind:
+                                        SymbolToken(Newline | Indent | Dedent): True
+                                        _: False
+                                None:
+                                    True
+
+                            if (
+                                block_words
+                                    .contains(word)
+                                    .and(starts_line)
+                            ):
+                                NoCompletion
+                            else:
+                                NameSite(prefix)
+                        _:
+                            NameSite(prefix)
+
+
+private pure func is_mock_keyword_at(tokens: List[Token], index: Int) -> Bool:
+    match tokens.get(index):
+        Some(token):
+            match token.kind:
+                KeywordToken(MockKeyword): True
+                _: False
+        None:
+            False
+
+
+-- Whether `tokens[qualifier_index]` sits in a `mock` target slot (`mock alias.¦`,
+-- `mock (alias.¦`, `mock f = h, alias.¦`, or multiline parenthesized bindings),
+-- so completion probes the checker's mockable-function filter instead of
+-- short-circuiting with every exported entry.
+private pure func in_mock_target_before(tokens: List[Token], qualifier_index: Int) -> Bool:
+    var before = qualifier_index - 1
+
+    while before >= 0:
+        match tokens.get(before):
+            Some(token):
+                match token.kind:
+                    SymbolToken(Newline | Indent | Dedent): before = before - 1
+                    _: break
+            None:
+                break
+
+    match tokens.get(before):
+        Some(prev):
+            match prev.kind:
+                KeywordToken(MockKeyword):
+                    before == qualifier_index - 1
+                SymbolToken(LeftParen):
+                    is_mock_keyword_at(tokens, before - 1)
+                SymbolToken(Comma):
+                    var cursor = before - 1
+                    var depth = 0
+                    var saw_line_break: Bool = False
+                    var found: Bool = False
+
+                    while cursor >= 0:
+                        match tokens.get(cursor):
+                            Some(token):
+                                match token.kind:
+                                    SymbolToken(RightParen | RightBracket | RightBrace):
+                                        depth = depth + 1
+                                        cursor = cursor - 1
+                                    SymbolToken(LeftParen):
+                                        if depth > 0:
+                                            depth = depth - 1
+                                            cursor = cursor - 1
+                                        else:
+                                            found = is_mock_keyword_at(tokens, cursor - 1)
+                                            break
+                                    SymbolToken(LeftBracket | LeftBrace):
+                                        if depth > 0:
+                                            depth = depth - 1
+                                            cursor = cursor - 1
+                                        else:
+                                            break
+                                    KeywordToken(MockKeyword):
+                                        if depth == 0:
+                                            found = saw_line_break.not()
+                                            break
+                                        else:
+                                            cursor = cursor - 1
+                                    SymbolToken(Newline | Indent | Dedent):
+                                        if depth == 0:
+                                            saw_line_break = True
+
+                                        cursor = cursor - 1
+                                    _:
+                                        cursor = cursor - 1
+                            None:
+                                break
+
+                    found
+                _:
+                    False
+        None:
+            False
+
+
+private pure func token_permission_set(
+    tokens: List[Token],
+    text: String,
+    start: Int,
+    end: Int
+) -> PermissionSet:
+    var set = EMPTY_PERMISSIONS
+    var depth = 0
+
+    for position in start..end:
+        match tokens.get(position):
+            Some(token):
+                match token.kind:
+                    SymbolToken(LeftParen):
+                        depth = depth + 1
+                    SymbolToken(RightParen):
+                        if depth == 0:
+                            break
+                        else:
+                            depth = depth - 1
+                    IdentifierToken(_, _):
+                        if depth == 0:
+                            match text.byte_slice(token.span.start, token.span.end):
+                                Some(spelling):
+                                    match permission_from_name(spelling):
+                                        Some(permission): set = set.add_permission(permission)
+                                        None: void
+                                None:
+                                    void
+                    SymbolToken(Colon | Newline | Indent | Dedent):
+                        if depth == 0:
+                            break
+                    _:
+                        void
+            None:
+                break
+
+    set
+
+
+-- Whether the `(` at `position` opens a domain's gateway list, as in
+-- `Network(`: a permission name comes right before it.
+private pure func opens_gateway_list(tokens: List[Token], text: String, position: Int) -> Bool:
+    match tokens.get(position - 1):
+        Some(previous):
+            match (previous.kind, text.byte_slice(previous.span.start, previous.span.end)):
+                (IdentifierToken(_, _), Some(spelling)): permission_from_name(spelling).is_some()
+                _: False
+        None:
+            False
+
+
+-- If `tokens[index]` lies at the top level of an `allow`/`disallow` header
+-- (single-line or parenthesized multi-line `allow (...):`), returns either
+-- `PermissionSite` (after the keyword, outer `(`, or a comma before `:`) or
+-- `NoCompletion`. Inside a domain's gateway list `Network(...)` the names are
+-- module paths, which are not completed (`NoCompletion`). Inside a predicate,
+-- after an item's `if`, it returns `None` so normal value/member completion runs.
+private pure func permission_header_site(
+    tokens: List[Token],
+    text: String,
+    index: Int,
+    after: Int,
+    prefix: Prefix
+) -> Option[CompletionSite]:
+    var position = index
+    var saw_colon: Bool = False
+    var paren_depth = 0
+    var header_start: Option[Int] = None
+    var header_parenthesized: Bool = False
+    var in_gateway_list: Bool = False
+    var saw_comma: Bool = False
+
+    while position >= 0:
+        match tokens.get(position):
+            Some(token):
+                match token.kind:
+                    SymbolToken(RightParen):
+                        paren_depth = paren_depth + 1
+                    SymbolToken(LeftParen):
+                        if paren_depth > 0:
+                            paren_depth = paren_depth - 1
+                        else:
+                            is_outer_header = match (token.spacing, tokens.get(position - 1)):
+                                (Spaced, Some(prev)):
+                                    match prev.kind:
+                                        KeywordToken(AllowKeyword | DisallowKeyword): True
+                                        _: False
+                                _:
+                                    False
+
+                            if is_outer_header:
+                                header_start = Some(position - 1)
+                                header_parenthesized = True
+                                break
+                            else if opens_gateway_list(tokens, text, position):
+                                -- Keep scanning: only an `allow` header around it
+                                -- makes this `(` a gateway list rather than a call.
+                                in_gateway_list = True
+                            else:
+                                break
+                    KeywordToken(AllowKeyword | DisallowKeyword):
+                        if paren_depth == 0:
+                            header_start = Some(position)
+                            break
+                    SymbolToken(RightBracket | RightBrace):
+                        paren_depth = paren_depth + 1
+                    SymbolToken(LeftBracket | LeftBrace):
+                        if paren_depth > 0:
+                            paren_depth = paren_depth - 1
+                        else:
+                            -- The commas passed so far were this open literal's.
+                            saw_comma = False
+                    SymbolToken(Colon):
+                        if paren_depth == 0:
+                            saw_colon = True
+                    SymbolToken(Comma):
+                        if paren_depth == 0:
+                            saw_comma = True
+                    -- An `if` with no `,` between it and the cursor starts the
+                    -- predicate the cursor is in.
+                    KeywordToken(IfKeyword):
+                        if and(paren_depth == 0, not(saw_comma)):
+                            break
+                    SymbolToken(Newline | Indent | Dedent):
+                        if paren_depth == 0:
+                            break
+                    _:
+                        void
+            None:
+                break
+
+        position = position - 1
+
+    match header_start:
+        None:
+            None
+        Some(start):
+            expects_permission: Bool = match tokens.get(index):
+                Some(previous):
+                    match previous.kind:
+                        KeywordToken(AllowKeyword | DisallowKeyword) | SymbolToken(Comma): True
+                        SymbolToken(LeftParen): header_parenthesized.and(index == start + 1)
+                        _: False
+                None:
+                    False
+
+            if or(saw_colon, or(in_gateway_list, not(expects_permission))):
+                Some(NoCompletion)
+            else:
+                list_start = if header_parenthesized:
+                    start + 2
+                else:
+                    start + 1
+
+                already = union_permissions(
+                    tokens.token_permission_set(text, list_start, index),
+                    tokens.token_permission_set(text, after, tokens.length())
+                )
+
+                Some(PermissionSite({ prefix = prefix, already_written = already }))
+
+
+private pure func is_word(kind: TokenKind) -> Bool:
+    match kind:
+        IdentifierToken(_, _) | KeywordToken(_): True
+        _: False
+
+
+-- Whether `offset` is inside the string `token` is a piece of. A piece that
+-- closes its string ends before the cursor at its end; any other piece,
+-- including a hole's closing brace, holds the cursor at its end.
+private pure func in_string(token: Token, offset: Int) -> Bool:
+    after_start = token.span.start < offset
+
+    match token.kind:
+        QuotedString(_) | StringEnd | CharLiteral:
+            and(after_start, offset < token.span.end)
+        PipeString(_, _) | StringStart(_) | StringSegment(_) | InterpolationClose:
+            and(after_start, offset <= token.span.end)
+        _:
+            False
+
+
+-- Whether the first `reached` tokens end inside an import block: after an
+-- `import` at the margin, before the Dedent that closes its rows. Import
+-- blocks come first (the grammar's `import_block` rule); a block the text
+-- never closes runs to its end.
+private pure func in_import_block(tokens: List[Token], reached: Int) -> Bool:
+    var depth = 0
+    var inside: Bool = False
+
+    for position in 0..reached:
+        match tokens.get(position):
+            Some(token):
+                match token.kind:
+                    KeywordToken(ImportKeyword):
+                        if depth == 0:
+                            inside = True
+                    SymbolToken(Indent):
+                        depth = depth + 1
+                    SymbolToken(Dedent):
+                        depth = depth - 1
+
+                        if depth == 0:
+                            inside = False
+                    _:
+                        void
+            None:
+                void
+
+    -- The Dedents that close the block are made at the next code line, which can
+    -- be below blank lines. A cursor past the last row's line break, with
+    -- enough Dedents next to bring the block back to its opening depth, is
+    -- already outside it.
+    var dedents = 0
+
+    for token in tokens.drop(reached):
+        match token.kind:
+            SymbolToken(Dedent): dedents = dedents + 1
+            _: break
+
+    closing: Bool = match tokens.get(reached - 1):
+        Some(previous):
+            match previous.kind:
+                SymbolToken(Newline): dedents >= depth
+                _: False
+        None:
+            False
+
+    and(inside, not(closing))
+
+
+-- An item for each entry, spelled from `spellings`, the analysis's names by id.
+-- `module_names` and `offered_entries` list each entity once, and each variant
+-- spelling once however many of a module's variants share it, so each label
+-- and kind is one item. The functions in `unusable` have none.
+private pure func scope_items(
+    entries: List[Entry],
+    unusable: List[FunctionId],
+    spellings: List[String]
+) -> List[Offered]:
+    var items: List[Offered] = []
+
+    for entry in entries:
+        match (entry.entity, entry.entry_value()):
+            (_, Some(NamedFunction(id, _))):
+                if unusable.contains(id):
+                    continue
+            _:
+                void
+
+        match spellings.get(entry.name.id.name_number()):
+            Some(label):
+                if label.is_synthesized_name():
+                    continue
+
+                items = items.append({
+                    label = label,
+                    kind = entry.entity.entity_kind(),
+                    rank = entry.origin.origin_rank(),
+                    inserts_call = False
+                })
+            -- The table issued the id, so its spelling is there.
+            None:
+                void
+
+    items
+
+
+-- An item for each name, spelled from `spellings`: the probe's, or the
+-- analysis's. A call inserts its parentheses.
+private pure func named_items(
+    names: List[NameId],
+    spellings: List[String],
+    kind: CompletionKind,
+    rank: ItemRank,
+    inserts_call: Bool
+) -> List[Offered]:
+    var items: List[Offered] = []
+
+    for name in names:
+        match spellings.get(name.name_number()):
+            Some(label):
+                items = items.append({
+                    label = label,
+                    kind = kind,
+                    rank = rank,
+                    inserts_call = inserts_call
+                })
+            -- The table issued the id, so its spelling is there.
+            None:
+                void
+
+    items
+
+
+-- A template is offered as a function is: the protocol has no macro kind.
+private pure func entity_kind(entity: Entity) -> CompletionKind:
+    match entity:
+        Function(_): FunctionItem
+        Method(_): MethodItem
+        Constant(_): ConstantItem
+        Constructor(_): EnumMemberItem
+        Type(RecordHead(_)): StructItem
+        Type(UnionHead(_)): EnumItem
+        Type(PrimitiveHead(_) | ListHead | ChannelEndHead(_) | ChannelHead): ClassItem
+        Trait(_): InterfaceItem
+        Alias(_): ModuleItem
+        Template(_): FunctionItem
+
+
+-- A template literal cannot follow a dot, so a qualified name offers none.
+private pure func is_template(entity: Entity) -> Bool:
+    match entity:
+        Template(_): True
+        _: False
+
+
+private pure func origin_rank(origin: Origin) -> ItemRank:
+    match origin:
+        Declared(_): DeclaredRank
+        Imported: ImportedRank
+        Implicit: ProvidedRank
+
+
+-- The protocol's CompletionItem for `item`, replacing the text at `range`. For
+-- a client that reads `snippets`, a call is a snippet with the cursor between
+-- its parentheses; otherwise the cursor ends after them.
+pure func offered_json(item: Offered, range: Json, snippets: Bool) -> Json:
+    snippet = and(item.inserts_call, snippets)
+
+    inserted = if snippet:
+        "${item.label}($0)"
+    else if item.inserts_call:
+        "${item.label}()"
+    else:
+        item.label
+
+    fields: Dict[String, Json] = {
+        "label" => Text(item.label),
+        "kind" => integer(item.kind.kind_number()),
+        "sortText" => Text("${item.rank.rank_digit()}${item.label}"),
+        "textEdit" => Object({ "range" => range, "newText" => Text(inserted) })
+    }
+
+    if snippet:
+        Object(fields.set("insertTextFormat", integer(SNIPPET_TEXT_FORMAT)))
+    else:
+        Object(fields)

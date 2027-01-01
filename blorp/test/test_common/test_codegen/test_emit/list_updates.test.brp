@@ -1,0 +1,249 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/list_update_inputs:
+        input_ids,
+        span,
+        raw_integer_append,
+        raw_append,
+        append_arguments,
+        raw_list_update,
+        update_arguments,
+        owned_source,
+        UPDATE_OPERATIONS
+    ../../../support/module_input: combined
+    ../../../support/text_search: has_text, occurrences
+    ./without_constants: emit_without_constants
+
+
+pure test func consumed_integer_append_selects_transfer_helper() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    code ?= verify(raw_integer_append(ids, True)).and_then(emit_without_constants)
+
+    assert has_text(code, "=blorp_list_append_take_left_0_i(blorp_vl_0,blorp_vl_1);")
+    assert has_text(code, "blorp_list_drop_0_i(blorp_vl_0);") == False
+    Ok(void)
+
+
+-- The in-place helper's copy and resize live in cold functions, so the helper
+-- is small enough for a call site to inline: the copy exists once, in
+-- `_shared`, and the resize once, in `_grow`.
+pure test func in_place_append_calls_cold_functions_for_its_rare_paths() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    code ?= verify(raw_integer_append(ids, True)).and_then(emit_without_constants)
+
+    helper = "blorp_list_append_take_left_0_i"
+    assert has_text(code, "static BLORP_COLD struct blorp_l_0_i* ${helper}_shared(")
+    assert has_text(code, "static BLORP_COLD struct blorp_l_0_i* ${helper}_grow(")
+    assert has_text(code, "return ${helper}_shared(values,value);")
+    assert has_text(code, "values=${helper}_grow(values,(size_t)(count+1));")
+    assert occurrences(code, "blorp_memory_resize(values,") == 1
+    assert occurrences(code, "blorp_list_append_0_i(values,value)") == 1
+    Ok(void)
+
+
+pure test func borrowed_integer_append_selects_copy_helper() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    code ?= verify(raw_integer_append(ids, False)).and_then(emit_without_constants)
+
+    assert has_text(code, "=blorp_list_append_0_i(blorp_vl_0,blorp_vl_1);")
+    assert has_text(code, "blorp_list_drop_0_i(blorp_vl_0);")
+    Ok(void)
+
+
+pure test func consumed_managed_append_keeps_element_cleanup() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    program = raw_append(ids, append_arguments(ids), [own.DropOwner(own.owner_id(1), span(40))])
+
+    code ?= verify(program).and_then(emit_without_constants)
+
+    assert has_text(code, "=blorp_list_append_take_left_0_s(blorp_vl_0,blorp_vl_1);")
+    assert has_text(code, "blorp_list_drop_0_s(blorp_vl_0);") == False
+    assert occurrences(code, "blorp_string_release(blorp_vl_1);") == 1
+    Ok(void)
+
+
+pure test func empty_literal_names_immortal_root() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    code ?= verify(raw_integer_append(ids, True)).and_then(emit_without_constants)
+
+    assert has_text(
+        code,
+        "struct blorp_l_0_i* const blorp_vl_0=(struct blorp_l_0_i*)blorp_list_empty_acquire(&blorp_list_empty_0_i);"
+    )
+
+    assert has_text(code, "blorp_vl_0_capacity") == False
+    Ok(void)
+
+
+-- Strict leak checking can catch an ownership bug on `[]` only if every exit
+-- of a program with Lists checks the root owner count.
+pure test func list_program_finish_checks_empty_root_owners() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    code ?= verify(raw_integer_append(ids, True)).and_then(emit_without_constants)
+
+    assert has_text(
+        code,
+        "static int blorp_program_finish(int status){return blorp_memory_finish(blorp_list_empty_finish(status));}"
+    )
+
+    Ok(void)
+
+
+pure test func string_list_program_finish_checks_only_empty_root_owners() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    program = raw_append(ids, append_arguments(ids), [own.DropOwner(own.owner_id(1), span(40))])
+
+    code ?= verify(program).and_then(emit_without_constants)
+
+    assert has_text(
+        code,
+        "static int blorp_program_finish(int status){return blorp_memory_finish(blorp_list_empty_finish(status));}"
+    )
+
+    Ok(void)
+
+
+private pure func update_emits(is_set: Bool, consumed: Bool) -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            cleanup = if consumed:
+                [own.DropOwner(own.owner_id(1), span(40))]
+            else:
+                [own.DropOwner(own.owner_id(0), span(40)), own.DropOwner(own.owner_id(1), span(41))]
+
+            match verify(
+                raw_list_update(ids, is_set, update_arguments(ids, is_set, consumed), cleanup)
+            ).and_then(emit_without_constants):
+                Err(_):
+                    False
+                Ok(code):
+                    helper = if is_set:
+                        if consumed:
+                            "=blorp_list_set_take_left_0_s(blorp_vl_0,blorp_vl_2,blorp_vl_1);"
+                        else:
+                            "=blorp_list_set_0_s(blorp_vl_0,blorp_vl_2,blorp_vl_1);"
+                    else:
+                        if consumed:
+                            "=blorp_list_concat_take_left_0_s(blorp_vl_0,blorp_vl_1);"
+                        else:
+                            "=blorp_list_concat_0_s(blorp_vl_0,blorp_vl_1);"
+
+                    right_drop = if is_set:
+                        "blorp_string_release(blorp_vl_1);"
+                    else:
+                        "blorp_list_drop_0_s(blorp_vl_1);"
+
+                    old_drop = if consumed:
+                        0
+                    else:
+                        1
+
+                    -- A consuming helper's rare paths are calls to its cold functions.
+                    cold_paths = if consumed.not():
+                        True
+                    else if is_set:
+                        has_text(
+                            code,
+                            "return blorp_list_set_take_left_0_s_shared(values,index,value);"
+                        )
+                    else:
+                        has_text(
+                            code,
+                            "return blorp_list_concat_take_left_0_s_shared(values,right);"
+                        ).and(
+                            has_text(
+                                code,
+                                "values=blorp_list_concat_take_left_0_s_grow(values,(size_t)(first+second));"
+                            )
+                        )
+
+                    has_text(code, helper)
+                        .and(cold_paths)
+                        .and(occurrences(code, "blorp_list_drop_0_s(blorp_vl_0);").equals(old_drop))
+                        .and(occurrences(code, right_drop).equals(1))
+
+
+-- A list loop tests its index against the List's length with one unsigned
+-- comparison and reads the element in place. The List runtime still defines
+-- `get` for the layout, but no call of it is left.
+pure test func a_list_loop_reads_its_elements_in_place() -> Result[Void, TestFailure]:
+    declarations: String =
+        |pure func add(left: Int, right: Int) -> Int:
+        |    builtin("int.add")
+        |
+
+    source: String =
+        |pure func total(rows: List[List[Int]]) -> Int:
+        |    var sum = 0
+        |    for row in rows:
+        |        sum = add(sum, length(row))
+        |    sum
+        |func main() -> Int:
+        |    total([[1], [2, 3]])
+        |
+
+    program ?= owned_source(
+        source,
+        UPDATE_OPERATIONS.combined({ declarations = declarations, selection = ["add"] })
+    )
+
+    code ?= verify(program).and_then(emit_without_constants)
+
+    assert has_text(code, "<(uint64_t)(blorp_vl_0)->length)goto blorp_selection_")
+    assert has_text(code, "=blorp_vl_0->values[")
+    assert has_text(code, "_some=blorp_list_get_") == False
+    Ok(void)
+
+
+pure test "set consumed first argument emits ordered three-operand transfer":
+    assert update_emits(True, True)
+
+
+pure test "set borrowed first argument emits copy and old drop":
+    assert update_emits(True, False)
+
+
+pure test "concat consumed first argument emits transfer and RHS cleanup":
+    assert update_emits(False, True)
+
+
+pure test "concat borrowed first argument emits copy and old drop":
+    assert update_emits(False, False)
+
+
+pure test "empty List literal names its layout's immortal root without allocating":
+    assert empty_literal_names_immortal_root()
+
+
+pure test "a List program's exit checks the empty root owner count":
+    assert list_program_finish_checks_empty_root_owners()
+
+
+pure test "a String and List program's exit checks the empty root owners, and memory every literal":
+    assert string_list_program_finish_checks_only_empty_root_owners()
+
+
+pure test "consumed integer List emits transfer helper with ordered operands":
+    assert consumed_integer_append_selects_transfer_helper()
+
+
+pure test "an in-place append keeps its copy and its resize in cold functions":
+    assert in_place_append_calls_cold_functions_for_its_rare_paths()
+
+
+pure test "borrowed integer List emits copy helper and old-root cleanup":
+    assert borrowed_integer_append_selects_copy_helper()
+
+
+pure test "managed append transfers List while retaining element cleanup":
+    assert consumed_managed_append_keeps_element_cleanup()
+
+
+pure test "a List loop reads its elements in place, with no get":
+    assert a_list_loop_reads_its_elements_in_place()

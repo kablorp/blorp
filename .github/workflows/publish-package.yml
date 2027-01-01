@@ -1,0 +1,333 @@
+name: Publish package
+
+# Validates, packs, and publishes an official package from top-level packages/
+# as an immutable GitHub Release `<pkg>-v<version>` with `<pkg>-<version>.blorpkg`,
+# `SHA256SUMS`, and a copy-pasteable `blorp.toml` snippet in the release notes.
+#
+# Never runs on ordinary pushes to main; triggers only on manual dispatch or an
+# explicit `<pkg>-v*` tag push. Always passes `--latest=false` so compiler
+# seed releases remain the repository's latest release for scripts/install.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Official package declared in root blorp.toml
+        required: true
+        type: choice
+        options:
+          - postgres
+          - routing
+          - yaml
+      dry_run:
+        description: Check and pack without creating a GitHub Release
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'postgres-v*'
+      - 'routing-v*'
+      - 'yaml-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      package: ${{ steps.meta.outputs.package }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      archive: ${{ steps.meta.outputs.archive }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      REF_FULL: ${{ github.ref }}
+      REF_NAME: ${{ github.ref_name }}
+      INPUT_PACKAGE: ${{ inputs.package }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve and validate package metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+
+          ALLOWED = {"postgres", "routing", "yaml"}
+          SEMVER_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+          LICENSE_RE = re.compile(r"[A-Za-z0-9._ +-]+")
+
+          event = os.environ["EVENT_NAME"]
+          dry_run = os.environ.get("INPUT_DRY_RUN", "") == "true"
+          tag_version = None
+
+          if event == "push":
+              ref = os.environ["REF_NAME"]
+              m = re.fullmatch(rf"([a-z][a-z0-9_-]*)-v({SEMVER_RE.pattern})", ref)
+              if not m:
+                  sys.exit(f"error: tag `{ref}` does not match <package>-v<MAJOR.MINOR.PATCH>")
+              pkg, tag_version = m.group(1), m.group(2)
+          elif event == "workflow_dispatch":
+              pkg = os.environ["INPUT_PACKAGE"]
+              if not dry_run and os.environ["REF_FULL"] != "refs/heads/main":
+                  sys.exit(
+                      f"error: non-dry-run workflow_dispatch must run from refs/heads/main "
+                      f"(got `{os.environ['REF_FULL']}`; set dry_run=true for branch checks)"
+                  )
+          else:
+              sys.exit(f"error: unsupported event `{event}`")
+
+          if pkg not in ALLOWED:
+              sys.exit(f"error: unsupported package `{pkg}` (expected one of {sorted(ALLOWED)})")
+
+          with open("blorp.toml", "rb") as f:
+              manifest = tomllib.load(f)
+
+          pkgs = manifest.get("packages", {})
+          if pkg not in pkgs or not isinstance(pkgs[pkg], dict):
+              sys.exit(f"error: [packages.{pkg}] not found in blorp.toml")
+
+          entry = pkgs[pkg]
+          version = entry.get("version")
+          license_id = entry.get("license")
+
+          if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+              sys.exit(
+                  f"error: [packages.{pkg}].version `{version!r}` must be strict MAJOR.MINOR.PATCH"
+              )
+
+          if (
+              not isinstance(license_id, str)
+              or not license_id.strip()
+              or not LICENSE_RE.fullmatch(license_id)
+          ):
+              sys.exit(f"error: [packages.{pkg}].license `{license_id!r}` is invalid")
+
+          if tag_version is not None and tag_version != version:
+              sys.exit(
+                  f"error: tag `{os.environ['REF_NAME']}` version `{tag_version}` "
+                  f"does not match [packages.{pkg}].version `{version}` in blorp.toml"
+              )
+
+          tag = f"{pkg}-v{version}"
+          archive = f"{pkg}-{version}.blorpkg"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"package={pkg}\n")
+              out.write(f"version={version}\n")
+              out.write(f"license={license_id}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"archive={archive}\n")
+          PY
+
+      - name: Verify release and tag immutability
+        env:
+          PKG: ${{ steps.meta.outputs.package }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$INPUT_DRY_RUN" = true ]; then
+              echo "::warning::release $TAG already exists; continuing because dry_run=true"
+            else
+              echo "error: release $TAG already exists; bump [packages.$PKG].version in blorp.toml" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null 2>&1; then
+              if [ "$INPUT_DRY_RUN" = true ]; then
+                echo "::warning::git tag $TAG already exists; continuing because dry_run=true"
+              else
+                echo "error: git tag $TAG already exists; push a new version or bump [packages.$PKG].version" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: Fetch the pinned seed into a seed store
+        # --print-path fetches and verifies the seed without executing it (the
+        # Linux seed links glibc in scripts/ci-image/Dockerfile's ubuntu:26.04).
+        run: BLORP_COMPILER_BOOTSTRAP_CACHE_DIR="$HOME/blorp-seeds" scripts/blorp-compiler-bootstrap --print-path
+
+      - name: Build the CI image
+        run: docker build --quiet --tag blorp-ci - < scripts/ci-image/Dockerfile
+
+      - name: Build compiler, check, pack, and verify package digest offline
+        env:
+          PKG: ${{ steps.meta.outputs.package }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          LICENSE_ID: ${{ steps.meta.outputs.license }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$HOME/blorp-seeds:/seeds:ro" --env BLORP_COMPILER_BOOTSTRAP_CACHE_DIR=/seeds \
+            --volume "$PWD:/work" --workdir /work \
+            --env PKG="$PKG" --env ARCHIVE="$ARCHIVE" \
+            blorp-ci bash -euo pipefail -c '
+              make -C blorp test-compiler BLORP_CC=gcc TEST_COMPILER_FLAGS=-O0
+              BLORP_LEAK_CHECK=strict blorp/build/blorp-test dep check "$PKG" --library-root blorp/standard_library
+              BLORP_LEAK_CHECK=strict blorp/build/blorp-test dep pack "$PKG" --out-dir dist --library-root blorp/standard_library | tee dist/pack.txt
+
+              dir_hash=$(blorp/build/blorp-test dep hash "$PKG")
+              file_hash=$(blorp/build/blorp-test dep hash "dist/$ARCHIVE")
+              raw_hex=$(sha256sum "dist/$ARCHIVE" | cut -d " " -f 1)
+              raw_hash="sha256:${raw_hex}"
+
+              if [ "$dir_hash" != "$raw_hash" ] || [ "$file_hash" != "$raw_hash" ]; then
+                echo "error: hash mismatch (dir=$dir_hash, file=$file_hash, sha256sum=$raw_hash)" >&2
+                exit 1
+              fi
+
+              (cd dist && sha256sum "$ARCHIVE" > SHA256SUMS && cat SHA256SUMS)
+            '
+
+          python3 - <<'PY'
+          import os, pathlib, sys
+
+          pkg = os.environ["PKG"]
+          version = os.environ["VERSION"]
+          license_id = os.environ["LICENSE_ID"]
+          tag = os.environ["TAG"]
+          archive = os.environ["ARCHIVE"]
+          repo = os.environ["GH_REPO"]
+          sha = os.environ["GITHUB_SHA"]
+          run_url = os.environ["RUN_URL"]
+
+          pack_lines = pathlib.Path("dist/pack.txt").read_text(encoding="utf-8").splitlines()
+          archive_bytes = pathlib.Path("dist", archive).stat().st_size
+          sha256_hex = pathlib.Path("dist/SHA256SUMS").read_text(encoding="utf-8").split()[0]
+
+          restrict_line = None
+          toml_line = None
+          for line in pack_lines:
+              stripped = line.strip()
+              if stripped.startswith("restrict_to = "):
+                  restrict_line = stripped
+              elif stripped.startswith(f"{pkg} = {{ "):
+                  toml_line = stripped
+
+          if restrict_line is None or toml_line is None:
+              sys.exit("error: unexpected `blorp dep pack` output:\n" + "\n".join(pack_lines))
+
+          if "<URL>" not in toml_line:
+              sys.exit(f"error: expected `<URL>` placeholder in pack snippet: {toml_line}")
+
+          download_base = f"https://github.com/{repo}/releases/download/{tag}"
+          dep_entry = toml_line.replace("<URL>", download_base, 1)
+
+          if f'hash = "sha256:{sha256_hex}"' not in dep_entry:
+              sys.exit(f"error: pack snippet hash mismatch: {dep_entry}")
+
+          restrict_array = restrict_line.split("= ", 1)[1]
+          prog_restrict = (
+              f'restrict_to = {restrict_array}\n'
+              if restrict_array != "[]"
+              else ""
+          )
+
+          notes = (
+              f"# `{pkg}` {version}\n\n"
+              f"- **License:** {license_id}\n"
+              f"- **Archive:** `{archive}` ({archive_bytes} bytes)\n"
+              f"- **SHA-256:** `sha256:{sha256_hex}`\n"
+              f"- **Source commit:** `{sha}`\n"
+              f"- **Workflow run:** {run_url}\n\n"
+              f"## Install (`blorp.toml`)\n\n"
+              f"```toml\n"
+              f"[dependencies]\n"
+              f"{dep_entry}\n\n"
+              f"[programs.app]\n"
+              f'main = "src/main.brp"\n'
+              f'dependencies = ["{pkg}"]\n'
+              f"{prog_restrict}"
+              f"```\n\n"
+              f"Then populate the local package cache and run offline:\n\n"
+              f"```sh\n"
+              f"blorp dep install\n"
+              f"blorp run --program app\n"
+              f"```\n"
+          )
+
+          pathlib.Path("dist/RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          print(notes)
+          PY
+
+      - name: Upload packed package artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: package-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/SHA256SUMS
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+
+  publish:
+    needs: pack
+    if: github.event_name == 'push' || inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      REF_FULL: ${{ github.ref }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PKG: ${{ needs.pack.outputs.package }}
+      VERSION: ${{ needs.pack.outputs.version }}
+      TAG: ${{ needs.pack.outputs.tag }}
+      ARCHIVE: ${{ needs.pack.outputs.archive }}
+    steps:
+      - name: Download packed package artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: package-${{ needs.pack.outputs.tag }}
+          path: dist
+
+      - name: Publish immutable package release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "error: release $TAG already exists" >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum -c SHA256SUMS)
+
+          if [ "$EVENT_NAME" = push ]; then
+            gh release create "$TAG" "dist/$ARCHIVE" dist/SHA256SUMS \
+              --verify-tag \
+              --latest=false \
+              --title "$PKG v$VERSION" \
+              --notes-file dist/RELEASE_NOTES.md
+          else
+            if [ "$REF_FULL" != "refs/heads/main" ]; then
+              echo "error: publish via workflow_dispatch requires refs/heads/main (got $REF_FULL)" >&2
+              exit 1
+            fi
+            existing=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" \
+              --jq 'if type == "object" then .ref else empty end' 2> /dev/null || true)
+            if [ "$existing" = "refs/tags/$TAG" ]; then
+              echo "error: git tag $TAG already exists; refusing to attach release to existing tag" >&2
+              exit 1
+            fi
+            gh release create "$TAG" "dist/$ARCHIVE" dist/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --latest=false \
+              --title "$PKG v$VERSION" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

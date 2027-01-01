@@ -1,0 +1,446 @@
+---
+Public nonce-safe TLS 1.3 client sessions over `network/tcp`.
+
+Two layers cover both direct TLS and STARTTLS / pooled protocols:
+
+1. **Direct TLS (`tls_connection`, `TlsConnection`, `send`, `receive`):**
+   opens a TCP connection and completes a TLS 1.3 handshake inside a 1-worker
+   internal `service`, closing with `close_notify` when the `with` scope leaves.
+2. **STARTTLS and pooled services (`session_guard`, `TlsGuard`, `shake_hands`,
+   `send_timeout`, `receive_timeout`, `close_session`):** upgrades an existing
+   `network/tcp.Connection` (such as Postgres `SSLRequest` or keep-alive pools)
+   while a runtime monotonic sequence guard enforces single-use AEAD nonces:
+   reusing a stale `TlsSession` copy, swapping guards, or writing after an error
+   fails closed before any record is encrypted.
+
+This TLS 1.3 implementation is written in Blorp and has had no outside audit.
+---
+import:
+    _base: Bool, Int, Option(None, Some), Result(Err, Ok), String, Stringable, Void
+    _native_errors: fault
+    bool: Bool methods
+    bytes: Bytes
+    certificates: CertificateFault, SystemTrust
+    network/ip_address: IpAddress
+    network/tcp as tcp:
+        ConnectError,
+        Connection,
+        ConnectionError,
+        Received,
+        connection,
+        finish_sending
+    result: Result methods
+    service: ActionStep(Reply)
+    time: Duration, elapsed
+    ./_tls as internal_tls
+    ./_tls_handshake as handshake
+    ./_tls_records: Direction
+
+
+private func native_guard_create() -> Int:
+    builtin("tls.guard_create")
+
+
+private func native_guard_close(handle: Int) -> Void:
+    builtin("tls.guard_close")
+
+
+private func native_guard_bind(handle: Int) -> Bool:
+    builtin("tls.guard_bind")
+
+
+private func native_guard_claim_send(handle: Int, expected_seq: Int, count: Int) -> Bool:
+    builtin("tls.guard_claim_send")
+
+
+private func native_guard_claim_final_send(handle: Int, expected_seq: Int) -> Bool:
+    builtin("tls.guard_claim_final_send")
+
+
+private func native_guard_claim_recv(handle: Int, expected_step: Int) -> Bool:
+    builtin("tls.guard_claim_recv")
+
+
+private func native_guard_poison(handle: Int) -> Void:
+    builtin("tls.guard_poison")
+
+
+---
+A lent monotonic sequence guard that binds at most one `TlsSession` and prevents
+AEAD nonce reuse even if callers copy `TlsSession` values.
+---
+resource union TlsGuard:
+    private Underlying(Int)
+
+
+private func raw_handle(guard: TlsGuard) -> Int:
+    match guard:
+        TlsGuard.Underlying(handle): handle
+
+
+---
+Live TLS 1.3 sending and receiving state bound to a `TlsGuard` over a
+`network/tcp.Connection`.
+---
+union TlsSession:
+    private Underlying(Int, Int, Direction, handshake.Incoming)
+
+
+---
+What `receive_timeout` or `receive` produced from an open TLS session.
+---
+union TlsReceived:
+    Chunk(Bytes)
+    EndOfInput
+
+
+---
+Why a TLS connection, handshake, send, or receive failed. Each error is final
+for the session.
+---
+fixed union TlsError:
+    CannotConnect(ConnectError)
+    HandshakeFailed
+    CertificateRefused(CertificateFault)
+    ServerBroke
+    Closed
+    TimedOut
+    Cancelled
+    OutOfResources
+    OtherOs(Int)
+
+
+implements Stringable for TlsError:
+    pure func to_string(self: TlsError) -> String:
+        match self:
+            TlsError.CannotConnect(error): "cannot connect over TLS: ${error}"
+            TlsError.HandshakeFailed: "the TLS 1.3 handshake failed"
+            TlsError.CertificateRefused(refusal): "the server's certificate was refused: ${refusal}"
+            TlsError.ServerBroke: "the server violated the TLS 1.3 protocol"
+            TlsError.Closed: "the TLS session is closed"
+            TlsError.TimedOut: "the TLS operation timed out"
+            TlsError.Cancelled: "the TLS operation was cancelled"
+            TlsError.OutOfResources: "the system ran out of resources for TLS"
+            TlsError.OtherOs(code): "operating system error ${code} during TLS"
+
+
+private pure func map_error(error: internal_tls.TlsError) -> TlsError:
+    match error:
+        internal_tls.HandshakeFailed: TlsError.HandshakeFailed
+        internal_tls.CertificateRefused(refusal): TlsError.CertificateRefused(refusal)
+        internal_tls.ServerBroke(_): TlsError.ServerBroke
+        internal_tls.Closed: TlsError.Closed
+        internal_tls.TimedOut: TlsError.TimedOut
+        internal_tls.Cancelled: TlsError.Cancelled
+        internal_tls.OutOfResources: TlsError.OutOfResources
+        internal_tls.OtherOs(code): TlsError.OtherOs(code)
+
+
+---
+Opens a lent `TlsGuard` for one TLS 1.3 session over an existing TCP connection,
+releasing the guard slot when `body` returns. Usable with `with session_guard() as guard:`
+or as a `resource` clause in a `service`.
+---
+@with_compatible
+func session_guard(body: scoped (TlsGuard) -> t) -> t:
+    handle = native_guard_create()
+    outcome = body(TlsGuard.Underlying(handle))
+    native_guard_close(handle)
+    outcome
+
+
+---
+Completes a TLS 1.3 client handshake over an already-connected `conn` with
+server `host`, verified against `trust`, with optional ALPN protocol `alpn`
+(`None` omits the ALPN extension) and overall `timeout`, binding the resulting
+`TlsSession` to `guard`.
+
+A `TlsGuard` binds at most one session; calling `shake_hands` a second time on
+the same guard fails with `Err(TlsError.Closed)`.
+---
+func shake_hands(
+    guard: TlsGuard,
+    conn: Connection,
+    trust: SystemTrust,
+    host: String,
+    alpn: Option[String],
+    timeout: Duration
+) -> Result[TlsSession, TlsError]:
+    handle = raw_handle(guard)
+
+    if handle <= 0:
+        Err(TlsError.OutOfResources)
+    else if native_guard_bind(handle).not():
+        Err(TlsError.Closed)
+    else:
+        send_fn = func(data: Bytes, left: Duration) -> Result[Void, ConnectionError]:
+            tcp.send(conn, data, left)
+
+        recv_fn = func(left: Duration) -> Result[Received, ConnectionError]:
+            tcp.receive(conn, left)
+
+        match internal_tls.shake_hands_over(
+            send_fn,
+            recv_fn,
+            trust,
+            host,
+            alpn,
+            elapsed() + timeout
+        ):
+            Ok(session):
+                Ok(TlsSession.Underlying(handle, 0, session.client, session.incoming))
+            Err(error):
+                native_guard_poison(handle)
+                Err(map_error(error))
+
+
+---
+Seals and writes `data` on `conn` within `timeout`, returning the advanced
+`TlsSession`. Fails closed with `Err(TlsError.Closed)` before encrypting if
+`session` is stale, bound to a different `TlsGuard`, or already poisoned.
+---
+func send_timeout(
+    guard: TlsGuard,
+    session: TlsSession,
+    conn: Connection,
+    data: Bytes,
+    timeout: Duration
+) -> Result[TlsSession, TlsError]:
+    handle = raw_handle(guard)
+
+    (session_guard_handle, recv_step, client, incoming) = match session:
+        TlsSession.Underlying(guard_handle, step, client_keys, incoming_state):
+            (guard_handle, step, client_keys, incoming_state)
+
+    if session_guard_handle != handle:
+        Err(TlsError.Closed)
+    else:
+        claim_fn = func(expected_seq: Int, count: Int) -> Bool:
+            native_guard_claim_send(handle, expected_seq, count)
+
+        send_fn = func(chunk: Bytes, left: Duration) -> Result[Void, ConnectionError]:
+            tcp.send(conn, chunk, left)
+
+        (keys, outcome) = internal_tls.send_slices_guarded(
+            client,
+            claim_fn,
+            send_fn,
+            data,
+            elapsed() + timeout
+        )
+
+        match outcome:
+            Ok(_):
+                Ok(TlsSession.Underlying(handle, recv_step, keys, incoming))
+            Err(error):
+                native_guard_poison(handle)
+                Err(map_error(error))
+
+
+---
+Reads the next decrypted bytes (or clean `close_notify` end-of-input) from
+`session` over `conn` within `timeout`, returning the advanced `TlsSession`.
+On `Err(TlsError.ServerBroke)`, seals and sends the fatal TLS alert only if
+`session`'s send sequence is still current on `guard`, and poisons `guard`.
+---
+func receive_timeout(
+    guard: TlsGuard,
+    session: TlsSession,
+    conn: Connection,
+    timeout: Duration
+) -> Result[(TlsSession, TlsReceived), TlsError]:
+    handle = raw_handle(guard)
+
+    (session_guard_handle, recv_step, client, incoming) = match session:
+        TlsSession.Underlying(guard_handle, step, client_keys, incoming_state):
+            (guard_handle, step, client_keys, incoming_state)
+
+    if session_guard_handle != handle:
+        Err(TlsError.Closed)
+    else if native_guard_claim_recv(handle, recv_step).not():
+        Err(TlsError.Closed)
+    else:
+        deadline = elapsed() + timeout
+
+        recv_fn = func(left: Duration) -> Result[Received, ConnectionError]:
+            tcp.receive(conn, left)
+
+        match internal_tls.receive_over(incoming, recv_fn, timeout):
+            Ok((next, Received.Chunk(data))):
+                Ok(
+                    (
+                        TlsSession.Underlying(handle, recv_step + 1, client, next),
+                        TlsReceived.Chunk(data)
+                    )
+                )
+            Ok((next, Received.EndOfInput)):
+                Ok(
+                    (
+                        TlsSession.Underlying(handle, recv_step + 1, client, next),
+                        TlsReceived.EndOfInput
+                    )
+                )
+            Ok((_, _)):
+                native_guard_poison(handle)
+                fault("receive_over returned a non-data outcome")
+            Err(internal_tls.ServerBroke(alert)):
+                if native_guard_claim_final_send(handle, client.sequence):
+                    sent = tcp.send(
+                        conn,
+                        internal_tls.sealed_alert(client, alert),
+                        deadline - elapsed()
+                    )
+
+                    void
+
+                Err(TlsError.ServerBroke)
+            Err(error):
+                native_guard_poison(handle)
+                Err(map_error(error))
+
+
+---
+Seals and writes the final TLS `close_notify` alert on `conn` within `timeout`
+and poisons `guard` so no later record can be sealed. Safe to call on a stale,
+already-closed, or errored session (becomes a no-op without sealing).
+---
+func close_session(
+    guard: TlsGuard,
+    session: TlsSession,
+    conn: Connection,
+    timeout: Duration
+) -> Void:
+    handle = raw_handle(guard)
+
+    (session_guard_handle, client) = match session:
+        TlsSession.Underlying(guard_handle, _, client_keys, _): (guard_handle, client_keys)
+
+    if session_guard_handle == handle:
+        if native_guard_claim_final_send(handle, client.sequence):
+            sent = tcp.send(conn, handshake.farewell(client), timeout)
+            void
+
+
+private union LiveTlsState:
+    Live(TlsSession)
+    Closed
+
+
+private union TlsAction:
+    Send(Bytes, Duration)
+    Receive(Duration)
+
+
+private union TlsReply:
+    SendReply(Result[Void, TlsError])
+    ReceiveReply(Result[TlsReceived, TlsError])
+
+
+private service LiveTls(
+    address: IpAddress,
+    port: Int,
+    trust: SystemTrust,
+    host: String,
+    alpn: Option[String],
+    timeout: Duration
+):
+    workers = 1
+
+    resource conn = connection(address, port, timeout) else TlsError.CannotConnect
+    resource guard = session_guard()
+
+    init = func() -> Result[LiveTlsState, TlsError]:
+        shake_hands(guard, conn, trust, host, alpn, timeout).map(LiveTlsState.Live)
+
+    on action = func(state: LiveTlsState, action: TlsAction) -> ActionStep[LiveTlsState, TlsReply]:
+        match (state, action):
+            (LiveTlsState.Closed, TlsAction.Send(_, _)):
+                Reply(LiveTlsState.Closed, TlsReply.SendReply(Err(TlsError.Closed)))
+            (LiveTlsState.Closed, TlsAction.Receive(_)):
+                Reply(LiveTlsState.Closed, TlsReply.ReceiveReply(Err(TlsError.Closed)))
+            (LiveTlsState.Live(session), TlsAction.Send(data, wait)):
+                match send_timeout(guard, session, conn, data, wait):
+                    Ok(next): Reply(LiveTlsState.Live(next), TlsReply.SendReply(Ok(void)))
+                    Err(error): Reply(LiveTlsState.Closed, TlsReply.SendReply(Err(error)))
+            (LiveTlsState.Live(session), TlsAction.Receive(wait)):
+                match receive_timeout(guard, session, conn, wait):
+                    Ok((next, received)):
+                        Reply(LiveTlsState.Live(next), TlsReply.ReceiveReply(Ok(received)))
+                    Err(error):
+                        Reply(LiveTlsState.Closed, TlsReply.ReceiveReply(Err(error)))
+
+    stop = func(state: LiveTlsState) -> Void:
+        match state:
+            LiveTlsState.Live(session):
+                close_session(guard, session, conn, timeout)
+                finish_sending(conn)
+            LiveTlsState.Closed:
+                finish_sending(conn)
+
+
+---
+A lent direct TLS 1.3 connection backed by a 1-worker service. Operations
+(`send` and `receive`) advance session state internally without threading a
+`TlsSession` value, and `close_notify` is sent when the `with tls_connection(...)`
+scope leaves.
+---
+resource union TlsConnection:
+    private Handle(LiveTls)
+
+
+---
+Connects over TCP to `address:port`, completes a TLS 1.3 handshake with server
+`host` verified against `trust` (optional `alpn`), lends the `TlsConnection` to
+`body`, and sends `close_notify` before closing the socket on exit.
+
+Permissions follow the underlying primitives:
+`allow Network(network/tcp.connection), Clock(time.elapsed, time.now), Random(random.random_bytes):`
+(and `Certificates(certificates.system_trust)` where `trust` is loaded).
+---
+@with_compatible
+func tls_connection(
+    address: IpAddress,
+    port: Int,
+    trust: SystemTrust,
+    host: String,
+    alpn: Option[String],
+    timeout: Duration,
+    on_error: pure (TlsError) -> err,
+    body: scoped (TlsConnection) -> Result[t, err]
+) -> Result[t, err]:
+    LiveTls.start(
+        address,
+        port,
+        trust,
+        host,
+        alpn,
+        timeout,
+        on_error,
+        func(live: LiveTls) -> Result[t, err]:
+            body(TlsConnection.Handle(live))
+    )
+
+
+---
+Seals and writes `data` on `tls` within `timeout`. Any failure closes the
+session permanently; later `send` or `receive` calls return `Err(TlsError.Closed)`.
+---
+func send(tls: TlsConnection, data: Bytes, timeout: Duration) -> Result[Void, TlsError]:
+    match tls:
+        TlsConnection.Handle(live):
+            match live.call(TlsAction.Send(data, timeout)):
+                Some(TlsReply.SendReply(outcome)): outcome
+                _: Err(TlsError.Closed)
+
+
+---
+Reads the next decrypted chunk (or `TlsReceived.EndOfInput`) from `tls` within
+`timeout`. Any failure closes the session permanently; later `send` or `receive`
+calls return `Err(TlsError.Closed)`.
+---
+func receive(tls: TlsConnection, timeout: Duration) -> Result[TlsReceived, TlsError]:
+    match tls:
+        TlsConnection.Handle(live):
+            match live.call(TlsAction.Receive(timeout)):
+                Some(TlsReply.ReceiveReply(outcome)): outcome
+                _: Err(TlsError.Closed)

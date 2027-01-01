@@ -1,0 +1,1278 @@
+---
+Pooled multi-task Postgres client built on a declared `service`: each worker
+owns one long-lived TCP (or TLS 1.3 via `SSLRequest`) connection, runs optional
+idle `SELECT 1` keepalives, automatically rolls back uncommitted transactions
+when a `transaction` body returns early or is cancelled, and recycles broken
+connections on failure.
+
+Import as `postgres/pool: PoolSettings, PostgresPool, execute, postgres_pool, query, savepoint, transaction`
+(and `fake_postgres_pool`, `fake_rule`, `fake_events`, `fake_statements` for in-memory tests).
+---
+import:
+    binary: uint8_at
+    bytes: Bytes
+    certificates: SystemTrust, system_trust
+    network/tcp: Connection, connection, finish_sending, send
+    network/tls:
+        TlsError,
+        TlsGuard,
+        TlsReceived,
+        TlsSession,
+        close_session,
+        receive_timeout,
+        send_timeout,
+        session_guard,
+        shake_hands
+    service: ActionStep(Reply, ReplyAndRestart), EventStep(Continue, Restart)
+    sql: Statement
+    time: Duration, nanoseconds
+    ./_session:
+        WireAnswer(Accepted, Declined),
+        WireError,
+        WireReply,
+        decode_rows,
+        log_in_over,
+        read_reply_over,
+        rows_changed,
+        statement_wire_bytes,
+        tcp_recv,
+        tcp_send
+    ./_wire:
+        SSL_ACCEPTED,
+        SSL_REFUSED,
+        SSL_REQUEST_MESSAGE,
+        TERMINATE_MESSAGE,
+        TransactionStatus(FailedTransaction, Idle, InTransaction),
+        extended_query,
+        startup_message
+    ./postgres:
+        Encryption(Unencrypted, Tls),
+        PgSql,
+        PgStatementError,
+        PostgresError,
+        Settings,
+        statement
+    ./values: Column, DecodeError, PgParameter, PgValue, Row
+
+
+---
+Configuration for a pooled Postgres `PostgresPool`.
+---
+record PoolSettings {
+    -- Connection target, credentials, encryption (`Unencrypted` or `Tls(host)`), and per-wait timeout.
+    connection: Settings,
+    -- Fixed number of worker connections in the pool (must be at least 1).
+    workers: Int,
+    -- Optional interval between idle `SELECT 1` keepalive probes (`None` disables keepalive).
+    keepalive: Option[Duration]
+}
+
+
+private LOWEST_PORT: Int = 1
+private HIGHEST_PORT: Int = 65535
+private BEGIN_WIRE: Bytes = extended_query("BEGIN", [])
+private COMMIT_WIRE: Bytes = extended_query("COMMIT", [])
+private ROLLBACK_WIRE: Bytes = extended_query("ROLLBACK", [])
+private PING_WIRE: Bytes = extended_query("SELECT 1", [])
+
+
+private union ResolvedEncryption:
+    Plain
+    WithTls(String, SystemTrust)
+
+
+private union PgTransport:
+    PlainTransport
+    TlsTransport(TlsSession)
+
+
+private record SessionState {
+    transport: PgTransport,
+    tx_status: TransactionStatus,
+    in_managed_tx: Bool,
+    savepoint_depth: Int
+}
+
+
+private union PgAction:
+    RunStatement(Bytes, Duration)
+    BeginTransaction(Duration)
+    EndTransaction(Bool, Duration)
+    SavepointCreate(Duration)
+    SavepointEnd(Int, Bool, Duration)
+
+
+private union PgReply:
+    StatementReply(Result[WireReply, PostgresError])
+    UnitReply(Result[Void, PostgresError])
+    SavepointReply(Result[Int, PostgresError])
+
+
+private pure func map_wire_error(error: WireError) -> PostgresError:
+    match error:
+        WireError.LoginRefused(state, msg): PostgresError.LoginRefused(state, msg)
+        WireError.UnsupportedLogin(text): PostgresError.UnsupportedLogin(text)
+        WireError.ServerNotVerified: PostgresError.ServerNotVerified
+        WireError.Timeout: PostgresError.Timeout
+        WireError.ConnectionLost: PostgresError.ConnectionLost
+        WireError.ProtocolViolation(what): PostgresError.ProtocolViolation(what)
+        WireError.InvalidSettings(what): PostgresError.InvalidSettings(what)
+        WireError.ServerEnded(state, msg): PostgresError.ServerEnded(state, msg)
+        WireError.MessageTooLarge: PostgresError.MessageTooLarge
+        WireError.CopyNotSupported: PostgresError.CopyNotSupported
+
+
+private pure func tls_error_reason(error: TlsError) -> String:
+    match error:
+        TlsError.CannotConnect(_): "TCP connection failed during TLS setup"
+        TlsError.HandshakeFailed: "TLS 1.3 handshake failed"
+        TlsError.CertificateRefused(fault): "the server's certificate was refused: ${fault}"
+        TlsError.ServerBroke: "server violated the TLS 1.3 protocol"
+        TlsError.Closed: "server closed the connection during TLS handshake"
+        TlsError.TimedOut: "TLS handshake timed out"
+        TlsError.Cancelled: "task cancelled during TLS handshake"
+        TlsError.OutOfResources: "system ran out of resources for TLS"
+        TlsError.OtherOs(code): "operating system error ${code} during TLS"
+
+
+private pure func tls_wire_error(error: TlsError) -> WireError:
+    match error:
+        TlsError.TimedOut: WireError.Timeout
+        _: WireError.ConnectionLost
+
+
+-- Sends `data` over `transport`, advancing `TlsSession` linearly.
+private func transport_send(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    transport: PgTransport,
+    data: Bytes,
+    timeout: Duration
+) -> Result[PgTransport, WireError]:
+    match transport:
+        PlainTransport:
+            tcp_send(conn, data, timeout).map(pure func(_: Void) -> PgTransport:
+                PlainTransport
+            )
+        TlsTransport(session):
+            send_timeout(tls_guard, session, conn, data, timeout)
+                .map(TlsTransport)
+                .map_err(tls_wire_error)
+
+
+-- Reads the next chunk over `transport`, advancing `TlsSession` linearly.
+private func transport_recv(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    transport: PgTransport,
+    timeout: Duration
+) -> Result[(PgTransport, Bytes), WireError]:
+    match transport:
+        PlainTransport:
+            tcp_recv(conn, timeout).map(pure func(data: Bytes) -> (PgTransport, Bytes):
+                (PlainTransport, data)
+            )
+        TlsTransport(session):
+            match receive_timeout(tls_guard, session, conn, timeout):
+                Ok((next_tls, TlsReceived.Chunk(data))): Ok((TlsTransport(next_tls), data))
+                Ok((_, TlsReceived.EndOfInput)): Err(WireError.ConnectionLost)
+                Err(error): Err(error.tls_wire_error())
+
+
+private func upgrade_tls(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    host: String,
+    trust: SystemTrust,
+    timeout: Duration
+) -> Result[PgTransport, PostgresError]:
+    _ ?= tcp_send(conn, SSL_REQUEST_MESSAGE, timeout).map_err(map_wire_error)
+    reply_chunk ?= tcp_recv(conn, timeout).map_err(map_wire_error)
+
+    if reply_chunk.length() != 1:
+        Err(PostgresError.ProtocolViolation("expected a 1-byte reply to SSLRequest"))
+    else:
+        match reply_chunk.uint8_at(0):
+            Some(code):
+                if code == SSL_ACCEPTED:
+                    -- Postgres speaks its own wire protocol over TLS, never HTTP ALPN.
+                    match shake_hands(tls_guard, conn, trust, host, None, timeout):
+                        Ok(session): Ok(TlsTransport(session))
+                        Err(error): Err(PostgresError.TlsFailed(tls_error_reason(error)))
+                else if code == SSL_REFUSED:
+                    Err(PostgresError.TlsRefused)
+                else:
+                    Err(
+                        PostgresError.ProtocolViolation(
+                            "unexpected reply byte ${code} to SSLRequest"
+                        )
+                    )
+            None:
+                Err(PostgresError.ProtocolViolation("empty reply to SSLRequest"))
+
+
+private func initialize_session(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    settings: Settings,
+    encryption: ResolvedEncryption
+) -> Result[SessionState, PostgresError]:
+    transport: PgTransport ?= match encryption:
+        Plain: Ok(PgTransport.PlainTransport)
+        WithTls(host, trust): upgrade_tls(conn, tls_guard, host, trust, settings.timeout)
+
+    logged_in ?= log_in_over(
+        transport,
+        settings.user,
+        settings.password,
+        settings.database,
+        settings.timeout,
+        func(cur: PgTransport, data: Bytes, t: Duration) -> Result[PgTransport, WireError]:
+            transport_send(conn, tls_guard, cur, data, t)
+        ,
+        func(cur: PgTransport, t: Duration) -> Result[(PgTransport, Bytes), WireError]:
+            transport_recv(conn, tls_guard, cur, t)
+    ).map_err(map_wire_error)
+
+    Ok({ transport = logged_in, tx_status = Idle, in_managed_tx = False, savepoint_depth = 0 })
+
+
+private func run_wire(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    transport: PgTransport,
+    wire: Bytes,
+    timeout: Duration
+) -> Result[(WireAnswer, TransactionStatus, PgTransport), PostgresError]:
+    after_send ?= transport_send(conn, tls_guard, transport, wire, timeout).map_err(map_wire_error)
+
+    read_reply_over(
+        after_send,
+        func(cur: PgTransport, left: Duration) -> Result[(PgTransport, Bytes), WireError]:
+            transport_recv(conn, tls_guard, cur, left)
+        ,
+        timeout
+    ).map_err(map_wire_error)
+
+
+private pure func accepted_reply(answer: WireAnswer) -> Result[WireReply, PostgresError]:
+    match answer:
+        Accepted(reply): Ok(reply)
+        Declined(report): Err(PostgresError.Rejected(report.sqlstate, report.message))
+
+
+private pure func idle_state(transport: PgTransport) -> SessionState:
+    { transport = transport, tx_status = Idle, in_managed_tx = False, savepoint_depth = 0 }
+
+
+private func run_savepoint_end(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    state: SessionState,
+    depth: Int,
+    release: Bool,
+    timeout: Duration
+) -> ActionStep[SessionState, PgReply]:
+    name = "blorp_sp_${depth}"
+
+    wire = if release:
+        extended_query("RELEASE SAVEPOINT ${name}", [])
+    else:
+        extended_query("ROLLBACK TO SAVEPOINT ${name}", [])
+
+    match run_wire(conn, tls_guard, state.transport, wire, timeout):
+        Err(error):
+            ReplyAndRestart(UnitReply(Err(error)))
+        Ok((Declined(report), status, next_t)):
+            Reply(
+                { state | transport = next_t, tx_status = status },
+                UnitReply(Err(PostgresError.Rejected(report.sqlstate, report.message)))
+            )
+        Ok((Accepted(_), status, next_t)):
+            if release:
+                Reply(
+                    { state | transport = next_t, tx_status = status, savepoint_depth = depth - 1 },
+                    UnitReply(Ok(void))
+                )
+            else:
+                -- After ROLLBACK TO SAVEPOINT, release the savepoint name too.
+                run_savepoint_end(
+                    conn,
+                    tls_guard,
+                    { state | transport = next_t, tx_status = status },
+                    depth,
+                    True,
+                    timeout
+                )
+
+
+private func handle_action(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    state: SessionState,
+    action: PgAction
+) -> ActionStep[SessionState, PgReply]:
+    match action:
+        RunStatement(wire, timeout):
+            match run_wire(conn, tls_guard, state.transport, wire, timeout):
+                Err(error):
+                    ReplyAndRestart(StatementReply(Err(error)))
+                Ok((answer, status, next_t)):
+                    if (
+                        state.in_managed_tx
+                            .not()
+                            .and(status != Idle)
+                    ):
+                        ReplyAndRestart(StatementReply(Err(PostgresError.TransactionOpen)))
+                    else if state.in_managed_tx.and(status == Idle):
+                        ReplyAndRestart(
+                            StatementReply(
+                                Err(
+                                    PostgresError.ProtocolViolation(
+                                        "a statement ended the managed transaction prematurely"
+                                    )
+                                )
+                            )
+                        )
+                    else:
+                        Reply(
+                            { state | transport = next_t, tx_status = status },
+                            StatementReply(accepted_reply(answer))
+                        )
+        BeginTransaction(timeout):
+            if state.in_managed_tx:
+                Reply(
+                    state,
+                    UnitReply(
+                        Err(
+                            PostgresError.Rejected(
+                                "25001",
+                                "nested `transaction` is not supported; use `savepoint` inside an active `transaction`"
+                            )
+                        )
+                    )
+                )
+            else if state.tx_status != Idle:
+                ReplyAndRestart(UnitReply(Err(PostgresError.TransactionOpen)))
+            else:
+                match run_wire(conn, tls_guard, state.transport, BEGIN_WIRE, timeout):
+                    Err(error):
+                        ReplyAndRestart(UnitReply(Err(error)))
+                    Ok((Accepted(_), InTransaction, next_t)):
+                        Reply(
+                            {
+                                transport = next_t,
+                                tx_status = InTransaction,
+                                in_managed_tx = True,
+                                savepoint_depth = 0
+                            },
+                            UnitReply(Ok(void))
+                        )
+                    Ok((Declined(report), Idle, next_t)):
+                        Reply(
+                            idle_state(next_t),
+                            UnitReply(Err(PostgresError.Rejected(report.sqlstate, report.message)))
+                        )
+                    Ok(_):
+                        ReplyAndRestart(
+                            UnitReply(
+                                Err(
+                                    PostgresError.ProtocolViolation(
+                                        "BEGIN did not enter a transaction"
+                                    )
+                                )
+                            )
+                        )
+        EndTransaction(commit, timeout):
+            aborted_commit = commit.and(state.tx_status == FailedTransaction)
+
+            wire = if commit.and(aborted_commit.not()):
+                COMMIT_WIRE
+            else:
+                ROLLBACK_WIRE
+
+            match run_wire(conn, tls_guard, state.transport, wire, timeout):
+                Err(error):
+                    ReplyAndRestart(UnitReply(Err(error)))
+                Ok((Accepted(reply), Idle, next_t)):
+                    -- Postgres turns COMMIT on an aborted transaction into ROLLBACK;
+                    -- surface that as Rejected instead of pretending the commit took.
+                    result: Result[Void, PostgresError] = if aborted_commit.or(
+                        commit.and(reply.tag == "ROLLBACK")
+                    ):
+                        Err(
+                            PostgresError.Rejected(
+                                "25P02",
+                                "transaction was aborted and rolled back instead of committed"
+                            )
+                        )
+                    else:
+                        Ok(void)
+
+                    Reply(idle_state(next_t), UnitReply(result))
+                Ok((Declined(report), Idle, next_t)):
+                    result: Result[Void, PostgresError] = if commit:
+                        Err(PostgresError.Rejected(report.sqlstate, report.message))
+                    else:
+                        Ok(void)
+
+                    Reply(idle_state(next_t), UnitReply(result))
+                Ok(_):
+                    ReplyAndRestart(
+                        UnitReply(
+                            Err(
+                                PostgresError.ProtocolViolation(
+                                    "transaction end left a transaction open"
+                                )
+                            )
+                        )
+                    )
+        SavepointCreate(timeout):
+            if state.in_managed_tx.not():
+                Reply(
+                    state,
+                    SavepointReply(
+                        Err(
+                            PostgresError.Rejected(
+                                "25P01",
+                                "savepoint requires an active `transaction`"
+                            )
+                        )
+                    )
+                )
+            else if state.tx_status != InTransaction:
+                Reply(
+                    state,
+                    SavepointReply(
+                        Err(
+                            PostgresError.Rejected(
+                                "25P02",
+                                "cannot create a savepoint in an aborted transaction"
+                            )
+                        )
+                    )
+                )
+            else:
+                depth = state.savepoint_depth + 1
+
+                match run_wire(
+                    conn,
+                    tls_guard,
+                    state.transport,
+                    extended_query("SAVEPOINT blorp_sp_${depth}", []),
+                    timeout
+                ):
+                    Err(error):
+                        ReplyAndRestart(SavepointReply(Err(error)))
+                    Ok((Accepted(_), status, next_t)):
+                        Reply(
+                            { state |
+                                transport = next_t,
+                                tx_status = status,
+                                savepoint_depth = depth
+                            },
+                            SavepointReply(Ok(depth))
+                        )
+                    Ok((Declined(report), status, next_t)):
+                        Reply(
+                            { state | transport = next_t, tx_status = status },
+                            SavepointReply(
+                                Err(PostgresError.Rejected(report.sqlstate, report.message))
+                            )
+                        )
+        SavepointEnd(depth, release, timeout):
+            run_savepoint_end(conn, tls_guard, state, depth, release, timeout)
+
+
+private func ping_idle(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    timeout: Duration,
+    state: SessionState
+) -> EventStep[SessionState]:
+    match run_wire(conn, tls_guard, state.transport, PING_WIRE, timeout):
+        Ok((Accepted(_), Idle, next_t)): Continue({ state | transport = next_t })
+        _: Restart
+
+
+private func roll_back_if_open(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    timeout: Duration,
+    state: SessionState
+) -> EventStep[SessionState]:
+    if (state.tx_status == Idle).and(state.in_managed_tx.not()):
+        Continue(state)
+    else:
+        match run_wire(conn, tls_guard, state.transport, ROLLBACK_WIRE, timeout):
+            Ok((_, Idle, next_t)): Continue(idle_state(next_t))
+            _: Restart
+
+
+private func say_goodbye(
+    conn: Connection,
+    tls_guard: TlsGuard,
+    timeout: Duration,
+    state: SessionState
+) -> Void:
+    match state.transport:
+        PlainTransport:
+            ignored = send(conn, TERMINATE_MESSAGE, timeout)
+            finish_sending(conn)
+        TlsTransport(session):
+            match send_timeout(tls_guard, session, conn, TERMINATE_MESSAGE, timeout):
+                Ok(after_term):
+                    close_session(tls_guard, after_term, conn, timeout)
+                    finish_sending(conn)
+                Err(_):
+                    finish_sending(conn)
+
+
+private service LivePool(settings: PoolSettings, encryption: ResolvedEncryption):
+    workers = settings.workers
+
+    resource conn = connection(
+        settings.connection.address,
+        settings.connection.port,
+        settings.connection.timeout
+    ) else PostgresError.CannotConnect
+
+    resource tls_guard = session_guard()
+
+    init = func() -> Result[SessionState, PostgresError]:
+        initialize_session(conn, tls_guard, settings.connection, encryption)
+
+    on action = func(state: SessionState, action: PgAction) -> ActionStep[SessionState, PgReply]:
+        handle_action(conn, tls_guard, state, action)
+
+    on interval(settings.keepalive) = func(state: SessionState) -> EventStep[SessionState]:
+        ping_idle(conn, tls_guard, settings.connection.timeout, state)
+
+    on release = func(state: SessionState) -> EventStep[SessionState]:
+        roll_back_if_open(conn, tls_guard, settings.connection.timeout, state)
+
+    stop = func(state: SessionState) -> Void:
+        say_goodbye(conn, tls_guard, settings.connection.timeout, state)
+
+
+---
+A pool of logged-in Postgres connections, shared safely across concurrent tasks
+such as `serve_http` handlers and `WorkerGroup` tasks.
+---
+resource union PostgresPool:
+    private Handle(LivePool)
+    private Fake(FakePool)
+
+
+private pure func require_setting(ok: Bool, message: String) -> Result[Void, PostgresError]:
+    if ok:
+        Ok(void)
+    else:
+        Err(PostgresError.InvalidSettings(message))
+
+
+private pure func validate_pool_settings(settings: PoolSettings) -> Result[Void, PostgresError]:
+    zero = nanoseconds(0)
+    conn = settings.connection
+
+    _ ?= require_setting(
+        settings.workers > 0,
+        "PoolSettings.workers must be at least 1\nhelp: set workers to a positive pool size, such as 4"
+    )
+
+    _ ?= require_setting(
+        (conn.port >= LOWEST_PORT).and(conn.port <= HIGHEST_PORT),
+        "Settings.port must be between 1 and 65535\nhelp: set port to Postgres's port, usually 5432"
+    )
+
+    _ ?= require_setting(
+        conn.timeout > zero,
+        "Settings.timeout must be positive\nhelp: pass a positive Duration such as seconds(5)"
+    )
+
+    keepalive_ok = match settings.keepalive:
+        Some(period): period > zero
+        None: True
+
+    _ ?= require_setting(
+        keepalive_ok,
+        "PoolSettings.keepalive must be positive when set\nhelp: pass Some(seconds(30)) or None to disable keepalive"
+    )
+
+    tls_ok = match conn.encryption:
+        Unencrypted:
+            True
+        Tls(host):
+            (host.trim() != "").and(
+                host
+                    .contains("\0")
+                    .not()
+            )
+
+    _ ?= require_setting(
+        tls_ok,
+        "Encryption.Tls requires a non-empty host name without NUL bytes\nhelp: pass the server's host name or IP address to verify its certificate"
+    )
+
+    startup_message(conn.user, conn.database)
+        .map(pure func(_) -> Void:
+            void
+        )
+        .map_err(pure func(reason: String) -> PostgresError:
+            PostgresError.InvalidSettings(reason)
+        )
+
+
+---
+Opens a pooled Postgres `PostgresPool`, runs `body` with the lent handle, and drains
+and closes every worker cleanly before returning. Settings are validated before
+any connection is opened.
+
+Permissions follow the underlying primitives:
+`allow Network(network/tcp.connection), Certificates(certificates.system_trust), Clock(time.elapsed, time.now, time.sleep), Random(random.random_bytes):`.
+A predicate on `network/tcp.connection` receives the server's `IpAddress` and port,
+and a call it refuses returns `on_error(PostgresError.CannotConnect(ConnectError.PermissionDenied))`
+without opening a socket. Because `postgres_pool` supports both `Encryption.Unencrypted`
+and `Encryption.Tls`, static permission checking requires `Certificates` and `Random`
+even when `settings.connection.encryption` is `Encryption.Unencrypted`.
+---
+@with_compatible
+func postgres_pool(
+    settings: PoolSettings,
+    on_error: pure (PostgresError) -> err,
+    body: scoped (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    _ ?= validate_pool_settings(settings).map_err(on_error)
+
+    encryption: ResolvedEncryption ?= match settings.connection.encryption:
+        Unencrypted:
+            Ok(Plain)
+        Tls(host):
+            match system_trust():
+                Some(found):
+                    Ok(WithTls(host, found))
+                None:
+                    Err(
+                        on_error(
+                            PostgresError.TlsFailed(
+                                "this machine has no readable certificate authority list; install the ca-certificates package, then try again"
+                            )
+                        )
+                    )
+
+    LivePool.start(settings, encryption, on_error, func(live: LivePool) -> Result[t, err]:
+        body(PostgresPool.Handle(live))
+    )
+
+
+private func call_statement(
+    pool: PostgresPool,
+    request: PgSql,
+    timeout: Duration
+) -> Result[WireReply, PostgresError]:
+    written ?= request
+        .statement()
+        .map_err(pure func(error: PgStatementError) -> PostgresError:
+            PostgresError.Unwritable(error)
+        )
+
+    match pool:
+        PostgresPool.Handle(live):
+            wire = statement_wire_bytes(written)
+
+            match live.call(RunStatement(wire, timeout)):
+                Some(StatementReply(result)): result
+                _: Err(PostgresError.ConnectionLost)
+        PostgresPool.Fake(fake):
+            match fake.call(FakeRunStatement(written)):
+                Some(FakeStatementReply(result)): result
+                _: Err(PostgresError.ConnectionLost)
+
+
+private func call_unit(live: LivePool, action: PgAction) -> Result[Void, PostgresError]:
+    match live.call(action):
+        Some(UnitReply(result)): result
+        _: Err(PostgresError.ConnectionLost)
+
+
+---
+Runs `request` on a worker in `pool`, decoding every returned row with `reader`.
+`Err(ConnectionLost)` means the outcome is unknown (do not retry a non-idempotent
+write without checking).
+---
+func query(
+    pool: PostgresPool,
+    request: PgSql,
+    reader: pure (Row) -> Result[t, DecodeError],
+    timeout: Duration
+) -> Result[List[t], PostgresError]:
+    reply ?= call_statement(pool, request, timeout)
+
+    reply.rows
+        .decode_rows(reader)
+        .map_err(pure func(error: DecodeError) -> PostgresError:
+            PostgresError.Undecodable(error)
+        )
+
+
+---
+Runs `request` on a worker in `pool`, returning the number of affected rows from
+the server's command tag. `Err(ConnectionLost)` means the outcome is unknown.
+---
+func execute(pool: PostgresPool, request: PgSql, timeout: Duration) -> Result[Int, PostgresError]:
+    reply ?= call_statement(pool, request, timeout)
+    Ok(reply.tag.rows_changed())
+
+
+private func run_transaction(
+    tx: LivePool,
+    timeout: Duration,
+    on_error: pure (PostgresError) -> err,
+    work: held (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    _ ?= call_unit(tx, BeginTransaction(timeout)).map_err(on_error)
+
+    match work(PostgresPool.Handle(tx)):
+        Ok(value):
+            call_unit(tx, EndTransaction(True, timeout))
+                .map_err(on_error)
+                .map(pure func(_) -> t:
+                    value
+                )
+        Err(work_error):
+            ignored = call_unit(tx, EndTransaction(False, timeout))
+            Err(work_error)
+
+
+---
+Pins one worker in `pool`, opens a SQL transaction (`BEGIN`), runs `work`, and
+commits on `Ok` or rolls back on `Err` or task cancellation. Transaction
+lifecycle errors (`BEGIN`, `COMMIT`, or a lost worker) are mapped through
+`on_error`, so `work` may return a domain error type to roll back cleanly. If
+the connection drops mid-transaction, the held handle is invalidated and
+`Err(on_error(ConnectionLost))` is returned instead of committing. Rule H
+applies inside `work`: do not wait on channels, worker groups, or other
+services while holding a pool worker.
+---
+@with_compatible
+func transaction(
+    pool: PostgresPool,
+    timeout: Duration,
+    on_error: pure (PostgresError) -> err,
+    work: held (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    match pool:
+        PostgresPool.Handle(live):
+            match live.hold(func(tx: LivePool) -> Result[t, err]:
+                run_transaction(tx, timeout, on_error, work)
+            ):
+                Some(outcome): outcome
+                None: Err(on_error(PostgresError.ConnectionLost))
+        PostgresPool.Fake(fake):
+            match fake.hold(func(tx: FakePool) -> Result[t, err]:
+                run_fake_transaction(tx, on_error, work)
+            ):
+                Some(outcome): outcome
+                None: Err(on_error(PostgresError.ConnectionLost))
+
+
+private func run_savepoint(
+    tx: LivePool,
+    timeout: Duration,
+    on_error: pure (PostgresError) -> err,
+    work: held (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    depth: Int ?= match tx.call(SavepointCreate(timeout)):
+        Some(SavepointReply(result)): result.map_err(on_error)
+        _: Err(on_error(PostgresError.ConnectionLost))
+
+    match work(PostgresPool.Handle(tx)):
+        Ok(value):
+            call_unit(tx, SavepointEnd(depth, True, timeout))
+                .map_err(on_error)
+                .map(pure func(_) -> t:
+                    value
+                )
+        Err(work_error):
+            ignored = call_unit(tx, SavepointEnd(depth, False, timeout))
+            Err(work_error)
+
+
+---
+Runs `work` inside a nested SQL `SAVEPOINT` on an active `transaction` handle.
+Releases the savepoint on `Ok`, or rolls back to the savepoint and releases it
+on `Err` so the outer transaction can continue. Savepoint lifecycle errors are
+mapped through `on_error`.
+---
+@with_compatible
+func savepoint(
+    pool: PostgresPool,
+    timeout: Duration,
+    on_error: pure (PostgresError) -> err,
+    work: held (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    match pool:
+        PostgresPool.Handle(live):
+            match live.hold(func(tx: LivePool) -> Result[t, err]:
+                run_savepoint(tx, timeout, on_error, work)
+            ):
+                Some(outcome): outcome
+                None: Err(on_error(PostgresError.ConnectionLost))
+        PostgresPool.Fake(fake):
+            match fake.hold(func(tx: FakePool) -> Result[t, err]:
+                run_fake_savepoint(tx, on_error, work)
+            ):
+                Some(outcome): outcome
+                None: Err(on_error(PostgresError.ConnectionLost))
+
+
+-- In-memory scripted fake `PostgresPool` for tests (zero permissions, `simulate`-safe).
+
+
+---
+A canned outcome for one matching statement on an in-memory fake `PostgresPool`.
+---
+union FakeOutcome:
+    -- Returns these rows (`query`); command tag synthesized automatically.
+    FakeRows(List[Row])
+    -- Succeeds with `count` affected rows (`execute`).
+    FakeAffected(Int)
+    -- Rejects with `(sqlstate, message)`, putting an active transaction into
+    -- aborted state (`25P02`) just like real Postgres.
+    FakeRejected(String, String)
+    -- Simulates a connection drop (`ConnectionLost`), poisoning an active
+    -- transaction's held handle until it ends.
+    FakeDisconnect
+
+
+---
+An event recorded by an in-memory fake `PostgresPool` for test assertions.
+---
+union FakeEvent:
+    Executed(Statement[PgParameter])
+    Begin
+    Commit
+    Rollback
+    Savepoint
+    ReleaseSavepoint
+    RollbackSavepoint
+
+
+---
+Matches a written statement (SQL code with `$1`, `$2`, ... and bound parameters).
+Build with `fake_rule(sql_contains, outcome)` and `.with_params(...)` / `.once()`.
+---
+record FakeRule {
+    sql_contains: String,
+    parameters: Option[List[PgParameter]],
+    once: Bool,
+    outcome: FakeOutcome
+}
+
+
+---
+Builds a `FakeRule` matching any statement whose written SQL contains
+`sql_contains`, replying with `outcome` on every matching call.
+---
+pure func fake_rule(sql_contains: String, outcome: FakeOutcome) -> FakeRule:
+    { sql_contains = sql_contains, parameters = None, once = False, outcome = outcome }
+
+
+---
+Restricts `rule` to match only statements whose bound parameters equal
+`parameters`.
+---
+pure func with_params(rule: FakeRule, parameters: List[PgParameter]) -> FakeRule:
+    { rule | parameters = Some(parameters) }
+
+
+---
+Marks `rule` to fire at most once; after matching, later calls continue
+scanning remaining rules.
+---
+pure func once(rule: FakeRule) -> FakeRule:
+    { rule | once = True }
+
+
+---
+Builds a `Row` from `(column_name, value)` pairs for `FakeRows(...)`.
+---
+pure func fake_row(columns: List[(String, PgValue)]) -> Row:
+    {
+        columns = columns.map(pure func(col: (String, PgValue)) -> Column:
+            { name = col[0], value = col[1] }
+        )
+    }
+
+
+private record FakeState {
+    rules: List[FakeRule],
+    events: List[FakeEvent],
+    tx_status: TransactionStatus,
+    in_managed_tx: Bool,
+    savepoint_depth: Int,
+    poisoned: Bool
+}
+
+
+private union FakeAction:
+    FakeRunStatement(Statement[PgParameter])
+    FakeBeginTransaction
+    FakeEndTransaction(Bool)
+    FakeSavepointCreate
+    FakeSavepointEnd(Int, Bool)
+    FakeReadEvents
+
+
+private union FakeReply:
+    FakeStatementReply(Result[WireReply, PostgresError])
+    FakeUnitReply(Result[Void, PostgresError])
+    FakeSavepointReply(Result[Int, PostgresError])
+    FakeEventsReply(List[FakeEvent])
+
+
+private pure func fake_rule_matches(rule: FakeRule, written: Statement[PgParameter]) -> Bool:
+    params_match = match rule.parameters:
+        None: True
+        Some(expected): expected == written.parameters
+
+    written.code
+        .contains(rule.sql_contains)
+        .and(params_match)
+
+
+private pure func find_matching_rule(
+    rules: List[FakeRule],
+    written: Statement[PgParameter]
+) -> Option[(Int, FakeRule)]:
+    var found: Option[(Int, FakeRule)] = None
+    var idx = 0
+
+    for rule in rules:
+        if fake_rule_matches(rule, written):
+            found = Some((idx, rule))
+            break
+
+        idx = idx + 1
+
+    found
+
+
+private pure func fake_stmt_err(
+    state: FakeState,
+    error: PostgresError
+) -> ActionStep[FakeState, FakeReply]:
+    Reply(state, FakeStatementReply(Err(error)))
+
+
+private pure func fake_unit_err(
+    state: FakeState,
+    error: PostgresError
+) -> ActionStep[FakeState, FakeReply]:
+    Reply(state, FakeUnitReply(Err(error)))
+
+
+private pure func fake_sp_err(
+    state: FakeState,
+    error: PostgresError
+) -> ActionStep[FakeState, FakeReply]:
+    Reply(state, FakeSavepointReply(Err(error)))
+
+
+private pure func handle_fake_statement(
+    state: FakeState,
+    written: Statement[PgParameter]
+) -> ActionStep[FakeState, FakeReply]:
+    if state.poisoned:
+        fake_stmt_err(state, PostgresError.ConnectionLost)
+    else if state.tx_status == FailedTransaction:
+        fake_stmt_err(
+            state,
+            PostgresError.Rejected(
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block"
+            )
+        )
+    else:
+        next_events = state.events.append(FakeEvent.Executed(written))
+
+        aborted_tx: TransactionStatus = if state.in_managed_tx:
+            FailedTransaction
+        else:
+            state.tx_status
+
+        match find_matching_rule(state.rules, written):
+            None:
+                fake_stmt_err(
+                    { state | events = next_events, tx_status = aborted_tx },
+                    PostgresError.Rejected(
+                        "42601",
+                        "no FakeRule matched SQL `${written.code}` with parameters ${debug.to_string(written.parameters)}"
+                    )
+                )
+            Some((idx, rule)):
+                next_rules = if rule.once:
+                    state.rules
+                        .take(idx)
+                        .concat(state.rules.drop(idx + 1))
+                else:
+                    state.rules
+
+                base = { state | rules = next_rules, events = next_events }
+
+                match rule.outcome:
+                    FakeRows(rows):
+                        Reply(
+                            base,
+                            FakeStatementReply(
+                                Ok({ rows = rows, tag = "SELECT ${rows.length()}" })
+                            )
+                        )
+                    FakeAffected(count):
+                        Reply(base, FakeStatementReply(Ok({ rows = [], tag = "UPDATE ${count}" })))
+                    FakeRejected(sqlstate, message):
+                        fake_stmt_err(
+                            { base | tx_status = aborted_tx },
+                            PostgresError.Rejected(sqlstate, message)
+                        )
+                    FakeDisconnect:
+                        fake_stmt_err(
+                            { base | poisoned = state.in_managed_tx },
+                            PostgresError.ConnectionLost
+                        )
+
+
+private pure func fake_idle(state: FakeState, events: List[FakeEvent]) -> FakeState:
+    { state |
+        events = events,
+        tx_status = Idle,
+        in_managed_tx = False,
+        savepoint_depth = 0,
+        poisoned = False
+    }
+
+
+private pure func handle_fake_action(
+    state: FakeState,
+    action: FakeAction
+) -> ActionStep[FakeState, FakeReply]:
+    match action:
+        FakeRunStatement(written):
+            handle_fake_statement(state, written)
+        FakeBeginTransaction:
+            if state.poisoned:
+                fake_unit_err(state, PostgresError.ConnectionLost)
+            else if state.in_managed_tx:
+                fake_unit_err(
+                    state,
+                    PostgresError.Rejected(
+                        "25001",
+                        "nested `transaction` is not supported; use `savepoint` inside an active `transaction`"
+                    )
+                )
+            else:
+                Reply(
+                    { state |
+                        events = state.events.append(FakeEvent.Begin),
+                        tx_status = InTransaction,
+                        in_managed_tx = True,
+                        savepoint_depth = 0
+                    },
+                    FakeUnitReply(Ok(void))
+                )
+        FakeEndTransaction(commit):
+            if state.poisoned:
+                if commit:
+                    fake_unit_err(state, PostgresError.ConnectionLost)
+                else:
+                    Reply(state, FakeUnitReply(Ok(void)))
+            else if commit.and(state.tx_status == FailedTransaction):
+                fake_unit_err(
+                    fake_idle(state, state.events.append(FakeEvent.Rollback)),
+                    PostgresError.Rejected(
+                        "25P02",
+                        "transaction was aborted and rolled back instead of committed"
+                    )
+                )
+            else:
+                end_event = if commit:
+                    FakeEvent.Commit
+                else:
+                    FakeEvent.Rollback
+
+                Reply(fake_idle(state, state.events.append(end_event)), FakeUnitReply(Ok(void)))
+        FakeSavepointCreate:
+            if state.poisoned:
+                fake_sp_err(state, PostgresError.ConnectionLost)
+            else if state.in_managed_tx.not():
+                fake_sp_err(
+                    state,
+                    PostgresError.Rejected("25P01", "savepoint requires an active `transaction`")
+                )
+            else if state.tx_status != InTransaction:
+                fake_sp_err(
+                    state,
+                    PostgresError.Rejected(
+                        "25P02",
+                        "cannot create a savepoint in an aborted transaction"
+                    )
+                )
+            else:
+                depth = state.savepoint_depth + 1
+
+                Reply(
+                    { state |
+                        events = state.events.append(FakeEvent.Savepoint),
+                        savepoint_depth = depth
+                    },
+                    FakeSavepointReply(Ok(depth))
+                )
+        FakeSavepointEnd(depth, release):
+            if state.poisoned:
+                fake_unit_err(state, PostgresError.ConnectionLost)
+            else if release.and(state.tx_status == FailedTransaction):
+                fake_unit_err(
+                    state,
+                    PostgresError.Rejected(
+                        "25P02",
+                        "current transaction is aborted, commands ignored until end of transaction block"
+                    )
+                )
+            else if release:
+                Reply(
+                    { state |
+                        events = state.events.append(FakeEvent.ReleaseSavepoint),
+                        savepoint_depth = depth - 1
+                    },
+                    FakeUnitReply(Ok(void))
+                )
+            else:
+                Reply(
+                    { state |
+                        events = state.events
+                            .append(FakeEvent.RollbackSavepoint)
+                            .append(FakeEvent.ReleaseSavepoint),
+                        tx_status = InTransaction,
+                        savepoint_depth = depth - 1
+                    },
+                    FakeUnitReply(Ok(void))
+                )
+        FakeReadEvents:
+            Reply(state, FakeEventsReply(state.events))
+
+
+private pure func release_fake_tx(state: FakeState) -> EventStep[FakeState]:
+    if state.poisoned:
+        Continue(fake_idle(state, state.events))
+    else if state.in_managed_tx:
+        Continue(fake_idle(state, state.events.append(FakeEvent.Rollback)))
+    else:
+        Continue(state)
+
+
+private service FakePool(rules: List[FakeRule]):
+    workers = 1
+
+    init = func() -> FakeState:
+        {
+            rules = rules,
+            events = [],
+            tx_status = Idle,
+            in_managed_tx = False,
+            savepoint_depth = 0,
+            poisoned = False
+        }
+
+    on action = func(state: FakeState, action: FakeAction) -> ActionStep[FakeState, FakeReply]:
+        handle_fake_action(state, action)
+
+    on release = func(state: FakeState) -> EventStep[FakeState]:
+        release_fake_tx(state)
+
+
+private func call_fake_unit(fake: FakePool, action: FakeAction) -> Result[Void, PostgresError]:
+    match fake.call(action):
+        Some(FakeUnitReply(result)): result
+        _: Err(PostgresError.ConnectionLost)
+
+
+private func run_fake_transaction(
+    tx: FakePool,
+    on_error: pure (PostgresError) -> err,
+    work: held (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    _ ?= call_fake_unit(tx, FakeBeginTransaction).map_err(on_error)
+
+    match work(PostgresPool.Fake(tx)):
+        Ok(value):
+            call_fake_unit(tx, FakeEndTransaction(True))
+                .map_err(on_error)
+                .map(pure func(_) -> t:
+                    value
+                )
+        Err(work_error):
+            ignored = call_fake_unit(tx, FakeEndTransaction(False))
+            Err(work_error)
+
+
+private func run_fake_savepoint(
+    tx: FakePool,
+    on_error: pure (PostgresError) -> err,
+    work: held (PostgresPool) -> Result[t, err]
+) -> Result[t, err]:
+    depth: Int ?= match tx.call(FakeSavepointCreate):
+        Some(FakeSavepointReply(result)): result.map_err(on_error)
+        _: Err(on_error(PostgresError.ConnectionLost))
+
+    match work(PostgresPool.Fake(tx)):
+        Ok(value):
+            call_fake_unit(tx, FakeSavepointEnd(depth, True))
+                .map_err(on_error)
+                .map(pure func(_) -> t:
+                    value
+                )
+        Err(work_error):
+            ignored = call_fake_unit(tx, FakeSavepointEnd(depth, False))
+            Err(work_error)
+
+
+---
+Opens an in-memory scripted `PostgresPool` for tests backed by `rules` and runs
+`body` with it. Requires no permissions (not even `Clock` or `Network`) and
+runs deterministically under `first.simulate`. Every statement, transaction,
+and savepoint is recorded for `fake_events` and `fake_statements`.
+---
+@with_compatible
+func fake_postgres_pool(rules: List[FakeRule], body: scoped (PostgresPool) -> t) -> t:
+    FakePool.start(rules, func(fake: FakePool) -> t:
+        body(PostgresPool.Fake(fake))
+    )
+
+
+---
+Returns all recorded events from a fake `PostgresPool` opened with
+`fake_postgres_pool`, or `[]` for a real pooled `PostgresPool`.
+---
+func fake_events(pool: PostgresPool) -> List[FakeEvent]:
+    match pool:
+        PostgresPool.Handle(_):
+            []
+        PostgresPool.Fake(fake):
+            match fake.call(FakeReadEvents):
+                Some(FakeEventsReply(events)): events
+                _: []
+
+
+---
+Returns all recorded SQL statements executed against a fake `PostgresPool` in
+order, or `[]` for a real pooled `PostgresPool`.
+---
+func fake_statements(pool: PostgresPool) -> List[Statement[PgParameter]]:
+    var stmts: List[Statement[PgParameter]] = []
+
+    for event in pool.fake_events():
+        match event:
+            FakeEvent.Executed(stmt): stmts = stmts.append(stmt)
+            _: void
+
+    stmts

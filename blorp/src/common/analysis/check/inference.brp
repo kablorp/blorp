@@ -1,0 +1,2874 @@
+---
+Body-local inference state: variables, slots, unification, hint propagation, call
+admission and the pending value tree. Only complete types leave through
+publish_inference_type; temporary inference variables never become published TypeRefs.
+---
+import:
+    bool: not, or
+    ../../syntax/names: NameId
+    ../../syntax/permissions: EMPTY_PERMISSIONS, is_subset_permissions
+    ../../syntax/source: ModuleId
+    ../../syntax/syntax:
+        IntegerFormat(Int64Format),
+        IntegerLiteral,
+        FloatFormat(Float64Format),
+        ChannelDirection,
+        WrittenFloat,
+        InterpolationPart,
+        Purity,
+        Span,
+        WrittenName,
+        ReceiverApplication,
+        Visibility(Public, Private)
+    ../../utils/results: translated_list
+    ../../utils/stack: push_at
+    ../ids: ConstantId, TraitMethodId, FunctionId, RecordId, VariantId
+    ../namespace/builtins:
+        OperationAuthority(LentResource, Requires, RuntimeFault, RuntimeScheduler),
+        RuntimeEffect(ImpureEffect, PureEffect),
+        RuntimeOperation(ListAppend, ListSet, ListConcat),
+        runtime_effect
+    ../namespace/namespace:
+        OfferedValue(OfferedFunction),
+        TypeHead(ListHead, ChannelEndHead),
+        may_use_private,
+        offered_value
+    ./callables:
+        CallbackOwner,
+        FunctionContract,
+        accept_method_call,
+        accepted_function,
+        calls_impure_from_pure,
+        listed_function,
+        method_id_contract,
+        ResolutionContext,
+        method_sites,
+        receiver_head,
+        usable_here,
+        Caller,
+        TraitAvailability methods
+    ./completion_facts:
+        CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope),
+        ReceiverMembers
+    ./errors:
+        CheckError,
+        CheckErrorKind(InternalInvariant),
+        LiteralBinding,
+        MethodError(NoApplicableMethod, MethodReceiverNeedsType),
+        MissingMethod,
+        method_error,
+        ExpectedTypeSite(SourceAnnotation),
+        ValueError(ExpressionTypeMismatch),
+        value_error,
+        ConstructorError(ConstructorNeedsExpectedType),
+        constructor_error,
+        CallError(
+            ArgumentTypeMismatch,
+            GenericArgumentConflict,
+            TextJoinConflict,
+            UninferableTypeParameter,
+            InfiniteTypeArgument
+        ),
+        CheckerInvariant(
+            InvalidInferenceVariable,
+            InvalidInferenceWorklist,
+            InvalidFunctionContract,
+            MissingCallParameter,
+            MissingGenericParameter,
+            InvalidRecordDeclaration,
+            UnknownModuleRole
+        ),
+        call_error,
+        checker_invariant,
+        or_checker_invariant
+    ./model:
+        CheckedExpr,
+        BindingId,
+        AggregateId(RecordAggregate),
+        CaptureId,
+        ScopedBindingId,
+        LambdaId,
+        CallableParameterId,
+        CheckedCallOperand,
+        FunctionSignature,
+        TraitRequirement,
+        ReceiverFunction,
+        ReceiverLookup(VisibleFunctions, VisibleMethod),
+        CallIdentity(
+            RuntimeTarget,
+            MethodTarget,
+            DeclaredTarget,
+            ParameterTarget,
+            ValueTarget,
+            ConstantTarget,
+            ServiceStartTarget,
+            ServiceHoldTarget
+        ),
+        FieldId,
+        CheckedCall,
+        ServiceStartCall,
+        ServiceHoldCall,
+        TypeParameterId,
+        TypeRef(
+            StringType,
+            TupleType,
+            CallableType,
+            ListType,
+            ChannelEndType,
+            NominalType,
+            ParameterType,
+            IntegerType,
+            FloatType
+        ),
+        CanonicalOperation,
+        InterpolationTarget,
+        TypeUse,
+        aggregate_head,
+        CallTarget(
+            RuntimeFunction,
+            TraitMethod,
+            UserFunction,
+            CallableParameter,
+            ValueCall,
+            StartService,
+            ServiceHold
+        )
+    ./name_uses: NameUse, Referent(FunctionReferent), name_use
+    ./signatures: AcceptedBody(BuiltinBody), AcceptedFunction
+    ./traits: TraitAvailability
+
+
+record ExpectedValue {
+    value_type: TypeRef,
+    site: ExpectedTypeSite
+}
+
+
+record PendingRetainedField {
+    field: FieldId,
+    value_type: InferenceType
+}
+
+
+record PendingRecordField {
+    field: FieldId,
+    expected: InferenceUse,
+    value: PendingValue
+}
+
+
+-- The scheduling boundary consumes the resolved identity. Stored callees are
+-- already accepted local/capture reads, not another pending inference tree.
+union PendingCallTarget:
+    PendingRuntime(RuntimeOperation[VariantId, TypeRef])
+    PendingMethod(TraitMethodId)
+    PendingDeclared(FunctionId)
+    PendingParameter(CallableParameterId)
+    PendingStored(CheckedExpr)
+    PendingServiceStart(ServiceStartCall)
+    PendingServiceHold(ServiceHoldCall)
+
+
+record PendingCall {
+    target: PendingCallTarget,
+    signature: FunctionSignature,
+    span: Span,
+    variable_start: Int,
+    callbacks: CallbackOwner
+}
+
+
+pure func static_pending_call(
+    contract: FunctionContract,
+    start: Int
+) -> Result[PendingCall, CheckError]:
+    selected: Result[PendingCallTarget, CheckError] = match contract.target:
+        RuntimeTarget(operation):
+            Ok(PendingRuntime(operation))
+        MethodTarget(id):
+            Ok(PendingMethod(id))
+        DeclaredTarget(id):
+            Ok(PendingDeclared(id))
+        ParameterTarget(id):
+            Ok(PendingParameter(id))
+        ServiceStartTarget(service_start):
+            Ok(PendingServiceStart(service_start))
+        ServiceHoldTarget(service_hold):
+            Ok(PendingServiceHold(service_hold))
+        ValueTarget(_, _) | ConstantTarget(_):
+            Err(checker_invariant(contract.span, InvalidFunctionContract))
+
+    target ?= selected
+
+    Ok({
+        target = target,
+        signature = contract.signature,
+        span = contract.span,
+        variable_start = start,
+        callbacks = contract.callbacks
+    })
+
+
+-- Issued by one expression's suspended-construction worklist; never published.
+fixed union ConstructionId:
+    private Underlying(Int)
+
+
+pure func construction_id(position: Int) -> ConstructionId:
+    ConstructionId.Underlying(position)
+
+
+pure func construction_number(id: ConstructionId) -> Int:
+    match id:
+        ConstructionId.Underlying(number): number
+
+
+-- Only leaves are accepted before freezing: they have no children to infer.
+union PendingBase:
+    PendingContext(ConstructionId)
+    AcceptedVoid
+    -- An integer literal whose format was known when it was planned, so its
+    -- value is already resolved.
+    ResolvedInteger(Int)
+    -- An integer literal whose format waits on inference: its value resolves
+    -- once its type publishes.
+    AcceptedInteger(IntegerLiteral)
+    -- Its format, and so its value, is fixed once its type publishes.
+    AcceptedFloat(WrittenFloat)
+    AcceptedString(String)
+    AcceptedConstant(ConstantId)
+    AcceptedBinding(BindingId, Option[LiteralBinding])
+    AcceptedCapture(CaptureId)
+    PendingCapture(ScopedBindingId, NameId)
+    PendingNamedCallable(FunctionId, FunctionSignature, Int)
+    PendingVariantCallable(VariantId, List[TypeParameterId], Int)
+    PendingMethodCallable(TraitMethodId, FunctionSignature, Int)
+    PendingForwardedCallable(CallableParameterId)
+    PendingLambda(LambdaId)
+    PendingDirectCall(PendingCall, List[PendingValue])
+    PendingConstructRecord(RecordId, List[PendingRecordField])
+    PendingUpdateRecord(
+        RecordId,
+        PendingValue,
+        Span,
+        List[PendingRecordField],
+        List[PendingRetainedField]
+    )
+    PendingConstructVariant(PendingVariantContract, List[PendingValue])
+    PendingConstructTuple(List[PendingValue])
+    PendingInterpolation(InterpolationTarget, List[InterpolationPart[PendingValue]])
+    PendingConstructList(ListElementSource, List[PendingValue])
+
+
+-- Where a list literal's element type comes from: the expected List's element
+-- when the context establishes one, otherwise the literal's first element.
+union ListElementSource:
+    ExpectedElementType(InferenceType)
+    FirstElementType
+
+
+union PendingOperation:
+    AcceptedTupleElement(Int)
+    AcceptedField(FieldId)
+    PendingInvocation(PendingCall, List[PendingValue])
+
+
+record PendingStep {
+    operation: PendingOperation,
+    value_type: InferenceType,
+    span: Span
+}
+
+
+-- Extension shares one immutable link, rather than copying an operation prefix.
+-- Freeze walks these links once and publishes the existing source-order vector.
+union PendingOperations:
+    NoPendingOperations
+    PendingOperationLink(PendingStep, PendingOperations)
+
+
+record PendingValue {
+    span: Span,
+    readiness: InferenceReadiness,
+    base: PendingBase,
+    base_type: InferenceType,
+    base_span: Span,
+    operations: PendingOperations
+}
+
+
+pure func pending_type(value: PendingValue) -> InferenceType:
+    match value.operations:
+        PendingOperationLink(step, _): step.value_type
+        NoPendingOperations: value.base_type
+
+
+private pure func parameter_in_type(parameter: TypeParameterId, value_type: TypeRef) -> Bool:
+    match value_type:
+        ParameterType(actual):
+            parameter == actual
+        _:
+            value_type
+                .type_children()
+                .any_match(pure func(child): parameter.parameter_in_type(child))
+
+
+pure func inference_list_complete(
+    types: List[InferenceType],
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    var complete: Bool = True
+    var failure: Option[CheckError] = None
+
+    for item in types:
+        match item.inference_complete(slots, span):
+            Ok(ready):
+                if ready.not():
+                    complete = False
+                    break
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(complete)
+
+
+pure func inference_complete(
+    value_type: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    head ?= value_type.inference_head(slots, span)
+
+    match head:
+        CallVariable(_):
+            Ok(False)
+        AcceptedType(_):
+            Ok(True)
+        InferredCallable(_, parameters, result):
+            match parameters.inference_list_complete(slots, span):
+                Ok(True): result.inference_complete(slots, span)
+                Ok(False): Ok(False)
+                Err(error): Err(error)
+        InferredList(element) | InferredChannelEnd(_, element):
+            element.inference_complete(slots, span)
+        InferredTuple(arguments):
+            arguments.inference_list_complete(slots, span)
+        InferredNominal(_, arguments):
+            arguments.inference_list_complete(slots, span)
+
+
+pure func call_inference_ready(
+    call: PendingCall,
+    slots: List[InferenceSlot]
+) -> Result[Bool, CheckError]:
+    var complete: Bool = True
+    var failure: Option[CheckError] = None
+
+    for parameter in call.signature.type_parameters:
+        variable: InferenceType = CallVariable(
+            InferenceVariableId.Underlying(call.variable_start + parameter.parameter_position())
+        )
+
+        match variable.inference_complete(slots, call.span):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(ready):
+                if ready.not():
+                    complete = False
+
+                    if (
+                        parameter
+                            .parameter_in_type(call.signature.return_type.value_type)
+                            .not()
+                    ):
+                        failure = Some(call_error(call.span, UninferableTypeParameter(parameter)))
+                        break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(complete)
+
+
+-- Nested matches, not a tuple: this runs for every argument, and a tuple allocates.
+pure func read_literal(value: PendingValue) -> Option[LiteralBinding]:
+    match value.operations:
+        NoPendingOperations:
+            match value.base:
+                AcceptedBinding(_, literal): literal
+                _: None
+        PendingOperationLink(_, _):
+            None
+
+
+pure func pending_arguments(values: List[PendingValue]) -> List[InferenceUse]:
+    var arguments: List[InferenceUse] = []
+
+    for value in values:
+        arguments = arguments.append({
+            value_type = value.pending_type(),
+            span = value.span,
+            literal = value.read_literal()
+        })
+
+    arguments
+
+
+-- Traverse the written callee signature, never a complete substitution's
+-- ancestry. Replacements remain terminal under simultaneous substitution.
+pure func admit_call_type(
+    written: TypeRef,
+    call: PendingCall,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[TypeRef, CheckError]:
+    if call.signature.type_parameters.is_empty():
+        Ok(written)
+    else:
+        match written:
+            TupleType(_) | CallableType(_, _, _) | ChannelEndType(_, _):
+                written
+                    .inference_type(call.signature.type_parameters, call.variable_start)
+                    .publish_inference_type(slots, CompleteInference, span)
+            ListType(element):
+                match element.admit_call_type(call, slots, span):
+                    Ok(value): Ok(ListType(value))
+                    Err(error): Err(error)
+            NominalType(owner, arguments):
+                arguments
+                    .translated_list(pure func(argument: TypeRef) -> Result[TypeRef, CheckError]:
+                        argument.admit_call_type(call, slots, span)
+                    )
+                    .map(pure func(values: List[TypeRef]) -> TypeRef:
+                        NominalType(owner, values)
+                    )
+            ParameterType(_):
+                written
+                    .inference_type(call.signature.type_parameters, call.variable_start)
+                    .publish_inference_type(slots, CompleteInference, span)
+            _:
+                Ok(written)
+
+
+pure func admit_call_parameters(
+    call: PendingCall,
+    slots: List[InferenceSlot]
+) -> Result[List[TypeUse], CheckError]:
+    if call.signature.type_parameters.is_empty():
+        Ok(call.signature.parameters)
+    else:
+        call.signature.parameters.translated_list(
+            pure func(written: TypeUse) -> Result[TypeUse, CheckError]:
+                written.value_type
+                    .admit_call_type(call, slots, written.span)
+                    .map(pure func(value: TypeRef) -> TypeUse:
+                        { written | value_type = value }
+                    )
+        )
+
+
+-- Called only after closed-child readiness and own-slot completion, or after
+-- child-first freeze and call publication. Rechecking completeness here
+-- would rescan every growing nested term without establishing another fact.
+pure func validate_complete_arguments(
+    contract: PendingCall,
+    parameters: List[TypeUse],
+    return_type: TypeRef,
+    actual: List[InferenceUse],
+    slots: List[InferenceSlot]
+) -> Result[TypeRef, CheckError]:
+    var failure: Option[CheckError] = None
+    var position = 0
+
+    for value in actual:
+        match contract.validate_complete_argument(parameters, position, value, slots):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(_):
+                void
+
+        position = position + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(return_type)
+
+
+private pure func validate_complete_argument(
+    contract: PendingCall,
+    parameters: List[TypeUse],
+    position: Int,
+    actual: InferenceUse,
+    slots: List[InferenceSlot]
+) -> Result[Void, CheckError]:
+    written ?= parameters
+        .get(position)
+        .or_checker_invariant(contract.span, MissingCallParameter(position))
+
+    expected = written.value_type
+    value ?= actual.value_type.publish_inference_type(slots, CompleteInference, actual.span)
+
+    if expected == value:
+        Ok(void)
+    else:
+        Err(contract.argument_mismatch(expected, value, actual.span))
+
+
+-- An argument that is not the parameter's type. A call of one parameter reports
+-- at the call, any other at the argument.
+private pure func argument_mismatch(
+    contract: PendingCall,
+    expected: TypeRef,
+    actual: TypeRef,
+    actual_span: Span
+) -> CheckError:
+    span = if contract.signature.parameters.length() == 1:
+        contract.span
+    else:
+        actual_span
+
+    call_error(span, ArgumentTypeMismatch(expected, actual))
+
+
+-- These hints choose a constructor's already established nominal head. They are
+-- advisory: only the expression's argument-first solver establishes call types.
+-- Hints preserve common shape, never establish an equality between fresh slots.
+-- Retain the first unresolved reference so diagnostic origins follow source order.
+private pure func merge_hint(
+    first: InferenceType,
+    next: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[InferenceType], CheckError]:
+    left ?= first.inference_head(slots, span)
+    right ?= next.inference_head(slots, span)
+
+    match left.inference_action(right):
+        SameInference:
+            Ok(Some(first))
+        MergeInference(_, _):
+            Ok(Some(first))
+        BindInference(_, known):
+            Ok(Some(known))
+        CallableEquality(purity, parameters, others, result, other):
+            match parameters.merged_hints(others, True, slots, span):
+                Err(error):
+                    Err(error)
+                Ok(None):
+                    Ok(None)
+                Ok(Some(values)):
+                    match result.merge_hint(other, slots, span):
+                        Err(error):
+                            Err(error)
+                        Ok(None):
+                            Ok(None)
+                        Ok(Some(value)):
+                            match left.retained_hint(right):
+                                Some(retained): Ok(Some(retained))
+                                None: Ok(Some(InferredCallable(purity, values, value)))
+        ListEquality(left_element, right_element):
+            match left_element.merge_hint(right_element, slots, span):
+                Ok(merged):
+                    match merged:
+                        None:
+                            Ok(None)
+                        Some(value):
+                            match left.retained_hint(right):
+                                Some(retained): Ok(Some(retained))
+                                None: Ok(Some(value.list_inference_type()))
+                Err(error):
+                    Err(error)
+        ChannelEndEquality(direction, left_element, right_element):
+            left_element
+                .merge_hint(right_element, slots, span)
+                .map(pure func(merged) -> Option[InferenceType]:
+                    merged.map(pure func(value) -> InferenceType:
+                        left
+                            .retained_hint(right)
+                            .get_or(direction.end_inference_type(value))
+                    )
+                )
+        TupleEquality(left_arguments, right_arguments):
+            retained = left.retained_hint(right)
+
+            match left_arguments.merged_hints(right_arguments, retained.is_none(), slots, span):
+                Err(error):
+                    Err(error)
+                Ok(None):
+                    Ok(None)
+                Ok(Some(values)):
+                    match retained:
+                        Some(value): Ok(Some(value))
+                        None: Ok(Some(values.tuple_inference_type()))
+        NominalEquality(owner, left_arguments, right_arguments):
+            retained = left.retained_hint(right)
+
+            match left_arguments.merged_hints(right_arguments, retained.is_none(), slots, span):
+                Err(error):
+                    Err(error)
+                Ok(None):
+                    Ok(None)
+                Ok(Some(values)):
+                    match retained:
+                        Some(value): Ok(Some(value))
+                        None: Ok(Some(owner.substituted_nominal(values)))
+        InferenceMismatch:
+            Ok(None)
+
+
+private pure func retained_hint(left: InferenceType, right: InferenceType) -> Option[InferenceType]:
+    match left:
+        AcceptedType(_):
+            Some(left)
+        _:
+            match right:
+                AcceptedType(_): Some(right)
+                _: None
+
+
+private pure func merge_hint_child(
+    first: InferenceType,
+    next: List[InferenceType],
+    position: Int,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[InferenceType], CheckError]:
+    value ?= next
+        .get(position)
+        .or_checker_invariant(span, InvalidInferenceWorklist)
+
+    first.merge_hint(value, slots, span)
+
+
+-- Merges each of `left`'s hints with `right`'s at the same position: `None`
+-- when any pair has no merged hint, else the merged hints in order. A caller
+-- that will keep an accepted type instead passes `collect` false, so no list
+-- is built.
+private pure func merged_hints(
+    left: List[InferenceType],
+    right: List[InferenceType],
+    collect: Bool,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[List[InferenceType]], CheckError]:
+    var values: List[InferenceType] = []
+    var position = 0
+    var complete: Bool = True
+    var failure: Option[CheckError] = None
+
+    for hint in left:
+        match hint.merge_hint_child(right, position, slots, span):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(None):
+                complete = False
+                break
+            Ok(Some(value)):
+                if collect:
+                    values = values.append(value)
+
+        position = position + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if complete:
+                Ok(Some(values))
+            else:
+                Ok(None)
+
+
+private pure func hint_atom_matches(expected: TypeRef, known: InferenceType) -> Bool:
+    match known:
+        AcceptedType(actual): expected == actual
+        CallVariable(_): True
+        _: False
+
+
+record PendingVariantContract {
+    variant: VariantId,
+    -- The fields as declared, which a wrong count is reported against.
+    declared: List[TypeUse],
+    result_type: InferenceType,
+    fields: List[InferenceUse],
+    span: Span
+}
+
+
+private record HintEquality {
+    pattern: TypeRef,
+    known: InferenceType
+}
+
+
+private pure func hint_child(
+    patterns: List[TypeRef],
+    known: List[InferenceType],
+    position: Int,
+    span: Span
+) -> Result[HintEquality, CheckError]:
+    pattern ?= patterns
+        .get(position)
+        .or_checker_invariant(span, InvalidInferenceWorklist)
+
+    value ?= known
+        .get(position)
+        .or_checker_invariant(span, InvalidInferenceWorklist)
+
+    Ok({ pattern = pattern, known = value })
+
+
+private pure func project_result_hint(
+    contract: PendingCall,
+    result_hint: InferenceType,
+    slots: List[InferenceSlot]
+) -> Result[Option[List[Option[InferenceType]]], CheckError]:
+    var hints: List[Option[InferenceType]] = []
+
+    for parameter in contract.signature.type_parameters:
+        hints = hints.append(None)
+
+    var work: List[HintEquality] = [
+        { pattern = contract.signature.return_type.value_type, known = result_hint }
+    ]
+
+    var depth = 1
+    var compatible: Bool = True
+    var failure: Option[CheckError] = None
+
+    while (
+        (depth > 0)
+            .and(compatible)
+            .and(failure.is_none())
+    ):
+        depth = depth - 1
+
+        match work.get(depth):
+            None:
+                failure = Some(checker_invariant(contract.span, InvalidInferenceWorklist))
+            Some(equality):
+                match equality.known.inference_head(slots, contract.span):
+                    Err(error):
+                        failure = Some(error)
+                    Ok(known):
+                        match equality.pattern:
+                            ParameterType(parameter):
+                                position = parameter.parameter_position()
+
+                                match contract.signature.type_parameters.get(position):
+                                    Some(declared):
+                                        if parameter == declared:
+                                            match hints.get(position):
+                                                Some(Some(previous)):
+                                                    match previous.merge_hint(
+                                                        equality.known,
+                                                        slots,
+                                                        contract.span
+                                                    ):
+                                                        Err(error):
+                                                            failure = Some(error)
+                                                        Ok(None):
+                                                            compatible = False
+                                                        Ok(Some(merged)):
+                                                            hints = hints.set(
+                                                                position,
+                                                                Some(merged)
+                                                            )
+                                                Some(None):
+                                                    hints = hints.set(
+                                                        position,
+                                                        Some(equality.known)
+                                                    )
+                                                None:
+                                                    failure = Some(
+                                                        checker_invariant(
+                                                            contract.span,
+                                                            InvalidInferenceWorklist
+                                                        )
+                                                    )
+                                        else:
+                                            compatible = equality.pattern.hint_atom_matches(known)
+                                    None:
+                                        compatible = equality.pattern.hint_atom_matches(known)
+                            CallableType(purity, parameters, result):
+                                match known.inference_shape():
+                                    InferredCallable(other_purity, others, other):
+                                        compatible = (purity == other_purity).and(
+                                            parameters.length() == others.length()
+                                        )
+
+                                        if compatible:
+                                            work = work.push_at(depth, {
+                                                pattern = result,
+                                                known = other
+                                            })
+
+                                            depth = depth + 1
+                                            var position = parameters.length()
+
+                                            while position > 0:
+                                                position = position - 1
+
+                                                match parameters.hint_child(
+                                                    others,
+                                                    position,
+                                                    contract.span
+                                                ):
+                                                    Ok(child):
+                                                        work = work.push_at(depth, child)
+                                                        depth = depth + 1
+                                                    Err(error):
+                                                        failure = Some(error)
+                                    _:
+                                        compatible = False
+                            ListType(element):
+                                match known.inference_shape():
+                                    InferredList(known_element):
+                                        work = work.push_at(depth, {
+                                            pattern = element,
+                                            known = known_element
+                                        })
+
+                                        depth = depth + 1
+                                    _:
+                                        compatible = False
+                            TupleType(arguments):
+                                match known.inference_shape():
+                                    InferredTuple(known_arguments):
+                                        compatible = arguments.length() == known_arguments.length()
+
+                                        if compatible:
+                                            var position = arguments.length()
+
+                                            -- LIFO pushes reverse so repeated parameters keep their first occurrence.
+                                            while position > 0:
+                                                position = position - 1
+
+                                                match arguments.hint_child(
+                                                    known_arguments,
+                                                    position,
+                                                    contract.span
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                        break
+                                                    Ok(child):
+                                                        work = work.push_at(depth, child)
+                                                        depth = depth + 1
+                                    _:
+                                        compatible = False
+                            NominalType(owner, arguments):
+                                match known.inference_shape():
+                                    InferredNominal(known_owner, known_arguments):
+                                        compatible = (owner == known_owner).and(
+                                            arguments.length() == known_arguments.length()
+                                        )
+
+                                        if compatible:
+                                            var position = arguments.length()
+
+                                            -- LIFO pushes reverse so repeated parameters keep their first occurrence.
+                                            while position > 0:
+                                                position = position - 1
+
+                                                match arguments.hint_child(
+                                                    known_arguments,
+                                                    position,
+                                                    contract.span
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                        break
+                                                    Ok(child):
+                                                        work = work.push_at(depth, child)
+                                                        depth = depth + 1
+                                    -- A nongeneric head is a leaf and admits an unsolved hint; a generic
+                                    -- head projects hints only from a known shape.
+                                    CallVariable(_):
+                                        compatible = arguments.is_empty()
+                                    _:
+                                        compatible = False
+                            _:
+                                compatible = equality.pattern.hint_atom_matches(known)
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if compatible:
+                Ok(Some(hints))
+            else:
+                Ok(None)
+
+
+pure func apply_type_hint(
+    value_type: TypeRef,
+    parameters: List[TypeParameterId],
+    hints: List[Option[InferenceType]]
+) -> Option[InferenceType]:
+    if parameters.is_empty():
+        Some(AcceptedType(value_type))
+    else:
+        match value_type:
+            ParameterType(parameter):
+                match parameters.get(parameter.parameter_position()):
+                    Some(declared):
+                        if parameter == declared:
+                            hints
+                                .get(parameter.parameter_position())
+                                .get_or(None)
+                        else:
+                            Some(value_type.inference_type([], 0))
+                    None:
+                        Some(value_type.inference_type([], 0))
+            CallableType(purity, children, result):
+                var values: List[InferenceType] = []
+                var complete: Bool = True
+
+                for child in children:
+                    match child.apply_type_hint(parameters, hints):
+                        Some(value): values = values.append(value)
+                        None: complete = False
+
+                match result.apply_type_hint(parameters, hints):
+                    Some(value):
+                        if complete:
+                            Some(InferredCallable(purity, values, value))
+                        else:
+                            None
+                    None:
+                        None
+            ListType(element):
+                element
+                    .apply_type_hint(parameters, hints)
+                    .map(list_inference_type)
+            ChannelEndType(direction, element):
+                element
+                    .apply_type_hint(parameters, hints)
+                    .map(pure func(value): direction.end_inference_type(value))
+            TupleType(arguments):
+                var values: List[InferenceType] = []
+                var complete: Bool = True
+
+                for argument in arguments:
+                    match argument.apply_type_hint(parameters, hints):
+                        Some(value):
+                            values = values.append(value)
+                        None:
+                            complete = False
+                            break
+
+                if complete:
+                    Some(values.tuple_inference_type())
+                else:
+                    None
+            NominalType(owner, arguments):
+                var values: List[InferenceType] = []
+                var complete: Bool = True
+
+                for argument in arguments:
+                    match argument.apply_type_hint(parameters, hints):
+                        Some(value):
+                            values = values.append(value)
+                        None:
+                            complete = False
+                            break
+
+                if complete:
+                    Some(owner.substituted_nominal(values))
+                else:
+                    None
+            _:
+                Some(value_type.inference_type([], 0))
+
+
+pure func call_argument_hints(
+    call: PendingCall,
+    result_hint: Option[InferenceType],
+    slots: List[InferenceSlot]
+) -> Result[List[Option[InferenceType]], CheckError]:
+    projection_result: Result[List[Option[InferenceType]], CheckError] = match result_hint:
+        None:
+            Ok([])
+        Some(known):
+            call
+                .project_result_hint(known, slots)
+                .map(pure func(value): value.get_or([]))
+
+    projection ?= projection_result
+    var candidates: List[Option[InferenceType]] = []
+
+    no_projection: Option[InferenceType] = None
+
+    for parameter in call.signature.type_parameters:
+        candidate = projection
+            .get(parameter.parameter_position())
+            .get_or(no_projection)
+            .get_or(
+                inference_type(
+                    ParameterType(parameter),
+                    call.signature.type_parameters,
+                    call.variable_start
+                )
+            )
+
+        candidates = candidates.append(Some(candidate))
+
+    var hints: List[Option[InferenceType]] = []
+
+    for parameter in call.signature.parameters:
+        hints = hints.append(
+            parameter.value_type.apply_type_hint(call.signature.type_parameters, candidates)
+        )
+
+    Ok(hints)
+
+
+-- Closed permits eager parent validation: child and own checks are complete.
+-- A known result type alone is insufficient; otherwise retain child-first freezing.
+fixed union InferenceReadiness:
+    ClosedInference
+    DeferredInference
+
+
+-- Called only for distinct variables: known types are not another variable's
+-- identity, and raw self-equations remain self-equations even after binding.
+private pure func same_unbound_variable(
+    expected: InferenceVariableId,
+    actual: InferenceVariableId,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    left ?= inference_head(CallVariable(expected), slots, span)
+    right ?= inference_head(CallVariable(actual), slots, span)
+
+    match left:
+        CallVariable(expected_root):
+            match right:
+                CallVariable(actual_root): Ok(expected_root == actual_root)
+                _: Ok(False)
+        _:
+            Ok(False)
+
+
+pure func record_argument_origin(
+    equality: InferenceEquality,
+    slots: List[InferenceSlot]
+) -> Result[Option[InferenceSlotUpdate], CheckError]:
+    match equality.origin:
+        ResultConstraint(_) | LambdaConstraint(_) | ContextConstraint(_) | VariantConstraint(_) | RecordFieldConstraint(_) | ListElementConstraint(_) | ReceiverOverlapConstraint(_):
+            Ok(None)
+        ArgumentConstraint(_, actual, _):
+            match equality.parameter:
+                Some(_):
+                    Ok(None)
+                None:
+                    match equality.expected:
+                        CallVariable(id):
+                            -- A suspended literal repeats its expected variable; this is
+                            -- no authoritative argument use and must not own a conflict note.
+                            self_equation: Result[Bool, CheckError] = match equality.actual:
+                                CallVariable(actual_id):
+                                    if id == actual_id:
+                                        Ok(True)
+                                    else:
+                                        id.same_unbound_variable(actual_id, slots, actual.span)
+                                _:
+                                    Ok(False)
+
+                            match self_equation:
+                                Err(error):
+                                    Err(error)
+                                Ok(True):
+                                    Ok(None)
+                                Ok(False):
+                                    position = match id:
+                                        InferenceVariableId.Underlying(position): position
+
+                                    match (
+                                        slots
+                                            .get(position)
+                                            .or_checker_invariant(
+                                                actual.span,
+                                                InvalidInferenceVariable(position)
+                                            )
+                                    ):
+                                        Ok(slot):
+                                            match slot.first_argument:
+                                                Some(_):
+                                                    Ok(None)
+                                                None:
+                                                    Ok(
+                                                        Some({
+                                                            position = position,
+                                                            slot = { slot |
+                                                                first_argument = Some(
+                                                                    { actual |
+                                                                        value_type = equality.actual
+                                                                    }
+                                                                )
+                                                            }
+                                                        })
+                                                    )
+                                        Err(error):
+                                            Err(error)
+                        _:
+                            Ok(None)
+
+
+-- These variables live only while one expression is elaborated. They are distinct
+-- from declaration-owned rigid parameters and never enter a checked TypeRef.
+fixed union InferenceVariableId:
+    private Underlying(Int)
+
+
+union InferenceType:
+    AcceptedType(TypeRef)
+    CallVariable(InferenceVariableId)
+    InferredCallable(Purity, List[InferenceType], InferenceType)
+    InferredTuple(List[InferenceType])
+    InferredList(InferenceType)
+    InferredChannelEnd(ChannelDirection, InferenceType)
+    InferredNominal(AggregateId, List[InferenceType])
+
+
+-- `literal` is the literal-initialized local the value reads, if it reads one
+-- directly, so that a format conflict can suggest annotating it.
+record InferenceUse {
+    value_type: InferenceType,
+    span: Span,
+    literal: Option[LiteralBinding]
+}
+
+
+-- An unbound variable's rank bounds union-find chains. A literal variable is
+-- a literal's type, or a variable linked to one: only a format of its kind may
+-- fill it, and it publishes as its kind's default when nothing does.
+union InferenceVariableState:
+    UnboundVariable(Int)
+    UnboundLiteralVariable(Int, LiteralKind)
+    BoundVariable(InferenceType)
+    LinkedVariable(InferenceVariableId)
+
+
+-- Which formats a literal may take: an integer literal any integer format,
+-- defaulting to Int, and a Float literal any Float format, defaulting to Float.
+fixed union LiteralKind:
+    IntegerLiteralKind
+    FloatLiteralKind
+
+
+-- What a variable stands for: a type parameter of the call or construction
+-- that created it, or a literal whose format its context decides.
+fixed union SlotOrigin:
+    TypeParameterSlot(TypeParameterId)
+    ConstructorSlot(VariantId, TypeParameterId)
+    LiteralSlot
+
+
+record InferenceSlot {
+    origin: SlotOrigin,
+    call_span: Span,
+    first_argument: Option[InferenceUse],
+    state: InferenceVariableState
+}
+
+
+-- The variable of the slot that `slots` would append next.
+pure func next_inference_variable(slots: List[InferenceSlot]) -> InferenceType:
+    CallVariable(InferenceVariableId.Underlying(slots.length()))
+
+
+record CallResultContext {
+    expected: ExpectedValue,
+    span: Span
+}
+
+
+union ConstraintOrigin:
+    ArgumentConstraint(PendingCall, InferenceUse, TypeRef)
+    ResultConstraint(Span)
+    LambdaConstraint(Span)
+    ContextConstraint(Span)
+    VariantConstraint(Span)
+    RecordFieldConstraint(Span)
+    ListElementConstraint(Span)
+    ReceiverOverlapConstraint(Span)
+
+
+fixed union InferenceRelation:
+    CollectArguments
+    RequireEquality
+
+
+record InferenceParameterConstraint {
+    variable: InferenceVariableId,
+    actual: InferenceType
+}
+
+
+record InferenceEquality {
+    expected: InferenceType,
+    actual: InferenceType,
+    origin: ConstraintOrigin,
+    relation: InferenceRelation,
+    parameter: Option[InferenceParameterConstraint]
+}
+
+
+fixed union InferencePublication:
+    CompleteInference
+    DiagnosticInference
+
+
+-- Complete accepted subtrees contain no expression-local variables. Retain them
+-- intact; shape consumers open only one level when a mixed comparison needs it.
+pure func inference_type(
+    value_type: TypeRef,
+    parameters_of_call: List[TypeParameterId],
+    variable_start: Int
+) -> InferenceType:
+    if parameters_of_call.is_empty():
+        AcceptedType(value_type)
+    else:
+        match value_type:
+            CallableType(purity, parameters, result):
+                var values: List[InferenceType] = []
+                var retained: Bool = True
+
+                for parameter in parameters:
+                    value = parameter.inference_type(parameters_of_call, variable_start)
+                    values = values.append(value)
+
+                    match value:
+                        AcceptedType(_): void
+                        _: retained = False
+
+                return_type = result.inference_type(parameters_of_call, variable_start)
+
+                match return_type:
+                    AcceptedType(_): void
+                    _: retained = False
+
+                if retained:
+                    AcceptedType(value_type)
+                else:
+                    InferredCallable(purity, values, return_type)
+            ListType(element):
+                element_type = element.inference_type(parameters_of_call, variable_start)
+
+                match element_type:
+                    AcceptedType(_): AcceptedType(value_type)
+                    _: InferredList(element_type)
+            ChannelEndType(direction, element):
+                direction.end_inference_type(
+                    element.inference_type(parameters_of_call, variable_start)
+                )
+            TupleType(arguments):
+                var values: List[InferenceType] = []
+                var retained: Bool = True
+
+                for argument in arguments:
+                    value = argument.inference_type(parameters_of_call, variable_start)
+                    values = values.append(value)
+
+                    match value:
+                        AcceptedType(_): void
+                        _: retained = False
+
+                if retained:
+                    AcceptedType(value_type)
+                else:
+                    InferredTuple(values)
+            NominalType(owner, arguments):
+                var values: List[InferenceType] = []
+                var retained: Bool = True
+
+                for argument in arguments:
+                    value = argument.inference_type(parameters_of_call, variable_start)
+                    values = values.append(value)
+
+                    match value:
+                        AcceptedType(_): void
+                        _: retained = False
+
+                if retained:
+                    AcceptedType(value_type)
+                else:
+                    InferredNominal(owner, values)
+            ParameterType(parameter):
+                match parameters_of_call.get(parameter.parameter_position()):
+                    Some(declared):
+                        if parameter == declared:
+                            CallVariable(
+                                InferenceVariableId.Underlying(
+                                    variable_start + parameter.parameter_position()
+                                )
+                            )
+                        else:
+                            AcceptedType(value_type)
+                    None:
+                        AcceptedType(value_type)
+            _:
+                AcceptedType(value_type)
+
+
+pure func inference_shape(value: InferenceType) -> InferenceType:
+    match value:
+        AcceptedType(CallableType(purity, parameters, result)):
+            InferredCallable(
+                purity,
+                parameters.map(pure func(parameter_type): AcceptedType(parameter_type)),
+                AcceptedType(result)
+            )
+        AcceptedType(TupleType(elements)):
+            InferredTuple(elements.map(pure func(element): AcceptedType(element)))
+        AcceptedType(ListType(element)):
+            InferredList(AcceptedType(element))
+        AcceptedType(ChannelEndType(direction, element)):
+            InferredChannelEnd(direction, AcceptedType(element))
+        AcceptedType(NominalType(owner, arguments)):
+            var values: List[InferenceType] = []
+
+            for argument in arguments:
+                values = values.append(AcceptedType(argument))
+
+            InferredNominal(owner, values)
+        _:
+            value
+
+
+-- Annotation substitution may change accepted children. Build that compound
+-- once rather than retaining its unsubstituted callee-owned annotation.
+pure func list_inference_type(element: InferenceType) -> InferenceType:
+    match element:
+        AcceptedType(value): AcceptedType(ListType(value))
+        _: InferredList(element)
+
+
+pure func end_inference_type(direction: ChannelDirection, element: InferenceType) -> InferenceType:
+    match element:
+        AcceptedType(value): AcceptedType(ChannelEndType(direction, value))
+        _: InferredChannelEnd(direction, element)
+
+
+pure func tuple_inference_type(arguments: List[InferenceType]) -> InferenceType:
+    match arguments.accepted_types():
+        Some(values): AcceptedType(TupleType(values))
+        None: InferredTuple(arguments)
+
+
+private pure func substituted_nominal(
+    owner: AggregateId,
+    arguments: List[InferenceType]
+) -> InferenceType:
+    match arguments.accepted_types():
+        Some(values): AcceptedType(NominalType(owner, values))
+        None: InferredNominal(owner, arguments)
+
+
+-- The accepted type of every argument, or `None` when any is still inferred.
+private pure func accepted_types(arguments: List[InferenceType]) -> Option[List[TypeRef]]:
+    var values: List[TypeRef] = []
+    var complete: Bool = True
+
+    for argument in arguments:
+        match argument:
+            AcceptedType(value):
+                values = values.append(value)
+            _:
+                complete = False
+                break
+
+    if complete:
+        Some(values)
+    else:
+        None
+
+
+pure func inference_head(
+    value_type: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[InferenceType, CheckError]:
+    var current = value_type
+    var complete: Bool = False
+    var failure: Option[CheckError] = None
+
+    while complete.not():
+        match current:
+            CallVariable(id):
+                number = match id:
+                    InferenceVariableId.Underlying(number): number
+
+                match slots.get(number):
+                    Some(slot):
+                        match slot.state:
+                            UnboundVariable(_) | UnboundLiteralVariable(_, _): complete = True
+                            BoundVariable(value): current = value
+                            LinkedVariable(next): current = CallVariable(next)
+                    None:
+                        failure = Some(checker_invariant(span, InvalidInferenceVariable(number)))
+
+                        complete = True
+            _:
+                complete = True
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(current)
+
+
+pure func optional_inference_head(
+    expectation: Option[InferenceType],
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[InferenceType], CheckError]:
+    match expectation:
+        Some(term):
+            match term.inference_head(slots, span):
+                Ok(head): Ok(Some(head))
+                Err(error): Err(error)
+        None:
+            Ok(None)
+
+
+private pure func inference_occurs(
+    variable: InferenceVariableId,
+    value_type: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    var pending = [value_type]
+    var pending_count = 1
+    var found: Bool = False
+    var failure: Option[CheckError] = None
+
+    while (pending_count > 0).and(found.not()):
+        pending_count = pending_count - 1
+
+        match pending.get(pending_count):
+            None:
+                failure = Some(checker_invariant(span, InvalidInferenceWorklist))
+                break
+            Some(value):
+                match value.inference_head(slots, span):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(resolved_value):
+                        match resolved_value:
+                            CallVariable(id):
+                                found = id == variable
+                            InferredCallable(purity, parameters, result):
+                                for child in parameters.append(result):
+                                    pending = pending.push_at(pending_count, child)
+                                    pending_count = pending_count + 1
+                            InferredList(element) | InferredChannelEnd(_, element):
+                                pending = pending.push_at(pending_count, element)
+                                pending_count = pending_count + 1
+                            InferredTuple(arguments):
+                                for argument in arguments:
+                                    pending = pending.push_at(pending_count, argument)
+                                    pending_count = pending_count + 1
+                            InferredNominal(_, arguments):
+                                for argument in arguments:
+                                    pending = pending.push_at(pending_count, argument)
+                                    pending_count = pending_count + 1
+                            AcceptedType(_):
+                                void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(found)
+
+
+pure func publish_inference_type(
+    value_type: InferenceType,
+    slots: List[InferenceSlot],
+    publication: InferencePublication,
+    span: Span
+) -> Result[TypeRef, CheckError]:
+    head ?= value_type.inference_head(slots, span)
+
+    match head:
+        AcceptedType(value):
+            Ok(value)
+        CallVariable(id):
+            requested = match value_type:
+                CallVariable(original): original
+                _: id
+
+            match id.literal_kind(slots):
+                -- A literal that nothing constrained takes its kind's default.
+                Some(kind):
+                    Ok(kind.literal_default())
+                None:
+                    number = match requested:
+                        InferenceVariableId.Underlying(number): number
+
+                    match slots.get(number):
+                        Some(slot):
+                            match slot.origin:
+                                LiteralSlot:
+                                    Err(checker_invariant(span, InvalidInferenceWorklist))
+                                TypeParameterSlot(parameter):
+                                    match publication:
+                                        CompleteInference:
+                                            Err(
+                                                call_error(
+                                                    slot.call_span,
+                                                    UninferableTypeParameter(parameter)
+                                                )
+                                            )
+                                        DiagnosticInference:
+                                            Ok(ParameterType(parameter))
+                                ConstructorSlot(variant, parameter):
+                                    match publication:
+                                        CompleteInference:
+                                            Err(
+                                                constructor_error(
+                                                    slot.call_span,
+                                                    ConstructorNeedsExpectedType(variant)
+                                                )
+                                            )
+                                        DiagnosticInference:
+                                            Ok(ParameterType(parameter))
+                        None:
+                            Err(checker_invariant(span, InvalidInferenceVariable(number)))
+        InferredCallable(purity, parameters, result):
+            match parameters.translated_list(
+                pure func(child: InferenceType) -> Result[TypeRef, CheckError]:
+                    child.publish_inference_type(slots, publication, span)
+            ):
+                Err(error):
+                    Err(error)
+                Ok(values):
+                    result
+                        .publish_inference_type(slots, publication, span)
+                        .map(pure func(value: TypeRef) -> TypeRef:
+                            CallableType(purity, values, value)
+                        )
+        InferredList(element):
+            match element.publish_inference_type(slots, publication, span):
+                Ok(value): Ok(ListType(value))
+                Err(error): Err(error)
+        InferredChannelEnd(direction, element):
+            element
+                .publish_inference_type(slots, publication, span)
+                .map(pure func(value) -> TypeRef:
+                    ChannelEndType(direction, value)
+                )
+        InferredTuple(arguments):
+            arguments
+                .translated_list(pure func(argument: InferenceType) -> Result[TypeRef, CheckError]:
+                    argument.publish_inference_type(slots, publication, span)
+                )
+                .map(pure func(values: List[TypeRef]) -> TypeRef:
+                    TupleType(values)
+                )
+        InferredNominal(owner, arguments):
+            arguments
+                .translated_list(pure func(argument: InferenceType) -> Result[TypeRef, CheckError]:
+                    argument.publish_inference_type(slots, publication, span)
+                )
+                .map(pure func(values: List[TypeRef]) -> TypeRef:
+                    NominalType(owner, values)
+                )
+
+
+private pure func inference_origin_span(origin: ConstraintOrigin) -> Span:
+    match origin:
+        ArgumentConstraint(_, actual, _):
+            actual.span
+        ResultConstraint(span) | LambdaConstraint(span) | ContextConstraint(span) | VariantConstraint(span) | RecordFieldConstraint(span) | ListElementConstraint(span) | ReceiverOverlapConstraint(span):
+            span
+
+
+-- A clash of a call's arguments over one generic parameter. A clash of one
+-- argument with its own parameter type is `argument_mismatch_found`'s.
+private pure func inference_conflict(
+    equality: InferenceEquality,
+    slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation]
+) -> Result[CheckError, CheckError]:
+    span = equality.origin.inference_origin_span()
+
+    match equality.origin:
+        ResultConstraint(_) | LambdaConstraint(_) | ContextConstraint(_) | VariantConstraint(_) | RecordFieldConstraint(_) | ListElementConstraint(_) | ReceiverOverlapConstraint(_):
+            Err(checker_invariant(span, InvalidInferenceWorklist))
+        ArgumentConstraint(call, occurrence, written):
+            call.generic_argument_conflict(occurrence, written, equality.parameter, slots, addition)
+
+
+-- A call's arguments gave one generic parameter different types. At the
+-- canonical add, a String against another type is text joined with `+`, which
+-- interpolation replaces.
+private pure func generic_argument_conflict(
+    call: PendingCall,
+    occurrence: InferenceUse,
+    written: TypeRef,
+    parameter: Option[InferenceParameterConstraint],
+    slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation]
+) -> Result[CheckError, CheckError]:
+    constraint ?= parameter.or_checker_invariant(occurrence.span, InvalidInferenceWorklist)
+
+    variable_position = match constraint.variable:
+        InferenceVariableId.Underlying(variable_position): variable_position
+
+    slot ?= slots
+        .get(variable_position)
+        .or_checker_invariant(occurrence.span, InvalidInferenceVariable(variable_position))
+
+    previous ?= slot.first_argument.or_checker_invariant(occurrence.span, InvalidInferenceWorklist)
+    first ?= previous.value_type.publish_inference_type(slots, DiagnosticInference, previous.span)
+    current ?= constraint.actual.publish_inference_type(slots, DiagnosticInference, occurrence.span)
+
+    joins_text: Bool = match (call.target, addition):
+        (PendingMethod(method), Some(canonical)):
+            (canonical.canonical_operation_member() == method).and(
+                (first == StringType) != (current == StringType)
+            )
+        _:
+            False
+
+    if joins_text:
+        Ok(call_error(occurrence.span, TextJoinConflict))
+    else:
+        written
+            .inference_type(call.signature.type_parameters, call.variable_start)
+            .publish_inference_type(slots, DiagnosticInference, occurrence.span)
+            .map(pure func(expected: TypeRef) -> CheckError:
+                call_error(
+                    occurrence.span,
+                    GenericArgumentConflict({
+                        expected = expected,
+                        actual = current,
+                        previous_literal = previous.literal,
+                        current_literal = occurrence.literal
+                    })
+                )
+            )
+
+
+private union InferenceAction:
+    SameInference
+    BindInference(InferenceVariableId, InferenceType)
+    MergeInference(InferenceVariableId, InferenceVariableId)
+    ListEquality(InferenceType, InferenceType)
+    ChannelEndEquality(ChannelDirection, InferenceType, InferenceType)
+    NominalEquality(AggregateId, List[InferenceType], List[InferenceType])
+    TupleEquality(List[InferenceType], List[InferenceType])
+    CallableEquality(Purity, List[InferenceType], List[InferenceType], InferenceType, InferenceType)
+    InferenceMismatch
+
+
+private pure func inference_action(left: InferenceType, right: InferenceType) -> InferenceAction:
+    match left:
+        CallVariable(left_id):
+            match right:
+                CallVariable(right_id):
+                    if left_id == right_id:
+                        SameInference
+                    else:
+                        MergeInference(left_id, right_id)
+                _:
+                    BindInference(left_id, right)
+        _:
+            match right:
+                CallVariable(id):
+                    BindInference(id, left)
+                _:
+                    match left:
+                        AcceptedType(left_type):
+                            match right:
+                                AcceptedType(right_type):
+                                    if left_type == right_type:
+                                        SameInference
+                                    else:
+                                        InferenceMismatch
+                                _:
+                                    left
+                                        .inference_shape()
+                                        .inference_shape_action(right.inference_shape())
+                        _:
+                            left
+                                .inference_shape()
+                                .inference_shape_action(right.inference_shape())
+
+
+private pure func inference_shape_action(
+    left: InferenceType,
+    right: InferenceType
+) -> InferenceAction:
+    match left:
+        InferredCallable(purity, parameters, result):
+            match right:
+                InferredCallable(other_purity, others, other):
+                    if (purity == other_purity).and(parameters.length() == others.length()):
+                        CallableEquality(purity, parameters, others, result, other)
+                    else:
+                        InferenceMismatch
+                _:
+                    InferenceMismatch
+        InferredList(left_shape):
+            match right:
+                InferredList(right_shape): ListEquality(left_shape, right_shape)
+                _: InferenceMismatch
+        InferredChannelEnd(direction, left_shape):
+            match right:
+                InferredChannelEnd(other_direction, right_shape):
+                    if direction == other_direction:
+                        ChannelEndEquality(direction, left_shape, right_shape)
+                    else:
+                        InferenceMismatch
+                _:
+                    InferenceMismatch
+        InferredTuple(elements):
+            match right:
+                InferredTuple(others):
+                    if elements.length() == others.length():
+                        TupleEquality(elements, others)
+                    else:
+                        InferenceMismatch
+                _:
+                    InferenceMismatch
+        InferredNominal(left_owner, left_arguments):
+            match right:
+                InferredNominal(right_owner, right_arguments):
+                    if (left_owner == right_owner).and(
+                        left_arguments.length() == right_arguments.length()
+                    ):
+                        NominalEquality(left_owner, left_arguments, right_arguments)
+                    else:
+                        InferenceMismatch
+                _:
+                    InferenceMismatch
+        _:
+            InferenceMismatch
+
+
+private pure func inference_rank(
+    state: InferenceVariableState,
+    span: Span
+) -> Result[Int, CheckError]:
+    match state:
+        UnboundVariable(rank) | UnboundLiteralVariable(rank, _): Ok(rank)
+        _: Err(checker_invariant(span, InvalidInferenceWorklist))
+
+
+-- The kind of literal whose unbound variable is the root `id` reaches, if
+-- any. Callers pass a root, or accept that a bound one is not.
+private pure func literal_kind(
+    id: InferenceVariableId,
+    slots: List[InferenceSlot]
+) -> Option[LiteralKind]:
+    match id:
+        InferenceVariableId.Underlying(number):
+            match slots.get(number):
+                Some(slot):
+                    match slot.state:
+                        UnboundLiteralVariable(_, kind): Some(kind)
+                        _: None
+                None:
+                    None
+
+
+-- The type of a literal that nothing constrained.
+private pure func literal_default(kind: LiteralKind) -> TypeRef:
+    match kind:
+        IntegerLiteralKind: IntegerType(Int64Format)
+        FloatLiteralKind: FloatType(Float64Format)
+
+
+private pure func literal_accepts(kind: LiteralKind, value_type: TypeRef) -> Bool:
+    match kind:
+        IntegerLiteralKind:
+            match value_type:
+                IntegerType(_): True
+                _: False
+        FloatLiteralKind:
+            match value_type:
+                FloatType(_): True
+                _: False
+
+
+record InferenceSlotUpdate {
+    position: Int,
+    slot: InferenceSlot
+}
+
+
+union InferenceStep:
+    IncompatibleResult
+    CompleteEquality
+    UpdateInferenceSlots(List[InferenceSlotUpdate])
+    -- The one child of a List or a channel end.
+    ExpandInferenceChild(InferenceEquality)
+    ExpandInferenceArguments(InferenceEquality, List[InferenceType], List[InferenceType])
+
+
+-- Borrow the slot vector and return only the validated changes. Its local owner
+-- applies them after this call, with no retained old vector root.
+pure func inspect_inference_equality(
+    equality: InferenceEquality,
+    slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation]
+) -> Result[InferenceStep, CheckError]:
+    span = equality.origin.inference_origin_span()
+    var origin = equality.parameter
+    var relation = equality.relation
+
+    match equality.expected:
+        CallVariable(id):
+            if origin.is_none():
+                origin = Some({ variable = id, actual = equality.actual })
+
+            relation = RequireEquality
+        _:
+            void
+
+    left ?= equality.expected.inference_head(slots, span)
+    right ?= equality.actual.inference_head(slots, span)
+    current = { equality | parameter = origin, relation = relation }
+
+    match left.inference_action(right):
+        SameInference:
+            Ok(CompleteEquality)
+        MergeInference(left_id, right_id):
+            left_id.link_inference_variables(right_id, current, relation, slots, addition, span)
+        BindInference(id, value):
+            position = match id:
+                InferenceVariableId.Underlying(position): position
+
+            match (
+                slots
+                    .get(position)
+                    .or_checker_invariant(span, InvalidInferenceVariable(position))
+            ):
+                Ok(slot):
+                    -- A literal variable accepts only a format of its kind; any
+                    -- other type is the mismatch its default would have met.
+                    accepted_binding: Bool = match slot.state:
+                        UnboundLiteralVariable(_, kind):
+                            match value:
+                                AcceptedType(value_type): kind.literal_accepts(value_type)
+                                _: False
+                        _:
+                            True
+
+                    if accepted_binding.not():
+                        current.inference_mismatch(relation, slots, addition)
+                    else:
+                        match id.inference_occurs(value, slots, span):
+                            Ok(occurs):
+
+                                if occurs:
+                                    match current.origin:
+                                        ReceiverOverlapConstraint(_): Ok(IncompatibleResult)
+                                        _: Err(call_error(span, InfiniteTypeArgument))
+                                else:
+                                    Ok(
+                                        UpdateInferenceSlots([
+                                            {
+                                                position = position,
+                                                slot = { slot | state = BoundVariable(value) }
+                                            }
+                                        ])
+                                    )
+                            Err(error):
+                                Err(error)
+                Err(error):
+                    Err(error)
+        CallableEquality(purity, parameters, others, result, other):
+            Ok(ExpandInferenceArguments(current, parameters.append(result), others.append(other)))
+        ListEquality(left_element, right_element) | ChannelEndEquality(_, left_element, right_element):
+            Ok(ExpandInferenceChild({ current | expected = left_element, actual = right_element }))
+        NominalEquality(_, left_arguments, right_arguments):
+            Ok(ExpandInferenceArguments(current, left_arguments, right_arguments))
+        TupleEquality(left_arguments, right_arguments):
+            Ok(ExpandInferenceArguments(current, left_arguments, right_arguments))
+        InferenceMismatch:
+            current.inference_mismatch(relation, slots, addition)
+
+
+private pure func inference_mismatch(
+    current: InferenceEquality,
+    relation: InferenceRelation,
+    slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation]
+) -> Result[InferenceStep, CheckError]:
+    match relation:
+        RequireEquality:
+            match current.origin:
+                LambdaConstraint(site):
+                    match current.lambda_constraint_error(slots, site):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+                ContextConstraint(site):
+                    match current.lambda_constraint_error(slots, site):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+                ResultConstraint(_):
+                    -- The enclosing expression/field owns this mismatch diagnostic.
+                    Ok(IncompatibleResult)
+                VariantConstraint(_) | RecordFieldConstraint(_) | ListElementConstraint(_):
+                    Ok(CompleteEquality)
+                ReceiverOverlapConstraint(_):
+                    Ok(IncompatibleResult)
+                ArgumentConstraint(_, _, _):
+                    match current.inference_conflict(slots, addition):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+        CollectArguments:
+            match current.origin:
+                ArgumentConstraint(call, occurrence, written):
+                    -- Reported now, not left to the complete call's check: a
+                    -- parameter that only the result holds, which this argument
+                    -- would have determined, never lets the call complete.
+                    match argument_mismatch_found(slots, call, occurrence, written):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+                _:
+                    Ok(CompleteEquality)
+
+
+-- A collected argument that is not its parameter's type, reported when found
+-- because a parameter only the result holds may keep the call from completing.
+private pure func argument_mismatch_found(
+    slots: List[InferenceSlot],
+    call: PendingCall,
+    occurrence: InferenceUse,
+    written: TypeRef
+) -> Result[CheckError, CheckError]:
+    span = occurrence.span
+
+    expected ?= written
+        .inference_type(call.signature.type_parameters, call.variable_start)
+        .publish_inference_type(slots, DiagnosticInference, span)
+
+    -- The whole argument, not the part of it where the two types clashed.
+    actual ?= occurrence.value_type.publish_inference_type(slots, DiagnosticInference, span)
+
+    Ok(call.argument_mismatch(expected, actual, span))
+
+
+-- Two unbound variables become one: the lower-ranked links to the other.
+-- Two literal variables merge only when they have the same kind, so `1 + 0.5`
+-- still fails.
+private pure func link_inference_variables(
+    left_id: InferenceVariableId,
+    right_id: InferenceVariableId,
+    current: InferenceEquality,
+    relation: InferenceRelation,
+    slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation],
+    span: Span
+) -> Result[InferenceStep, CheckError]:
+    left_position = match left_id:
+        InferenceVariableId.Underlying(left_position): left_position
+
+    right_position = match right_id:
+        InferenceVariableId.Underlying(right_position): right_position
+
+    left_slot ?= slots
+        .get(left_position)
+        .or_checker_invariant(span, InvalidInferenceVariable(left_position))
+
+    right_slot ?= slots
+        .get(right_position)
+        .or_checker_invariant(span, InvalidInferenceVariable(right_position))
+
+    left_rank ?= left_slot.state.inference_rank(span)
+    right_rank ?= right_slot.state.inference_rank(span)
+
+    mismatched_literals: Bool = match left_slot.state:
+        UnboundLiteralVariable(_, left_kind):
+            match right_slot.state:
+                UnboundLiteralVariable(_, right_kind): left_kind != right_kind
+                _: False
+        _:
+            False
+
+    if mismatched_literals:
+        current.inference_mismatch(relation, slots, addition)
+    else:
+        -- The root keeps a literal's constraint from either side.
+        literal: Option[LiteralKind] = match left_slot.state:
+            UnboundLiteralVariable(_, kind):
+                Some(kind)
+            _:
+                match right_slot.state:
+                    UnboundLiteralVariable(_, kind): Some(kind)
+                    _: None
+
+        -- Union by rank bounds chains without repeatedly rewriting old terms. The
+        -- root is rewritten only when it gains a rank or a literal constraint.
+        left_roots = left_rank >= right_rank
+
+        linked: InferenceSlotUpdate = if left_roots:
+            { position = right_position, slot = { right_slot | state = LinkedVariable(left_id) } }
+        else:
+            { position = left_position, slot = { left_slot | state = LinkedVariable(right_id) } }
+
+        if (left_rank == right_rank).or(literal.is_some()):
+            root_rank = if left_rank == right_rank:
+                left_rank + 1
+            else if left_roots:
+                left_rank
+            else:
+                right_rank
+
+            root_state: InferenceVariableState = match literal:
+                Some(kind): UnboundLiteralVariable(root_rank, kind)
+                None: UnboundVariable(root_rank)
+
+            root: InferenceSlotUpdate = if left_roots:
+                { position = left_position, slot = { left_slot | state = root_state } }
+            else:
+                { position = right_position, slot = { right_slot | state = root_state } }
+
+            Ok(UpdateInferenceSlots([linked, root]))
+        else:
+            Ok(UpdateInferenceSlots([linked]))
+
+
+-- The state of each kind of literal that nothing constrained, built once.
+private INTEGER_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
+    AcceptedType(IntegerLiteralKind.literal_default())
+)
+
+
+private FLOAT_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
+    AcceptedType(FloatLiteralKind.literal_default())
+)
+
+
+-- The state of a literal of `kind` that nothing constrained.
+private pure func defaulted_literal(kind: LiteralKind) -> InferenceVariableState:
+    match kind:
+        IntegerLiteralKind: INTEGER_LITERAL_DEFAULT
+        FloatLiteralKind: FLOAT_LITERAL_DEFAULT
+
+
+-- Every unbound literal variable that `terms` reach takes its kind's default:
+-- the type of a literal that nothing constrained by the time the call,
+-- variant, record or list it fills finishes.
+pure func default_literals(
+    terms: List[InferenceType],
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[List[InferenceSlot], CheckError]:
+    var current = slots
+    var failure: Option[CheckError] = None
+
+    for term in terms:
+        step: Result[List[InferenceSlot], CheckError] = match term.inference_head(current, span):
+            Err(error):
+                Err(error)
+            Ok(CallVariable(id)):
+                position = match id:
+                    InferenceVariableId.Underlying(position): position
+
+                match current.get(position):
+                    Some(slot):
+                        match slot.state:
+                            UnboundLiteralVariable(_, kind):
+                                Ok(
+                                    current.set(
+                                        position,
+                                        { slot | state = kind.defaulted_literal() }
+                                    )
+                                )
+                            _:
+                                Ok(current)
+                    None:
+                        Err(checker_invariant(span, InvalidInferenceVariable(position)))
+            Ok(AcceptedType(_)):
+                Ok(current)
+            Ok(InferredCallable(_, parameters, result)):
+                parameters
+                    .append(result)
+                    .default_literals(current, span)
+            Ok(InferredList(element) | InferredChannelEnd(_, element)):
+                [element].default_literals(current, span)
+            Ok(InferredTuple(elements)):
+                elements.default_literals(current, span)
+            Ok(InferredNominal(_, arguments)):
+                arguments.default_literals(current, span)
+
+        match step:
+            Ok(updated):
+                current = updated
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(current)
+
+
+-- The defaults for a finished call's own variables.
+pure func default_call_literals(
+    call: PendingCall,
+    slots: List[InferenceSlot]
+) -> Result[List[InferenceSlot], CheckError]:
+    var variables: List[InferenceType] = []
+
+    for parameter in call.signature.type_parameters:
+        variables = variables.append(
+            CallVariable(
+                InferenceVariableId.Underlying(
+                    call.variable_start + parameter.parameter_position()
+                )
+            )
+        )
+
+    variables.default_literals(slots, call.span)
+
+
+-- Once inference stops making progress, every unbound literal variable takes
+-- its kind's default; None when there is none, so that the caller knows it is
+-- stuck.
+pure func default_every_literal(slots: List[InferenceSlot]) -> Option[List[InferenceSlot]]:
+    var current = slots
+    var changed: Bool = False
+    var position = 0
+
+    for slot in slots:
+        match slot.state:
+            UnboundLiteralVariable(_, kind):
+                current = current.set(position, { slot | state = kind.defaulted_literal() })
+                changed = True
+            _:
+                void
+
+        position = position + 1
+
+    if changed:
+        Some(current)
+    else:
+        None
+
+
+pure func inference_child(
+    equality: InferenceEquality,
+    left_arguments: List[InferenceType],
+    right_arguments: List[InferenceType],
+    position: Int
+) -> Result[InferenceEquality, CheckError]:
+    span = equality.origin.inference_origin_span()
+
+    left ?= left_arguments
+        .get(position)
+        .or_checker_invariant(span, InvalidInferenceWorklist)
+
+    right ?= right_arguments
+        .get(position)
+        .or_checker_invariant(span, InvalidInferenceWorklist)
+
+    Ok({ equality | expected = left, actual = right })
+
+
+pure func call_argument_constraint(
+    call: PendingCall,
+    actual: List[InferenceUse],
+    position: Int
+) -> Result[InferenceEquality, CheckError]:
+    value ?= actual
+        .get(position)
+        .or_checker_invariant(call.span, MissingGenericParameter(position))
+
+    written ?= call.signature.parameters
+        .get(position)
+        .or_checker_invariant(call.span, MissingGenericParameter(position))
+
+    Ok({
+        expected = written.value_type.inference_type(
+            call.signature.type_parameters,
+            call.variable_start
+        ),
+        actual = value.value_type,
+        origin = ArgumentConstraint(call, value, written.value_type),
+        relation = CollectArguments,
+        parameter = None
+    })
+
+
+-- Publish solved arguments only; pure-result and argument checks
+-- stay together in validate_complete_arguments after child-first freeze.
+pure func publish_pending_call(
+    call: PendingCall,
+    operands: List[CheckedCallOperand],
+    slots: List[InferenceSlot],
+    traits: TraitAvailability,
+    assumptions: List[TraitRequirement]
+) -> Result[CheckedCall, CheckError]:
+    types ?= call.signature.type_parameters.translated_list(
+        pure func(parameter: TypeParameterId) -> Result[TypeRef, CheckError]:
+            inference_type(
+                ParameterType(parameter),
+                call.signature.type_parameters,
+                call.variable_start
+            ).publish_inference_type(slots, CompleteInference, call.span)
+    )
+
+    _: Void ?= match call.target:
+        PendingDeclared(_) | PendingRuntime(_):
+            traits.prove_requirements(call.signature, types, assumptions, call.span)
+        PendingMethod(_) | PendingParameter(_) | PendingStored(_) | PendingServiceStart(_) | PendingServiceHold(_):
+            Ok(void)
+
+    target: CallTarget ?= match call.target:
+        PendingRuntime(operation):
+            match operation:
+                ListAppend(element):
+                    element
+                        .admit_call_type(call, slots, call.span)
+                        .map(pure func(concrete): RuntimeFunction(ListAppend(concrete)))
+                ListSet(element):
+                    element
+                        .admit_call_type(call, slots, call.span)
+                        .map(pure func(concrete): RuntimeFunction(ListSet(concrete)))
+                ListConcat(element):
+                    element
+                        .admit_call_type(call, slots, call.span)
+                        .map(pure func(concrete): RuntimeFunction(ListConcat(concrete)))
+                _:
+                    Ok(RuntimeFunction(operation))
+        PendingMethod(method):
+            match types:
+                [receiver]:
+                    traits
+                        .accept_method_call(method, receiver, assumptions, call.span)
+                        .map(pure func(accepted): TraitMethod(accepted))
+                _:
+                    Err(checker_invariant(call.span, InvalidFunctionContract))
+        PendingDeclared(function):
+            Ok(UserFunction(function, types))
+        PendingParameter(parameter):
+            Ok(CallableParameter(parameter))
+        PendingStored(callee):
+            Ok(ValueCall(callee))
+        PendingServiceStart(service_start):
+            Ok(StartService(service_start))
+        PendingServiceHold(service_hold):
+            Ok(ServiceHold(service_hold))
+
+    Ok({ target = target, operands = operands, span = call.span })
+
+
+-- Different concrete constructors are the unifier's immediate mismatch rule.
+private pure func disjoint_heads(left: TypeRef, right: TypeRef) -> Bool:
+    match left.type_head():
+        None:
+            False
+        Some(left_head):
+            match right.type_head():
+                None: False
+                Some(right_head): left_head != right_head
+
+
+private pure func solve_overlap(
+    equality: InferenceEquality,
+    slots: List[InferenceSlot]
+) -> Result[Option[List[InferenceSlot]], CheckError]:
+    -- Receiver overlap reports no argument conflicts, so it needs no addition.
+    step ?= equality.inspect_inference_equality(slots, None)
+
+    match step:
+        IncompatibleResult:
+            Ok(None)
+        CompleteEquality:
+            Ok(Some(slots))
+        UpdateInferenceSlots(updates):
+            var updated_slots = slots
+
+            for update in updates:
+                updated_slots = updated_slots.set(update.position, update.slot)
+
+            Ok(Some(updated_slots))
+        ExpandInferenceChild(child):
+            child.solve_overlap(slots)
+        ExpandInferenceArguments(parent, left_arguments, right_arguments):
+            parent.solve_overlap_arguments(left_arguments, right_arguments, 0, slots)
+
+
+private pure func solve_overlap_arguments(
+    parent: InferenceEquality,
+    left: List[InferenceType],
+    right: List[InferenceType],
+    position: Int,
+    slots: List[InferenceSlot]
+) -> Result[Option[List[InferenceSlot]], CheckError]:
+    if position == left.length():
+        Ok(Some(slots))
+    else:
+        match parent.inference_child(left, right, position):
+            Err(invariant):
+                Err(invariant)
+            Ok(child):
+                match child.solve_overlap(slots):
+                    Err(invariant):
+                        Err(invariant)
+                    Ok(None):
+                        Ok(None)
+                    Ok(Some(next_slots)):
+                        parent.solve_overlap_arguments(left, right, position + 1, next_slots)
+
+
+-- One unbound slot per declared parameter, numbered after `slots`.
+private pure func with_flexible_parameters(
+    slots: List[InferenceSlot],
+    parameters: List[TypeParameterId],
+    span: Span
+) -> List[InferenceSlot]:
+    var flexible = slots
+
+    for declared_parameter in parameters:
+        flexible = flexible.append({
+            origin = TypeParameterSlot(declared_parameter),
+            call_span = span,
+            first_argument = None,
+            state = UnboundVariable(0)
+        })
+
+    flexible
+
+
+-- The solution of `slots`' unbound variables and of `declared`'s own
+-- parameters, numbered after them, that makes `declared` equal to `actual`, if
+-- one does: a trial that no caller keeps.
+private pure func admitting(
+    declared: TypeRef,
+    declared_parameters: List[TypeParameterId],
+    actual: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[List[InferenceSlot]], CheckError]:
+    equality: InferenceEquality = {
+        expected = declared.inference_type(declared_parameters, slots.length()),
+        actual = actual,
+        origin = ReceiverOverlapConstraint(span),
+        relation = RequireEquality,
+        parameter = None
+    }
+
+    equality.solve_overlap(slots.with_flexible_parameters(declared_parameters, span))
+
+
+-- Whether some solution of `slots`' unbound variables and of `declared`'s own
+-- parameters makes `declared` equal to `actual`.
+private pure func admits(
+    declared: TypeRef,
+    declared_parameters: List[TypeParameterId],
+    actual: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    unified ?= declared.admitting(declared_parameters, actual, slots, span)
+    Ok(unified.is_some())
+
+
+-- Both declarations' parameters are flexible in separate variable ranges.
+pure func types_overlap(
+    left: TypeRef,
+    left_parameters: List[TypeParameterId],
+    right: TypeRef,
+    right_parameters: List[TypeParameterId],
+    span: Span
+) -> Result[Bool, CheckError]:
+    -- With no flexible parameters the solver compares accepted types directly.
+    if (
+        left_parameters
+            .is_empty()
+            .and(right_parameters.is_empty())
+    ):
+        Ok(left == right)
+    else if left.disjoint_heads(right):
+        Ok(False)
+    else:
+        -- The right side's variables number from 0, as its slots start empty.
+        left.admits(
+            left_parameters,
+            right.inference_type(right_parameters, 0),
+            with_flexible_parameters([], right_parameters, span),
+            span
+        )
+
+
+-- Whether a receiver of type `actual`, as far as it is known, can still have
+-- the head of `declared`'s first parameter. An unsolved receiver and a bare
+-- generic parameter always can. Comparing heads needs no inference work, so
+-- the common call that reaches one function pays almost nothing for it; a
+-- receiver that differs only in its type arguments is the argument's mismatch,
+-- reported when the call is solved.
+pure func receiver_can_fit(
+    declared: FunctionSignature,
+    actual: InferenceType,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    resolved ?= actual.inference_head(slots, span)
+    declared_head = declared.receiver_head()
+
+    match declared_head:
+        None:
+            Ok(True)
+        Some(head):
+            match resolved:
+                CallVariable(_): Ok(True)
+                AcceptedType(value): Ok(value.type_head() == declared_head)
+                InferredList(_): Ok(head == ListHead)
+                InferredChannelEnd(direction, _): Ok(head == ChannelEndHead(direction))
+                InferredNominal(aggregate, _): Ok(aggregate.aggregate_head() == head)
+                InferredTuple(_) | InferredCallable(_, _, _): Ok(False)
+
+
+-- What a receiver call that no candidate fits reports. A provider is a module
+-- that offers a function of the callee's name, not already a candidate, whose
+-- first parameter has the receiver's head and could take the receiver, so that
+-- the module's methods import of that head would bring it into scope. Functions
+-- are numbered module by module, and a module offers one function per name, so
+-- providers follow module order and each appears once. `available` lists the
+-- receiver's own in-scope method names (matching its head and admitting the
+-- receiver) for rendering when no import or keyword suggestion applies.
+pure func missing_method(
+    context: ResolutionContext,
+    callee: WrittenName,
+    candidates: List[ReceiverFunction],
+    actual: InferenceUse,
+    slots: List[InferenceSlot]
+) -> Result[MissingMethod, CheckError]:
+    sites ?= candidates.method_sites(context.signatures, callee.span)
+    receiver ?= actual.value_type.publish_inference_type(slots, DiagnosticInference, actual.span)
+    var providers: List[ModuleId] = []
+    var private_providers: List[ModuleId] = []
+    var available: List[NameId] = []
+    var failure: Option[CheckError] = None
+    head = receiver.type_head()
+
+    if head.is_some():
+        for function in context.signatures:
+            module = function.declaration.module
+
+            -- Whether `module` declares this function under the name, public or
+            -- not; a private one is a provider only where it may be imported.
+            declared = match context.namespace.offered_value(module, callee.id, True):
+                Ok(OfferedFunction(id)): id == function.id
+                _: False
+
+            if (
+                declared
+                    .and(function.signature.receiver_head() == head)
+                    .and(context.usable_here(function))
+                    .and(
+                        candidates
+                            .listed_function(function.id)
+                            .not()
+                    )
+            ):
+                match function.signature.parameters.get(0):
+                    Some(parameter):
+                        match parameter.value_type.admits(
+                            function.signature.type_parameters,
+                            actual.value_type,
+                            slots,
+                            actual.span
+                        ):
+                            Err(invariant):
+                                failure = Some(invariant)
+                            Ok(True):
+                                match function.declaration.visibility:
+                                    Public:
+                                        providers = providers.append(module)
+                                    Private(_):
+                                        match context.namespace.may_use_private(
+                                            context.module,
+                                            module
+                                        ):
+                                            Some(True):
+                                                private_providers = private_providers.append(module)
+                                            Some(False):
+                                                void
+                                            None:
+                                                failure = Some(
+                                                    checker_invariant(
+                                                        callee.span,
+                                                        UnknownModuleRole(module)
+                                                    )
+                                                )
+                            Ok(False):
+                                void
+                    None:
+                        void
+
+            if failure.is_some():
+                break
+
+        if failure.is_none():
+            for (method_name, lookup) in context.receiver_scope.names.entries():
+                match lookup:
+                    VisibleFunctions(rows):
+                        for candidate in rows:
+                            match accepted_function(actual.span, candidate.id, context.signatures):
+                                Err(invariant):
+                                    failure = Some(invariant)
+                                    break
+                                Ok(accepted):
+                                    if (accepted.signature.receiver_head() == head).and(
+                                        context.usable_here(accepted)
+                                    ):
+                                        match accepted.signature.parameters.get(0):
+                                            Some(parameter):
+                                                match parameter.value_type.admits(
+                                                    accepted.signature.type_parameters,
+                                                    actual.value_type,
+                                                    slots,
+                                                    actual.span
+                                                ):
+                                                    Err(invariant):
+                                                        failure = Some(invariant)
+                                                        break
+                                                    Ok(True):
+                                                        available = available.append(method_name)
+                                                        break
+                                                    Ok(False):
+                                                        void
+                                            None:
+                                                void
+                    -- Trait methods (such as operators and derived `Equatable`) are
+                    -- omitted so the note stays focused on the receiver's methods.
+                    VisibleMethod(_):
+                        void
+
+                if failure.is_some():
+                    break
+
+    match failure:
+        Some(invariant):
+            Err(invariant)
+        None:
+            Ok({
+                name = callee.id,
+                receiver = receiver,
+                candidates = sites,
+                providers = providers,
+                private_providers = private_providers,
+                available = available
+            })
+
+
+-- The one candidate whose receiver the receiver's type, as far as it is known,
+-- can still fit. Its unsolved variables stay open, as `values.map(f)`'s element
+-- type is before `f`'s body is checked; the caller's type parameters stay rigid.
+-- Declaration validation admits no two candidates that one complete type fits,
+-- so several survivors mean the receiver is not yet known well enough.
+pure func choose_receiver(
+    callee: WrittenName,
+    candidates: List[ReceiverFunction],
+    actual: InferenceUse,
+    slots: List[InferenceSlot],
+    context: ResolutionContext
+) -> Result[ReceiverFunction, CheckError]:
+    signatures = context.signatures
+    var compatible: List[ReceiverFunction] = []
+    var failure: Option[CheckError] = None
+
+    for candidate in candidates:
+        match accepted_function(callee.span, candidate.id, signatures):
+            Err(error):
+                failure = Some(error)
+            Ok(accepted):
+                match accepted.signature.parameters.get(0):
+                    None:
+                        void
+                    Some(receiver_parameter):
+                        match receiver_parameter.value_type.admits(
+                            accepted.signature.type_parameters,
+                            actual.value_type,
+                            slots,
+                            actual.span
+                        ):
+                            Err(invariant): failure = Some(invariant)
+                            Ok(False): void
+                            Ok(True): compatible = compatible.append(candidate)
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(invariant):
+            Err(invariant)
+        None:
+            match compatible:
+                []:
+                    match context.missing_method(callee, candidates, actual, slots):
+                        Ok(missing): Err(method_error(callee.span, NoApplicableMethod(missing)))
+                        Err(invariant): Err(invariant)
+                [selected]:
+                    Ok(selected)
+                _:
+                    match compatible.method_sites(signatures, callee.span):
+                        Err(error):
+                            Err(error)
+                        Ok(sites):
+                            Err(
+                                method_error(
+                                    callee.span,
+                                    MethodReceiverNeedsType(callee.id, sites)
+                                )
+                            )
+
+
+-- The trial solution under which `signature`'s receiver parameter admits a
+-- receiver of type `actual`, as far as it is known: the one `admits` discards
+-- when `choose_receiver` keeps a candidate.
+private pure func receiver_trial(
+    signature: FunctionSignature,
+    actual: InferenceUse,
+    slots: List[InferenceSlot]
+) -> Result[Option[List[InferenceSlot]], CheckError]:
+    match signature.parameters.get(0):
+        Some(receiver_parameter):
+            receiver_parameter.value_type.admitting(
+                signature.type_parameters,
+                actual.value_type,
+                slots,
+                actual.span
+            )
+        None:
+            Ok(None)
+
+
+-- Whether `signature`'s bounds can still hold under `trial`, in which its type
+-- parameters are the variables from `first`. A bound on an argument the trial
+-- solves is proved as a call proves it; one on an unsolved argument could
+-- still hold.
+private pure func bounds_can_hold(
+    signature: FunctionSignature,
+    trial: List[InferenceSlot],
+    first: Int,
+    traits: TraitAvailability,
+    assumptions: List[TraitRequirement],
+    span: Span
+) -> Result[Bool, CheckError]:
+    parameters = signature.type_parameters
+
+    variables: List[InferenceType] = parameters.map(
+        pure func(parameter): ParameterType(parameter).inference_type(parameters, first)
+    )
+
+    arguments: List[TypeRef] ?= variables.translated_list(
+        pure func(variable): variable.publish_inference_type(trial, DiagnosticInference, span)
+    )
+
+    solved: List[Bool] ?= variables.translated_list(
+        pure func(variable): variable.inference_complete(trial, span)
+    )
+
+    known = signature.requirements.filter(pure func(bound: TraitRequirement) -> Bool:
+        solved
+            .get(bound.parameter.parameter_position())
+            .get_or(False)
+    )
+
+    traits
+        .prove_requirements({ signature | requirements = known }, arguments, assumptions, span)
+        .accepts()
+
+
+-- Whether a check accepted. A rejection is False; a fault in checking itself
+-- is no answer, so it passes through.
+private pure func accepts(checked: Result[t, CheckError]) -> Result[Bool, CheckError]:
+    match checked:
+        Ok(_):
+            Ok(True)
+        Err(error):
+            match error.kind:
+                InternalInvariant(_): Err(error)
+                _: Ok(False)
+
+
+-- Filters direct impure builtins whose required ambient permissions are
+-- unavailable in `scope`, while keeping impure helper functions offered.
+private pure func scope_allows_function(
+    scope: CompletionPermissionScope,
+    accepted: AcceptedFunction
+) -> Bool:
+    match accepted.body:
+        BuiltinBody(operation, _):
+            match operation.runtime_effect():
+                PureEffect | ImpureEffect(LentResource | RuntimeFault | RuntimeScheduler):
+                    True
+                ImpureEffect(Requires(required)):
+                    match scope:
+                        UnscopedCompletionScope(True): required == EMPTY_PERMISSIONS
+                        AllowCompletionScope(active): required.is_subset_permissions(active)
+                        _: True
+        _:
+            True
+
+
+-- What may follow the dot after a receiver of type `actual`, each by the rule
+-- checking accepts it with:
+-- - a record's fields;
+-- - each name of the receiver scope with a function that `choose_receiver`
+--   could choose for the receiver, without the name, and whose bounds can hold;
+-- - each visible trait method whose call `accept_method_call` accepts.
+-- A pure caller is offered no impure call, which `validate_purity` rejects.
+-- The receiver's lambdas are checked first, so its type is complete unless
+-- nothing fixes it yet; then whether a call is accepted depends on the part
+-- not known, and none is offered.
+pure func receiver_members(
+    context: ResolutionContext,
+    actual: InferenceUse,
+    slots: List[InferenceSlot],
+    assumptions: List[TraitRequirement]
+) -> Result[ReceiverMembers, CheckError]:
+    span = actual.span
+    complete ?= actual.value_type.inference_complete(slots, span)
+    receiver ?= actual.value_type.publish_inference_type(slots, DiagnosticInference, span)
+
+    fields ?= match receiver:
+        NominalType(RecordAggregate(id), _):
+            context.records
+                .get(id.record_number())
+                .or_checker_invariant(span, InvalidRecordDeclaration(id))
+                .map(pure func(declaration) -> List[NameId]:
+                    declaration.fields.map(pure func(field) -> NameId:
+                        field.name.id
+                    )
+                )
+        _:
+            Ok([])
+
+    var calls: List[NameId] = []
+    var failure: Option[CheckError] = None
+
+    call_candidates: List[(NameId, ReceiverLookup)] = if complete:
+        context.receiver_scope.names.entries()
+    else:
+        []
+
+    for (name, lookup) in call_candidates:
+        offered: Result[Bool, CheckError] = match lookup:
+            VisibleFunctions(candidates):
+                var fits: Result[Bool, CheckError] = Ok(False)
+
+                for candidate in candidates:
+                    fits = match accepted_function(span, candidate.id, context.signatures):
+                        Err(error):
+                            Err(error)
+                        Ok(accepted):
+                            match accepted.signature.receiver_trial(actual, slots):
+                                Ok(Some(trial)):
+                                    if or(
+                                        context.caller.calls_impure_from_pure(accepted.signature),
+                                        not(
+                                            context.completion_scope
+                                                .scope_allows_function(accepted)
+                                                .and(context.usable_here(accepted))
+                                        )
+                                    ):
+                                        Ok(False)
+                                    else:
+                                        accepted.signature.bounds_can_hold(
+                                            trial,
+                                            slots.length(),
+                                            context.traits,
+                                            assumptions,
+                                            span
+                                        )
+                                Ok(None):
+                                    Ok(False)
+                                Err(error):
+                                    Err(error)
+
+                    match fits:
+                        Ok(False): void
+                        _: break
+
+                fits
+            VisibleMethod(method):
+                match method_id_contract(span, method, context.traits.accepted_traits()):
+                    Ok(contract):
+                        if context.caller.calls_impure_from_pure(contract.signature):
+                            Ok(False)
+                        else:
+                            context.traits
+                                .accept_method_call(method, receiver, assumptions, span)
+                                .accepts()
+                    Err(error):
+                        Err(error)
+
+        match offered:
+            Ok(True): calls = calls.append(name)
+            Ok(False): void
+            Err(error): failure = Some(error)
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ fields = fields, calls = calls })
+
+
+-- The receiver function the receiver's type chose: its call contract, and the
+-- use of the callee's name, which resolves only now.
+record SelectedReceiver {
+    contract: FunctionContract,
+    use: NameUse
+}
+
+
+pure func select_receiver_contract(
+    application: ReceiverApplication,
+    candidates: List[ReceiverFunction],
+    actual: InferenceUse,
+    slots: List[InferenceSlot],
+    context: ResolutionContext
+) -> Result[SelectedReceiver, CheckError]:
+    selected ?= application.callee.choose_receiver(candidates, actual, slots, context)
+
+    contract ?= context.caller.function_contract(
+        application.callee,
+        True,
+        application.arguments,
+        selected.id,
+        context.signatures
+    )
+
+    Ok({ contract = contract, use = application.callee.name_use(FunctionReferent(selected.id)) })
+
+
+private pure func lambda_constraint_error(
+    equality: InferenceEquality,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[CheckError, CheckError]:
+    -- Diagnostic, not complete: a parameter that only the call's result holds is
+    -- still unsolved, and the mismatch is the error to report, not that.
+    expected ?= equality.expected.publish_inference_type(slots, DiagnosticInference, span)
+    actual ?= equality.actual.publish_inference_type(slots, DiagnosticInference, span)
+
+    Ok(
+        value_error(
+            span,
+            ExpressionTypeMismatch({
+                expected = expected,
+                actual = { value_type = actual, span = span },
+                expected_site = SourceAnnotation(span)
+            })
+        )
+    )
