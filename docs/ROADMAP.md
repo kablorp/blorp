@@ -26,9 +26,9 @@ lasting architectural choices in [`DECISIONS.md`](DECISIONS.md).
   whole-value bindings while destructuring, and record patterns by field name.
 - **Text and binary types:** `Char` type (literals/patterns already reserved in
   grammar) and Erlang-style `Bytes` binary pattern matching.
-- **Compile-time bounds and numeric performance:** Checked range/tensor size
-  types (`..#N`), `Float32` SIMD reductions (`sum`/`dot`), and hoisting
-  copy-on-write sharing checks out of tight loops.
+- **Compile-time bounds and numeric performance:** Checked range types
+  (`..#N`), `Float32` SIMD reductions (`sum`/`dot`), and hoisting copy-on-write
+  sharing checks out of tight loops.
 - **Error-collecting propagation:** Optional form of `?=` that accumulates
   multiple errors, plus deciding where `?=` may appear inside expressions.
 
