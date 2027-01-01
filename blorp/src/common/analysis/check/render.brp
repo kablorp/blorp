@@ -2278,108 +2278,120 @@ private pure func task_api_help(name: NameId, fallback: String, names: NameTable
         _: fallback
 
 
--- Arity wording teaches the direct versus receiver-call form when the callee is
--- nullary. A receiver call to a one-parameter callee passed it an argument the
--- receiver already supplies, so it takes the parameters path below.
 private pure func render_arity_mismatch(
     span: Span,
     arity: errors.ArityMismatch,
     context: RenderContext
 ) -> Diagnostic:
     if arity.expected == 0:
-        if arity.receiver_call:
-            match context.parsed.names.name_spelling(arity.callee):
-                Some(name):
-                    rendered(
-                        span,
-                        "function takes no arguments",
-                        "call ${name}() directly, or choose a function with one parameter"
-                    )
-                None:
-                    render_fault(span, errors.InvalidCallName(arity.callee))
-        else:
-            rendered(
-                span,
-                "function takes no arguments",
-                "remove the argument and call the function with ()"
-            )
-    else if (arity.expected == 1).and(arity.receiver_call.not()):
-        rendered(
-            span,
-            "function requires one argument",
-            "pass one expression of the declared parameter type"
-        )
+        match arity.form:
+            errors.ReceiverCall:
+                match context.parsed.names.name_spelling(arity.callee):
+                    Some(name):
+                        rendered(
+                            span,
+                            "function takes no arguments",
+                            "call ${name}() directly, or choose a function with one parameter"
+                        )
+                    None:
+                        render_fault(span, errors.InvalidCallName(arity.callee))
+            errors.DirectCall | errors.QualifiedCall(_):
+                rendered(
+                    span,
+                    "function takes no arguments",
+                    "remove the argument and call the function with ()"
+                )
     else:
         match arity.parameters_help(context, span):
             Ok(help): rendered(span, "argument count does not match the function parameters", help)
             Err(fault): fault
 
 
--- The help for a wrong count of two or more, or for a receiver call to one: the
--- callee's declared parameters, and how to write the call. A callee with no
--- declared parameter names keeps the general help.
 private pure func parameters_help(
     arity: errors.ArityMismatch,
     context: RenderContext,
     span: Span
 ) -> Result[String, Diagnostic]:
+    callee ?= arity.callee.parsed_spelling(context.parsed.names, span)
+
     match arity.target:
-        check.DeclaredTarget(function): function.declared_parameters_help(arity, context, span)
-        _: Ok(GENERAL_ARITY_HELP)
+        check.DeclaredTarget(function):
+            function.declared_parameters_help(arity, callee, context, span)
+        _:
+            Ok(arity.counted_help(callee))
 
 
-private GENERAL_ARITY_HELP: String = "pass one expression for each declared parameter; UFCS supplies the receiver first"
+private pure func counted_help(arity: errors.ArityMismatch, callee: String) -> String:
+    noun = if arity.expected == 1:
+        "argument"
+    else:
+        "arguments"
+
+    counted = "${callee} takes ${arity.expected} ${noun}"
+
+    match arity.form:
+        errors.ReceiverCall:
+            "${counted}; UFCS supplies the first, so pass one expression for each of the rest"
+        errors.DirectCall | errors.QualifiedCall(_):
+            "${counted}; pass one expression for each"
 
 
--- Relies on at least two parameters, or one that a receiver call supplies,
--- which `render_arity_mismatch` guarantees by handling the other callees first.
--- A `_` parameter has no name to show, and no real name is `_`, so such a
--- callee keeps the general help.
+-- A `_` parameter has no name to show, so such a callee states its count.
 private pure func declared_parameters_help(
     function: FunctionId,
     arity: errors.ArityMismatch,
+    callee: String,
     context: RenderContext,
     span: Span
 ) -> Result[String, Diagnostic]:
     names ?= function.parameter_names(context, span)
-    callee ?= arity.callee.parsed_spelling(context.parsed.names, span)
 
     if names.any_match(pure func(name): name == DISCARDED_PARAMETER):
-        Ok(GENERAL_ARITY_HELP)
+        Ok(arity.counted_help(callee))
     else:
-        Ok(arity.write_call(callee, names))
+        match arity.form:
+            errors.ReceiverCall:
+                Ok(receiver_call_help(callee, names))
+            errors.DirectCall:
+                Ok(direct_call_help(callee, callee, names))
+            errors.QualifiedCall(qualifier):
+                qualifier
+                    .parsed_spelling(context.parsed.names, span)
+                    .map(pure func(module): direct_call_help(callee, "${module}.${callee}", names))
 
 
 private DISCARDED_PARAMETER: String = "_"
 
 
--- `names` is not empty. Only a receiver call reaches it with one name, which
--- the receiver already supplies, so the caller either drops the argument or
--- meant a function with more parameters, as `all_match` is to `all`.
-private pure func write_call(
-    arity: errors.ArityMismatch,
-    callee: String,
-    names: List[String]
-) -> String:
+-- `written` includes any module alias.
+private pure func direct_call_help(callee: String, written: String, names: List[String]) -> String:
+    "${callee} takes ${names.listed_names()}; write ${written}(${names.join(", ")})"
+
+
+private pure func receiver_call_help(callee: String, names: List[String]) -> String:
     match names:
         [only]:
             "${callee} takes ${only}; UFCS supplies ${only}, so write ${only}.${callee}(), or choose a function with more parameters"
         _:
+            supplied = names
+                .take(1)
+                .join("")
+
+            rest = names
+                .drop(1)
+                .join(", ")
+
+            "${callee} takes ${names.listed_names()}; UFCS supplies ${supplied}, so write ${supplied}.${callee}(${rest})"
+
+
+-- `names` is not empty: a nullary callee is answered first.
+private pure func listed_names(names: List[String]) -> String:
+    match names:
+        [only]:
+            only
+        _:
             last = names.length() - 1
-            listed = "${names.take(last).join(", ")} and ${names.drop(last).join("")}"
-
-            if arity.receiver_call:
-                supplied = names
-                    .take(1)
-                    .join("")
-
-                rest = names
-                    .drop(1)
-                    .join(", ")
-
-                "${callee} takes ${listed}; UFCS supplies ${supplied}, so write ${supplied}.${callee}(${rest})"
-            else:
-                "${callee} takes ${listed}; write ${callee}(${names.join(", ")})"
+            "${names.take(last).join(", ")} and ${names.drop(last).join("")}"
 
 
 private pure func parameter_names(
