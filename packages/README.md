@@ -5,11 +5,11 @@ content-addressed `.blorpkg` archives rather than bundled into the `blorp`
 binary. A project can import them only when declared under `[dependencies]` in
 its `blorp.toml`.
 
-| Package | Version | License | Required `restrict_to` | Release tag |
+| Package | Version | License | Full permissions | Release tag |
 | --- | --- | --- | --- | --- |
 | [`postgres`](postgres/README.md) | `0.0.1` | MIT | `Network(network/tcp.connection)`, `Certificates(certificates.system_trust)`, `Clock(time.elapsed, time.now, time.sleep)`, `Random(random.random_bytes)` | [`postgres-v0.0.1`](https://github.com/kablorp/blorp/releases/tag/postgres-v0.0.1) |
-| [`routing`](routing/README.md) | `0.0.1` | MIT | `[]` (pure) | [`routing-v0.0.1`](https://github.com/kablorp/blorp/releases/tag/routing-v0.0.1) |
-| [`yaml`](yaml/README.md) | `0.0.1` | MIT | `[]` (pure) | [`yaml-v0.0.1`](https://github.com/kablorp/blorp/releases/tag/yaml-v0.0.1) |
+| [`routing`](routing/README.md) | `0.0.1` | MIT | None (pure) | [`routing-v0.0.1`](https://github.com/kablorp/blorp/releases/tag/routing-v0.0.1) |
+| [`yaml`](yaml/README.md) | `0.0.1` | MIT | None (pure) | [`yaml-v0.0.1`](https://github.com/kablorp/blorp/releases/tag/yaml-v0.0.1) |
 
 ## Quick install snippets (`blorp.toml`)
 
