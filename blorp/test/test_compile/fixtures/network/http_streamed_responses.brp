@@ -1,0 +1,843 @@
+-- The e2e program for sending a response in parts, over loopback: `respond_streamed` and
+-- `send_part` under `serve_http_streamed`. Clients of its own, in turn, print the raw bytes
+-- each connection gave them, without the date, each line end as ` | ` and the connection's
+-- end as `<end>`. A writer prints when it runs, and `on_rejection` when it is called, before
+-- the line of the client that asked.
+--
+-- A request's path chooses how its handler answers (`answer`). How long a client may take is
+-- in `http_exchange_cases.brp`, on a clock the test moves; here it is only whether the
+-- settings reach it.
+import:
+    bytes: Bytes, from_list, to_bytes, to_text
+    console/output: print
+    files/read: read_chunk, reader
+    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+    files/write: write_text
+    first: First(Finished, Timeout), cancelled
+    list: List methods, repeat
+    network/http:
+        CREATED,
+        DEFAULT_LIMITS,
+        NOT_FOUND,
+        NOT_MODIFIED,
+        NO_CONTENT,
+        OK,
+        RESET_CONTENT,
+        Rejection,
+        RequestHead,
+        Response,
+        Status,
+        to_fields
+    network/http_server:
+        Answer(Whole),
+        BodyError,
+        DEFAULT_SERVER_SETTINGS,
+        HttpExchange,
+        Request,
+        ResponseBody,
+        SendError(SendFailed, SourceFailed),
+        ServerSettings,
+        answer_whole,
+        fold_body,
+        read_body,
+        respond_streamed,
+        send_part,
+        serve_http_streamed
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        ConnectionError,
+        ListenError,
+        Listener,
+        Received(Chunk, EndOfInput),
+        connection,
+        listener_on_any_port,
+        local_port,
+        receive,
+        send
+    path: Path, join_segment, to_path
+    result: Result methods
+    service: ActionStep(Reply)
+    string: String methods
+    time: Duration, milliseconds, seconds, sleep
+
+
+private BODY_LIMIT: Int = 8
+private READ_LIMIT: Int = 100
+
+private SEND_TIMEOUT: Duration = milliseconds(400)
+
+-- Longer than SEND_TIMEOUT.
+private SILENCE: Duration = milliseconds(600)
+private STOPPED_READING: Duration = milliseconds(800)
+
+-- Longer than that, so that a part given this long in place of SEND_TIMEOUT would be taken.
+private RECEIVE_TIMEOUT: Duration = seconds(1)
+
+-- A client below this is too slow: about 16 MiB a second.
+private LOWEST_RATE: Int = 16_000_000
+
+-- A response of 32 MiB, more than the sockets hold unread, in parts that a slow client takes
+-- one of in SLOW_PAUSE. That is 6.5 MB a second, so no part takes SEND_TIMEOUT and together
+-- they take too long.
+private LARGE_PARTS: Int = 128
+private LARGE_PART_BYTES: Int = 262_144
+private SLOW_PAUSE: Duration = milliseconds(40)
+
+-- `x`.
+private LARGE_FILL: UInt8 = 120
+
+-- KiB of a head, also more than the sockets hold unread.
+private LARGE_HEAD_KIB: Int = 16_384
+
+-- More than one read of a file gives.
+private FILE_TEXT: String = repeat("a line of the file\n", 20_000).join("")
+
+-- Longer than RACE_LIMIT, so that only the server's closing ends it.
+private UNTIL_CLOSING: Duration = seconds(120)
+
+private PATIENCE: Duration = seconds(5)
+private RACE_LIMIT: Duration = seconds(60)
+private HANDLERS: Int = 4
+
+private LAST_CHUNK_TEXT: String = "0\r\n\r\n"
+private LAST_CHUNK: Bytes = LAST_CHUNK_TEXT.to_bytes()
+
+
+private SETTINGS: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+    limits = { DEFAULT_LIMITS | body_bytes = BODY_LIMIT },
+    send_timeout = SEND_TIMEOUT,
+    receive_timeout = RECEIVE_TIMEOUT,
+    minimum_bytes_per_second = LOWEST_RATE,
+    on_rejection = report_rejection
+}
+
+
+func report_rejection(rejection: Rejection, _: IpAddress) -> Void:
+    print("  rejected: ${rejection}")
+
+
+union FeedAction:
+    NextLine
+    Begin
+    HasBegun
+
+
+union FeedReply:
+    Line(Int)
+    Begun(Bool)
+
+
+-- Numbers the lines it gives, and says once that a handler has begun, or is done.
+service Feed():
+    workers = 1
+
+    init = func() -> (Int, Bool):
+        (0, False)
+
+    on action = func(state: (Int, Bool), action: FeedAction) -> ActionStep[(Int, Bool), FeedReply]:
+        (lines, begun) = state
+
+        match action:
+            NextLine: Reply((lines + 1, begun), Line(lines + 1))
+            Begin: Reply((lines, True), Begun(True))
+            HasBegun: Reply((lines, False), Begun(begun))
+
+
+pure func text_of(content: Bytes) -> String:
+    content
+        .to_text()
+        .get_or("not text")
+
+
+pure func text_response(status: Status, text: String) -> Response:
+    { status = status, fields = [], body = text.to_bytes() }
+
+
+func whole_handler(_: Request) -> Response:
+    print("  the handler of answer_whole ran")
+    text_response(OK, "whole")
+
+
+-- Two parts, and an empty one that sends nothing.
+func two_parts(body: ResponseBody) -> Result[Void, SendError]:
+    print("  the writer ran")
+    first_part = body.send_part("one,".to_bytes())
+    nothing = body.send_part("".to_bytes())
+    body.send_part("two".to_bytes())
+
+
+func in_two_parts(exchange: HttpExchange) -> Answer:
+    exchange.respond_streamed(OK, [], two_parts)
+
+
+-- Another response to the same request, which must never be seen.
+func second_response(exchange: HttpExchange) -> Answer:
+    exchange.respond_streamed(CREATED, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        print("  the second writer ran")
+        body.send_part("second".to_bytes())
+    )
+
+
+-- A wrapper of handlers, which marks the whole responses they give. `careless` makes one of
+-- its own where the inner handler has already answered.
+pure func marked(inner: Answer, careless: Bool) -> Answer:
+    match inner:
+        Whole(response):
+            Whole({ response | status = CREATED })
+        _:
+            if careless:
+                Whole(text_response(CREATED, "the wrapper's"))
+            else:
+                inner
+
+
+-- `inner` answers again between two parts, and the writer gives Ok whatever its parts gave.
+func answering_inside(exchange: HttpExchange, inner: scoped (HttpExchange) -> Answer) -> Answer:
+    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        before = body.send_part("before".to_bytes())
+        answered = inner(exchange)
+        after = body.send_part("after".to_bytes())
+        print("  sent before: ${before.is_ok()}, after: ${after.is_ok()}")
+        Ok(void)
+    )
+
+
+pure func file_in(folder: Path, name: String) -> Path:
+    folder
+        .join_segment(name)
+        .get_or(folder)
+
+
+func download(exchange: HttpExchange, path: Path) -> Answer:
+    opened = with reader(path) as file:
+        Ok(
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                var sent: Result[Void, SendError] = Ok(void)
+
+                while sent.is_ok():
+                    match file.read_chunk():
+                        Ok(Some(chunk)): sent = body.send_part(chunk)
+                        Ok(None): break
+                        Err(_): sent = Err(SourceFailed)
+
+                sent
+            )
+        )
+
+    match opened:
+        Ok(streamed): streamed
+        -- The file did not open, so nothing has been sent.
+        Err(_): Whole(text_response(NOT_FOUND, "no such file"))
+
+
+func echo(exchange: HttpExchange) -> Answer:
+    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        echoed = exchange.fold_body(
+            READ_LIMIT,
+            void,
+            func(_: Void, part: Bytes) -> Result[Void, SendError]:
+                body.send_part(part)
+            ,
+            pure func(_: BodyError) -> SendError:
+                SourceFailed
+        )
+
+        match echoed:
+            Ok(_): void
+            Err(error): print("  not echoed: ${error}")
+
+        echoed
+    )
+
+
+func from_feed(exchange: HttpExchange, feed: Feed) -> Answer:
+    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        var sent: Result[Void, SendError] = Ok(void)
+
+        for _ in 0..3:
+            if sent.is_ok():
+                match feed.call(NextLine):
+                    Some(Line(number)): sent = body.send_part("line ${number};".to_bytes())
+                    _: sent = Err(SourceFailed)
+
+        sent
+    )
+
+
+-- Gives Ok whatever became of its parts.
+func large_parts(exchange: HttpExchange) -> Answer:
+    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        part = from_list(repeat(LARGE_FILL, LARGE_PART_BYTES))
+
+        for _ in 0..LARGE_PARTS:
+            match body.send_part(part):
+                Ok(_):
+                    void
+                Err(error):
+                    print("  cut: ${error == SendFailed(ConnectionError.TimedOut)}")
+                    break
+
+        Ok(void)
+    )
+
+
+-- A writer with no end, which the server's closing ends; it gives Ok even then.
+func endless(exchange: HttpExchange, feed: Feed) -> Answer:
+    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        var sent: Result[Void, SendError] = Ok(void)
+
+        while sent.is_ok():
+            sent = body.send_part("tick;".to_bytes())
+            told = feed.call(Begin)
+            sleep(milliseconds(1))
+
+        match sent:
+            Ok(_): void
+            Err(error): print("  the endless writer stopped: ${error}")
+
+        -- The next part is refused for the same reason.
+        print("  and again: ${body.send_part("more".to_bytes()) == sent}")
+        Ok(void)
+    )
+
+
+func answer(head: RequestHead, exchange: HttpExchange, feed: Feed, folder: Path) -> Answer:
+    match head.target.path:
+        "/parts":
+            exchange.in_two_parts()
+        "/no-part":
+            exchange.respond_streamed(OK, [], func(_: ResponseBody) -> Result[Void, SendError]:
+                Ok(void)
+            )
+        "/fields":
+            fields = to_fields([("content-type", "text/csv"), ("x-rows", "2")]).get_or([])
+            exchange.respond_streamed(CREATED, fields, two_parts)
+        "/no-content":
+            exchange.respond_streamed(NO_CONTENT, [], two_parts)
+        "/reset-content":
+            exchange.respond_streamed(RESET_CONTENT, [], two_parts)
+        "/not-modified":
+            exchange.respond_streamed(NOT_MODIFIED, [], two_parts)
+        "/fails":
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                sent = body.send_part("the start".to_bytes())
+                Err(SourceFailed)
+            )
+        "/twice":
+            dropped = exchange.in_two_parts()
+            exchange.second_response()
+        "/first-of-two":
+            kept = exchange.in_two_parts()
+            dropped = exchange.second_response()
+            kept
+        "/then-whole":
+            dropped = exchange.in_two_parts()
+            Whole(text_response(CREATED, "second"))
+        "/then-answer-whole":
+            dropped = exchange.in_two_parts()
+            exchange.answer_whole(whole_handler)
+        "/wrapped":
+            exchange
+                .in_two_parts()
+                .marked(False)
+        "/wrapped-carelessly":
+            exchange
+                .in_two_parts()
+                .marked(True)
+        "/whole-wrapped":
+            exchange
+                .answer_whole(whole_handler)
+                .marked(True)
+        "/refused-then-streamed":
+            refusal = exchange.answer_whole(whole_handler)
+            exchange.second_response()
+        "/whole-not-returned":
+            -- A `Whole` has not begun until it is returned.
+            dropped = exchange.answer_whole(whole_handler)
+            exchange.in_two_parts()
+        "/answer-whole-inside":
+            exchange.answering_inside(func(lent: HttpExchange) -> Answer:
+                lent.answer_whole(whole_handler)
+            )
+        "/streamed-inside":
+            exchange.answering_inside(second_response)
+        "/silent":
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                before = body.send_part("before;".to_bytes())
+                sleep(SILENCE)
+                body.send_part("after".to_bytes())
+            )
+        "/file":
+            exchange.download(folder.file_in("lines"))
+        "/no-file":
+            exchange.download(folder.file_in("missing"))
+        "/echo":
+            exchange.echo()
+        "/read-then-echo":
+            content = exchange
+                .read_body(READ_LIMIT)
+                .get_or("not read".to_bytes())
+
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                body.send_part(content)
+            )
+        "/feed":
+            exchange.from_feed(feed)
+        "/large":
+            exchange.large_parts()
+        "/large-head":
+            value = repeat(repeat("x", 1_024).join(""), LARGE_HEAD_KIB).join("")
+            fields = to_fields([("x-large", value)]).get_or([])
+            cut = exchange.respond_streamed(OK, fields, two_parts)
+            told = feed.call(Begin)
+            cut
+        "/left":
+            cut = exchange.large_parts()
+            told = feed.call(Begin)
+            cut
+        "/endless":
+            exchange.endless(feed)
+        "/once-closing":
+            told = feed.call(Begin)
+            sleep(UNTIL_CLOSING)
+
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                sent = body.send_part("late".to_bytes())
+                print("  sent once closing: ${sent.is_ok()}")
+                sent
+            )
+        _:
+            exchange.answer_whole(whole_handler)
+
+
+-- What a client sends, and then how far it reads before its next step.
+union Wait:
+    -- Until this text has arrived since the step began.
+    Until(String)
+    -- For this long, reading nothing.
+    Pause(Duration)
+    ToEnd
+
+
+func read_to(conn: Connection, wait: Wait, so_far: String) -> String:
+    done = match wait:
+        Until(text): so_far.contains(text)
+        Pause(_): True
+        ToEnd: False
+
+    if done:
+        so_far
+    else:
+        match conn.receive(PATIENCE):
+            Ok(Chunk(data)): conn.read_to(wait, so_far + text_of(data))
+            Ok(EndOfInput): so_far + "<end>"
+            Ok(_): so_far + "<nothing in time>"
+            Err(error): so_far + "<${error}>"
+
+
+-- `text` without its date lines, and with each line end as ` | `.
+pure func shown(text: String) -> String:
+    text
+        .split("\r\n")
+        .filter(pure func(line: String) -> Bool:
+            line
+                .starts_with("date: ")
+                .not()
+        )
+        .join(" | ")
+
+
+-- What `steps` gave, as it came.
+func talk(port: Int, steps: List[(String, Wait)]) -> String:
+    talk_raw(port, steps).shown()
+
+
+func talk_raw(port: Int, steps: List[(String, Wait)]) -> String:
+    on_connection(port, func(conn: Connection) -> String:
+        var received = ""
+
+        for (sent, wait) in steps:
+            outcome = conn.send(sent.to_bytes(), PATIENCE)
+
+            match wait:
+                Pause(length): sleep(length)
+                _: void
+
+            received = received + conn.read_to(wait, "")
+
+        received
+    )
+
+
+func on_connection(port: Int, body: scoped (Connection) -> String) -> String:
+    outcome = connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        pure func(error: ConnectError) -> String:
+            "${error}"
+        ,
+        func(conn: Connection) -> Result[String, String]:
+            Ok(body(conn))
+    )
+
+    match outcome:
+        Ok(text): text
+        Err(text): "failed: ${text}"
+
+
+pure func get(path: String) -> String:
+    "GET ${path} HTTP/1.1\r\nhost: h\r\n\r\n"
+
+
+pure func last_get(path: String) -> String:
+    "GET ${path} HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n"
+
+
+pure func head_only(path: String, version: String, more: String) -> String:
+    "HEAD ${path} ${version}\r\nhost: h\r\n${more}\r\n"
+
+
+pure func post(path: String, content: String) -> String:
+    "POST ${path} HTTP/1.1\r\nhost: h\r\ncontent-length: ${content.byte_length()}\r\n\r\n${content}"
+
+
+pure func expecting_post(path: String, length: Int) -> String:
+    "POST ${path} HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: ${length}\r\n\r\n"
+
+
+-- The request that closes the connection, so that what follows a response is seen.
+private LAST_GET: String = last_get("/no-part")
+
+private OLD_GET: String = "GET /parts HTTP/1.0\r\nhost: h\r\nconnection: keep-alive\r\n\r\n"
+
+
+-- Reads, a part's bytes and then nothing for `pause`, to the end of the response or of the
+-- connection: whether the response came whole, and whether all its parts did.
+func take(conn: Connection, pause: Duration) -> (Bool, Bool):
+    var taken = 0
+    var since_pause = 0
+    var tail = "".to_bytes()
+    var is_over = False
+
+    while (
+        is_over
+            .not()
+            .and(tail != LAST_CHUNK)
+    ):
+        match conn.receive(PATIENCE):
+            Ok(Chunk(data)):
+                taken = taken + data.length()
+                since_pause = since_pause + data.length()
+                end = tail + data
+                tail = end.slice(end.length() - LAST_CHUNK.length(), end.length())
+            _:
+                is_over = True
+
+        if since_pause >= LARGE_PART_BYTES:
+            sleep(pause)
+            since_pause = 0
+
+    (tail == LAST_CHUNK, taken > LARGE_PARTS * LARGE_PART_BYTES)
+
+
+-- The first responses are taken at once, if this machine can. What their bytes earned, which
+-- would pay for the last, is not the last's, which is taken slowly. Once one is cut the
+-- connection is over, so what is printed is the same whichever it was.
+func too_slow(port: Int) -> String:
+    on_connection(port, func(conn: Connection) -> String:
+        for _ in 0..3:
+            asked = conn.send(get("/large").to_bytes(), PATIENCE)
+            at_once = conn.take(milliseconds(0))
+
+        again = conn.send((get("/large") + LAST_GET).to_bytes(), PATIENCE)
+        (is_whole, is_all) = conn.take(SLOW_PAUSE)
+        "whole: ${is_whole}, every part: ${is_all}"
+    )
+
+
+-- Takes nothing for longer than SEND_TIMEOUT, and then the rest.
+func stopped_reading(port: Int) -> String:
+    on_connection(port, func(conn: Connection) -> String:
+        asked = conn.send((get("/large") + LAST_GET).to_bytes(), PATIENCE)
+        sleep(STOPPED_READING)
+        (is_whole, is_all) = conn.take(milliseconds(0))
+        "whole: ${is_whole}, every part: ${is_all}"
+    )
+
+
+-- Takes nothing until the handler is done with a head that was not taken, however long this
+-- machine needs to make one. A handler that waits for longer than PATIENCE is given the rest.
+-- With `HEAD` nothing but the head can fail: there is no part, and no last chunk.
+func head_not_taken(port: Int, feed: Feed) -> String:
+    on_connection(port, func(conn: Connection) -> String:
+        request = head_only("/large-head", "HTTP/1.1", "") + LAST_GET
+        asked = conn.send(request.to_bytes(), PATIENCE)
+
+        waited: First[Void] = first:
+            timeout(PATIENCE)
+            handler_began(feed)
+
+        (is_whole, is_all) = conn.take(milliseconds(0))
+        "whole: ${is_whole}, every part: ${is_all}"
+    )
+
+
+-- Leaves with most of the response unsent, and waits for the writer to notice.
+func leave(port: Int, feed: Feed) -> String:
+    left = on_connection(port, func(conn: Connection) -> String:
+        asked = conn.send(get("/left").to_bytes(), PATIENCE)
+
+        match conn.receive(PATIENCE):
+            Ok(Chunk(_)): "gone"
+            _: "no response"
+    )
+
+    handler_began(feed)
+    left
+
+
+-- The lines between the chunks' sizes, joined.
+pure func content_of(text: String) -> String:
+    var content: List[String] = []
+
+    chunks = text.slice(
+        (
+            text
+                .split("\r\n\r\n")
+                .get(0)
+                .get_or("")
+                .byte_length()
+            + 4
+        ),
+        text.byte_length()
+    )
+
+    for line in chunks.split("\r\n") index i:
+        if i.remainder(2) == 1:
+            content = content.append(line)
+
+    content.join("")
+
+
+func file_came(port: Int) -> String:
+    text = talk_raw(port, [(last_get("/file"), ToEnd)])
+    "the same: ${content_of(text) == FILE_TEXT}, whole: ${text.ends_with(LAST_CHUNK_TEXT + "<end>")}"
+
+
+func ask_all(port: Int, feed: Feed) -> Void:
+    print("in parts, kept: ${talk(port, [(get("/parts") + get("/parts") + LAST_GET, ToEnd)])}")
+
+    print("no part: ${talk(port, [(get("/no-part") + LAST_GET, ToEnd)])}")
+    print("fields: ${talk(port, [(last_get("/fields"), ToEnd)])}")
+
+    print("HEAD: ${talk(port, [(head_only("/parts", "HTTP/1.1", "") + LAST_GET, ToEnd)])}")
+    print("204: ${talk(port, [(get("/no-content") + LAST_GET, ToEnd)])}")
+    print("205: ${talk(port, [(get("/reset-content") + LAST_GET, ToEnd)])}")
+    print("304: ${talk(port, [(get("/not-modified") + LAST_GET, ToEnd)])}")
+
+    -- An HTTP/1.0 client asked to keep the connection, which only closing can end.
+    print("HTTP/1.0: ${talk(port, [(OLD_GET + LAST_GET, ToEnd)])}")
+
+    print(
+        "HTTP/1.0 HEAD: ${talk(port, [(head_only("/parts", "HTTP/1.0", "connection: keep-alive\r\n") + LAST_GET, ToEnd)])}"
+    )
+
+    print("the writer fails: ${talk(port, [(get("/fails") + LAST_GET, ToEnd)])}")
+    print("content left unread: ${talk(port, [(post("/parts", "unread") + LAST_GET, ToEnd)])}")
+
+    print(
+        "content left unread, which waits for the 100: ${talk(port, [(expecting_post("/parts", 6), ToEnd)])}"
+    )
+
+    print("a second in parts: ${talk(port, [(get("/twice") + LAST_GET, ToEnd)])}")
+    print("the first of two returned: ${talk(port, [(get("/first-of-two") + LAST_GET, ToEnd)])}")
+    print("a whole one after: ${talk(port, [(get("/then-whole") + LAST_GET, ToEnd)])}")
+    print("a wrapper: ${talk(port, [(get("/wrapped") + LAST_GET, ToEnd)])}")
+
+    print("a wrapper's own, after: ${talk(port, [(get("/wrapped-carelessly") + LAST_GET, ToEnd)])}")
+
+    print("a wrapper of a whole one: ${talk(port, [(get("/whole-wrapped") + LAST_GET, ToEnd)])}")
+
+    print(
+        "a wrapper's own, after a refusal: ${talk(port, [(post("/whole-wrapped", "over the limit") + LAST_GET, ToEnd)])}"
+    )
+
+    print("answer_whole after: ${talk(port, [(get("/then-answer-whole") + LAST_GET, ToEnd)])}")
+
+    print(
+        "answer_whole after, with content: ${talk(port, [(post("/then-answer-whole", "under") + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "answer_whole after, over body_bytes: ${talk(port, [(post("/then-answer-whole", "over the limit") + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "after a refusal: ${talk(port, [(post("/refused-then-streamed", "over the limit") + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "after a whole one not returned: ${talk(port, [(post("/whole-not-returned", "under") + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "answer_whole inside a writer: ${talk(port, [(get("/answer-whole-inside") + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "the same, over body_bytes: ${talk(port, [(post("/answer-whole-inside", "over the limit") + LAST_GET, ToEnd)])}"
+    )
+
+    print("in parts inside a writer: ${talk(port, [(get("/streamed-inside") + LAST_GET, ToEnd)])}")
+
+    print("a silent writer: ${talk(port, [(get("/silent") + LAST_GET, ToEnd)])}")
+    print("a file: ${file_came(port)}")
+    print("no file: ${talk(port, [(get("/no-file") + LAST_GET, ToEnd)])}")
+    print("from a service: ${talk(port, [(get("/feed") + LAST_GET, ToEnd)])}")
+
+    -- Each piece is sent once the one before has come back.
+    print(
+        "echoed as it arrives: ${talk(port, [("POST /echo HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n", Until("\r\n\r\n")), ("3\r\nabc\r\n", Until("abc\r\n")), ("2\r\nde\r\n", Until("de\r\n")), (LAST_CHUNK_TEXT + LAST_GET, ToEnd)])}"
+    )
+
+    print(
+        "echoed, sent without waiting for the 100: ${talk(port, [(expecting_post("/echo", 5) + "hello", ToEnd)])}"
+    )
+
+    -- It gets the response in place of the 100, and sends nothing.
+    print("echoed, waiting for the 100: ${talk(port, [(expecting_post("/echo", 5), ToEnd)])}")
+
+    print(
+        "read and then sent: ${talk(port, [(expecting_post("/read-then-echo", 5), Until("100 Continue\r\n\r\n")), ("hello" + LAST_GET, ToEnd)])}"
+    )
+
+    print("too slow a client: ${too_slow(port)}")
+    print("a client that stops reading: ${stopped_reading(port)}")
+
+    print("a head not taken in time: ${head_not_taken(port, feed)}")
+    print("a client that leaves: ${leave(port, feed)}")
+
+
+-- Wins its race once a handler has begun, and ends when another branch has won.
+func handler_began(feed: Feed) -> Void:
+    while (
+        cancelled()
+            .not()
+            .and(feed.call(HasBegun) != Some(Begun(True)))
+    ):
+        sleep(milliseconds(1))
+
+    void
+
+
+-- The client asks before the server starts, and reads once it has closed.
+func while_closing(listener: Listener, path: String, folder: Path) -> String:
+    on_connection(listener.local_port(), func(conn: Connection) -> String:
+        asked = conn.send((get(path) + LAST_GET).to_bytes(), PATIENCE)
+
+        outcome = Feed.start(func(feed: Feed) -> Result[Void, String]:
+            served: First[Void] = first:
+                timeout(RACE_LIMIT)
+
+                listener.serve_http_streamed(
+                    HANDLERS,
+                    SETTINGS,
+                    func(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+                        answer(head, exchange, feed, folder)
+                )
+
+                handler_began(feed)
+
+            Ok(void)
+        )
+
+        conn.read_to(ToEnd, "")
+    )
+
+
+-- Every text that a `SendError` has.
+func print_errors() -> Void:
+    for error in [
+        SendError.SendFailed(ConnectionError.Reset),
+        SendError.SendFailed(ConnectionError.OutOfResources),
+        SendError.SendFailed(ConnectionError.TimedOut),
+        SendError.ServerClosing,
+        SendError.SourceFailed
+    ]:
+        print("  ${error}")
+
+    void
+
+
+func serve_and_ask(listener: Listener, folder: Path) -> Result[Void, String]:
+    port = listener.local_port()
+
+    served = Feed.start(func(feed: Feed) -> Result[Void, String]:
+        outcome: First[Void] = first:
+            timeout(RACE_LIMIT)
+
+            listener.serve_http_streamed(
+                HANDLERS,
+                SETTINGS,
+                func(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+                    answer(head, exchange, feed, folder)
+            )
+
+            ask_all(port, feed)
+
+        match outcome:
+            Finished(_): Ok(void)
+            Timeout: Err("timed out")
+    )
+
+    ticks = while_closing(listener, "/endless", folder)
+
+    print(
+        "closing during an endless writer: some came: ${ticks.contains("tick;")}, whole: ${ticks.contains(LAST_CHUNK_TEXT)}, ${ticks.split("HTTP/1.1 ").length() - 1} response, ended: ${ticks.ends_with("<end>")}"
+    )
+
+    print("closing before the response: ${shown(while_closing(listener, "/once-closing", folder))}")
+    served
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+pure func folder_text(_: TemporaryDirectoryError) -> String:
+    "no folder"
+
+
+func with_folder(body: scoped (Path) -> Result[Void, String]) -> Result[Void, String]:
+    match "/tmp".to_path():
+        Ok(parent):
+            with temporary_directory(parent, "blorp-http-responses") as folder else folder_text:
+                written = write_text(folder.file_in("lines"), FILE_TEXT)
+                body(folder)
+        Err(_):
+            Err("no path")
+
+
+func main() -> Int:
+    allow Network, Console, Clock, FileRead, FileWrite:
+        print("the texts of SendError:")
+        print_errors()
+
+        outcome = with_folder(func(folder: Path) -> Result[Void, String]:
+            listener_on_any_port(
+                LOOPBACK_IPV4,
+                listen_text,
+                func(listener: Listener) -> Result[Void, String]:
+                    serve_and_ask(listener, folder)
+            )
+        )
+
+        match outcome:
+            Ok(_):
+                0
+            Err(text):
+                print("failed: ${text}")
+                1

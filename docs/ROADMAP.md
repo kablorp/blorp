@@ -5,9 +5,9 @@ lasting architectural choices in [`DECISIONS.md`](DECISIONS.md).
 
 ## Active and Near-Term
 
-- **HTTP streamed responses (`network/http_server`):** Finish streamed response
-  body parts on top of `serve_http_streamed` and verify the load-overhead
-  budget.
+- **HTTP server load overhead (`network/http_server`):** Confirm on a quiet
+  machine that `serve_http` stays within 2% of its instructions per request
+  before `serve_http_streamed`; then route `packages/routing` by request head.
 - **WebSocket connections (`network/websocket`):** Add the connection loop on
   top of the handshake and frame codec.
 - **Audio input (`audio`):** Add microphone capture (`AudioInput` primitives,

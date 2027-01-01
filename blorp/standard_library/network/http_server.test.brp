@@ -1,0 +1,123 @@
+---
+Responses sent in parts by `serve_http_streamed`, read over loopback by the library's own
+client. What each connection is sent, byte for byte, is in
+`blorp/test/test_compile/fixtures/network/http_streamed_responses.brp`.
+---
+import:
+    bytes: Bytes, from_list, to_bytes
+    first: First(Finished)
+    list: List methods, repeat
+    network/http: OK, RequestHead, find_field
+    network/http_client: HttpResponse, get
+    network/http_server:
+        Answer,
+        DEFAULT_SERVER_SETTINGS,
+        HttpExchange,
+        ResponseBody,
+        SendError(SourceFailed),
+        respond_streamed,
+        send_part,
+        serve_http_streamed
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp: ListenError, listener_on_any_port, local_port
+    result: Result methods
+    time: seconds
+    url: to_url
+
+
+private PARTS: Int = 2_000
+
+-- The most content that the client takes.
+private LARGE_PART_BYTES: Int = 16_777_216
+
+
+-- Part `number`, whose size goes from 1 to 1,000 bytes and back to 1.
+private pure func part(number: Int) -> Bytes:
+    "${number};".to_bytes() + from_list(repeat(120, number.remainder(1_000)))
+
+
+private pure func joined_parts() -> Bytes:
+    var joined = "".to_bytes()
+
+    for number in 0..PARTS:
+        joined = joined + part(number)
+
+    joined
+
+
+private pure func large_part() -> Bytes:
+    from_list(repeat(120, LARGE_PART_BYTES))
+
+
+private func answer(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
+    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        var sent: Result[Void, SendError] = Ok(void)
+
+        if head.target.path == "/large-part":
+            sent = body.send_part(large_part())
+        else:
+            for number in 0..PARTS:
+                if sent.is_ok():
+                    sent = body.send_part(part(number))
+
+        if head.target.path == "/cut":
+            Err(SourceFailed)
+        else:
+            sent
+    )
+
+
+private func fetched(port: Int, path: String) -> Option[HttpResponse]:
+    match "http://127.0.0.1:${port}${path}".to_url():
+        Ok(target): get(target).to_option()
+        Err(_): None
+
+
+private pure func stopped(_: Void) -> Option[HttpResponse]:
+    None
+
+
+-- None when the client did not take the response as whole.
+private func reply_to(path: String) -> Option[HttpResponse]:
+    allow Network, Clock, Certificates, Random:
+        served: Result[Option[HttpResponse], ListenError] = with (
+            listener_on_any_port(LOOPBACK_IPV4) as server
+        ):
+            port = server.local_port()
+
+            outcome: First[Option[HttpResponse]] = first:
+                timeout(seconds(30))
+                fetched(port, path)
+                stopped(server.serve_http_streamed(8, DEFAULT_SERVER_SETTINGS, answer))
+
+            match outcome:
+                Finished(reply): Ok(reply)
+                _: Ok(None)
+
+        served.get_or(None)
+
+
+private func content_of(path: String) -> Option[Bytes]:
+    reply_to(path).map(pure func(reply: HttpResponse) -> Bytes:
+        reply.body
+    )
+
+
+test "a client joins the many parts of a response":
+    assert content_of("/whole") == Some(joined_parts())
+
+
+test "a client is given a part of 16 MiB as it was sent":
+    assert content_of("/large-part") == Some(large_part())
+
+
+test "a response in parts has a date":
+    has_date = match reply_to("/whole"):
+        Some(reply): find_field(reply.fields, "date").is_some()
+        None: False
+
+    assert has_date
+
+
+test "a client sees that a response was cut":
+    assert content_of("/cut") == None

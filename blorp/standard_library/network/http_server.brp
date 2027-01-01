@@ -9,7 +9,8 @@ next request when HTTP allows. Import it as
 `network/http_server: DEFAULT_SERVER_SETTINGS, Request, serve_http, serve_http_at`.
 
 `serve_http_streamed` and `serve_http_streamed_at` call `answer` once a request's head
-has arrived, before its content, and lend it the `HttpExchange`.
+has arrived, before its content, and lend it the `HttpExchange`, by which it may read the
+content and send the response in parts.
 ---
 import:
     _base:
@@ -27,6 +28,7 @@ import:
     network/_http_exchange:
         BodyStep(BodyRead, BodyRefused, Stop),
         ContentPlace,
+        ContentSent,
         ExchangeConfig,
         LINGER_TIMEOUT,
         NextHead(HeadRead, NoMore),
@@ -36,7 +38,8 @@ import:
         read_part,
         read_whole_body,
         refuse,
-        send_response
+        send_response,
+        write_part
     network/_reading: receive_plainly, unread_from
     network/http:
         BAD_REQUEST,
@@ -45,8 +48,10 @@ import:
         CONTINUE_RESPONSE,
         DEFAULT_LIMITS,
         Exchange,
+        Field,
         Framing(Length),
         INTERNAL_SERVER_ERROR,
+        LAST_CHUNK,
         Limits,
         MessageFault(BodyTooLarge),
         REQUEST_TIMEOUT,
@@ -55,14 +60,16 @@ import:
         Response,
         SERVICE_UNAVAILABLE,
         Status,
+        StreamedContent(Chunks, NoContent, UntilClose),
         body_start,
         keeps_connection,
         response_status,
-        write_response
+        write_response,
+        write_streamed_head
     network/ip_address: IpAddress
     network/tcp:
         Connection,
-        ConnectionError,
+        ConnectionError(Reset),
         ListenError,
         Listener,
         Received,
@@ -73,7 +80,7 @@ import:
         serve,
         serve_at
     result: Result methods
-    time: Duration, Instant, elapsed, now, seconds
+    time: Duration, Instant, elapsed, nanoseconds, now, seconds, to_nanoseconds
 
 
 ---
@@ -100,12 +107,13 @@ record ServerSettings {
     -- it is already buffered. What is left when a streamed request's head has arrived is
     -- counted again from `answer_whole`.
     request_timeout: Duration,
-    -- How long one response's send may take.
+    -- How long one response's send may take, and each part's of a response sent in parts.
     send_timeout: Duration,
     -- The longest wait for more of a streamed request's content.
     receive_timeout: Duration,
     -- The fewest bytes of content a second that a streamed request may average while the
-    -- server waits for it, beyond one `receive_timeout`. Below 1 is 1.
+    -- server waits for it, beyond one `receive_timeout`, and a response sent in parts while
+    -- its client takes it, beyond one `send_timeout`. Below 1 is 1.
     minimum_bytes_per_second: Int,
     -- Called for each refused request, after its answer is sent.
     on_rejection: (Rejection, IpAddress) -> Void
@@ -144,12 +152,26 @@ resource union HttpExchange:
     private Underlying(Connection, RequestProgress, ExchangeParts)
 
 
+---
+The content of a response being sent, lent by `respond_streamed`.
+---
+resource union ResponseBody:
+    private Underlying(Connection, RequestProgress, BodyParts)
+
+
 private record ExchangeParts {
     head: RequestHead,
     peer: IpAddress,
     settings: ServerSettings,
     -- What was left of `request_timeout` when the head had been read.
     time_left: Duration
+}
+
+
+private record BodyParts {
+    -- False for a client that does not know chunks, whose content ends with the connection.
+    is_chunked: Bool,
+    settings: ServerSettings
 }
 
 
@@ -195,9 +217,9 @@ func serve_http_at(
 ---
 Serves as `serve_http` does, for a handler that is called once a request's head has
 arrived, before its content. The handler is lent the exchange, and must return an
-`Answer`: what `answer_whole` gives, or a `Whole` response. A response to a request whose
-content was not read closes the connection, so that content is never taken for the next
-request.
+`Answer`: what `answer_whole` or `respond_streamed` gives, or a `Whole` response. A response
+to a request whose content was not read closes the connection, so that content is never
+taken for the next request.
 ---
 func serve_http_streamed(
     listener: Listener,
@@ -289,7 +311,7 @@ implements Stringable for BodyError:
                 "the content came too slowly: send it faster, or raise receive_timeout or lower minimum_bytes_per_second"
             ClientLeft:
                 "the client left before all of the content had come: no answer can reach it"
-            ServerClosing:
+            BodyError.ServerClosing:
                 "the server is closing: send the request again once it is back"
             AlreadyRead:
                 "the content was asked for before: read it once, and keep what you need of it"
@@ -305,7 +327,7 @@ pure func refusal_status(error: BodyError) -> Status:
         Malformed(message): response_status(Rejection.InvalidMessage(message))
         BodyError.TimedOut: REQUEST_TIMEOUT
         ClientLeft: BAD_REQUEST
-        ServerClosing: SERVICE_UNAVAILABLE
+        BodyError.ServerClosing: SERVICE_UNAVAILABLE
         AlreadyRead: INTERNAL_SERVER_ERROR
 
 
@@ -344,6 +366,148 @@ func fold_body(
     match exchange:
         HttpExchange.Underlying(connection, state, parts):
             fold_parts(connection, state, parts, limit, initial, step, on_error)
+
+
+---
+Why a response was not sent to its end. No later part will be sent either. `"${error}"` says
+what to do about it, for a log.
+---
+fixed union SendError:
+    SendFailed(ConnectionError)
+    -- The server is closing, so the response is cut here.
+    ServerClosing
+    -- The writer's own source failed: for a writer to give, never `send_part`.
+    SourceFailed
+
+
+implements Stringable for SendError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            SendFailed(ConnectionError.TimedOut):
+                "the client took the response too slowly: raise send_timeout, send smaller parts, or lower minimum_bytes_per_second"
+            SendFailed(Reset):
+                "no more of the response can be sent: the client left, or an earlier part or a second answer had cut it"
+            SendFailed(error):
+                "the response was cut: ${error}"
+            SendError.ServerClosing:
+                "the server is closing: ask for the response again once it is back"
+            SourceFailed:
+                "the writer could not get the rest of the content: log why where it gives SourceFailed"
+
+
+---
+Sends the response's head, then lends its content to `write`, which sends each part with
+`send_part`. When `write` gives Ok the content ends; when it gives Err, or a part was not
+sent, the connection is cut, so that the client sees that the content is not whole. Nothing
+records the error: a writer whose own source fails logs why, then gives `SourceFailed`.
+`write` is not called for `HEAD`, 204, 205 or 304.
+
+The status cannot change once the head is sent, so open what the content comes from first,
+and read the request's content first too: a client that waits for a 100 is not sent one after
+this. Once a response to this request has begun, a second call sends nothing, does not run
+its `write`, and cuts the connection.
+---
+func respond_streamed(
+    exchange: HttpExchange,
+    status: Status,
+    fields: List[Field],
+    write: scoped (ResponseBody) -> Result[Void, SendError]
+) -> Answer:
+    match exchange:
+        HttpExchange.Underlying(connection, state, parts):
+            if state.start_response():
+                settings = parts.settings
+
+                about: Exchange = {
+                    head = parts.head,
+                    body_read = state.body_stage() == WhollyRead,
+                    closing = cancelled()
+                }
+
+                streamed = write_streamed_head(status, fields, about, Some(now()))
+                content = streamed.content
+                state.set_content_sent({ bytes = 0, waited = seconds(0) })
+                is_head_sent = send(connection, streamed.head, settings.send_timeout).is_ok()
+
+                is_written = if is_head_sent.and(content != NoContent):
+                    write(
+                        ResponseBody.Underlying(connection, state, {
+                            is_chunked = content == Chunks,
+                            settings = settings
+                        })
+                    ).is_ok()
+                else:
+                    is_head_sent
+
+                -- A part that failed and a second answer leave `Cut`, whatever `write` gave.
+                is_whole = if (
+                    is_written
+                        .not()
+                        .or(state.response_stage() != Sending)
+                ):
+                    False
+                else if content == Chunks:
+                    send(connection, LAST_CHUNK, settings.send_timeout).is_ok()
+                else:
+                    True
+
+                stage: ResponseStage = if is_whole.not():
+                    Cut
+                else if keeps_connection(about).and(content != UntilClose):
+                    SentKeeping
+                else:
+                    SentClosing
+
+                state.set_response_stage(stage)
+
+            Sent
+
+
+---
+Sends `content` as the next part, within `send_timeout` and at no less than
+`minimum_bytes_per_second` over the response; the time between two parts is not counted.
+Empty content sends nothing. Once the server is closing it sends nothing and gives
+`ServerClosing`. After an Err the response is cut, whatever the writer then gives. A
+writer that ignores the Err and loops for ever never ends, and the server cannot close.
+---
+func send_part(body: ResponseBody, content: Bytes) -> Result[Void, SendError]:
+    match body:
+        ResponseBody.Underlying(connection, state, parts):
+            if cancelled():
+                state.set_response_stage(Cut)
+                Err(SendError.ServerClosing)
+            else if state.response_stage() != Sending:
+                -- Whatever cut the response, its connection takes no more.
+                Err(SendFailed(Reset))
+            else if content.is_empty():
+                Ok(void)
+            else:
+                settings = parts.settings
+
+                (_, sent, outcome) = write_part(
+                    void,
+                    content,
+                    parts.is_chunked,
+                    state.content_sent(),
+                    settings.send_timeout,
+                    settings.minimum_bytes_per_second,
+                    func(
+                        _: Void,
+                        bytes: Bytes,
+                        timeout: Duration
+                    ) -> (Void, Result[Void, ConnectionError]):
+                        (void, send(connection, bytes, timeout))
+                    ,
+                    func(_: Void) -> Duration:
+                        elapsed()
+                )
+
+                state.set_content_sent(sent)
+
+                if outcome.is_err():
+                    state.set_response_stage(Cut)
+
+                outcome.map_err(SendFailed)
 
 
 private func serve_connection(
@@ -412,9 +576,10 @@ private UNLIMITED: Int = 9_223_372_036_854_775_807
 
 
 -- What changes between calls on one exchange, in the runtime's table: the content that
--- has arrived and not been read, and the two stages below. It holds a slot and its
--- generation, lent, and every operation checks them: a handle that is not live finds
--- nothing. One connection has one, which it uses for each of its requests in turn.
+-- has arrived and not been read, the two stages below, and what a response's parts have
+-- sent. It holds a slot and its generation, lent, and every operation checks them: a handle
+-- that is not live finds nothing. One connection has one, which it uses for each of its
+-- requests in turn.
 private resource union RequestProgress:
     State(Int)
 
@@ -460,9 +625,11 @@ private func native_set_count(state: Int, index: Int, value: Int) -> Result[Void
     builtin("progress.set_count")
 
 
--- The counts of a state that hold its stages.
+-- Which count of a state holds what.
 private BODY_STAGE_COUNT: Int = 0
 private RESPONSE_STAGE_COUNT: Int = 1
+private SENT_BYTES_COUNT: Int = 2
+private SENDING_NANOSECONDS_COUNT: Int = 3
 
 
 -- Only for a primitive's argument: once read, the number is a plain value.
@@ -525,6 +692,27 @@ private func set_response_stage(state: RequestProgress, stage: ResponseStage) ->
         SentClosing: 4
 
     set = native_set_count(state.handle(), RESPONSE_STAGE_COUNT, number)
+    void
+
+
+-- Only while a response's parts are sent, before which `respond_streamed` sets it. A state
+-- that is not live gives nothing sent: its stage, `Cut`, ends the response.
+private func content_sent(state: RequestProgress) -> ContentSent:
+    {
+        bytes = native_count(state.handle(), SENT_BYTES_COUNT).get_or(0),
+        waited = nanoseconds(native_count(state.handle(), SENDING_NANOSECONDS_COUNT).get_or(0))
+    }
+
+
+private func set_content_sent(state: RequestProgress, sent: ContentSent) -> Void:
+    set_bytes = native_set_count(state.handle(), SENT_BYTES_COUNT, sent.bytes)
+
+    set_waited = native_set_count(
+        state.handle(),
+        SENDING_NANOSECONDS_COUNT,
+        sent.waited.to_nanoseconds()
+    )
+
     void
 
 
@@ -938,4 +1126,4 @@ private func next_part(
         PartRefused(_, message): Err(Malformed(message))
         PartTimedOut(_): Err(BodyError.TimedOut)
         PartCutOff(_): Err(ClientLeft)
-        PartCancelled(_): Err(ServerClosing)
+        PartCancelled(_): Err(BodyError.ServerClosing)

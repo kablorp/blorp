@@ -9,12 +9,14 @@ import:
     network/_http_exchange:
         ContentPlace,
         ContentRules,
+        ContentSent,
         ExchangeConfig,
         JOINED_CONTENT_BYTES,
         LINGER_TIMEOUT,
         PartStep(PartRead, PartRefused, PartTimedOut, PartCutOff, PartCancelled),
         exchange_over,
-        read_part
+        read_part,
+        write_part
     network/http:
         BodyPosition(AfterBody),
         DEFAULT_LIMITS,
@@ -1284,6 +1286,259 @@ private func case_content_cut_short() -> Result[Void, String]:
     )
 
 
+-- Sends parts of `part` as a writer does, with `work` between two: how it ended, and the
+-- state after it, whose `answers` counts the parts sent. Each send takes what the script's
+-- next rule says, or its whole timeout when that is not longer.
+private func send_in_parts(
+    costs: List[Duration],
+    part: Bytes,
+    is_chunked: Bool,
+    send_timeout: Duration,
+    minimum_bytes_per_second: Int,
+    work: Duration
+) -> (WireState, String):
+    var state = { initial_state([]) | send_rules = costs.map(Allow) }
+    var sent: ContentSent = { bytes = 0, waited = seconds(0) }
+    var outcome: Result[Void, ConnectionError] = Ok(void)
+
+    while (
+        outcome
+            .is_ok()
+            .and(state.answers < costs.length())
+    ):
+        (after, so_far, result) = write_part(
+            state,
+            part,
+            is_chunked,
+            sent,
+            send_timeout,
+            minimum_bytes_per_second,
+            send_scripted,
+            pure func(now: WireState) -> Duration:
+                now.elapsed
+        )
+
+        sent = so_far
+        outcome = result
+
+        state = if result.is_ok():
+            { after | answers = after.answers + 1, elapsed = after.elapsed + work }
+        else:
+            after
+
+    ending = match outcome:
+        Ok(_): "sent"
+        Err(TimedOut): "timed out"
+        Err(error): "${error}"
+
+    (state, ending)
+
+
+private func send_scripted(
+    state: WireState,
+    bytes: Bytes,
+    timeout: Duration
+) -> (WireState, Result[Void, ConnectionError]):
+    tried = { state |
+        send_index = state.send_index + 1,
+        send_timeouts = state.send_timeouts.append(timeout)
+    }
+
+    match state.send_rules.get(state.send_index):
+        Some(Allow(cost)):
+            if cost < timeout:
+                (
+                    { tried | elapsed = state.elapsed + cost, written = state.written + bytes },
+                    Ok(void)
+                )
+            else:
+                ({ tried | elapsed = state.elapsed + timeout }, Err(TimedOut))
+        Some(FailSend(cost, error)):
+            ({ tried | elapsed = state.elapsed + cost }, Err(error))
+        None:
+            (tried, Ok(void))
+
+
+private func check_sending(
+    name: String,
+    costs: List[Duration],
+    part: Bytes,
+    send_timeout: Duration,
+    minimum_bytes_per_second: Int,
+    expected: String,
+    parts: Int,
+    elapsed: Duration
+) -> Result[Void, String]:
+    (state, ending) = send_in_parts(
+        costs,
+        part,
+        True,
+        send_timeout,
+        minimum_bytes_per_second,
+        seconds(0)
+    )
+
+    check_true(
+        (ending == expected)
+            .and(state.answers == parts)
+            .and(state.elapsed == elapsed),
+        "${name}: ${ending}, after ${state.elapsed.to_nanoseconds()} ns and ${state.answers} parts"
+    )
+
+
+private func case_sends_of_parts_are_bounded() -> Result[Void, String]:
+    _ ?= check_sending(
+        "a part that takes longer than the timeout",
+        [seconds(1), seconds(31)],
+        filled(100_000),
+        seconds(30),
+        1_000,
+        "timed out",
+        1,
+        seconds(31)
+    )
+
+    -- Each part is in time, and together they are not. Each byte pays for 1 ms.
+    _ ?= check_sending(
+        "a client that takes a byte in 10 s",
+        repeat(seconds(10), 5),
+        filled(1),
+        seconds(30),
+        1_000,
+        "timed out",
+        3,
+        milliseconds(30_003)
+    )
+
+    -- Each part pays for half of its time, so 30 s last for 28 parts of 2 s.
+    _ ?= check_sending(
+        "half the lowest rate",
+        repeat(seconds(2), 40),
+        filled(1_000),
+        seconds(30),
+        1_000,
+        "timed out",
+        28,
+        seconds(58)
+    )
+
+    _ ?= check_sending(
+        "twice the lowest rate, for longer than the timeout",
+        repeat(seconds(5), 10),
+        filled(10_000),
+        seconds(30),
+        1_000,
+        "sent",
+        10,
+        seconds(50)
+    )
+
+    -- Each chunk is six bytes, of which one earns a second: 30 s, then 21, 12 and 3 are left
+    -- for sends of 10 s. Counted whole it would be sent to the end.
+    _ ?= check_sending(
+        "chunk framing earns nothing",
+        repeat(seconds(10), 5),
+        filled(1),
+        seconds(30),
+        1,
+        "timed out",
+        3,
+        seconds(33)
+    )
+
+    check_sending(
+        "a lowest rate of 0 is 1",
+        repeat(seconds(10), 5),
+        filled(1),
+        seconds(30),
+        0,
+        "timed out",
+        3,
+        seconds(33)
+    )
+
+
+-- As `case_short_timeouts_cut_only_slow_clients`, for a client that takes a response.
+private func case_short_send_timeouts_cut_only_slow_clients() -> Result[Void, String]:
+    _ ?= check_sending(
+        "takes 1,900 bytes a second, 500 ms",
+        repeat(milliseconds(100), 400),
+        filled(190),
+        milliseconds(500),
+        1_000,
+        "sent",
+        400,
+        seconds(40)
+    )
+
+    _ ?= check_sending(
+        "takes 2,100 bytes a second, 500 ms",
+        repeat(milliseconds(100), 400),
+        filled(210),
+        milliseconds(500),
+        1_000,
+        "sent",
+        400,
+        seconds(40)
+    )
+
+    _ ?= check_sending(
+        "takes 1,010 bytes a second, 1 s",
+        repeat(milliseconds(100), 400),
+        filled(101),
+        seconds(1),
+        1_000,
+        "sent",
+        400,
+        seconds(40)
+    )
+
+    -- Each send costs 100 ms and pays for 90, so the second lasts for 90 of them.
+    check_sending(
+        "takes 900 bytes a second, 1 s",
+        repeat(milliseconds(100), 400),
+        filled(90),
+        seconds(1),
+        1_000,
+        "timed out",
+        90,
+        milliseconds(9_100)
+    )
+
+
+private func case_slow_source_is_not_a_slow_client() -> Result[Void, String]:
+    (state, ending) = send_in_parts(
+        repeat(seconds(1), 5),
+        filled(1),
+        True,
+        seconds(30),
+        1_000,
+        seconds(3_600)
+    )
+
+    check_true(
+        (ending == "sent").and(state.elapsed == seconds(5 * 3_601)),
+        "an hour between two parts is not the client's: ${ending}"
+    )
+
+
+private func case_parts_as_they_are_written() -> Result[Void, String]:
+    costs = repeat(seconds(0), 2)
+    (chunked, _) = send_in_parts(costs, filled(17), True, seconds(30), 1_000, seconds(0))
+    (plain, _) = send_in_parts(costs, filled(17), False, seconds(30), 1_000, seconds(0))
+    text = repeat("x", 17).join("")
+
+    _ ?= check_true(
+        chunked.written == "11\r\n${text}\r\n11\r\n${text}\r\n".to_bytes(),
+        "each part must be a chunk"
+    )
+
+    check_true(
+        plain.written == (text + text).to_bytes(),
+        "a part must be sent as it is to a client that does not know chunks"
+    )
+
+
 CHECKS: List[(String, () -> Result[Void, String])] = [
     ("slow first request timeout", case_slow_first_request_timeout),
     ("mid-body request timeout", case_mid_body_request_timeout),
@@ -1315,5 +1570,12 @@ CHECKS: List[(String, () -> Result[Void, String])] = [
     ("content in parts is not held", case_content_is_not_held),
     ("chunk framing earns no wait", case_chunk_framing_earns_no_wait),
     ("a slow step is not a slow client", case_slow_step_is_not_a_slow_client),
-    ("content in parts cut short", case_content_cut_short)
+    ("content in parts cut short", case_content_cut_short),
+    ("sends of parts are bounded", case_sends_of_parts_are_bounded),
+    (
+        "short timeouts for sends of parts cut only slow clients",
+        case_short_send_timeouts_cut_only_slow_clients
+    ),
+    ("a slow source is not a slow client", case_slow_source_is_not_a_slow_client),
+    ("parts as they are written", case_parts_as_they_are_written)
 ]

@@ -1,0 +1,214 @@
+---
+What the writer of `respond_streamed` may use, and what it may not do with the
+`ResponseBody` and the `HttpExchange` it is lent. It runs during the call, so it may
+capture what its handler was lent; neither resource can be kept or reach another fiber.
+Each program is checked against the real library, and each rejection marks its span.
+---
+import:
+    testing: TestFailure
+    ./library_rejection: diagnose, rejects
+
+
+private HEADER: String =
+    |import:
+    |    bytes: Bytes, to_bytes
+    |    channel: ChannelSender
+    |    files/read: Reader, read_chunk
+    |    first: First
+    |    network/http: OK, RequestHead
+    |    network/http_server: Answer, BodyError, HttpExchange, Request, ResponseBody, SendError(SourceFailed), fold_body, read_body, respond_streamed, send_part
+    |    service: ActionStep(Reply)
+    |    workers: WorkerGroup, launch
+    |
+    |union Ask:
+    |    Next
+    |
+    |service Feed():
+    |    workers = 1
+    |    init = func() -> Int: 0
+    |    on action = func(state: Int, _: Ask) -> ActionStep[Int, Int]: Reply(state, state)
+    |
+    |
+
+
+private MAIN: String =
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private STORED_HELP: String = "pass the resource directly to an impure function instead of binding or wrapping it"
+
+
+private LAUNCHED_HELP: String = "open what the work needs inside it, or pass it plain values"
+
+
+private CONCURRENT_HELP: String = "use the resource before or after the block"
+
+
+private test func refused(uses: String, message: String, help: String) -> Result[Void, TestFailure]:
+    rejects(HEADER + uses + MAIN, message, help)
+
+
+-- A handler whose writer's body is `body`.
+private pure func writing(body: String) -> String:
+    |func attempt(exchange: HttpExchange, group: WorkerGroup) -> Answer:
+    |    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+    |        ${body}
+    |    )
+    |
+
+
+test "a writer may use the exchange, a file, a service, and the request":
+    uses: String =
+        |func attempt(exchange: HttpExchange, file: Reader, feed: Feed, head: RequestHead, request: Request) -> Answer:
+        |    exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+        |        number = feed.call(Next).get_or(0)
+        |
+        |        echoed = exchange.fold_body(
+        |            10,
+        |            void,
+        |            func(_: Void, part: Bytes) -> Result[Void, SendError]:
+        |                body.send_part(part)
+        |            ,
+        |            pure func(_: BodyError) -> SendError:
+        |                SourceFailed
+        |        )
+        |
+        |        match file.read_chunk():
+        |            Ok(Some(chunk)):
+        |                body.send_part(request.body + head.target.path.to_bytes() + chunk)
+        |            _:
+        |                echoed
+        |    )
+        |
+
+    assert diagnose(HEADER + uses + MAIN).is_ok()
+
+
+test "a writer cannot keep what it is lent":
+    assert refused(
+        writing("kept = [[body]]\n        Ok(void)"),
+        "the resource type ResponseBody cannot be stored",
+        STORED_HELP
+    )
+
+    assert refused(
+        writing("kept = [[exchange]]\n        Ok(void)"),
+        "the resource type HttpExchange cannot be stored",
+        STORED_HELP
+    )
+
+    assert refused(
+        writing("kept = [[[body]]]\n        Ok(void)"),
+        "generic parameters and containers cannot mention the resource type ResponseBody",
+        "the inferred type here is List[ResponseBody]; call functions that take a ResponseBody directly instead"
+    )
+
+    assert refused(
+        "record Held { body: [[ResponseBody]] }\n",
+        "the resource type ResponseBody cannot be stored",
+        STORED_HELP
+    )
+
+
+test "a writer cannot return what it is lent, nor a function that uses it":
+    itself: String =
+        |func keep(body: ResponseBody) -> [[ResponseBody]]:
+        |    body
+        |
+
+    later: String =
+        |func keep(body: ResponseBody) -> (() -> Result[Void, SendError]):
+        |    [[func() -> Result[Void, SendError]: body.send_part("a".to_bytes())]]
+        |
+
+    assert refused(
+        itself,
+        "the resource type ResponseBody cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+    assert refused(
+        later,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+test "a writer cannot launch work that uses what it is lent":
+    assert refused(
+        writing(
+            "group.launch([[func() -> Void:\n            sent = body.send_part(\"a\".to_bytes())\n            void]]\n        )\n        Ok(void)"
+        ),
+        "this work captures body, a resource, but launch runs the work on another fiber while holding a permit",
+        LAUNCHED_HELP
+    )
+
+    assert refused(
+        writing(
+            "group.launch([[func() -> Void:\n            content = exchange.read_body(1)\n            void]]\n        )\n        Ok(void)"
+        ),
+        "this work captures exchange, a resource, but launch runs the work on another fiber while holding a permit",
+        LAUNCHED_HELP
+    )
+
+
+test "a writer cannot share what it is lent between tasks, branches or a channel":
+    assert refused(
+        writing(
+            "concurrent:\n            left = [[body]].send_part(\"a\".to_bytes())\n            right = 1\n\n        left"
+        ),
+        "body is a resource, so a concurrent task cannot use it",
+        CONCURRENT_HELP
+    )
+
+    assert refused(
+        writing(
+            "concurrent:\n            left = [[exchange]].read_body(1)\n            right = 1\n\n        Ok(void)"
+        ),
+        "exchange is a resource, so a concurrent task cannot use it",
+        CONCURRENT_HELP
+    )
+
+    assert refused(
+        writing(
+            "outcome = first:\n            body.[[send_part]](\"a\".to_bytes())\n\n        Ok(void)"
+        ),
+        "`send_part` on resource body cannot run in a first: branch",
+        "only terminal/input.read_input, terminal/keys.read_events, network/tcp.serve, network/http_server.serve_http and network/http_server.serve_http_streamed can stop when another branch wins without losing input; call one of them directly in first:, or use body before or after first:"
+    )
+
+    assert refused(
+        "func keep(sender: [[ChannelSender[ResponseBody]]]) -> Void:\n    void\n",
+        "the resource type ResponseBody cannot be a type argument",
+        "use a whole ResponseBody parameter on an impure function instead"
+    )
+
+
+-- The two natural spellings of a second answer.
+test "an answer that is not returned must be bound":
+    answers: String =
+        |func attempt(exchange: HttpExchange) -> Answer:
+        |    [[exchange.respond_streamed(OK, [], func(_: ResponseBody) -> Result[Void, SendError]: Ok(void))]]
+        |    exchange.respond_streamed(OK, [], func(_: ResponseBody) -> Result[Void, SendError]: Ok(void))
+        |
+
+    discarded: String =
+        |func attempt(exchange: HttpExchange) -> Answer:
+        |    [[_]] = exchange.respond_streamed(OK, [], func(_: ResponseBody) -> Result[Void, SendError]: Ok(void))
+        |    exchange.respond_streamed(OK, [], func(_: ResponseBody) -> Result[Void, SendError]: Ok(void))
+        |
+
+    assert refused(
+        answers,
+        "expression statement must return Void",
+        "bind this value with name = expression, or make it the final expression"
+    )
+
+    assert refused(
+        discarded,
+        "expected a return expression",
+        "use a literal, a parameter or variant name, or a call as the entire body"
+    )

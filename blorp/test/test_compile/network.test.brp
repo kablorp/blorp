@@ -19,8 +19,9 @@ checks its replies byte for byte. fixtures/network/race_serve.brp needs no peer:
 it races `serve` in `first:` on a listener it lends itself, against clients of
 its own, and runs as a harness program like local.brp. So do fixtures/network/http_streamed.brp,
 which serves with `serve_http_streamed`, http_streamed_content.brp, whose handlers read
-content in parts, and http_streamed_faults.brp, which is compiled against a copy of the
-library with a module that takes the server's state away.
+content in parts, http_streamed_responses.brp, whose handlers send a response in parts, and
+http_streamed_faults.brp, which is compiled against a copy of the library with a module that
+takes the server's state away.
 ---
 import:
     testing: TestFailure
@@ -51,8 +52,8 @@ private CLIENTS_SOURCE: String = "blorp/test/test_compile/fixtures/network/clien
 private HTTP_CLIENTS_SOURCE: String = "blorp/test/test_compile/fixtures/network/http_clients.c"
 private HTTP_EXCHANGE_FIXTURES: String = "blorp/test/test_compile/fixtures/network"
 
--- 940559 measured, plus 15%.
-private HTTP_EXCHANGE_CEILING: CompileCeiling = { allocations = 1081643 }
+-- 1081517 measured, plus 15%.
+private HTTP_EXCHANGE_CEILING: CompileCeiling = { allocations = 1243745 }
 
 
 private HTTP_EXCHANGE_STDOUT: String =
@@ -75,6 +76,10 @@ private HTTP_EXCHANGE_STDOUT: String =
     |ok: chunk framing earns no wait
     |ok: a slow step is not a slow client
     |ok: content in parts cut short
+    |ok: sends of parts are bounded
+    |ok: short timeouts for sends of parts cut only slow clients
+    |ok: a slow source is not a slow client
+    |ok: parts as they are written
     |
 
 
@@ -180,6 +185,108 @@ private HTTP_STREAMED_FAULTS_STDOUT: String =
     |  client: 16777216 bytes, then <over>
     |  handler: /after
     |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost between two parts
+    |  handler: /before
+    |  lost: True
+    |  sent before: True, after: False
+    |  client: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 6 | before | <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost after the last part
+    |  handler: /before
+    |  lost: True
+    |  client: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 9 | all of it | <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost while parts are sent
+    |  handler: /before
+    |  lost: True
+    |  handler: /lose-newest
+    |  client: every part: False, whole: False, then <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |
+
+
+-- What http_streamed_responses.brp prints, likewise. A chunk shows as its size and its content,
+-- and the last one as `0 |  | `: a response without it was cut.
+private HTTP_STREAMED_RESPONSES_STDOUT: String =
+    |the texts of SendError:
+    |  no more of the response can be sent: the client left, or an earlier part or a second answer had cut it
+    |  the response was cut: no descriptor or memory is left to wait with; serve fewer connections at once, or raise the open-file limit
+    |  the client took the response too slowly: raise send_timeout, send smaller parts, or lower minimum_bytes_per_second
+    |  the server is closing: ask for the response again once it is back
+    |  the writer could not get the rest of the content: log why where it gives SourceFailed
+    |  the writer ran
+    |  the writer ran
+    |in parts, kept: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |no part: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |  the writer ran
+    |fields: HTTP/1.1 201 Created | content-type: text/csv | x-rows: 2 | transfer-encoding: chunked | connection: close |  | 4 | one, | 3 | two | 0 |  | <end>
+    |HEAD: HTTP/1.1 200 OK | transfer-encoding: chunked |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |204: HTTP/1.1 204 No Content |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |205: HTTP/1.1 205 Reset Content | content-length: 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |304: HTTP/1.1 304 Not Modified |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |  the writer ran
+    |HTTP/1.0: HTTP/1.1 200 OK | connection: close |  | one,two<end>
+    |HTTP/1.0 HEAD: HTTP/1.1 200 OK | connection: keep-alive |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |the writer fails: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 9 | the start | <end>
+    |  the writer ran
+    |content left unread: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |content left unread, which waits for the 100: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |a second in parts: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |the first of two returned: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |a whole one after: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |a wrapper: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |  the writer ran
+    |a wrapper's own, after: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the handler of answer_whole ran
+    |a wrapper of a whole one: HTTP/1.1 201 Created | content-length: 5 |  | wholeHTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |  rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |a wrapper's own, after a refusal: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |  the writer ran
+    |answer_whole after: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |answer_whole after, with content: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  the writer ran
+    |answer_whole after, over body_bytes: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 4 | one, | 3 | two | 0 |  | <end>
+    |  rejected: the body is larger than the limit: send less, or raise body_bytes (or the budget of read_body_run)
+    |after a refusal: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |  the handler of answer_whole ran
+    |  the writer ran
+    |after a whole one not returned: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 4 | one, | 3 | two | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |  sent before: True, after: False
+    |answer_whole inside a writer: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 6 | before | <end>
+    |  sent before: True, after: False
+    |the same, over body_bytes: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 6 | before | <end>
+    |  sent before: True, after: False
+    |in parts inside a writer: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 6 | before | <end>
+    |a silent writer: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 7 | before; | 5 | after | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |a file: the same: True, whole: True
+    |no file: HTTP/1.1 404 Not Found | content-length: 12 |  | no such fileHTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |from a service: HTTP/1.1 200 OK | transfer-encoding: chunked |  | 7 | line 1; | 7 | line 2; | 7 | line 3; | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |echoed as it arrives: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 3 | abc | 2 | de | 0 |  | <end>
+    |echoed, sent without waiting for the 100: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 5 | hello | 0 |  | <end>
+    |  not echoed: the writer could not get the rest of the content: log why where it gives SourceFailed
+    |echoed, waiting for the 100: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | <end>
+    |read and then sent: HTTP/1.1 100 Continue |  | HTTP/1.1 200 OK | transfer-encoding: chunked |  | 5 | hello | 0 |  | HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | 0 |  | <end>
+    |  cut: True
+    |too slow a client: whole: False, every part: False
+    |  cut: True
+    |a client that stops reading: whole: False, every part: False
+    |a head not taken in time: whole: False, every part: False
+    |  cut: False
+    |a client that leaves: gone
+    |  the endless writer stopped: the server is closing: ask for the response again once it is back
+    |  and again: True
+    |closing during an endless writer: some came: True, whole: False, 1 response, ended: True
+    |  sent once closing: False
+    |closing before the response: HTTP/1.1 200 OK | transfer-encoding: chunked | connection: close |  | <end>
     |
 
 
@@ -232,12 +339,14 @@ private CLIENT_CEILING: CompileCeiling = { allocations = 216083 }
 private SERVER_CEILING: CompileCeiling = { allocations = 253796 }
 -- 702647 measured, as the HTTP stack brings in more of the library.
 private HTTP_SERVER_CEILING: CompileCeiling = { allocations = 808045 }
--- 872684 measured.
+-- 875280 measured.
 private HTTP_STREAMED_CEILING: CompileCeiling = { allocations = 961207 }
--- 894505 measured.
+-- 937236 measured.
 private HTTP_STREAMED_FAULTS_CEILING: CompileCeiling = { allocations = 1028680 }
--- 1013678 measured.
+-- 1016301 measured.
 private HTTP_STREAMED_CONTENT_CEILING: CompileCeiling = { allocations = 1165729 }
+-- 1507594 measured, plus 15%.
+private HTTP_STREAMED_RESPONSES_CEILING: CompileCeiling = { allocations = 1733734 }
 -- 2245847 measured, plus 15%.
 private HTTP_SERVICE_CEILING: CompileCeiling = { allocations = 2582724 }
 -- 2826148 measured: every program that fetches compiles the library's TLS, with both of
@@ -627,7 +736,7 @@ private func verify_http_exchange(context: E2eContext) -> Result[Void, String]:
     })
 
 
-test "network/_http_exchange handles virtual-clock timeouts, split send budgets, 100-continue ordering, fragmented bodies, cutoffs, 128 KiB trim, HTTP/1.0, closing, and linger, and how long content in parts may take":
+test "network/_http_exchange handles virtual-clock timeouts, split send budgets, 100-continue ordering, fragmented bodies, cutoffs, 128 KiB trim, HTTP/1.0, closing, and linger, and how long content in parts may take, in both directions":
     assert check_in_context(verify_http_exchange)
 
 
@@ -672,6 +781,29 @@ test "read_body and fold_body give content larger than body_bytes, once, with on
     )
 
 
+test "respond_streamed sends parts as chunks, or as they are to HTTP/1.0, and one response to a request: one that was not finished ends without its last chunk, a writer that gives Ok included, and the request behind it is answered only after a whole one; a client below the lowest rate is cut and a silent writer is not; and an endless writer stops when the server closes":
+    assert check_program(
+        fixture_program(
+            "network_http_streamed_responses",
+            "network/http_streamed_responses",
+            HTTP_STREAMED_RESPONSES_CEILING,
+            [
+                {
+                    label = None,
+                    arguments = [],
+                    directory = None,
+                    descriptor_limit = None,
+                    environment = {},
+                    status = 0,
+                    stdout = HTTP_STREAMED_RESPONSES_STDOUT,
+                    stderr = "",
+                    report = BalancedAtAnyCount
+                }
+            ]
+        )
+    )
+
+
 private func verify_http_streamed_faults(context: E2eContext) -> Result[Void, String]:
     library ?= library_with(context.work_directory + "/http_streamed_faults_library", [
         HTTP_EXCHANGE_FIXTURES + "/http_streamed_faults_cases.brp"
@@ -688,5 +820,5 @@ private func verify_http_streamed_faults(context: E2eContext) -> Result[Void, St
     })
 
 
-test "serve_http_streamed closes a connection with no state to open unanswered, and one that loses its state without answering the request behind it, while another is answered":
+test "serve_http_streamed closes a connection with no state to open unanswered, and one that loses its state, while it sends a response in parts too, without answering the request behind it, while another is answered":
     assert check_in_context(verify_http_streamed_faults)

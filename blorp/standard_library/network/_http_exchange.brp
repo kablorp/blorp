@@ -29,6 +29,7 @@ import:
         keeps_connection,
         read_body_run,
         read_request_head,
+        write_chunk,
         write_rejection,
         write_response
     network/ip_address: IpAddress
@@ -272,18 +273,21 @@ union PartStep[s]:
 private MILLISECONDS_PER_SECOND: Int = 1_000
 
 
--- How long the next wait for content may be. All the waits for it may come to
--- `receive_timeout` and the time that what has come takes at `minimum_bytes_per_second`, to
--- the millisecond, so that a client that keeps to that rate is not cut; and none may be
--- longer than `receive_timeout`. Framing earns nothing, and the time between two waits costs
--- none. The product cannot wrap before 9.2 petabytes of one request's content have come,
--- which take ten days at 10 GB/s.
-private pure func next_wait(place: ContentPlace, rules: ContentRules) -> Duration:
-    earned = milliseconds(
-        place.content_bytes * MILLISECONDS_PER_SECOND / rules.minimum_bytes_per_second.max(1)
-    )
+-- How long the next wait for the client may be, to receive content or to send it: at most
+-- `timeout`, and in all, in one direction, at most that and the time that the content that
+-- has passed takes at `minimum_bytes_per_second`, to the millisecond. So a client that keeps
+-- to that rate is cut only where one wait takes longer than `timeout`, as a large part's
+-- send may. Framing earns nothing, and the time between two waits costs none. The product
+-- cannot wrap before 9.2 petabytes of one message's content, ten days at 10 GB/s.
+private pure func next_wait(
+    timeout: Duration,
+    minimum_bytes_per_second: Int,
+    content_bytes: Int,
+    waited: Duration
+) -> Duration:
+    earned = milliseconds(content_bytes * MILLISECONDS_PER_SECOND / minimum_bytes_per_second.max(1))
 
-    (rules.receive_timeout + earned - place.waited).min(rules.receive_timeout)
+    (timeout + earned - waited).min(timeout)
 
 
 -- Reads what has arrived of the content at `place`, which is not its end, up to the end of
@@ -312,7 +316,15 @@ func read_part(
             initial,
             place.buffer,
             place.offset,
-            began + next_wait(place, rules),
+            (
+                began
+                + next_wait(
+                    rules.receive_timeout,
+                    rules.minimum_bytes_per_second,
+                    place.content_bytes,
+                    place.waited
+                )
+            ),
             pure func(
                 bytes: Bytes,
                 part_start: Int,
@@ -345,6 +357,46 @@ func read_part(
                 PartCancelled(after_read)
             Err(_):
                 PartCutOff(initial)
+
+
+-- How much of a response's content has been sent, and how long its sends took, in all.
+fixed record ContentSent {
+    bytes: Int,
+    waited: Duration
+}
+
+
+-- Sends `content`, which is not empty, as the next part of a response: a chunk, or as it is
+-- to a client that does not know chunks. Gives what has been sent after it.
+func write_part(
+    initial: s,
+    content: Bytes,
+    is_chunked: Bool,
+    sent: ContentSent,
+    send_timeout: Duration,
+    minimum_bytes_per_second: Int,
+    send_bytes: scoped (s, Bytes, Duration) -> (s, Result[Void, ConnectionError]),
+    elapsed_of: scoped (s) -> Duration
+) -> (s, ContentSent, Result[Void, ConnectionError]):
+    part = if is_chunked:
+        write_chunk(content)
+    else:
+        content
+
+    began = elapsed_of(initial)
+
+    (after_send, outcome) = send_bytes(
+        initial,
+        part,
+        next_wait(send_timeout, minimum_bytes_per_second, sent.bytes, sent.waited)
+    )
+
+    so_far: ContentSent = {
+        bytes = sent.bytes + content.length(),
+        waited = sent.waited + (elapsed_of(after_send) - began)
+    }
+
+    (after_send, so_far, outcome)
 
 
 ---

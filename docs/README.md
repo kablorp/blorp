@@ -4753,7 +4753,9 @@ content, and lends it the exchange: the handler returns an `Answer`, which is
 `exchange.answer_whole(answer)` to read the request and answer as `serve_http` does, or
 `Whole(response)`. Answering without reading an upload closes the connection. The handler can
 read the content itself: `exchange.fold_body` folds a function over it as it arrives, in the
-same memory for any size, and `exchange.read_body` collects it up to a limit.
+same memory for any size, and `exchange.read_body` collects it up to a limit. It can also send
+the response in parts with `exchange.respond_streamed`, whose writer calls `send_part`; a
+response that is not finished is cut. `blorp doc network/http_server` has the rules.
 To run code around a handler, see [Wrapping an HTTP handler](#wrapping-an-http-handler).
 The `network/dns` module turns a name into
 addresses through the system's resolver, within a timeout and a cancel; it needs `Network`.

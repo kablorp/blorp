@@ -19,9 +19,13 @@ import:
         DEFAULT_SERVER_SETTINGS,
         HttpExchange,
         Request,
+        ResponseBody,
+        SendError,
         answer_whole,
         fold_body,
         read_body,
+        respond_streamed,
+        send_part,
         serve_http_streamed
     network/ip_address: IpAddress, LOOPBACK_IPV4
     network/tcp:
@@ -47,6 +51,12 @@ private READ_LIMIT: Int = 100
 -- More than a socket holds unread, so that its send is still waiting for its client when
 -- the state is lost.
 private LARGE_BYTES: Int = 16_777_216
+
+-- The same content in parts.
+private LARGE_PARTS: Int = 16
+private LARGE_PART_BYTES: Int = 1_048_576
+
+private LAST_CHUNK: Bytes = "0\r\n\r\n".to_bytes()
 
 -- `x`.
 private LARGE_FILL: UInt8 = 120
@@ -107,6 +117,29 @@ func answer(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
                     void
 
             Whole({ status = OK, fields = [], body = "read".to_bytes() })
+        "/parts-and-lose":
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                before = body.send_part("before".to_bytes())
+                print("  lost: ${lose_newest_state()}")
+                after = body.send_part("after".to_bytes())
+                print("  sent before: ${before.is_ok()}, after: ${after.is_ok()}")
+                Ok(void)
+            )
+        "/parts-then-lose":
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                sent = body.send_part("all of it".to_bytes())
+                print("  lost: ${lose_newest_state()}")
+                sent
+            )
+        "/large-parts":
+            exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
+                part = from_list(repeat(LARGE_FILL, LARGE_PART_BYTES))
+
+                for _ in 0..LARGE_PARTS:
+                    sent = body.send_part(part)
+
+                Ok(void)
+            )
         "/large":
             Whole({ status = OK, fields = [], body = from_list(repeat(LARGE_FILL, LARGE_BYTES)) })
         _:
@@ -314,6 +347,35 @@ func lost_while_the_answer_is_sent(port: Int) -> Void:
     )
 
 
+-- What is being sent when the state is lost arrives, and nothing after it.
+func lost_while_parts_are_sent(port: Int) -> Void:
+    beside_another(
+        port,
+        "lost while parts are sent",
+        func(conn: Connection, bystander: Connection) -> Void:
+            conn.say(get("/large-parts") + get("/behind"))
+            head = conn.read_to(Some("\r\n\r\n"), "")
+            bystander.say(get("/lose-newest"))
+            lost = bystander.read_to(Some("hello"), "")
+            print("  client: ${conn.parts_to_end(0, "".to_bytes())}")
+    )
+
+
+func parts_to_end(conn: Connection, so_far: Int, tail: Bytes) -> String:
+    match conn.receive(PATIENCE):
+        Ok(Chunk(data)):
+            end = tail + data
+
+            conn.parts_to_end(
+                so_far + data.length(),
+                end.slice(end.length() - LAST_CHUNK.length(), end.length())
+            )
+        Ok(EndOfInput) | Err(_):
+            "every part: ${so_far > LARGE_BYTES}, whole: ${tail == LAST_CHUNK}, then <over>"
+        Ok(_):
+            "<nothing in time>"
+
+
 func ask_all(port: Int) -> Void:
     no_state_to_open(port)
     lost_by_its_handler(port, "lost before a GET is answered", get("/lose-newest"))
@@ -336,6 +398,9 @@ func ask_all(port: Int) -> Void:
 
     lost_around_the_100(port)
     lost_while_the_answer_is_sent(port)
+    lost_by_its_handler(port, "lost between two parts", get("/parts-and-lose"))
+    lost_by_its_handler(port, "lost after the last part", get("/parts-then-lose"))
+    lost_while_parts_are_sent(port)
 
 
 func serve_and_ask(listener: Listener) -> Result[Void, String]:

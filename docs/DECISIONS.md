@@ -106,6 +106,11 @@ Current behavior belongs in [`docs/README.md`](README.md) and module docstrings
   TLS 1.3 (`network/tls`, `certificates`, ChaCha20-Poly1305, AES-128-GCM,
   X25519, P-256), `wav` (RIFF/WAVE), and standalone `packages/yaml` (strict
   YAML 1.2.2 Core Schema), `packages/postgres`, and `packages/routing`.
+- **Streamed HTTP handlers are lent an exchange:** `serve_http_streamed` lends
+  each handler an `HttpExchange` that cannot leave it, so content is read and a
+  response sent in parts in bounded memory, a request is answered at most once,
+  and a slow client is bounded by a timeout and a lowest rate. Connection
+  progress is a lock-free, generation-checked handle used by one fiber.
 
 ## Compiler, Tooling, and CI
 
