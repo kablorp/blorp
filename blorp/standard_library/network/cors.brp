@@ -6,7 +6,9 @@ A browser, not this module, refuses what the policy does not allow, so neither f
 stops a request from reaching the server: CORS is no access control.
 
 Origins are compared exactly, as browsers write them: lowercase scheme and host, a port
-only when it is not the scheme's default, and no path or final `/`.
+only when it is not the scheme's default, and no path or final `/`. In a list of
+origins an empty entry, `null` and `*` never match, and a request with more than one
+`Origin` is granted nothing.
 
 Not here: origin patterns and private network access.
 
@@ -16,7 +18,16 @@ import:
     _base: Int, String, List, Bool, Option(Some, None)
     bytes: String methods
     list: List methods
-    network/http: Field, Method, NO_CONTENT, OPTIONS, RequestHead, Response, get_field, to_field
+    network/http:
+        Field,
+        Method,
+        NO_CONTENT,
+        OPTIONS,
+        RequestHead,
+        Response,
+        get_field,
+        get_field_values,
+        to_field
     option: Option methods
     time: Duration, to_nanoseconds
 
@@ -25,12 +36,14 @@ import:
 Who may call. Only a list of origins can be allowed credentials (cookies and HTTP
 authentication): there is no way to write any origin with them.
 
-List each origin exactly as the browser sends it, or its pages get only `vary: origin`.
+List each origin exactly as the browser sends it, or its pages get only `vary: origin`. A
+listed origin that no response field can carry, such as one with non-ASCII text, is
+granted nothing.
 ---
 union Callers:
     -- Answers `*`, never with credentials.
     AnyOrigin
-    -- These origins, such as `https://app.example`. `null` and `*` never match.
+    -- These origins, such as `https://app.example`. "", `null` and `*` never match.
     Origins(List[String])
     -- The same, and their scripts may send credentials and read the answer.
     OriginsWithCredentials(List[String])
@@ -79,38 +92,46 @@ private NANOSECONDS_PER_SECOND: Int = 1_000_000_000
 -- and HTTP caches").
 private VARY_ORIGIN: (String, String) = ("vary", "origin")
 
+private ALLOW_ORIGIN: String = "access-control-allow-origin"
 
--- Whether `origin` is one the list names. Every sandboxed or local page sends `null`,
--- and `*` would turn an echoed answer into the wildcard, so neither can be listed.
+-- Values a list can never allow: an empty origin names no page, and a list holding one is
+-- easily made by splitting an unset setting; every sandboxed or local page sends `null`;
+-- and `*` would turn an echoed answer into the wildcard.
+private NEVER_ALLOWED: List[String] = ["", "null", "*"]
+
+
+-- Whether `origin` is one the list names, a list may allow and a response can echo. One no
+-- field can carry is refused here, or its answer would keep the other `access-control-`
+-- fields without the origin.
 private pure func is_listed(origin: String, listed: List[String]) -> Bool:
-    (origin != "null")
-        .and(origin != "*")
+    NEVER_ALLOWED
+        .contains(origin)
+        .not()
         .and(listed.contains(origin))
+        .and(to_field(ALLOW_ORIGIN, origin).is_some())
 
 
--- The fields that let the request's origin read the answer; empty when it may not, or
--- the request names none.
+-- The fields that let the request's origin read the answer; empty when it may not. Only a
+-- request with exactly one `origin` field names an origin: with more it is ambiguous, and
+-- is granted nothing under any policy, `AnyOrigin` included.
 private pure func grant(callers: Callers, head: RequestHead) -> List[(String, String)]:
-    match head.get_field("origin"):
-        None:
-            []
-        Some(origin):
+    match head.get_field_values("origin"):
+        [origin]:
             match callers:
                 AnyOrigin:
-                    [("access-control-allow-origin", "*")]
+                    [(ALLOW_ORIGIN, "*")]
                 Origins(listed):
                     if origin.is_listed(listed):
-                        [("access-control-allow-origin", origin)]
+                        [(ALLOW_ORIGIN, origin)]
                     else:
                         []
                 OriginsWithCredentials(listed):
                     if origin.is_listed(listed):
-                        [
-                            ("access-control-allow-origin", origin),
-                            ("access-control-allow-credentials", "true")
-                        ]
+                        [(ALLOW_ORIGIN, origin), ("access-control-allow-credentials", "true")]
                     else:
                         []
+        _:
+            []
 
 
 -- A list-valued field, left out when the list is empty.
