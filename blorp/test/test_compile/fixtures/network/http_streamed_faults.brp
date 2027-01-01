@@ -15,10 +15,13 @@ import:
     network/http: OK, RequestHead, Response
     network/http_server:
         Answer(Whole),
+        BodyError,
         DEFAULT_SERVER_SETTINGS,
         HttpExchange,
         Request,
         answer_whole,
+        fold_body,
+        read_body,
         serve_http_streamed
     network/ip_address: IpAddress, LOOPBACK_IPV4
     network/tcp:
@@ -33,12 +36,13 @@ import:
         receive,
         send
     string: String methods
-    time: Duration, seconds
+    time: Duration, elapsed, microseconds, seconds
 
 
 private PATIENCE: Duration = seconds(5)
 private RACE_LIMIT: Duration = seconds(60)
 private HANDLERS: Int = 4
+private READ_LIMIT: Int = 100
 
 -- More than a socket holds unread, so that its send is still waiting for its client when
 -- the state is lost.
@@ -46,6 +50,11 @@ private LARGE_BYTES: Int = 16_777_216
 
 -- `x`.
 private LARGE_FILL: UInt8 = 120
+
+-- Connections that lose their state while their content is asked for, each a little later
+-- than the one before, in turn.
+private RACES: Int = 1_000
+private RACE_DELAYS: Int = 50
 
 private CONTINUES: String = "HTTP/1.1 100 Continue\r\n\r\n"
 
@@ -71,10 +80,43 @@ func answer(head: RequestHead, _: IpAddress, exchange: HttpExchange) -> Answer:
                 print("  lost: ${lose_newest_state()}")
                 hello(request)
             )
+        "/fold-and-lose":
+            content = exchange.fold_body(
+                READ_LIMIT,
+                "",
+                func(text: String, part: Bytes) -> Result[String, BodyError]:
+                    if text == "":
+                        print("  lost: ${lose_newest_state()}")
+
+                    Ok(text + text_of(part))
+                ,
+                pure func(error: BodyError) -> BodyError:
+                    error
+            )
+
+            print("  folded: ${content.get_or("nothing")}")
+            Whole({ status = OK, fields = [], body = "folded".to_bytes() })
+        "/race-behind":
+            Whole({ status = OK, fields = [], body = "behind".to_bytes() })
+        "/race":
+            match exchange.read_body(READ_LIMIT):
+                Ok(content):
+                    if content != "hello".to_bytes():
+                        print("  read from its middle: ${text_of(content)}")
+                Err(_):
+                    void
+
+            Whole({ status = OK, fields = [], body = "read".to_bytes() })
         "/large":
             Whole({ status = OK, fields = [], body = from_list(repeat(LARGE_FILL, LARGE_BYTES)) })
         _:
             exchange.answer_whole(hello)
+
+
+pure func text_of(content: Bytes) -> String:
+    content
+        .to_text()
+        .get_or("not text")
 
 
 pure func get(path: String) -> String:
@@ -206,6 +248,40 @@ func lost_while_content_is_read(port: Int) -> Void:
     )
 
 
+-- The state may be lost after the 100 is sent and before what has arrived is taken from it.
+-- Read as nothing, that would give the handler `lloGE`: its content from the middle, and
+-- the next request's first bytes. No order of the two can be forced, so the loss comes at
+-- many moments around the read, and only what no moment may give is printed.
+func lost_around_the_100(port: Int) -> Void:
+    beside_another(port, "lost around the 100", func(_: Connection, _: Connection) -> Void:
+        for race in 0..RACES:
+            on_connection(port, func(conn: Connection) -> Void:
+                -- Once it is answered its state is open, so that the newest is not the bystander's.
+                conn.say(get("/race-behind"))
+                answered = conn.read_to(Some("behind"), "")
+                conn.say(post("/race", "expect: 100-continue\r\n", "he"))
+                wait_busily(microseconds(race.remainder(RACE_DELAYS)))
+                lost = lose_newest_state()
+                conn.say("lloGET /race-behind HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n")
+
+                -- A client that left would reset the connection, and cut the read short.
+                ignored = conn.read_to(None, "")
+            )
+
+        print("  raced")
+    )
+
+
+-- Too short a wait for `sleep`.
+func wait_busily(length: Duration) -> Void:
+    ends = elapsed() + length
+
+    while elapsed() < ends:
+        void
+
+    void
+
+
 -- The bytes of the response and of anything behind it, and whether the connection ended.
 func count_to_end(conn: Connection, so_far: Int) -> String:
     match conn.receive(PATIENCE):
@@ -251,6 +327,14 @@ func ask_all(port: Int) -> Void:
 
     lost_by_its_handler(port, "lost after content is read", post("/lose-inside", "", "after"))
     lost_while_content_is_read(port)
+
+    lost_by_its_handler(
+        port,
+        "lost while content is read in parts",
+        "POST /fold-and-lose HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"
+    )
+
+    lost_around_the_100(port)
     lost_while_the_answer_is_sent(port)
 
 

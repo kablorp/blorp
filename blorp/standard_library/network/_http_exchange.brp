@@ -14,21 +14,26 @@ import:
         receive_until_read_with_clock,
         unread_from
     network/http:
+        BodyPosition,
+        BodyRun,
         CONTINUE_RESPONSE,
         Exchange,
         Framing(NoBody),
         Limits,
+        MessageFault,
         ReadOutcome(Complete, Incomplete, Rejected),
         Rejection,
         RequestHead,
         Response,
         WrittenResponse,
         keeps_connection,
+        read_body_run,
         read_request_head,
         write_rejection,
         write_response
     network/ip_address: IpAddress
     network/tcp: ConnectionError, Received
+    order: max, min
     time: Duration, Instant, milliseconds
 
 
@@ -230,6 +235,116 @@ func read_whole_body(
                         Stop(after_read)
                     Err(_):
                         Stop(state)
+
+
+-- What a reader of content in parts allows a client.
+record ContentRules {
+    limits: Limits,
+    -- The most bytes of content, in place of `limits.body_bytes`.
+    content_limit: Int,
+    receive_timeout: Duration,
+    minimum_bytes_per_second: Int
+}
+
+
+-- How far a reader of content in parts has come: what has arrived of it and not been
+-- read is `buffer` from `offset`.
+record ContentPlace {
+    position: BodyPosition,
+    buffer: Bytes,
+    offset: Int,
+    content_bytes: Int,
+    -- How long the client has been waited for, in all.
+    waited: Duration
+}
+
+
+-- What reading the next part of a request's content gave.
+union PartStep[s]:
+    -- The part, which is empty only at the end of chunks, and the place after it.
+    PartRead(s, Bytes, ContentPlace)
+    PartRefused(s, MessageFault)
+    PartTimedOut(s)
+    PartCutOff(s)
+    PartCancelled(s)
+
+
+private MILLISECONDS_PER_SECOND: Int = 1_000
+
+
+-- How long the next wait for content may be. All the waits for it may come to
+-- `receive_timeout` and the time that what has come takes at `minimum_bytes_per_second`, to
+-- the millisecond, so that a client that keeps to that rate is not cut; and none may be
+-- longer than `receive_timeout`. Framing earns nothing, and the time between two waits costs
+-- none. The product cannot wrap before 9.2 petabytes of one request's content have come,
+-- which take ten days at 10 GB/s.
+private pure func next_wait(place: ContentPlace, rules: ContentRules) -> Duration:
+    earned = milliseconds(
+        place.content_bytes * MILLISECONDS_PER_SECOND / rules.minimum_bytes_per_second.max(1)
+    )
+
+    (rules.receive_timeout + earned - place.waited).min(rules.receive_timeout)
+
+
+-- Reads what has arrived of the content at `place`, which is not its end, up to the end of
+-- a chunk, and waits for the client only when nothing has. A closing server reads no more,
+-- though it has arrived: a reader slower than its client would never meet a wait, and the
+-- server would never close.
+func read_part(
+    initial: s,
+    place: ContentPlace,
+    rules: ContentRules,
+    receive_chunk: scoped (s, Duration) -> Result[(s, Received), ConnectionError],
+    elapsed_of: scoped (s) -> Duration,
+    is_closing: scoped (s) -> Bool
+) -> PartStep[s]:
+    if is_closing(initial):
+        PartCancelled(initial)
+    else:
+        position = place.position
+        budget = rules.content_limit - place.content_bytes
+        limits = rules.limits
+        began = elapsed_of(initial)
+
+        match receive_until_read_with_clock(
+            receive_chunk,
+            elapsed_of,
+            initial,
+            place.buffer,
+            place.offset,
+            began + next_wait(place, rules),
+            pure func(
+                bytes: Bytes,
+                part_start: Int,
+                previous: Int
+            ) -> ReadOutcome[BodyRun, MessageFault]:
+                read_body_run(bytes, part_start, previous, position, budget, limits)
+        ):
+            Ok((after_read, Read(run, received, after))):
+                -- A buffer read to its end is dropped now, so that it is not held while the
+                -- part is used.
+                (unread, offset) = if after == received.length():
+                    (EMPTY_BYTES, 0)
+                else:
+                    unread_from(received, after)
+
+                PartRead(after_read, run.content, {
+                    position = run.position,
+                    buffer = unread,
+                    offset = offset,
+                    content_bytes = place.content_bytes + run.content.length(),
+                    waited = place.waited + (elapsed_of(after_read) - began)
+                })
+            Ok((after_read, Refused(message))):
+                PartRefused(after_read, message)
+            Ok((after_read, DeadlinePassed)):
+                PartTimedOut(after_read)
+            Ok((after_read, CutOff(_))):
+                PartCutOff(after_read)
+            Ok((after_read, Reading.Cancelled)):
+                PartCancelled(after_read)
+            Err(_):
+                PartCutOff(initial)
 
 
 ---

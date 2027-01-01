@@ -6,15 +6,26 @@ import:
     bytes: Bytes, from_list, String methods
     int64: Int methods
     list: List methods, repeat
-    network/_http_exchange: ExchangeConfig, JOINED_CONTENT_BYTES, LINGER_TIMEOUT, exchange_over
+    network/_http_exchange:
+        ContentPlace,
+        ContentRules,
+        ExchangeConfig,
+        JOINED_CONTENT_BYTES,
+        LINGER_TIMEOUT,
+        PartStep(PartRead, PartRefused, PartTimedOut, PartCutOff, PartCancelled),
+        exchange_over,
+        read_part
     network/http:
+        BodyPosition(AfterBody),
         DEFAULT_LIMITS,
+        Framing(Chunked, Length),
         Limits,
         OK,
         Rejection(InvalidMessage, MissingHost),
         MessageFault(BodyTooLarge, ExcessChunkFraming),
         RequestHead,
-        Response
+        Response,
+        body_start
     network/ip_address: IpAddress, LOOPBACK_IPV4
     network/tcp: ConnectionError(Reset, TimedOut), Received
     order: min
@@ -97,6 +108,85 @@ private pure func ok_response(text: String) -> Response:
     { status = OK, fields = [], body = text.to_bytes() }
 
 
+-- What the next step of the script gives a receive.
+private func receive_scripted(
+    state: WireState,
+    timeout: Duration
+) -> Result[(WireState, Received), ConnectionError]:
+    match state.steps.get(state.step_index):
+        None:
+            Ok(({ state | events = state.events.append("recv:eof") }, Received.EndOfInput))
+        Some(Chunk(data)):
+            Ok(
+                (
+                    { state |
+                        step_index = state.step_index + 1,
+                        events = state.events.append("recv:chunk")
+                    },
+                    Received.Chunk(data)
+                )
+            )
+        Some(Pause(duration)):
+            if duration.to_nanoseconds() >= timeout.to_nanoseconds():
+                Ok(
+                    (
+                        { state |
+                            step_index = state.step_index + 1,
+                            elapsed = state.elapsed + timeout,
+                            events = state.events.append("recv:timeout")
+                        },
+                        Received.NothingYet
+                    )
+                )
+            else:
+                -- Short pause advances clock and continues to the next step on next call.
+                match state.steps.get(state.step_index + 1):
+                    Some(Chunk(data)):
+                        Ok(
+                            (
+                                { state |
+                                    step_index = state.step_index + 2,
+                                    elapsed = state.elapsed + duration,
+                                    events = state.events.append("recv:delayed_chunk")
+                                },
+                                Received.Chunk(data)
+                            )
+                        )
+                    _:
+                        Ok(
+                            (
+                                { state |
+                                    step_index = state.step_index + 1,
+                                    elapsed = state.elapsed + duration,
+                                    events = state.events.append("recv:pause_eof")
+                                },
+                                Received.EndOfInput
+                            )
+                        )
+        Some(Close):
+            Ok(
+                (
+                    { state |
+                        step_index = state.step_index + 1,
+                        events = state.events.append("recv:close")
+                    },
+                    Received.EndOfInput
+                )
+            )
+        Some(Cancel):
+            Ok(
+                (
+                    { state |
+                        step_index = state.step_index + 1,
+                        events = state.events.append("recv:cancel")
+                    },
+                    Received.Cancelled
+                )
+            )
+        Some(Fail(error)):
+            Err(error)
+
+
 private func run_wire(
     initial: WireState,
     config: ExchangeConfig,
@@ -107,80 +197,7 @@ private func run_wire(
         config,
         LOOPBACK_IPV4,
         answer,
-        func(state: WireState, timeout: Duration) -> Result[(WireState, Received), ConnectionError]:
-            match state.steps.get(state.step_index):
-                None:
-                    Ok(({ state | events = state.events.append("recv:eof") }, Received.EndOfInput))
-                Some(Chunk(data)):
-                    Ok(
-                        (
-                            { state |
-                                step_index = state.step_index + 1,
-                                events = state.events.append("recv:chunk")
-                            },
-                            Received.Chunk(data)
-                        )
-                    )
-                Some(Pause(duration)):
-                    if duration.to_nanoseconds() >= timeout.to_nanoseconds():
-                        Ok(
-                            (
-                                { state |
-                                    step_index = state.step_index + 1,
-                                    elapsed = state.elapsed + timeout,
-                                    events = state.events.append("recv:timeout")
-                                },
-                                Received.NothingYet
-                            )
-                        )
-                    else:
-                        -- Short pause advances clock and continues to the next step on next call.
-                        match state.steps.get(state.step_index + 1):
-                            Some(Chunk(data)):
-                                Ok(
-                                    (
-                                        { state |
-                                            step_index = state.step_index + 2,
-                                            elapsed = state.elapsed + duration,
-                                            events = state.events.append("recv:delayed_chunk")
-                                        },
-                                        Received.Chunk(data)
-                                    )
-                                )
-                            _:
-                                Ok(
-                                    (
-                                        { state |
-                                            step_index = state.step_index + 1,
-                                            elapsed = state.elapsed + duration,
-                                            events = state.events.append("recv:pause_eof")
-                                        },
-                                        Received.EndOfInput
-                                    )
-                                )
-                Some(Close):
-                    Ok(
-                        (
-                            { state |
-                                step_index = state.step_index + 1,
-                                events = state.events.append("recv:close")
-                            },
-                            Received.EndOfInput
-                        )
-                    )
-                Some(Cancel):
-                    Ok(
-                        (
-                            { state |
-                                step_index = state.step_index + 1,
-                                events = state.events.append("recv:cancel")
-                            },
-                            Received.Cancelled
-                        )
-                    )
-                Some(Fail(error)):
-                    Err(error)
-        ,
+        receive_scripted,
         func(
             state: WireState,
             bytes: Bytes,
@@ -913,6 +930,360 @@ private func case_padded_chunks_refused_wherever_they_are_cut() -> Result[Void, 
     outcome
 
 
+-- 30 s for a wait, and 1,000 bytes a second beyond it.
+private READER_RULES: ContentRules = {
+    limits = DEFAULT_LIMITS,
+    content_limit = 1_000_000,
+    receive_timeout = seconds(30),
+    minimum_bytes_per_second = 1_000
+}
+
+
+-- 128 KiB that have been read, and one receive of `case_content_is_not_held`.
+private MOST_HELD: Int = 190_000
+
+
+-- Reads content in parts as `read_body` does, with `work` between two parts: how it ended,
+-- and the state after it, whose `answers` counts the parts.
+private func read_in_parts(
+    initial: WireState,
+    framing: Framing,
+    rules: ContentRules,
+    work: Duration
+) -> (WireState, String):
+    var state = initial
+    var content = EMPTY_BYTES
+    var ending: Option[String] = None
+
+    var place: ContentPlace = {
+        position = body_start(framing),
+        buffer = EMPTY_BYTES,
+        offset = 0,
+        content_bytes = 0,
+        waited = seconds(0)
+    }
+
+    while ending.is_none():
+        match read_part(
+            state,
+            place,
+            rules,
+            receive_scripted,
+            pure func(now: WireState) -> Duration:
+                now.elapsed
+            ,
+            pure func(now: WireState) -> Bool:
+                match now.close_after_answers:
+                    Some(limit): now.answers >= limit
+                    None: False
+        ):
+            PartRead(after, part, next):
+                state = { after | answers = after.answers + 1, elapsed = after.elapsed + work }
+                content = content + part
+                place = next
+                held = next.buffer.length()
+
+                -- So that content of any size takes the same memory: a buffer read to its end is
+                -- dropped, and what has been read of one that is not stays small.
+                if (
+                    (held > 0)
+                        .and(next.offset == held)
+                        .or(held > MOST_HELD)
+                ):
+                    ending = Some("held ${held} bytes, of which ${next.offset} had been read")
+                else if next.position == AfterBody:
+                    behind = next.buffer
+                        .slice(next.offset, next.buffer.length())
+                        .to_text()
+                        .get_or("not text")
+
+                    ending = Some("${content.length()} bytes, then '${behind}'")
+            PartRefused(after, fault):
+                state = after
+                ending = Some("refused: ${fault}")
+            PartTimedOut(after):
+                state = after
+                ending = Some("timed out")
+            PartCutOff(after):
+                state = after
+                ending = Some("cut off")
+            PartCancelled(after):
+                state = after
+                ending = Some("cancelled")
+
+    (state, ending.get_or(""))
+
+
+private func check_reading(
+    name: String,
+    initial: WireState,
+    framing: Framing,
+    rules: ContentRules,
+    expected: String,
+    elapsed: Duration
+) -> Result[Void, String]:
+    (state, ending) = read_in_parts(initial, framing, rules, seconds(0))
+
+    check_true(
+        (ending == expected).and(state.elapsed == elapsed),
+        "${name}: ${ending}, after ${state.elapsed.to_nanoseconds()} ns and ${state.answers} parts"
+    )
+
+
+-- `count` times: a wait of `pause`, then `bytes`.
+private pure func paced(count: Int, pause: Duration, bytes: Bytes) -> List[WireStep]:
+    var steps: List[WireStep] = []
+
+    for _ in 0..count:
+        steps = steps
+            .append(Pause(pause))
+            .append(Chunk(bytes))
+
+    steps
+
+
+private pure func filled(length: Int) -> Bytes:
+    repeat("x", length)
+        .join("")
+        .to_bytes()
+
+
+private func case_content_waits_are_bounded() -> Result[Void, String]:
+    _ ?= check_reading(
+        "a wait longer than the timeout",
+        initial_state([Chunk("ab".to_bytes()), Pause(seconds(31)), Chunk("cde".to_bytes())]),
+        Length(5),
+        READER_RULES,
+        "timed out",
+        seconds(30)
+    )
+
+    -- Each wait is short enough, and together they are not. Each byte pays for 1 ms.
+    _ ?= check_reading(
+        "a trickle",
+        initial_state(paced(5, seconds(10), filled(1))),
+        Length(5),
+        READER_RULES,
+        "timed out",
+        milliseconds(30_003)
+    )
+
+    -- Each second pays for half of the next two, so 30 s last for 29 waits of 2 s.
+    _ ?= check_reading(
+        "half the lowest rate",
+        initial_state(paced(40, seconds(2), filled(1_000))),
+        Length(40_000),
+        READER_RULES,
+        "timed out",
+        seconds(58)
+    )
+
+    _ ?= check_reading(
+        "twice the lowest rate, for longer than the timeout",
+        initial_state(paced(10, seconds(5), filled(10_000))),
+        Length(100_000),
+        READER_RULES,
+        "100000 bytes, then ''",
+        seconds(50)
+    )
+
+    -- What the content earned does not make one wait longer.
+    _ ?= check_reading(
+        "a long wait after a fast start",
+        initial_state([Chunk(filled(100_000)), Pause(seconds(31)), Chunk(filled(1))]),
+        Length(100_001),
+        READER_RULES,
+        "timed out",
+        seconds(30)
+    )
+
+    -- One byte a second: 30 s, then 21, 12 and 3 are left for waits of 10 s.
+    check_reading(
+        "a lowest rate of 0 is 1",
+        initial_state(paced(5, seconds(10), filled(1))),
+        Length(5),
+        { READER_RULES | minimum_bytes_per_second = 0 },
+        "timed out",
+        seconds(33)
+    )
+
+
+-- With a timeout of a second or less, what less than a second's content earns decides.
+private func case_short_timeouts_cut_only_slow_clients() -> Result[Void, String]:
+    half = { READER_RULES | receive_timeout = milliseconds(500) }
+    second = { READER_RULES | receive_timeout = seconds(1) }
+
+    _ ?= check_reading(
+        "1,900 bytes a second, 500 ms",
+        initial_state(paced(400, milliseconds(100), filled(190))),
+        Length(76_000),
+        half,
+        "76000 bytes, then ''",
+        seconds(40)
+    )
+
+    _ ?= check_reading(
+        "2,100 bytes a second, 500 ms",
+        initial_state(paced(400, milliseconds(100), filled(210))),
+        Length(84_000),
+        half,
+        "84000 bytes, then ''",
+        seconds(40)
+    )
+
+    _ ?= check_reading(
+        "1,010 bytes a second, 1 s",
+        initial_state(paced(400, milliseconds(100), filled(101))),
+        Length(40_400),
+        second,
+        "40400 bytes, then ''",
+        seconds(40)
+    )
+
+    -- Each wait costs 100 ms and pays for 90, so the second lasts for 91 of them.
+    check_reading(
+        "900 bytes a second, 1 s",
+        initial_state(paced(400, milliseconds(100), filled(90))),
+        Length(36_000),
+        second,
+        "timed out",
+        milliseconds(9_100)
+    )
+
+
+private func case_chunk_framing_earns_no_wait() -> Result[Void, String]:
+    padded = "1;x=${repeat("a", 900).join("")}\r\nb\r\n".to_bytes()
+
+    -- 1,000 bytes a second arrive, of which one is content.
+    _ ?= check_reading(
+        "padded chunks, slowly",
+        initial_state(paced(10, seconds(10), padded)),
+        Chunked,
+        READER_RULES,
+        "timed out",
+        milliseconds(30_003)
+    )
+
+    -- As fast as they can come, they are too much framing before they are too slow.
+    _ ?= check_reading(
+        "padded chunks, at once",
+        initial_state(paced(40, seconds(0), padded)),
+        Chunked,
+        READER_RULES,
+        "refused: ${MessageFault.ExcessChunkFraming}",
+        seconds(0)
+    )
+
+    -- No part is whole, so these waits are one.
+    _ ?= check_reading(
+        "a chunk's size line, a byte at a time",
+        initial_state([Chunk("1;".to_bytes())].concat(paced(5, seconds(10), filled(1)))),
+        Chunked,
+        READER_RULES,
+        "timed out",
+        seconds(30)
+    )
+
+    check_reading(
+        "chunks with the next request behind them",
+        initial_state([
+            Chunk("2\r\nab\r\n1\r".to_bytes()),
+            Pause(seconds(1)),
+            Chunk("\nc\r\n0\r\n\r\nGET".to_bytes())
+        ]),
+        Chunked,
+        READER_RULES,
+        "3 bytes, then 'GET'",
+        seconds(1)
+    )
+
+
+-- Each receive ends inside a chunk's size line, so its buffer is never read to the end.
+private func case_content_is_not_held() -> Result[Void, String]:
+    receive = "50\r\n${repeat("x", 50_000).join("")}\r\nC3".to_bytes()
+
+    check_reading(
+        "a size line begun in every receive",
+        initial_state(
+            [Chunk("C3".to_bytes())]
+                .concat(paced(10, seconds(0), receive))
+                .append(Close)
+        ),
+        Chunked,
+        READER_RULES,
+        "cut off",
+        seconds(0)
+    )
+
+
+private func case_slow_step_is_not_a_slow_client() -> Result[Void, String]:
+    (state, ending) = read_in_parts(
+        initial_state(paced(5, seconds(1), filled(1))),
+        Length(5),
+        READER_RULES,
+        seconds(3_600)
+    )
+
+    check_true(
+        (ending == "5 bytes, then ''").and(state.elapsed == seconds(5 * 3_601)),
+        "an hour between two parts is not the client's: ${ending}"
+    )
+
+
+private func case_content_cut_short() -> Result[Void, String]:
+    started = WireStep.Chunk("ab".to_bytes())
+
+    _ ?= check_reading(
+        "the client finishes early",
+        initial_state([started, Close]),
+        Length(5),
+        READER_RULES,
+        "cut off",
+        seconds(0)
+    )
+
+    _ ?= check_reading(
+        "the client resets",
+        initial_state([started, Fail(Reset)]),
+        Length(5),
+        READER_RULES,
+        "cut off",
+        seconds(0)
+    )
+
+    _ ?= check_reading(
+        "the server closes during a wait",
+        initial_state([started, Cancel]),
+        Length(5),
+        READER_RULES,
+        "cancelled",
+        seconds(0)
+    )
+
+    -- All of it has arrived, and a closing server still reads no more.
+    closing = { initial_state([Chunk("1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n".to_bytes())]) |
+        close_after_answers = Some(2)
+    }
+
+    _ ?= check_reading(
+        "the server closes between two parts",
+        closing,
+        Chunked,
+        READER_RULES,
+        "cancelled",
+        seconds(0)
+    )
+
+    check_reading(
+        "chunks past the limit",
+        initial_state([Chunk("1\r\na\r\n2\r\nbc\r\n1\r\nd\r\n0\r\n\r\n".to_bytes())]),
+        Chunked,
+        { READER_RULES | content_limit = 3 },
+        "refused: ${MessageFault.BodyTooLarge}",
+        seconds(0)
+    )
+
+
 CHECKS: List[(String, () -> Result[Void, String])] = [
     ("slow first request timeout", case_slow_first_request_timeout),
     ("mid-body request timeout", case_mid_body_request_timeout),
@@ -935,5 +1306,14 @@ CHECKS: List[(String, () -> Result[Void, String])] = [
     (
         "padded chunks refused wherever they are cut",
         case_padded_chunks_refused_wherever_they_are_cut
-    )
+    ),
+    ("waits for content in parts are bounded", case_content_waits_are_bounded),
+    (
+        "short timeouts for content in parts cut only slow clients",
+        case_short_timeouts_cut_only_slow_clients
+    ),
+    ("content in parts is not held", case_content_is_not_held),
+    ("chunk framing earns no wait", case_chunk_framing_earns_no_wait),
+    ("a slow step is not a slow client", case_slow_step_is_not_a_slow_client),
+    ("content in parts cut short", case_content_cut_short)
 ]

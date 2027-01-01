@@ -12,33 +12,52 @@ next request when HTTP allows. Import it as
 has arrived, before its content, and lend it the `HttpExchange`.
 ---
 import:
-    _base: Int, UInt8, List, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Void,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
     bytes: Bytes, from_list, to_list
     first: cancelled
     network/_http_exchange:
         BodyStep(BodyRead, BodyRefused, Stop),
+        ContentPlace,
         ExchangeConfig,
         LINGER_TIMEOUT,
         NextHead(HeadRead, NoMore),
+        PartStep(PartRead, PartRefused, PartTimedOut, PartCutOff, PartCancelled),
         exchange_over,
         next_head,
+        read_part,
         read_whole_body,
         refuse,
         send_response
     network/_reading: receive_plainly, unread_from
     network/http:
+        BAD_REQUEST,
         BodyPosition(AfterBody),
+        CONTENT_TOO_LARGE,
+        CONTINUE_RESPONSE,
         DEFAULT_LIMITS,
         Exchange,
         Framing(Length),
         INTERNAL_SERVER_ERROR,
         Limits,
         MessageFault(BodyTooLarge),
+        REQUEST_TIMEOUT,
         Rejection,
         RequestHead,
         Response,
+        SERVICE_UNAVAILABLE,
+        Status,
         body_start,
         keeps_connection,
+        response_status,
         write_response
     network/ip_address: IpAddress
     network/tcp:
@@ -53,6 +72,7 @@ import:
         send,
         serve,
         serve_at
+    result: Result methods
     time: Duration, Instant, elapsed, now, seconds
 
 
@@ -82,6 +102,11 @@ record ServerSettings {
     request_timeout: Duration,
     -- How long one response's send may take.
     send_timeout: Duration,
+    -- The longest wait for more of a streamed request's content.
+    receive_timeout: Duration,
+    -- The fewest bytes of content a second that a streamed request may average while the
+    -- server waits for it, beyond one `receive_timeout`. Below 1 is 1.
+    minimum_bytes_per_second: Int,
     -- Called for each refused request, after its answer is sent.
     on_rejection: (Rejection, IpAddress) -> Void
 }
@@ -96,6 +121,8 @@ DEFAULT_SERVER_SETTINGS: ServerSettings = {
     idle_timeout = seconds(60),
     request_timeout = seconds(30),
     send_timeout = seconds(30),
+    receive_timeout = seconds(30),
+    minimum_bytes_per_second = 1_000,
     on_rejection = ignore_rejection
 }
 
@@ -208,8 +235,9 @@ arrived is counted from this call, so a handler's own work before it is not the 
 The response is sent when the handler returns this `Answer`; one that is not returned is
 not sent.
 
-Content is read once: a second call for one request does not run its `answer`, and gives a
-500. Once a response has begun, a call does nothing but cut the connection.
+Content is read once: after another call of this, `read_body` or `fold_body` for the same
+request, this does not run its `answer`, and gives a 500. Once a response has begun, a call
+does nothing but cut the connection.
 ---
 func answer_whole(exchange: HttpExchange, answer: scoped (Request) -> Response) -> Answer:
     match exchange:
@@ -229,6 +257,93 @@ func answer_whole(exchange: HttpExchange, answer: scoped (Request) -> Response) 
                 match read_content(connection, state, parts):
                     Some(body): Whole(answer({ head = head, body = body, peer = peer }))
                     None: Sent
+
+
+---
+Why a request's content was not read to its end. `"${error}"` says what to do about it, for
+the server's log: answer the client with `refusal_status` and text of your own.
+---
+fixed union BodyError:
+    -- More content than the call's limit.
+    OverLimit
+    -- The content breaks HTTP's framing, or its framing is far larger than what it holds
+    -- (`ExcessChunkFraming`).
+    Malformed(MessageFault)
+    -- The client sent too slowly.
+    TimedOut
+    -- The client went before the end, so no answer reaches it.
+    ClientLeft
+    ServerClosing
+    -- This request's content has been asked for, or is being read by a caller.
+    AlreadyRead
+
+
+implements Stringable for BodyError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            OverLimit:
+                "the content is larger than the limit: send less, or raise the limit given to read_body or fold_body"
+            Malformed(message):
+                "${message}"
+            BodyError.TimedOut:
+                "the content came too slowly: send it faster, or raise receive_timeout or lower minimum_bytes_per_second"
+            ClientLeft:
+                "the client left before all of the content had come: no answer can reach it"
+            ServerClosing:
+                "the server is closing: send the request again once it is back"
+            AlreadyRead:
+                "the content was asked for before: read it once, and keep what you need of it"
+
+
+---
+The status that refuses a request whose content gave `error`: 413, what `response_status`
+gives a malformed message (400 for most), 408, 400, 503 and 500.
+---
+pure func refusal_status(error: BodyError) -> Status:
+    match error:
+        OverLimit: CONTENT_TOO_LARGE
+        Malformed(message): response_status(Rejection.InvalidMessage(message))
+        BodyError.TimedOut: REQUEST_TIMEOUT
+        ClientLeft: BAD_REQUEST
+        ServerClosing: SERVICE_UNAVAILABLE
+        AlreadyRead: INTERNAL_SERVER_ERROR
+
+
+---
+The request's whole content, at most `limit` bytes, which stands in place of
+`limits.body_bytes`. The time it may take is `fold_body`'s.
+---
+func read_body(exchange: HttpExchange, limit: Int) -> Result[Bytes, BodyError]:
+    match exchange:
+        HttpExchange.Underlying(connection, state, parts):
+            read_parts(connection, state, parts, limit)
+
+
+---
+Folds `step` over the request's content as it arrives, at most `limit` bytes in all, which
+stands in place of `limits.body_bytes`. It holds one part at a time, so content of any size
+takes the same memory. A request with no content gives `initial`.
+
+`step` borrows its value, so a step that adds to a `Bytes`, a `String` or a `List` copies it
+at every part, and the time grows with the square of the size. To collect the content, call
+`read_body`.
+
+The client may pause for `receive_timeout`, and all its pauses may come to that and one
+second for each `minimum_bytes_per_second` bytes of content, and a part of one for fewer;
+the time `step` takes is not counted. A request's content is read once: a second read is
+`AlreadyRead`, and leaves the connection as the first left it. After any other Err, from
+`step` too, the rest is not read, and the connection closes behind the response.
+---
+func fold_body(
+    exchange: HttpExchange,
+    limit: Int,
+    initial: t,
+    step: scoped (t, Bytes) -> Result[t, e],
+    on_error: pure (BodyError) -> e
+) -> Result[t, e]:
+    match exchange:
+        HttpExchange.Underlying(connection, state, parts):
+            fold_parts(connection, state, parts, limit, initial, step, on_error)
 
 
 private func serve_connection(
@@ -419,11 +534,12 @@ private func put_unread(state: RequestProgress, unread: Bytes) -> Void:
 
 
 -- None when the state is not live, which is not the same as nothing unread: read as empty,
--- content would be read from its middle.
+-- content would be read from its middle. The stage is read after the take, since a state that
+-- is closed during it gives an empty buffer.
 private func take_unread(state: RequestProgress) -> Option[Bytes]:
-    match native_take_unread(state.handle()):
-        Ok(unread): Some(from_list(unread))
-        Err(_): None
+    match (native_take_unread(state.handle()), state.response_stage()):
+        (Err(_), _) | (_, Cut): None
+        (Ok(unread), _): Some(from_list(unread))
 
 
 -- Called once for each request, before its handler.
@@ -665,3 +781,161 @@ private func refuse_content(
         )
 
         state.set_response_stage(SentClosing)
+
+
+-- The loop of `read_body`, apart from `fold_parts` so that it grows its content in place,
+-- where a step would copy it.
+private func read_parts(
+    connection: Connection,
+    state: RequestProgress,
+    parts: ExchangeParts,
+    limit: Int
+) -> Result[Bytes, BodyError]:
+    first ?= start_content(connection, state, parts, limit)
+    var place = first
+    var body = EMPTY_BYTES
+    var failure: Option[BodyError] = None
+
+    while (
+        failure
+            .is_none()
+            .and(place.position != AfterBody)
+    ):
+        match next_part(connection, parts, limit, place):
+            Ok((part, next)):
+                place = next
+                body = body + part
+            Err(error):
+                failure = Some(error)
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            state.finish_content(place)
+            Ok(body)
+
+
+private func fold_parts(
+    connection: Connection,
+    state: RequestProgress,
+    parts: ExchangeParts,
+    limit: Int,
+    initial: t,
+    step: scoped (t, Bytes) -> Result[t, e],
+    on_error: pure (BodyError) -> e
+) -> Result[t, e]:
+    first ?= start_content(connection, state, parts, limit).map_err(on_error)
+    var place = first
+    var value = initial
+    var failure: Option[e] = None
+
+    while (
+        failure
+            .is_none()
+            .and(place.position != AfterBody)
+    ):
+        match next_part(connection, parts, limit, place):
+            Ok((part, next)):
+                place = next
+
+                if (
+                    part
+                        .is_empty()
+                        .not()
+                ):
+                    match step(value, part):
+                        Ok(stepped): value = stepped
+                        Err(stopped): failure = Some(stopped)
+            Err(error):
+                failure = Some(on_error(error))
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            state.finish_content(place)
+            Ok(value)
+
+
+-- Claims the content, which is read once, and sends a 100 if the client waits for one:
+-- where the content starts, or why it cannot be read. A request with no content never expects
+-- a 100, and has nothing here to take, since `stream_requests` keeps what is behind it.
+private func start_content(
+    connection: Connection,
+    state: RequestProgress,
+    parts: ExchangeParts,
+    limit: Int
+) -> Result[ContentPlace, BodyError]:
+    head = parts.head
+
+    is_over_limit = match head.framing:
+        Length(length): length > limit
+        _: False
+
+    if state.body_stage() != Unread:
+        Err(AlreadyRead)
+    else:
+        state.set_body_stage(BodyReading)
+
+        if is_over_limit:
+            Err(OverLimit)
+        else:
+            -- Once a response has begun, a 100 would be read as part of it.
+            invited = if head.expects_continue.and(state.response_stage() == Unanswered):
+                send(connection, CONTINUE_RESPONSE, parts.settings.send_timeout).is_ok()
+            else:
+                True
+
+            match (invited, state.take_unread()):
+                (True, Some(unread)):
+                    Ok({
+                        position = body_start(head.framing),
+                        buffer = unread,
+                        offset = 0,
+                        content_bytes = 0,
+                        waited = seconds(0)
+                    })
+                _:
+                    Err(ClientLeft)
+
+
+-- Keeps what follows the content for the next request.
+private func finish_content(state: RequestProgress, place: ContentPlace) -> Void:
+    state.put_unread(place.buffer.slice(place.offset, place.buffer.length()))
+    state.set_body_stage(WhollyRead)
+
+
+-- The next part of the content, and the place after it. Only the end of chunks is empty.
+private func next_part(
+    connection: Connection,
+    parts: ExchangeParts,
+    limit: Int,
+    place: ContentPlace
+) -> Result[(Bytes, ContentPlace), BodyError]:
+    settings = parts.settings
+
+    match read_part(
+        void,
+        place,
+        {
+            limits = settings.limits,
+            content_limit = limit,
+            receive_timeout = settings.receive_timeout,
+            minimum_bytes_per_second = settings.minimum_bytes_per_second
+        },
+        func(_: Void, timeout: Duration) -> Result[(Void, Received), ConnectionError]:
+            receive_plainly(connection, timeout)
+        ,
+        func(_: Void) -> Duration:
+            elapsed()
+        ,
+        func(_: Void) -> Bool:
+            cancelled()
+    ):
+        PartRead(_, part, next): Ok((part, next))
+        PartRefused(_, BodyTooLarge): Err(OverLimit)
+        PartRefused(_, message): Err(Malformed(message))
+        PartTimedOut(_): Err(BodyError.TimedOut)
+        PartCutOff(_): Err(ClientLeft)
+        PartCancelled(_): Err(ServerClosing)

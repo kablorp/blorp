@@ -18,8 +18,9 @@ SIGTERM, through wait_for_termination, and fixtures/network/http_clients.c
 checks its replies byte for byte. fixtures/network/race_serve.brp needs no peer:
 it races `serve` in `first:` on a listener it lends itself, against clients of
 its own, and runs as a harness program like local.brp. So do fixtures/network/http_streamed.brp,
-which serves with `serve_http_streamed`, and http_streamed_faults.brp, which is compiled
-against a copy of the library with a module that takes the server's state away.
+which serves with `serve_http_streamed`, http_streamed_content.brp, whose handlers read
+content in parts, and http_streamed_faults.brp, which is compiled against a copy of the
+library with a module that takes the server's state away.
 ---
 import:
     testing: TestFailure
@@ -68,6 +69,12 @@ private HTTP_EXCHANGE_STDOUT: String =
     |ok: closing emits connection close and stops
     |ok: malformed head after a kept response
     |ok: padded chunks refused wherever they are cut
+    |ok: waits for content in parts are bounded
+    |ok: short timeouts for content in parts cut only slow clients
+    |ok: content in parts is not held
+    |ok: chunk framing earns no wait
+    |ok: a slow step is not a slow client
+    |ok: content in parts cut short
     |
 
 
@@ -154,6 +161,18 @@ private HTTP_STREAMED_FAULTS_STDOUT: String =
     |  client: <over>
     |  handler: /after
     |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost while content is read in parts
+    |  handler: /before
+    |  lost: True
+    |  folded: abc
+    |  client: <over>
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |lost around the 100
+    |  handler: /before
+    |  raced
+    |  handler: /after
+    |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
     |lost while the answer is sent
     |  handler: /before
     |  lost: True
@@ -161,6 +180,44 @@ private HTTP_STREAMED_FAULTS_STDOUT: String =
     |  client: 16777216 bytes, then <over>
     |  handler: /after
     |  bystander: HTTP/1.1 200 OK | content-length: 5 |  | hello
+    |
+
+
+-- What http_streamed_content.brp prints, likewise.
+private HTTP_STREAMED_CONTENT_STDOUT: String =
+    |/fold, by its length: HTTP/1.1 200 OK | content-length: 14 |  | folded contentHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/fold, over body_bytes: HTTP/1.1 200 OK | content-length: 27 |  | folded more than body_bytesHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/fold, in chunks: HTTP/1.1 200 OK | content-length: 13 |  | folded abcdefHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/fold, sent after the 100: HTTP/1.1 100 Continue |  | HTTP/1.1 200 OK | content-length: 12 |  | folded helloHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/fold, no content, the next whole: HTTP/1.1 200 OK | content-length: 7 |  | folded HTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/fold, no content, the next split: HTTP/1.1 200 OK | content-length: 7 |  | folded HTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/read, by its length: HTTP/1.1 200 OK | content-length: 12 |  | read contentHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/read, over body_bytes: HTTP/1.1 200 OK | content-length: 25 |  | read more than body_bytesHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/read, in chunks: HTTP/1.1 200 OK | content-length: 11 |  | read abcdefHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/read, sent after the 100: HTTP/1.1 100 Continue |  | HTTP/1.1 200 OK | content-length: 10 |  | read helloHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/read, no content, the next whole: HTTP/1.1 200 OK | content-length: 5 |  | read HTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |/read, no content, the next split: HTTP/1.1 200 OK | content-length: 5 |  | read HTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |an upload by its length: HTTP/1.1 200 OK | content-length: 41 |  | 10485760 bytes, held in small parts: TrueHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |an upload in one chunk: HTTP/1.1 200 OK | content-length: 41 |  | 10485760 bytes, held in small parts: TrueHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |an upload read whole: HTTP/1.1 200 OK | content-length: 14 |  | the same: TrueHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |a second read: HTTP/1.1 100 Continue |  | HTTP/1.1 200 OK | content-length: 21 |  | read hello, then TrueHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |a read inside a fold: HTTP/1.1 200 OK | content-length: 24 |  | abc(True)d(True)ef(True)HTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |answer_whole after a read: HTTP/1.1 500 Internal Server Error | content-length: 0 |  | HTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |a read after a refusal: HTTP/1.1 413 Content Too Large | content-length: 0 | connection: close |  | <end>
+    |a step that stops early: HTTP/1.1 200 OK | content-length: 26 | connection: close |  | stopped at the second part<end>
+    |already read: HTTP/1.1 500 Internal Server Error | content-length: 76 |  | the content was asked for before: read it once, and keep what you need of itHTTP/1.1 200 OK | content-length: 6 | connection: close |  | whole <end>
+    |over the limit: HTTP/1.1 413 Content Too Large | content-length: 99 | connection: close |  | the content is larger than the limit: send less, or raise the limit given to read_body or fold_body<end>
+    |chunks over the limit: HTTP/1.1 413 Content Too Large | content-length: 99 | connection: close |  | the content is larger than the limit: send less, or raise the limit given to read_body or fold_body<end>
+    |over the limit, then a read: HTTP/1.1 200 OK | content-length: 15 | connection: close |  | True, then True<end>
+    |a long size line: HTTP/1.1 400 Bad Request | content-length: 107 | connection: close |  | a chunk size line is longer than the limit: drop the extension and leading zeros, or raise chunk_line_bytes<end>
+    |trailers: HTTP/1.1 431 Request Header Fields Too Large | content-length: 92 | connection: close |  | the header section has more fields than the limit: send fewer fields, or raise header_fields<end>
+    |malformed: HTTP/1.1 400 Bad Request | content-length: 88 | connection: close |  | invalid chunked body: write each chunk as hex-size CRLF data CRLF, ending in 0 CRLF CRLF<end>
+    |padded: HTTP/1.1 400 Bad Request | content-length: 136 | connection: close |  | the chunked body carries too much framing for its content: drop chunk extensions and leading zeros of chunk sizes, or send larger chunks<end>
+    |never sent: HTTP/1.1 100 Continue |  | HTTP/1.1 408 Request Timeout | content-length: 103 | connection: close |  | the content came too slowly: send it faster, or raise receive_timeout or lower minimum_bytes_per_second<end>
+    |a trickle: not read
+    |the 100 not sent: True
+    |the client left: HTTP/1.1 100 Continue |  | HTTP/1.1 400 Bad Request | content-length: 74 | connection: close |  | the client left before all of the content had come: no answer can reach it<end>
+    |closing during a fold: HTTP/1.1 503 Service Unavailable | content-length: 61 | connection: close |  | the server is closing: send the request again once it is back<end>
     |
 
 
@@ -175,10 +232,12 @@ private CLIENT_CEILING: CompileCeiling = { allocations = 216083 }
 private SERVER_CEILING: CompileCeiling = { allocations = 253796 }
 -- 702647 measured, as the HTTP stack brings in more of the library.
 private HTTP_SERVER_CEILING: CompileCeiling = { allocations = 808045 }
--- 865716 measured.
+-- 872684 measured.
 private HTTP_STREAMED_CEILING: CompileCeiling = { allocations = 961207 }
--- 823257 measured.
-private HTTP_STREAMED_FAULTS_CEILING: CompileCeiling = { allocations = 938280 }
+-- 894505 measured.
+private HTTP_STREAMED_FAULTS_CEILING: CompileCeiling = { allocations = 1028680 }
+-- 1013678 measured.
+private HTTP_STREAMED_CONTENT_CEILING: CompileCeiling = { allocations = 1165729 }
 -- 2245847 measured, plus 15%.
 private HTTP_SERVICE_CEILING: CompileCeiling = { allocations = 2582724 }
 -- 2826148 measured: every program that fetches compiles the library's TLS, with both of
@@ -568,7 +627,7 @@ private func verify_http_exchange(context: E2eContext) -> Result[Void, String]:
     })
 
 
-test "network/_http_exchange handles virtual-clock timeouts, split send budgets, 100-continue ordering, fragmented bodies, cutoffs, 128 KiB trim, HTTP/1.0, closing, and linger":
+test "network/_http_exchange handles virtual-clock timeouts, split send budgets, 100-continue ordering, fragmented bodies, cutoffs, 128 KiB trim, HTTP/1.0, closing, and linger, and how long content in parts may take":
     assert check_in_context(verify_http_exchange)
 
 
@@ -587,6 +646,29 @@ test "serve_http_streamed answers whole: content once the handler asks for it, a
                 report = BalancedAtAnyCount
             }
         ])
+    )
+
+
+test "read_body and fold_body give content larger than body_bytes, once, with one 100, and leave the next request alone; each BodyError has its text and status; and a closing server stops a slow fold":
+    assert check_program(
+        fixture_program(
+            "network_http_streamed_content",
+            "network/http_streamed_content",
+            HTTP_STREAMED_CONTENT_CEILING,
+            [
+                {
+                    label = None,
+                    arguments = [],
+                    directory = None,
+                    descriptor_limit = None,
+                    environment = {},
+                    status = 0,
+                    stdout = HTTP_STREAMED_CONTENT_STDOUT,
+                    stderr = "",
+                    report = BalancedAtAnyCount
+                }
+            ]
+        )
     )
 
 
