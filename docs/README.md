@@ -4754,6 +4754,7 @@ content, and lends it the exchange: the handler returns an `Answer`, which is
 `Whole(response)`. Answering without reading an upload closes the connection. The handler can
 read the content itself: `exchange.fold_body` folds a function over it as it arrives, in the
 same memory for any size, and `exchange.read_body` collects it up to a limit.
+To run code around a handler, see [Wrapping an HTTP handler](#wrapping-an-http-handler).
 The `network/dns` module turns a name into
 addresses through the system's resolver, within a timeout and a cancel; it needs `Network`.
 The `network/tcp` module connects to TCP ports
@@ -4865,6 +4866,21 @@ type:
 Both error unions have `IsADirectory` and `OtherOs(Int)`, with a `Stringable`
 text. A language server reads its headers with `read_line` and its body with
 `read_exact`, which share one input buffer.
+
+### Wrapping an HTTP handler
+
+There is no middleware mechanism: a handler is a function, so what runs around it is a
+function that calls the rest of the work as `inner`. Write `inner` as `scoped`, since a
+handler that holds the exchange or a `service` handle is a scoped callable. This one
+times a handler of `serve_http` or of `serve_http_streamed`:
+
+```blorp
+func timed(inner: scoped () -> a) -> a:
+    before = elapsed()
+    result = inner()
+    log_info("timed", { "nanoseconds" => integer((elapsed() - before).to_nanoseconds()) })
+    result
+```
 
 ### The language server
 
