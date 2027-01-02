@@ -920,7 +920,8 @@ then the `|` lines, as an argument, or alone on a constant's line. A
 template's name in the same place makes a multi-line
 [template literal](#template-literals). `raw` followed directly by a quote is
 an error ("`raw` starts a raw block only at the end of a line"), and no
-template can be named `raw`.
+template can be named `raw` or `hex`, which writes a
+[hex literal](#hex-literals).
 
 A literal is a static String that no evaluation allocates, and every
 evaluation shares it. Single-quoted Char literals are lexed but rejected
@@ -1056,6 +1057,29 @@ The standard library's [`html` module](../blorp/standard_library/README.md)
 declares `html"..."`, whose holes `render` escapes for the place in the markup
 where each lands, and the [`sql` module](../blorp/standard_library/README.md)
 declares `sql"..."`, whose holes are always bound parameters.
+
+#### Hex literals
+
+`hex"..."` is a `Bytes` written as hexadecimal, checked while compiling. A byte
+is exactly two digits, in either case, and one space separates two bytes, with
+none at either end; `hex""` is empty. There are no escapes, comments or holes.
+`hex` may also end its line above deeper marker lines, whose lines each hold at
+least one byte and join into one sequence:
+
+```blorp
+magic = hex"1f 8b 08"
+
+expected = hex
+    |1f 8b 08 00 00 00 00 00
+    |00 03 4b cb cf 07 00 21
+```
+
+A literal's value is fixed by its text: it calls no function, so no
+[`mock`](#mocking-functions-and-services-in-tests-mock) changes it. It needs no
+import; naming the type `Bytes` or calling its methods still does. A hole cannot
+hold a hex literal: bind it to a name first. `hex` stays an ordinary name
+everywhere else, such as the
+[`hex` module](../blorp/standard_library/README.md).
 
 #### String operations
 

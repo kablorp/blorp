@@ -1,0 +1,282 @@
+---
+Parsing of hex literals: the checked bytes each accepted shape holds, `hex`
+as an ordinary name elsewhere, and each rejection with its message, help and
+span.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/syntax/parse: ParsedModuleContents, module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(HexExpression),
+        ParsedBody(ParsedValueBody),
+        ParsedFunctionGroup(FreeFunction),
+        Span
+    ./parse_rejection: parse_rejects, parsed
+
+
+private SEPARATOR_MESSAGE: String = "bytes in a hex literal are separated by one space"
+
+
+private SPACE_HELP: String = "put one space between bytes, and none before the first or after the last"
+
+
+private DIGITS_MESSAGE: String = "a byte in a hex literal is two digits"
+private PAIRS_HELP: String = "write two digits for each byte, with one space between bytes"
+private DIGIT_HELP: String = "hexadecimal digits are 0 to 9 and A to F"
+private HOLE_MESSAGE: String = "a hex literal has no holes"
+private HOLE_HELP: String = "join the parts with `+`, as in `hex\"af\" + x`"
+
+
+private UNTERMINATED_HELP: String = "add a closing double quote on the same line, or write the bytes on `|` lines below `hex`"
+
+
+private pure func contents(source: String) -> Option[ParsedModuleContents]:
+    match parsed(source):
+        Ok(module): Some(module.module_contents())
+        Err(_): None
+
+
+private pure func written(source: String, span: Span) -> String:
+    source
+        .byte_slice(span.start, span.end)
+        .get_or("?")
+
+
+-- The bytes of the literal that is the first function's whole body, and the
+-- source text the literal spans.
+private pure func literal(source: String) -> Option[(List[Int], String)]:
+    module ?= contents(source)
+
+    match module.functions:
+        [FreeFunction(function), ..._]:
+            match function.body:
+                ParsedValueBody(value):
+                    match value.base:
+                        HexExpression(bytes):
+                            Some(
+                                (
+                                    bytes.map(pure func(byte: UInt8) -> Int:
+                                        byte.to_int()
+                                    ),
+                                    source.written(value.base_span)
+                                )
+                            )
+                        _:
+                            None
+                _:
+                    None
+        _:
+            None
+
+
+private pure func holds(text: String, bytes: List[Int]) -> Bool:
+    match literal("pure func magic() -> Bytes:\n    " + text + "\n"):
+        Some((found, spanned)): (found == bytes).and(spanned == text)
+        None: False
+
+
+pure test "a hex literal holds the bytes it writes":
+    assert holds("hex\"\"", [])
+    assert holds("hex\"00\"", [0])
+    assert holds("hex\"1f 8b 08\"", [31, 139, 8])
+    assert holds("hex\"aF Bc DE 09 fF\"", [175, 188, 222, 9, 255])
+
+
+pure test "a multi-line hex literal joins its marker lines":
+    assert holds("hex\n        |1f 8b\n        |08\n        |00 ff", [31, 139, 8, 0, 255])
+
+
+pure test "hex stays a name outside the literal":
+    source: String =
+        |import:
+        |    hex: to_hex
+        |
+        |
+        |pure func hex(hex: Int) -> Int:
+        |    hex
+        |
+        |
+        |pure func use(data: Bytes) -> Int:
+        |    hex = hex(1)
+        |    pair = (hex, hex"af")
+        |    text = data.to_hex()
+        |    hex
+
+    assert parsed(source).is_ok()
+
+
+pure test "a byte of one digit is rejected":
+    assert parse_rejects("x = hex\"af [[1]]\"\n", DIGITS_MESSAGE, "write the byte as `01`")
+
+
+pure test "an odd run of digits is rejected":
+    assert parse_rejects("X: Bytes = hex\"[[af1]]\"\n", DIGITS_MESSAGE, PAIRS_HELP)
+
+
+pure test "bytes written together are rejected":
+    assert parse_rejects("X: Bytes = hex\"[[af11]]\"\n", SEPARATOR_MESSAGE, "write `af 11`")
+    assert parse_rejects("X: Bytes = hex\"00 [[1f8B08]]\"\n", SEPARATOR_MESSAGE, "write `1f 8B 08`")
+
+
+pure test "an extra or stray space is rejected":
+    assert parse_rejects("X: Bytes = hex\"af [[ ]]11\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\"[[ ]]af\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\"af[[ ]]\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\"[[ ]]\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+
+
+pure test "a tab does not separate bytes":
+    assert parse_rejects("X: Bytes = hex\"af[[\t]]11\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+
+
+pure test "a character that is not a hexadecimal digit is rejected":
+    assert parse_rejects("X: Bytes = hex\"a[[g]]\"\n", "`g` is not a hexadecimal digit", DIGIT_HELP)
+
+    assert parse_rejects(
+        "X: Bytes = hex\"0[[x]]af\"\n",
+        "`x` is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+    assert parse_rejects(
+        "X: Bytes = hex\"af[[_]]11\"\n",
+        "`_` is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+    assert parse_rejects(
+        "X: Bytes = hex\"af [[é]]1\"\n",
+        "`é` is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+    -- A quoted String's escapes are not escapes here.
+    assert parse_rejects(
+        "X: Bytes = hex\"[[\\]]n\"\n",
+        "`\\` is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+    assert parse_rejects(
+        "X: Bytes = hex\"af[[\u{1}]]\"\n",
+        "a control character is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+
+pure test "a tab at either end is rejected":
+    assert parse_rejects("X: Bytes = hex\"[[\t]]af\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\"af[[\t]]\"\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\n    |[[\t]]af\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\n    |af[[\t]]\n", SEPARATOR_MESSAGE, SPACE_HELP)
+
+
+private pure func repeated(text: String, count: Int) -> String:
+    var result = ""
+
+    for _ in 0..count:
+        result = result + text
+
+    result
+
+
+pure test "a long run written together shows only its first bytes":
+    run = repeated("1f8b0800", 300)
+    help = "put one space between bytes, as in `1f 8b 08 00 ...`"
+
+    assert parse_rejects("X: Bytes = hex\"[[" + run + "]]\"\n", SEPARATOR_MESSAGE, help)
+
+
+pure test "a long line holds all its bytes":
+    text = "hex\"" + repeated("af ", 4999) + "af\""
+
+    assert match literal("pure func magic() -> Bytes:\n    " + text + "\n"):
+        Some((bytes, _)): (bytes.length() == 5000).and(bytes.get_or(4999, 0) == 175)
+        None: False
+
+
+pure test "spaces may follow hex above its marker lines":
+    assert holds("hex   \n        |af", [175])
+
+
+pure test "a hex literal has no holes":
+    assert parse_rejects("X: Bytes = hex\"af [[$\{]]x}\"\n", HOLE_MESSAGE, HOLE_HELP)
+    assert parse_rejects("X: Bytes = hex\"af[[$\{]]\"b\"}\"\n", HOLE_MESSAGE, HOLE_HELP)
+    assert parse_rejects("X: Bytes = hex\n    |af [[$\{]]x}\n", HOLE_MESSAGE, HOLE_HELP)
+
+
+pure test "a hex literal's quote closes on its line":
+    assert parse_rejects(
+        "X: Bytes = [[hex\"af 11]]\n",
+        "unterminated hex literal",
+        UNTERMINATED_HELP
+    )
+
+
+pure test "a hex literal unterminated at the end of the file is rejected":
+    assert parse_rejects("X: Bytes = [[hex\"af]]", "unterminated hex literal", UNTERMINATED_HELP)
+
+
+pure test "a marker line's digits and characters are checked":
+    assert parse_rejects(
+        "X: Bytes = hex\n    |af [[1]]\n",
+        DIGITS_MESSAGE,
+        "write the byte as `01`"
+    )
+
+    assert parse_rejects("X: Bytes = hex\n    |[[af1]]\n", DIGITS_MESSAGE, PAIRS_HELP)
+
+    assert parse_rejects(
+        "X: Bytes = hex\n    |af [[é]]1\n",
+        "`é` is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+    message = "a control character is not a hexadecimal digit"
+
+    assert parse_rejects("X: Bytes = hex\n    |af[[\r]]\n", message, DIGIT_HELP)
+    assert parse_rejects("X: Bytes = hex\n    |af [[\u{1}]]\n", message, DIGIT_HELP)
+    assert parse_rejects("X: Bytes = hex\"af[[\r]]\"\n", message, DIGIT_HELP)
+
+
+pure test "a space before the quote is not a hex literal":
+    assert parse_rejects(
+        "X: Bytes = [[hex]] \"af\"\n",
+        "`hex` is followed by a String",
+        "write `hex\"af\"` without the space for a hex literal, `hex(\"af\")` for a call, or `hex, \"af\"` for two values"
+    )
+
+
+pure test "a marker line's text follows the same rules":
+    assert parse_rejects("X: Bytes = hex\n    |[[ ]]af\n", SEPARATOR_MESSAGE, SPACE_HELP)
+    assert parse_rejects("X: Bytes = hex\n    |af\n    |11[[ ]]\n", SEPARATOR_MESSAGE, SPACE_HELP)
+
+    assert parse_rejects(
+        "X: Bytes = hex\n    |af [[-]]- note\n",
+        "`-` is not a hexadecimal digit",
+        DIGIT_HELP
+    )
+
+
+pure test "a marker line holds at least one byte":
+    message = "a marker line of a hex literal holds at least one byte"
+    help = "write bytes directly after `|`, or delete the line"
+
+    assert parse_rejects("X: Bytes = hex\n    [[|]]\n", message, help)
+    assert parse_rejects("X: Bytes = hex\n    |af\n    [[|]]\n    |11\n", message, help)
+
+
+pure test "a hole cannot hold a hex literal":
+    assert parse_rejects(
+        "x = \"$\{[[hex\"]]af\"}\"\n",
+        "a hole cannot hold a hex literal",
+        "bind the literal to a name first, then put the name in the hole"
+    )
+
+
+pure test "a template cannot be named hex":
+    assert parse_rejects(
+        "template [[hex]]:\n    text = plain\n    holes = ShoutPart\n",
+        "hex names a hex literal, so it cannot name a template",
+        "give the template another name, such as `hex_text`"
+    )

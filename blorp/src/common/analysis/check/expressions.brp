@@ -9,7 +9,7 @@ import:
     ../../syntax/syntax:
         tail_recursion_mark,
         PlainOperation(StringConcat),
-        IntegerFormat(Int64Format),
+        IntegerFormat(Int64Format, UInt8Format),
         IntegerLiteral(SignedLiteral),
         FloatFormat(Float64Format),
         WrittenFloat,
@@ -49,6 +49,7 @@ import:
             IntegerExpression,
             FloatExpression,
             StringExpression,
+            HexExpression,
             InterpolatedString,
             TemplateLiteral,
             NameExpression,
@@ -248,6 +249,7 @@ import:
             ExpressionTypeMismatch,
             EmptyDictNeedsType,
             DictLiteralRequiresDict,
+            HexLiteralRequiresBytes,
             FloatLiteralOutOfRange
         ),
         MethodError(NoApplicableMethod, MethodReceiverNeedsType),
@@ -470,6 +472,7 @@ import:
             CallableType,
             VoidType,
             IntegerType,
+            ListType,
             FloatType,
             StringType,
             NominalType,
@@ -855,13 +858,7 @@ private pure func schedule_resumed_plan(
                 Some(error): Err(error)
                 None: Ok({ items = items, uses = NoUses, slots = slots })
         PlannedDict(reserve, set, entries, dict_hint):
-            count: ValueExpression = {
-                base = IntegerExpression(SignedLiteral(entries.length())),
-                base_span = span,
-                applications = [],
-                parentheses = [],
-                span = span
-            }
+            count = IntegerExpression(SignedLiteral(entries.length())).written_at(span)
 
             Ok({
                 items = [
@@ -1530,6 +1527,8 @@ private pure func plan_base(
                         OneUse(name.name_use(TemplateReferent(template.id)))
                     )
                 )
+        HexExpression(bytes):
+            bytes.plan_hex_literal(body, site.site_context())
         IntegerExpression(literal):
             literal.plan_integer_literal(expectation, slots, body.base_span)
         FloatExpression(value):
@@ -1538,6 +1537,42 @@ private pure func plan_base(
             elements.plan_tuple_literal(expectation, slots, body.base_span)
         _:
             scope.plan_body_base(body, expectation, site.site_context(), construction, slots)
+
+
+-- A hex literal builds the bytes module's Bytes from the List of its bytes.
+-- It makes no call, so a `mock` has nothing of it to replace.
+private pure func plan_hex_literal(
+    bytes: List[UInt8],
+    body: ValueExpression,
+    context: ResolutionContext
+) -> Result[PlannedBase, CheckError]:
+    span = body.base_span
+
+    variant: VariantId ?= match context.bytes_variant:
+        Some(present): Ok(present)
+        None: Err(value_error(span, HexLiteralRequiresBytes))
+
+    elements = bytes.map(pure func(byte: UInt8) -> ValueExpression:
+        IntegerExpression(SignedLiteral(byte.to_int())).written_at(span)
+    )
+
+    -- The List[UInt8] that designation checked the variant carries.
+    payload: TypeRef = ListType(IntegerType(UInt8Format))
+
+    contract: PendingVariantContract = {
+        variant = variant,
+        declared = [{ value_type = payload, span = span }],
+        result_type = AcceptedType(NominalType(UnionAggregate(variant.variant_owner()), [])),
+        fields = [{ value_type = AcceptedType(payload), span = span, literal = None }],
+        span = span
+    }
+
+    Ok(PlannedVariant(contract, [ListExpression(elements).written_at(span)], NoUses))
+
+
+-- An expression checking writes for a literal, placed at the literal.
+private pure func written_at(base: ExpressionBase, span: Span) -> ValueExpression:
+    { base = base, base_span = span, applications = [], parentheses = [], span = span }
 
 
 -- An integer literal takes the integer type it is expected to have, waits
@@ -2232,7 +2267,7 @@ private pure func plan_body_base(
         CompletionNameHole(hole):
             Err(scope.name_hole_reached(context, hole))
 
-        RecordExpression(_) | ListExpression(_) | TupleExpression(_) | VoidExpression | InterpolatedString(_) | TemplateLiteral(_, _) | StringExpression(_) | IntegerExpression(_) | FloatExpression(_):
+        RecordExpression(_) | ListExpression(_) | TupleExpression(_) | VoidExpression | InterpolatedString(_) | TemplateLiteral(_, _) | StringExpression(_) | HexExpression(_) | IntegerExpression(_) | FloatExpression(_):
             Err(checker_invariant(body.span, InvalidInferenceWorklist))
 
 

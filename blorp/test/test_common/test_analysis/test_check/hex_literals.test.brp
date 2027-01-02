@@ -1,0 +1,195 @@
+---
+Checking of hex literals against the standard library: a literal is a Bytes
+wherever a value may be written, and needs no import.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../support/mock_fs: empty_fs, load_program_with_sources_in_fs, add_standard_library_at
+    ./library_rejection: diagnose, rejects
+
+
+private ROOT: String = "build/hex-library/root.brp"
+
+
+-- A prelude that reaches no module importing bytes.
+private PRELUDE: String =
+    |import:
+    |    _base: Int, UInt8, String, Void, List, Bool(True, False), Option(Some, None)
+    |
+
+
+private DECLARATION: String = "union Bytes with one private variant carrying List[UInt8]"
+private SHAPE_MESSAGE: String = "designated union Bytes does not have its designated shape"
+
+
+-- Whether `root`, under a library whose bytes.brp is `bytes`, is rejected at
+-- `spanned` with exactly this message and help.
+private test func rejects_under(
+    bytes: String,
+    root: String,
+    spanned: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    sources: List[SourceFile] = [
+        { path = ROOT, contents = root },
+        { path = "standard_library/prelude.brp", contents = PRELUDE },
+        { path = "standard_library/bytes.brp", contents = bytes }
+    ]
+
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at("standard_library"),
+        ROOT,
+        LibraryDirectory("standard_library"),
+        sources,
+        None
+    ):
+        Err(_):
+            testing.fail("the test's sources did not load")
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_):
+                    testing.fail("accepted")
+                Err(failure):
+                    problem = render_failure(failure).first
+
+                    if (problem.message != message).or(problem.help != help):
+                        testing.fail("rejected with: ${problem.message} / ${problem.help}")
+                    else:
+                        in_root = root.byte_slice(problem.span.start, problem.span.end)
+                        in_bytes = bytes.byte_slice(problem.span.start, problem.span.end)
+
+                        if (in_root == Some(spanned)).or(in_bytes == Some(spanned)):
+                            Ok(void)
+                        else:
+                            testing.fail("wrong span")
+
+
+-- A root that loads bytes.brp, writing no literal of its own.
+private LOADS_BYTES: String =
+    |import:
+    |    bytes: marker
+    |
+    |func main() -> Int:
+    |    marker()
+    |
+
+
+private pure func bytes_module(declaration: String) -> String:
+    (
+        "import:\n    _base: Int, UInt8, List\n\n"
+        + declaration
+        + "\npure func marker() -> Int:\n    0\n"
+    )
+
+
+test "a literal whose bytes module is not loaded is rejected":
+    assert rejects_under(
+        bytes_module(""),
+        "func main() -> Int:\n    data = hex\"af\"\n    0\n",
+        "hex\"af\"",
+        "hex literals require the standard library's bytes module",
+        "write `bytes: Bytes` under `import:`, or select a library root that has bytes.brp"
+    )
+
+
+test "a bytes module without the Bytes union is rejected":
+    assert rejects_under(
+        bytes_module(""),
+        LOADS_BYTES,
+        "",
+        "missing Bytes union declaration",
+        "add ${DECLARATION} to its designated library module"
+    )
+
+
+test "a Bytes union with a public variant is rejected":
+    assert rejects_under(
+        bytes_module("union Bytes:\n    Underlying(List[UInt8])\n"),
+        LOADS_BYTES,
+        "Bytes",
+        SHAPE_MESSAGE,
+        "declare it as ${DECLARATION}"
+    )
+
+
+test "a Bytes union with another payload is rejected":
+    assert rejects_under(
+        bytes_module("union Bytes:\n    private Underlying(List[Int])\n"),
+        LOADS_BYTES,
+        "Bytes",
+        SHAPE_MESSAGE,
+        "declare it as ${DECLARATION}"
+    )
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match diagnose(source):
+        Ok(_): Ok(void)
+        Err(diagnostics): testing.fail("rejected: ${diagnostics.first.message}")
+
+
+test "a hex literal is a Bytes with no import":
+    source: String =
+        raw
+            |func main() -> Int:
+            |    magic = hex"1f 8b"
+            |    both = magic + hex"08"
+            |
+            |    lines = hex
+            |        |00 01
+            |        |02
+            |
+            |    if both == lines:
+            |        1
+            |    else:
+            |        0
+            |
+
+    assert accepts(source)
+
+
+test "a hex literal serves as a constant, an argument and a receiver":
+    source: String =
+        raw
+            |import:
+            |    bytes: Bytes, String methods
+            |
+            |
+            |MAGIC: Bytes = hex"1f 8b"
+            |
+            |
+            |pure func size(data: Bytes) -> Int:
+            |    data.length()
+            |
+            |
+            |func main() -> Int:
+            |    size(hex"af") + hex"af 11".length() + (MAGIC + hex"").length()
+            |
+
+    assert accepts(source)
+
+
+test "a hex literal is not a String":
+    assert rejects(
+        "func main() -> Int:\n    text: String = [[hex\"af\"]]\n    0\n",
+        "expression does not match the expected type",
+        "use an expression of type String here"
+    )
+
+
+test "a local named hex does not change the literal":
+    source: String =
+        raw
+            |func main() -> Int:
+            |    hex = 1
+            |    data = hex"af"
+            |    same = data == hex"AF"
+            |    hex
+            |
+
+    assert accepts(source)

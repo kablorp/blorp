@@ -27,7 +27,7 @@ import:
         Entrypoint,
         ParsedConstant,
         Purity(Pure),
-        IntegerFormat(Int64Format),
+        IntegerFormat(Int64Format, UInt8Format),
         UnionKind(OrdinaryUnion, FixedUnion, ResourceUnion, ServiceHandleUnion),
         VariantVisibility(PublicVariant, HiddenVariant),
         Visibility(Public),
@@ -76,7 +76,7 @@ import:
         DesignatedRace,
         DesignatedResult,
         BuiltinTypeErrorKind(MissingDesignatedUnion, MalformedDesignatedUnion),
-        DesignatedUnionRole(FirstUnion, DurationUnion, DeadlockUnion),
+        DesignatedUnionRole(FirstUnion, DurationUnion, DeadlockUnion, BytesUnion),
         ParsedProgram methods
     ../namespace/namespace:
         Namespace,
@@ -104,7 +104,7 @@ import:
         namespace_rejection,
         signature_error
     ./model:
-        TypeRef(ParameterType, IntegerType, StringType),
+        TypeRef(ParameterType, IntegerType, StringType, ListType),
         TypeUse,
         AcceptedTraits,
         BindingDefinition,
@@ -572,6 +572,55 @@ private pure func designate_deadlock(
             Err(malformed)
 
 
+-- The bytes module's Bytes, which a hex literal builds without a call, so no
+-- `mock` reaches it. This is the only Bytes-shape admission.
+private pure func designate_bytes(
+    parsed: ParsedContents,
+    home: ModuleId,
+    unions: List[CheckedUnion]
+) -> Result[VariantId, CheckError]:
+    bytes_word = parsed.names.foundation_words().bytes_union_word
+
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    bytes ?= unions
+        .find(pure func(row: CheckedUnion) -> Bool:
+            (row.module == home).and(row.name.id == bytes_word)
+        )
+        .to_result(
+            builtin_error(
+                home_row.end,
+                BuiltinTypesRejected({
+                    span = home_row.end,
+                    kind = MissingDesignatedUnion(BytesUnion)
+                })
+            )
+        )
+
+    malformed = builtin_error(
+        bytes.name.span,
+        BuiltinTypesRejected({
+            span = bytes.name.span,
+            kind = MalformedDesignatedUnion(BytesUnion)
+        })
+    )
+
+    match (bytes.type_parameters, bytes.requirements, bytes.variants):
+        ([], [], [underlying]):
+            match (underlying.visibility, underlying.fields):
+                (HiddenVariant(_), [payload]):
+                    if payload.value_type == ListType(IntegerType(UInt8Format)):
+                        Ok(underlying.id)
+                    else:
+                        Err(malformed)
+                _:
+                    Err(malformed)
+        _:
+            Err(malformed)
+
+
 private pure func designated_functions(parsed: ParsedContents) -> DesignatedFunctions:
     {
         -- The first-resource race admits these as the one call that holds a resource.
@@ -839,6 +888,15 @@ private pure func analyze_program(
                 .map(Some)
                 .map_err(fail_scoped)
 
+    bytes_variant: Option[VariantId] ?= match parsed.bytes_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_bytes(home, type_declarations.unions)
+                .map(Some)
+                .map_err(fail_scoped)
+
     foundation: CheckedFoundation = { primitives | race = race, deadlock = deadlock }
     callable_facts = type_declarations.nominal_callable_facts()
 
@@ -992,6 +1050,7 @@ private pure func analyze_program(
             foundation.designated.option,
             foundation.race,
             foundation.deadlock,
+            bytes_variant,
             designated_service,
             duration_variant,
             deadline_gateway,

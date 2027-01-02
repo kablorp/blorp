@@ -5,6 +5,7 @@ import:
     ./source: SourceId
     ./syntax:
         Diagnostic,
+        Span,
         COMPILER_SPAN,
         internal_error,
         Keyword(
@@ -93,6 +94,7 @@ import:
             FloatLiteral,
             QuotedString,
             PipeString,
+            HexLiteral,
             StringStart,
             StringSegment,
             InterpolationOpen,
@@ -102,6 +104,7 @@ import:
             CompletionHoleToken
         ),
         StringForm(QuotedStringForm, PipeStringForm, QuotedTemplateForm, PipeTemplateForm),
+        HexForm(QuotedHex, MarkedHex),
         UTF8_CONTINUATION_START,
         WrittenName,
         diagnostic,
@@ -368,6 +371,39 @@ private RAW_BEFORE_QUOTE: ErrorText = {
 }
 
 
+private HEX_SPACING: ErrorText = {
+    message = "bytes in a hex literal are separated by one space",
+    help = "put one space between bytes, and none before the first or after the last"
+}
+
+
+private HEX_HOLE: ErrorText = {
+    message = "a hex literal has no holes",
+    help = "join the parts with `+`, as in `hex\"af\" + x`"
+}
+
+
+private HEX_EMPTY_LINE: ErrorText = {
+    message = "a marker line of a hex literal holds at least one byte",
+    help = "write bytes directly after `|`, or delete the line"
+}
+
+
+private UNTERMINATED_HEX: ErrorText = {
+    message = "unterminated hex literal",
+    help = "add a closing double quote on the same line, or write the bytes on `|` lines below `hex`"
+}
+
+
+private HEX_DIGIT_COUNT_MESSAGE: String = "a byte in a hex literal is two digits"
+
+
+private HEX_IN_HOLE: ErrorText = {
+    message = "a hole cannot hold a hex literal",
+    help = "bind the literal to a name first, then put the name in the hole"
+}
+
+
 private RAW_CONTROL_BYTE: ErrorText = {
     message = "unsupported raw byte in String literal",
     help = "use printable text and fixed escapes for control bytes"
@@ -505,6 +541,7 @@ private ASCII_CARET: UInt8 = 94
 private ASCII_LOWER_B: UInt8 = 98
 private ASCII_LOWER_E: UInt8 = 101
 private ASCII_LOWER_F: UInt8 = 102
+private ASCII_LOWER_H: UInt8 = 104
 private ASCII_LOWER_O: UInt8 = 111
 private ASCII_LOWER_R: UInt8 = 114
 private ASCII_LOWER_W: UInt8 = 119
@@ -1395,14 +1432,14 @@ private pure func interpolation_tokens(
                                     match scanned:
                                         WordToken(_, start, end, _):
                                             if text.byte_is(end, ASCII_DOUBLE_QUOTE):
-                                                Err(
-                                                    error_at(
-                                                        text,
-                                                        start,
-                                                        end + 1,
-                                                        TEMPLATE_IN_HOLE
-                                                    )
-                                                )
+                                                refusal: ErrorText = match (text.literal_word(
+                                                    start,
+                                                    end
+                                                )):
+                                                    HexWord: HEX_IN_HOLE
+                                                    RawWord | TemplateWord: TEMPLATE_IN_HOLE
+
+                                                Err(error_at(text, start, end + 1, refusal))
                                             else:
                                                 Ok(end)
                                         TemplateOpening(_):
@@ -1577,7 +1614,7 @@ private pure func code_comment_end(
             end == cursor
         Some(ReadyToken(ready)):
             match ready.kind:
-                KeywordToken(VoidKeyword) | IntegerLiteral(_) | FloatLiteral(_) | QuotedString(_) | StringEnd | CharLiteral | SymbolToken(RightParen) | SymbolToken(RightBracket) | SymbolToken(RightBrace):
+                KeywordToken(VoidKeyword) | IntegerLiteral(_) | FloatLiteral(_) | QuotedString(_) | HexLiteral(_, _) | StringEnd | CharLiteral | SymbolToken(RightParen) | SymbolToken(RightBracket) | SymbolToken(RightBrace):
                     ready.span.end == cursor
                 _:
                     False
@@ -1982,15 +2019,38 @@ private pure func pipe_tokens(
         Ok({ tokens = tokens.append(ReadyToken(token(text, StringEnd, end, end))), end = end })
 
 
--- The word `raw` is compared byte by byte: a substring would allocate.
-private RAW_WORD_WIDTH: Int = 3
+-- What a word in a literal's opening position names: the built-in literals
+-- `raw` and `hex`, or else a template.
+private fixed union LiteralWord:
+    RawWord
+    HexWord
+    TemplateWord
 
 
-private pure func is_raw_word(text: SourceText, start: Int, end: Int) -> Bool:
-    (end == start + RAW_WORD_WIDTH)
-        .and(text.byte_is(start, ASCII_LOWER_R))
-        .and(text.byte_is(start + 1, ASCII_LOWER_A))
-        .and(text.byte_is(start + 2, ASCII_LOWER_W))
+-- `raw` and `hex`, both this long, are compared byte by byte: a substring
+-- would allocate.
+private BUILTIN_LITERAL_WORD_WIDTH: Int = 3
+
+
+private pure func literal_word(text: SourceText, start: Int, end: Int) -> LiteralWord:
+    if end != start + BUILTIN_LITERAL_WORD_WIDTH:
+        TemplateWord
+    else if (
+        text
+            .byte_is(start, ASCII_LOWER_R)
+            .and(text.byte_is(start + 1, ASCII_LOWER_A))
+            .and(text.byte_is(start + 2, ASCII_LOWER_W))
+    ):
+        RawWord
+    else if (
+        text
+            .byte_is(start, ASCII_LOWER_H)
+            .and(text.byte_is(start + 1, ASCII_LOWER_E))
+            .and(text.byte_is(start + 2, ASCII_LOWER_X))
+    ):
+        HexWord
+    else:
+        TemplateWord
 
 
 -- The raw block `raw` opens, from the word at `start` to the end of the block
@@ -2006,6 +2066,326 @@ private pure func raw_block(
         tokens = [ReadyToken(token(text, PipeString(block.value, True), start, block.end))],
         end = block.end
     })
+
+
+private HEX_RADIX: UInt8 = 16
+
+private HEX_DIGITS_PER_BYTE: Int = 2
+private HEX_BYTES_SHOWN: Int = 4
+
+-- The value of the digit `a`, and of `A`.
+private HEX_FIRST_LETTER_VALUE: UInt8 = 10
+
+
+private pure func hex_digit_at(text: SourceText, position: Int) -> Option[UInt8]:
+    match text.bytes.byte_at(position):
+        Some(byte): byte.hex_value()
+        None: None
+
+
+private pure func hex_value(byte: UInt8) -> Option[UInt8]:
+    if byte.within(ASCII_ZERO, ASCII_NINE):
+        Some(byte - ASCII_ZERO)
+    else if byte.within(ASCII_LOWER_A, ASCII_LOWER_F):
+        Some(byte - ASCII_LOWER_A + HEX_FIRST_LETTER_VALUE)
+    else if byte.within(ASCII_UPPER_A, ASCII_UPPER_F):
+        Some(byte - ASCII_UPPER_A + HEX_FIRST_LETTER_VALUE)
+    else:
+        None
+
+
+-- The bytes of a HexLiteral token's digits, two to a byte; None for a text the
+-- lexer would not have put in one.
+pure func hex_literal_bytes(digits: String) -> Option[List[UInt8]]:
+    var bytes: List[UInt8] = []
+    var position = 0
+    var valid = True
+
+    while valid.and(position < digits.byte_length()):
+        match (digit_byte(digits, position), digit_byte(digits, position + 1)):
+            (Some(high), Some(low)):
+                bytes = bytes.append(high * HEX_RADIX + low)
+                position = position + HEX_DIGITS_PER_BYTE
+            _:
+                valid = False
+
+    if valid:
+        Some(bytes)
+    else:
+        None
+
+
+private pure func digit_byte(digits: String, position: Int) -> Option[UInt8]:
+    match digits.byte_at(position):
+        Some(byte): byte.hex_value()
+        None: None
+
+
+-- A space, which separates a hex literal's items, or a tab written for one.
+private pure func hex_gap(text: SourceText, position: Int) -> Bool:
+    text
+        .byte_is(position, ASCII_SPACE)
+        .or(text.byte_is(position, ASCII_TAB))
+
+
+-- The error of the character at `position`, which is no hexadecimal digit. A
+-- hole is recognised here, by its `$\{`.
+private pure func not_hex_digit(text: SourceText, position: Int) -> Diagnostic:
+    if (
+        text
+            .byte_is(position, ASCII_DOLLAR)
+            .and(text.byte_is(position + 1, ASCII_LEFT_BRACE))
+    ):
+        error_at(text, position, position + 2, HEX_HOLE)
+    else:
+        lead = text.bytes
+            .byte_at(position)
+            .get_or(0)
+
+        end = position + lead.utf8_scalar_bytes()
+
+        shown: String = if (lead < ASCII_SPACE).or(lead == ASCII_DEL):
+            "a control character"
+        else:
+            written = text.bytes
+                .byte_slice(position, end)
+                .get_or("")
+
+            "`${written}`"
+
+        diagnostic(
+            { source = text.origin, start = position, end = end },
+            "${shown} is not a hexadecimal digit",
+            HEXADECIMAL.digit_help
+        )
+
+
+-- The error of a run of digits from `start` to `end` that is not one byte.
+private pure func not_one_byte(text: SourceText, start: Int, end: Int) -> Diagnostic:
+    span: Span = { source = text.origin, start = start, end = end }
+    width = end - start
+
+    digits = text.bytes
+        .byte_slice(start, end)
+        .get_or("")
+
+    if width == 1:
+        diagnostic(span, HEX_DIGIT_COUNT_MESSAGE, "write the byte as `0${digits}`")
+    else if width % HEX_DIGITS_PER_BYTE == 0:
+        var pairs: List[String] = []
+        var position = 0
+
+        while (position < width).and(pairs.length() < HEX_BYTES_SHOWN):
+            pair = digits
+                .byte_slice(position, position + HEX_DIGITS_PER_BYTE)
+                .get_or("")
+
+            pairs = pairs.append(pair)
+            position = position + HEX_DIGITS_PER_BYTE
+
+        shown = pairs.join(" ")
+
+        help: String = if position < width:
+            "put one space between bytes, as in `${shown} ...`"
+        else:
+            "write `${shown}`"
+
+        diagnostic(span, HEX_SPACING.message, help)
+    else:
+        diagnostic(
+            span,
+            HEX_DIGIT_COUNT_MESSAGE,
+            "write two digits for each byte, with one space between bytes"
+        )
+
+
+-- The two digits of the byte that a hex literal's item from `start` to `end`
+-- writes.
+private pure func hex_byte(text: SourceText, start: Int, end: Int) -> Result[String, Diagnostic]:
+    var cursor = start
+
+    while (cursor < end).and(
+        text
+            .hex_digit_at(cursor)
+            .is_some()
+    ):
+        cursor = cursor + 1
+
+    if cursor < end:
+        Err(text.not_hex_digit(cursor))
+    else if end - start != HEX_DIGITS_PER_BYTE:
+        Err(text.not_one_byte(start, end))
+    else:
+        match text.bytes.byte_slice(start, end):
+            Some(pair):
+                Ok(pair)
+            None:
+                Err(
+                    internal_error(
+                        { source = text.origin, start = start, end = end },
+                        "two hexadecimal digits are not a text"
+                    )
+                )
+
+
+-- `digits` and then those of the bytes written from `start` to `end`: a quoted hex
+-- literal's contents, or one marker line's text. Its items are each one byte,
+-- with one space between two of them.
+private pure func hex_items(
+    text: SourceText,
+    start: Int,
+    end: Int,
+    digits: String
+) -> Result[String, Diagnostic]:
+    var found = digits
+    var cursor = start
+    var failure: Option[Diagnostic] = None
+
+    if (start < end).and(text.hex_gap(start)):
+        failure = Some(byte_error(text, start, HEX_SPACING))
+
+    while (
+        failure
+            .is_none()
+            .and(cursor < end)
+    ):
+        var item_end = cursor
+
+        while (item_end < end).and(
+            text
+                .hex_gap(item_end)
+                .not()
+        ):
+            item_end = item_end + 1
+
+        match text.hex_byte(cursor, item_end):
+            Err(error):
+                failure = Some(error)
+            Ok(pair):
+                found = found + pair
+                next = item_end + 1
+
+                if item_end == end:
+                    cursor = end
+                else if (
+                    text
+                        .byte_is(item_end, ASCII_SPACE)
+                        .not()
+                        .or(next == end)
+                ):
+                    failure = Some(byte_error(text, item_end, HEX_SPACING))
+                else if text.hex_gap(next):
+                    failure = Some(byte_error(text, next, HEX_SPACING))
+                else:
+                    cursor = next
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(found)
+
+
+private pure func hex_token(
+    text: SourceText,
+    digits: String,
+    form: HexForm,
+    start: Int,
+    end: Int
+) -> ScannedCode:
+    { tokens = [ReadyToken(token(text, HexLiteral(digits, form), start, end))], end = end }
+
+
+-- The one-line hex literal whose `hex` word starts at `start` and whose quote
+-- is at `opening`. It has no escapes, so its first quote closes it.
+private pure func quoted_hex(
+    text: SourceText,
+    start: Int,
+    opening: Int
+) -> Result[ScannedCode, Diagnostic]:
+    contents = opening + 1
+    var closing = contents
+
+    while (
+        (closing < text.bytes.byte_length())
+            .and(
+                text
+                    .byte_is(closing, ASCII_DOUBLE_QUOTE)
+                    .not()
+            )
+            .and(
+                text
+                    .byte_is(closing, ASCII_LF)
+                    .not()
+            )
+    ):
+        closing = closing + 1
+
+    end = closing + 1
+
+    if text.byte_is(closing, ASCII_DOUBLE_QUOTE):
+        text
+            .hex_items(contents, closing, "")
+            .map(pure func(digits: String) -> ScannedCode:
+                text.hex_token(digits, QuotedHex, start, end)
+            )
+    else:
+        Err(error_at(text, start, closing, UNTERMINATED_HEX))
+
+
+-- The LF ending the line `start` is on, or the end of the source.
+private pure func next_lf(text: SourceText, start: Int) -> Int:
+    var cursor = start
+
+    while (cursor < text.bytes.byte_length()).and(
+        text
+            .byte_is(cursor, ASCII_LF)
+            .not()
+    ):
+        cursor = cursor + 1
+
+    cursor
+
+
+-- The multi-line hex literal whose `hex` word starts at `start` and whose
+-- first marker ends `first`: each marker line holds at least one byte.
+private pure func hex_block(
+    text: SourceText,
+    start: Int,
+    first: LinePrefix
+) -> Result[ScannedCode, Diagnostic]:
+    var digits = ""
+    -- One Result carries the marker of each line to read, or the first error.
+    var lines: Result[Int, Diagnostic] = Ok(first.end)
+    var end: Int = first.end
+
+    while True:
+        match lines:
+            Ok(marker):
+                text_start = marker + 1
+
+                -- Every byte to the LF is an item's, so a control byte is
+                -- reported as no hexadecimal digit, as between quotes.
+                line_end = text.next_lf(text_start)
+
+                line: Result[String, Diagnostic] = if line_end == text_start:
+                    Err(byte_error(text, marker, HEX_EMPTY_LINE))
+                else:
+                    text.hex_items(text_start, line_end, digits)
+
+                match line:
+                    Err(error):
+                        lines = Err(error)
+                    Ok(found):
+                        digits = found
+                        end = line_end
+
+                        match text.continuing_marker(line_end, first):
+                            Some(next_marker): lines = Ok(next_marker)
+                            None: break
+            Err(_):
+                break
+
+    _ ?= lines
+    Ok(text.hex_token(digits, MarkedHex, start, end))
 
 
 -- The first marker line of a multi-line template literal, when the word
@@ -2523,31 +2903,34 @@ private pure func lex_text(
                                                         end,
                                                         ASCII_DOUBLE_QUOTE
                                                     ):
-                                                        if text.is_raw_word(start, end):
-                                                            Some(
-                                                                Err(
-                                                                    error_at(
-                                                                        text,
-                                                                        start,
-                                                                        end,
-                                                                        RAW_BEFORE_QUOTE
+                                                        match text.literal_word(start, end):
+                                                            RawWord:
+                                                                Some(
+                                                                    Err(
+                                                                        error_at(
+                                                                            text,
+                                                                            start,
+                                                                            end,
+                                                                            RAW_BEFORE_QUOTE
+                                                                        )
                                                                     )
                                                                 )
-                                                            )
-                                                        else:
-                                                            name: TemplateName = {
-                                                                spelling = spelling,
-                                                                start = start,
-                                                                end = end
-                                                            }
+                                                            HexWord:
+                                                                Some(text.quoted_hex(start, end))
+                                                            TemplateWord:
+                                                                name: TemplateName = {
+                                                                    spelling = spelling,
+                                                                    start = start,
+                                                                    end = end
+                                                                }
 
-                                                            Some(
-                                                                text.quoted_tokens(
-                                                                    end,
-                                                                    completion_hole,
-                                                                    Some(name)
+                                                                Some(
+                                                                    text.quoted_tokens(
+                                                                        end,
+                                                                        completion_hole,
+                                                                        Some(name)
+                                                                    )
                                                                 )
-                                                            )
                                                     else:
                                                         match text.template_marker_line(
                                                             end,
@@ -2556,29 +2939,37 @@ private pure func lex_text(
                                                             stop
                                                         ):
                                                             Some(marker_line):
-                                                                if text.is_raw_word(start, end):
+                                                                match text.literal_word(start, end):
                                                                     -- `raw` ending its line opens a
                                                                     -- raw block, whose `${` is text.
-                                                                    Some(
-                                                                        text.raw_block(
-                                                                            start,
-                                                                            marker_line
+                                                                    RawWord:
+                                                                        Some(
+                                                                            text.raw_block(
+                                                                                start,
+                                                                                marker_line
+                                                                            )
                                                                         )
-                                                                    )
-                                                                else:
-                                                                    name: TemplateName = {
-                                                                        spelling = spelling,
-                                                                        start = start,
-                                                                        end = end
-                                                                    }
+                                                                    HexWord:
+                                                                        Some(
+                                                                            text.hex_block(
+                                                                                start,
+                                                                                marker_line
+                                                                            )
+                                                                        )
+                                                                    TemplateWord:
+                                                                        name: TemplateName = {
+                                                                            spelling = spelling,
+                                                                            start = start,
+                                                                            end = end
+                                                                        }
 
-                                                                    Some(
-                                                                        text.pipe_tokens(
-                                                                            marker_line,
-                                                                            completion_hole,
-                                                                            Some(name)
+                                                                        Some(
+                                                                            text.pipe_tokens(
+                                                                                marker_line,
+                                                                                completion_hole,
+                                                                                Some(name)
+                                                                            )
                                                                         )
-                                                                    )
                                                             None:
                                                                 None
 
