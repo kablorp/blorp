@@ -7,7 +7,8 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/blorp bootstrap.XXXXXX")
 trap 'chmod -R u+w "$scratch"; rm -rf "$scratch"' EXIT
 fixture="$scratch/repo with spaces"
 tools="$scratch/fake tools"
-mkdir -p "$fixture/scripts" "$fixture/blorp/scripts" "$fixture/blorp/standard_library" "$tools"
+mkdir -p "$fixture/scripts" "$fixture/blorp/scripts" "$fixture/blorp/standard_library" \
+	"$fixture/packages/postgres" "$fixture/packages/routing" "$fixture/packages/yaml" "$tools"
 fixture=$(cd "$fixture" && pwd -P)
 cp "$repo_root/blorp/Makefile" "$fixture/blorp/Makefile"
 # The embedded library's generator source and one library file: the fake seed
@@ -35,6 +36,7 @@ sha256_file() {
 
 export TEST_SEED_LOG="$scratch/seed.log" TEST_CC_LOG="$scratch/cc.log"
 export TEST_DRIVER_LOG="$scratch/driver.log" TEST_DRIVER_ARGS="$scratch/driver.args"
+export TEST_PACKAGES_LOG="$scratch/packages.log"
 export TEST_CC_ARGS="$scratch/cc-args" TEST_COMPILER_ARGS="$scratch/compiler.args"
 export TEST_DOWNLOAD_LOG="$scratch/download.log" TEST_BAD_EXEC_LOG="$scratch/bad-exec.log"
 export TEST_SEED="$scratch/seed payload" TEST_DOWNLOAD_MODE=good
@@ -47,7 +49,10 @@ printf 'cwd:%s\0' "$PWD" >>"$TEST_SEED_LOG"
 for argument in "$@"; do printf 'arg:%s\0' "$argument" >>"$TEST_SEED_LOG"; done
 printf 'seed\n' >>"$TEST_CC_LOG"
 if [ "${1:-}" = compile ]; then
-	printf '/* fake generated C */\n' >"$6"
+	while [ $# -gt 0 ]; do
+		if [ "$1" = -o ]; then printf '/* fake generated C */\n' >"$2"; fi
+		shift
+	done
 fi
 SH
 chmod +x "$TEST_SEED"
@@ -116,6 +121,9 @@ if [ "${1:-}" = compile ]; then
 		if [ "$1" = -o ]; then printf '/* fake fixture C */\n' >"$2"; fi
 		shift
 	done
+fi
+if [ "${1:-}" = test ]; then
+	(IFS='|'; printf 'packages:%s:%s:%s\n' "${BLORP_LEAK_CHECK:-unset}" "$PWD" "$*") >>"$TEST_PACKAGES_LOG"
 fi
 SEED
 		;;
@@ -193,12 +201,13 @@ cmp -s "$scratch/path" <(printf '%s\n' "$resolved") || fail 'readonly cache path
 pass 'read-only offline valid cache remains usable'
 
 mkdir -p "$scratch/elsewhere"
+elsewhere=$(cd "$scratch/elsewhere" && pwd -P)
 (
-	cd "$scratch/elsewhere"
+	cd "$elsewhere"
 	"$resolver" -- 'two words' '' '*literal*' $'line\nbreak'
 )
-printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$fixture" 'two words' '' '*literal*' $'line\nbreak' >"$scratch/expected"
-cmp -s "$TEST_SEED_LOG" "$scratch/expected" || fail 'argv or repository cwd changed'
+printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$elsewhere" 'two words' '' '*literal*' $'line\nbreak' >"$scratch/expected"
+cmp -s "$TEST_SEED_LOG" "$scratch/expected" || fail 'argv or caller cwd changed'
 pass 'argv including empty and newline values survives from another cwd'
 
 before=$(downloads)
@@ -312,16 +321,16 @@ make -s -C "$fixture/blorp" -j compiler test-compiler BLORP_CC="$tools/fake cc" 
 printf 'seed\nlink:example\nbuilt\nseed\nlink:0\nlink:1\nlink:1\n' >"$scratch/expected"
 cmp -s "$TEST_CC_LOG" "$scratch/expected" || fail 'generation/link ordering or diagnostic modes'
 [ -s "$fixture/blorp/build/generated/embedded_library.brp" ] || fail 'generator did not write the embedded library module'
-printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$fixture" \
-	compile blorp/scripts/embed_library.brp --library-root blorp/standard_library -o blorp/build/generated/embed_library.c \
+printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$fixture/blorp" \
+	compile --program embed_library --library-root standard_library -o build/generated/embed_library.c \
 	>"$scratch/expected"
-printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$fixture" \
-	compile blorp/src/main.brp --library-root blorp/standard_library -o blorp/build/blorp.c >>"$scratch/expected"
+printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$fixture/blorp" \
+	compile --program blorp --library-root standard_library -o build/blorp.c >>"$scratch/expected"
 cmp -s "$TEST_SEED_LOG" "$scratch/expected" || fail 'make seed CLI or generation count'
-printf '%s\0' -O1 blorp/build/generated/embed_library.c -o blorp/build/generated/embed_library -lm -lpthread \
-	-O2 -DBLORP_MEMORY_DIAGNOSTICS=0 blorp/build/blorp.c -o blorp/build/blorp -lm -lpthread \
-	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread \
-	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread >"$scratch/expected"
+printf '%s\0' -O1 build/generated/embed_library.c -o build/generated/embed_library -lm -lpthread \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=0 build/blorp.c -o build/blorp -lm -lpthread \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 build/blorp.c -o build/blorp-test -lm -lpthread \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 build/blorp.c -o build/blorp-test -lm -lpthread >"$scratch/expected"
 cmp -s "$TEST_CC_ARGS" "$scratch/expected" || fail 'link flags or operand argv'
 pass 'parallel requested normal/diagnostic builds generate once and link serially'
 
@@ -343,9 +352,9 @@ pass 'the stamp module holds the BUILD_STAMP make is given, has none otherwise, 
 : >"$TEST_CC_ARGS"
 rm -f "$fixture/blorp/build/generated/embed_library" "$fixture/blorp/build/generated/embedded_library.brp"
 TEST_OS=Darwin TEST_ARCH=arm64 make -s -C "$fixture/blorp" build/generated/embedded_library.brp link-compiler link-test-compiler BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail 'Darwin compiler link flags'; }
-printf '%s\0' -O1 blorp/build/generated/embed_library.c -o blorp/build/generated/embed_library -lm -lpthread \
-	-O2 -DBLORP_MEMORY_DIAGNOSTICS=0 blorp/build/blorp.c -o blorp/build/blorp -lm -lpthread -framework Security -framework CoreFoundation \
-	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread -framework Security -framework CoreFoundation >"$scratch/expected"
+printf '%s\0' -O1 build/generated/embed_library.c -o build/generated/embed_library -lm -lpthread \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=0 build/blorp.c -o build/blorp -lm -lpthread -framework Security -framework CoreFoundation \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 build/blorp.c -o build/blorp-test -lm -lpthread -framework Security -framework CoreFoundation >"$scratch/expected"
 cmp -s "$TEST_CC_ARGS" "$scratch/expected" || fail 'Darwin Security/CoreFoundation flags must apply only to compiler links'
 pass 'Darwin compiler links add Security and CoreFoundation while helper links stay minimal'
 
@@ -466,6 +475,7 @@ esac
 reset_driver_logs() {
 	: >"$TEST_DRIVER_LOG"
 	: >"$TEST_DRIVER_ARGS"
+	: >"$TEST_PACKAGES_LOG"
 	: >"$TEST_COMPILER_ARGS"
 	: >"$TEST_CC_ARGS"
 }
@@ -501,9 +511,9 @@ pass 'after compiler, every test target runs the diagnostic test compiler'
 reset_driver_logs
 if ! run_test_target test-e2e; then cat "$scratch/make.stderr" >&2; fail 'test-e2e must run the driver'; fi
 for group in platform language; do
-	printf 'driver:prepare-e2e:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture"
+	printf 'driver:prepare-e2e:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture/blorp" "$group" "$fixture/blorp"
 done >"$scratch/expected"
-cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not prepare the cache and run exactly the platform and language groups, in order, strictly from the repository root'
+cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not prepare the cache and run exactly the platform and language groups, in order, strictly from blorp/'
 for group in platform language; do
 	printf 'prepare-e2e|e2e-%s|%s|%s|%s|-lm|-lpthread|--\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe"
 	printf 'e2e-%s|0/1|%s|%s|%s|%s\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
@@ -514,7 +524,7 @@ pass 'test-e2e prepares each e2e group, then runs it with absolute tools, the st
 for group in platform language; do
 	reset_driver_logs
 	if ! run_test_target "test-e2e-$group"; then cat "$scratch/make.stderr" >&2; fail "test-e2e-$group must run the driver"; fi
-	printf 'driver:prepare-e2e:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture" >"$scratch/expected"
+	printf 'driver:prepare-e2e:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture/blorp" "$group" "$fixture/blorp" >"$scratch/expected"
 	cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail "test-e2e-$group did not run exactly its own group"
 done
 pass 'each e2e group target runs only its own group'
@@ -528,8 +538,8 @@ pass 'test-target-e2e passes TARGET_E2E_SUITES to prepare-e2e and e2e-selected'
 
 reset_driver_logs
 if ! run_test_target test-runtime-tsan; then cat "$scratch/make.stderr" >&2; fail 'test-runtime-tsan must run the driver'; fi
-printf 'driver:runtime-tsan:strict:%s\n' "$fixture" >"$scratch/expected"
-cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-runtime-tsan did not run exactly the runtime-tsan mode strictly from the repository root'
+printf 'driver:runtime-tsan:strict:%s\n' "$fixture/blorp" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-runtime-tsan did not run exactly the runtime-tsan mode strictly from blorp/'
 printf 'runtime-tsan|%s|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'runtime-tsan arguments are not the absolute compilers, the stack probe, the physical temporary parent, libraries and an empty source list'
 pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute compilers, the stack probe, the symlink-resolved temporary parent, libraries and an empty source list'
@@ -540,10 +550,10 @@ printf 'runtime-tsan|%s|%s|%s|%s|-lm|-lpthread|--|pool_tsan.test.brp|mock_tsan.t
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'test-runtime-tsan did not pass TARGET_TSAN_SOURCES after the separator'
 pass 'test-runtime-tsan passes TARGET_TSAN_SOURCES after the separator'
 
-printf 'compiler:strict\ncompile blorp/test/driver/driver.brp --library-root blorp/standard_library -o blorp/build/self-hosted-tests/driver/driver.c\n' >"$scratch/expected"
+printf 'compiler:strict\ncompile --program driver --library-root standard_library -o build/self-hosted-tests/driver/driver.c\n' >"$scratch/expected"
 cmp -s "$TEST_COMPILER_ARGS" "$scratch/expected" || fail 'the driver was not compiled strictly from the driver entry'
 printf '%s\0' -std=c11 -Wall -Wextra -Werror -pedantic -O0 "$expected_probe" -fsanitize=undefined -fno-sanitize-recover=all \
-	-DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/self-hosted-tests/driver/driver.c -o blorp/build/self-hosted-tests/driver/driver \
+	-DBLORP_MEMORY_DIAGNOSTICS=1 build/self-hosted-tests/driver/driver.c -o build/self-hosted-tests/driver/driver \
 	-lm -lpthread >"$scratch/expected"
 cmp -s "$TEST_CC_ARGS" "$scratch/expected" || fail 'driver link flags or operand argv'
 pass 'the driver is built by the compiler under test, strictly, with stack probing and sanitizers'
@@ -559,7 +569,7 @@ if ! run_test_target test-target-components; then cat "$scratch/make.stderr" >&2
 printf 'components|0/1|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'test-target-components did not leave the selection to the driver'
 if grep -Fq 'driver:e2e' "$TEST_DRIVER_LOG"; then fail 'test-target-components ran e2e'; fi
-grep -Fxq "driver:components:strict:$fixture" "$TEST_DRIVER_LOG" || fail 'test-target-components did not run the components mode strictly from the repository root'
+grep -Fxq "driver:components:strict:$fixture/blorp" "$TEST_DRIVER_LOG" || fail 'test-target-components did not run the components mode strictly from blorp/'
 pass "test-target-components leaves an empty selection to the driver"
 
 # At three shards the cache is prepared once, before any shard starts, and each
@@ -587,11 +597,16 @@ if ! TMPDIR="$link_parent" make -s -C "$fixture/blorp" test BLORP_CC="$tools/fak
 	fail 'test must run the self-hosted driver'
 fi
 [ "$(grep -c '^compiler:strict$' "$TEST_COMPILER_ARGS")" = 1 ] || fail 'test did not build the driver exactly once'
-printf 'driver:%s:strict:%s\n' components "$fixture" prepare-e2e "$fixture" e2e-platform "$fixture" \
-	prepare-e2e "$fixture" e2e-language "$fixture" >"$scratch/expected"
+printf 'driver:%s:strict:%s\n' components "$fixture/blorp" prepare-e2e "$fixture/blorp" e2e-platform "$fixture/blorp" \
+	prepare-e2e "$fixture/blorp" e2e-language "$fixture/blorp" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test did not run components and e2e in that order'
 [ "$(compilers_given)" = "$expected_compiler" ] || fail 'test did not run the test compiler it linked'
-pass 'test builds the driver once and runs components and e2e in order'
+for pkg in postgres routing yaml; do
+	printf 'packages:strict:%s/packages/%s:test|--no-cache|--cc|%s|--library-root|%s/blorp/standard_library\n' \
+		"$fixture" "$pkg" "$expected_cc" "$fixture"
+done >"$scratch/expected"
+cmp -s "$TEST_PACKAGES_LOG" "$scratch/expected" || fail 'test did not run test-packages in each package directory with strict leak checks and spaces in paths'
+pass 'test builds the driver once and runs components, packages, and e2e in order'
 
 for failure_kind in driver-compile driver-link driver-run; do
 	reset_driver_logs

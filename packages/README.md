@@ -86,12 +86,12 @@ itself accepts any strict `MAJOR.MINOR.PATCH` version for third-party packages):
 
 ## Publishing a release
 
-1. Bump `[packages.<name>].version` in the repository root's
-   [`blorp.toml`](../blorp.toml) (incrementing `x` in `0.0.x` while pre-`0.1.0`)
-   and update the example URL in `packages/<name>/README.md` first (that file
-   is hashed into the archive).
-2. Verify locally with `blorp dep check <name>` and
-   `blorp dep pack <name> --out-dir dist`.
+1. Bump `[packages.<name>].version` in `packages/<name>/blorp.toml`
+   (incrementing `x` in `0.0.x` while pre-`0.1.0`) and update the example URL
+   in `packages/<name>/README.md` first (`README.md` is hashed into the
+   archive; `blorp.toml` and `tests/` are not).
+2. Verify locally inside `packages/<name>/` with `blorp test`,
+   `blorp dep check`, and `blorp dep pack --out-dir ../../dist`.
 3. Update the version and `sha256:` snippet in this catalog (living outside
    `packages/<name>/`, editing this file does not change any package hash).
 4. Trigger [`.github/workflows/publish-package.yml`](../.github/workflows/publish-package.yml)

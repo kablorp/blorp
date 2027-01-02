@@ -399,16 +399,17 @@ uses (default `clang`).
 ```sh
 make -C blorp                  # build blorp/build/blorp and blorp/build/blorp-test from the seed
 make -C blorp example          # compile, build and run test/test_compile/fixtures/return/zero.brp
-make -C blorp test             # build the test compiler, run components and e2e
+make -C blorp test             # build the test compiler, run components, packages and e2e
 make -C blorp test-e2e         # e2e only, with the test compiler already built
 make -C blorp test-e2e-platform   # e2e's runtime, OS and platform suites only
 make -C blorp test-e2e-language   # e2e's language fixtures only
-make -C blorp test-target-components TARGET_COMPONENT_SOURCES=blorp/standard_library/json.test.brp
+make -C blorp test-target-components TARGET_COMPONENT_SOURCES=standard_library/json.test.brp
 make -C blorp test-runtime-tsan   # threaded runtime races under ThreadSanitizer: Clang, test compiler built
 ```
 
 `make -C blorp test` links the test compiler, `blorp/build/blorp-test` (the C of
-`blorp/build/blorp` with memory diagnostics), and runs the component suites and
+`blorp/build/blorp` with memory diagnostics), and runs the component suites,
+standalone official package suites (`test-packages`), and
 native end-to-end cases with it. Every test target runs that build, and
 `make -C blorp compiler` links it too. The components and each e2e group run
 as `TEST_SHARDS` drivers at once, 4 by default: the first prints as it goes,
@@ -4647,7 +4648,7 @@ its replacement recurses without bound. Direct self-replacement
 (`mock f = f:`, `mock id[Int] = id:`, `mock to_string[Point] = to_string:`) is
 rejected at compile time.
 
-A test joins a gate through its target in the root `blorp.toml`, whose `restrict_to`
+A test joins a gate through its target in `blorp/blorp.toml`, whose `restrict_to`
 says what the test may touch. The component gate compiles the test files of each
 component target in each directory into one program, `all_suites`, under
 `blorp/build/self-hosted-tests/targets/`, and runs it with strict leak checking.

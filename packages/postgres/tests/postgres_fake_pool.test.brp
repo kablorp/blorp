@@ -11,7 +11,19 @@ Tests for Landing M1:
   executing under strict leak checking.
 ---
 import:
+    bytes: Bytes, String methods
     first: First(Finished, Timeout), simulate
+    json: Json(Object), integer
+    network/http: BAD_REQUEST, CREATED, POST, Response, find_field, to_fields
+    network/http_server: Request
+    network/http_test:
+        body_json,
+        build,
+        get_header,
+        serve_request,
+        test_request,
+        with_header,
+        with_text
     postgres: PostgresError, pgsql
     postgres/pool:
         FakeEvent(
@@ -37,6 +49,8 @@ import:
         transaction,
         with_params
     postgres/values: DecodeError, PgParameter(Value), PgValue(Integer, Text), Row, int, text
+    service: ActionStep(Reply)
+    testing: TestFailure
     time: milliseconds, seconds, sleep
 
 
@@ -379,3 +393,89 @@ test "Bite 1: inline mock lambdas replace functions and trait methods taking Pos
 
         -- Restored after mock exits.
         assert tag.read_tag() == 10
+
+
+private union OrderAuthAction:
+    Verify(String)
+
+
+private union OrderAuthReply:
+    Allowed(String)
+    Denied
+
+
+private service OrderAuthService():
+    workers = 1
+    init = func(): 0
+
+    on action = func(s: Int, _: OrderAuthAction) -> ActionStep[Int, OrderAuthReply]:
+        Reply(s, Denied)
+
+
+private func handle_order_request(
+    pool: PostgresPool,
+    auth: OrderAuthService,
+    req: Request
+) -> Response:
+    token = find_field(req.head.fields, "authorization").get_or("")
+
+    match auth.call(Verify(token)):
+        Some(Allowed(user)):
+            match pool.query(
+                pgsql"INSERT INTO orders (owner, item) VALUES (${user}, ${req.body.to_text().get_or("")}) RETURNING id",
+                to_id,
+                seconds(5)
+            ):
+                Ok([id]):
+                    {
+                        status = CREATED,
+                        fields = to_fields([("content-type", "application/json")]).get_or([]),
+                        body = "{\"id\":${id}}".to_bytes()
+                    }
+                _:
+                    { status = BAD_REQUEST, fields = [], body = "db error".to_bytes() }
+        _:
+            { status = BAD_REQUEST, fields = [], body = "denied".to_bytes() }
+
+
+test func zero_permission_http_test_and_fake_postgres_pool_integration() -> Result[Void, TestFailure]:
+    req ?= test_request(POST, "/orders")
+        .with_header("authorization", "Bearer tok_123")
+        .with_text("widget")
+        .build()
+
+    (res, stmt_count) = mock (
+        OrderAuthService = pure func(action: OrderAuthAction) -> OrderAuthReply:
+            match action:
+                Verify("Bearer tok_123"): Allowed("ada")
+                Verify(_): Denied
+    ):
+        with (
+            OrderAuthService.start() as auth,
+            fake_postgres_pool([
+                fake_rule("INSERT INTO orders", FakeRows([fake_row([("id", Integer(42))])]))
+                    .with_params([Value(Text("ada")), Value(Text("widget"))])
+                    .once()
+            ]) as pool
+        ):
+            answered = serve_request(req, func(r: Request) -> Response:
+                handle_order_request(pool, auth, r)
+            )
+
+            (
+                answered,
+                pool
+                    .fake_statements()
+                    .length()
+            )
+
+    assert stmt_count == 1
+    assert res.status == CREATED
+    assert res.get_header("content-type") == Some("application/json")
+    doc ?= res.body_json()
+    assert doc == Object({ "id" => integer(42) })
+    Ok(void)
+
+
+test "zero-permission handler integration with http_test, fake_postgres_pool, and mock service":
+    assert zero_permission_http_test_and_fake_postgres_pool_integration()

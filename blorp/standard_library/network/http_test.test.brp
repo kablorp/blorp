@@ -1,8 +1,8 @@
 ---
 Zero-permission unit tests for `network/http_test`: `RequestBuilder`,
 `RequestError`, `serve_request`, `serve_session`, `serve_raw`, and handler
-integrations with `routing`, `postgres/pool.fake_postgres_pool`, `mock`
-services, `mock http_client.send`, and `workers` + `first.simulate`.
+integrations with `mock` services, `mock http_client.send`, and `workers` +
+`first.simulate`.
 ---
 import:
     bytes: Bytes, from_list, String methods
@@ -85,19 +85,6 @@ import:
         with_version,
         written_text
     network/ip_address: LOOPBACK_IPV4, LOOPBACK_IPV6, to_ip_address
-    postgres: pgsql
-    postgres/pool:
-        FakeOutcome(FakeRows),
-        PostgresPool,
-        fake_postgres_pool,
-        fake_row,
-        fake_rule,
-        fake_statements,
-        once,
-        query,
-        with_params
-    postgres/values: DecodeError, PgParameter(Value), PgValue, Row, int
-    routing: Endpoint, Routed(Answered, Found), on, routed
     service: ActionStep(Reply)
     testing: TestFailure
     time: from_unix_seconds, milliseconds, seconds
@@ -1031,8 +1018,8 @@ test "a body of one-byte chunks with padded extensions is answered 400":
     assert read.rejections == []
 
 
--- Zero-permission integration with `routing`, `fake_postgres_pool`, `mock` service,
--- `mock http_client.send`, and `workers.map` + `first.simulate`.
+-- Zero-permission integration with `mock` service, `mock http_client.send`, and
+-- `workers.map` + `first.simulate`.
 
 private union AuthAction:
     Verify(String)
@@ -1051,93 +1038,50 @@ private service AuthService():
         Reply(s, Denied)
 
 
-private union OrderRoute:
-    CreateOrder
-    FanOut
+private func handle_order_request(auth: AuthService, req: Request) -> Response:
+    token = find_field(req.head.fields, "authorization").get_or("")
+
+    match auth.call(Verify(token)):
+        Some(Allowed(user)):
+            item = req.body
+                .to_text()
+                .get_or("")
+
+            {
+                status = CREATED,
+                fields = to_fields([("content-type", "application/json")]).get_or([]),
+                body = "{\"owner\":\"${user}\",\"item\":\"${item}\"}".to_bytes()
+            }
+        _:
+            text_response(BAD_REQUEST, "denied")
 
 
-private pure func order_endpoint(path: List[String]) -> Option[Endpoint[OrderRoute]]:
-    match path:
-        ["orders"]: Some(on(POST, OrderRoute.CreateOrder))
-        ["fanout"]: Some(on(GET, OrderRoute.FanOut))
-        _: None
-
-
-private pure func read_order_id(row: Row) -> Result[Int, DecodeError]:
-    row.int("id")
-
-
-private func handle_order_request(pool: PostgresPool, auth: AuthService, req: Request) -> Response:
-    match req.routed(order_endpoint):
-        Answered(response):
-            response
-        Found(OrderRoute.CreateOrder):
-            token = find_field(req.head.fields, "authorization").get_or("")
-
-            match auth.call(Verify(token)):
-                Some(Allowed(user)):
-                    match pool.query(
-                        pgsql"INSERT INTO orders (owner, item) VALUES (${user}, ${req.body.to_text().get_or("")}) RETURNING id",
-                        read_order_id,
-                        seconds(5)
-                    ):
-                        Ok([id]):
-                            {
-                                status = CREATED,
-                                fields = to_fields([("content-type", "application/json")]).get_or(
-                                    []
-                                ),
-                                body = "{\"id\":${id}}".to_bytes()
-                            }
-                        _:
-                            text_response(BAD_REQUEST, "db error")
-                _:
-                    text_response(BAD_REQUEST, "denied")
-        Found(OrderRoute.FanOut):
-            text_response(OK, "ok")
-
-
-test func zero_permission_service_postgres_and_routing_integration() -> Result[Void, TestFailure]:
+test func zero_permission_service_integration() -> Result[Void, TestFailure]:
     req ?= test_request(POST, "/orders")
         .with_header("authorization", "Bearer tok_123")
         .with_text("widget")
         .build()
 
-    (res, stmt_count) = mock (
+    res = mock (
         AuthService = pure func(action: AuthAction) -> AuthReply:
             match action:
                 Verify("Bearer tok_123"): Allowed("ada")
                 Verify(_): Denied
     ):
-        with (
-            AuthService.start() as auth,
-            fake_postgres_pool([
-                fake_rule("INSERT INTO orders", FakeRows([fake_row([("id", PgValue.Integer(42))])]))
-                    .with_params([Value(PgValue.Text("ada")), Value(PgValue.Text("widget"))])
-                    .once()
-            ]) as pool
-        ):
-            answered = serve_request(req, func(r: Request) -> Response:
-                handle_order_request(pool, auth, r)
+        with AuthService.start() as auth:
+            serve_request(req, func(r: Request) -> Response:
+                handle_order_request(auth, r)
             )
 
-            (
-                answered,
-                pool
-                    .fake_statements()
-                    .length()
-            )
-
-    assert stmt_count == 1
     assert res.status == CREATED
     assert res.get_header("content-type") == Some("application/json")
     doc ?= res.body_json()
-    assert doc == Object({ "id" => integer(42) })
+    assert doc == Object({ "owner" => Text("ada"), "item" => Text("widget") })
     Ok(void)
 
 
-test "zero-permission handler integration with routing, fake_postgres_pool, and mock service":
-    assert zero_permission_service_postgres_and_routing_integration()
+test "zero-permission handler integration with mock service":
+    assert zero_permission_service_integration()
 
 
 private func fetch_upstream_handler(req: Request) -> Response:

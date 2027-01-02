@@ -5,7 +5,10 @@
 ---
 import:
     bytes: Bytes, String methods
+    json: Json(Object, Text)
     network/http:
+        BAD_REQUEST,
+        CREATED,
         DELETE,
         GET,
         HEAD,
@@ -16,16 +19,22 @@ import:
         POST,
         Response,
         find_field,
+        to_fields,
         to_method
     network/http_server: Request
     network/http_test:
         RecordedResponse,
         RequestBuilder,
+        body_json,
         build,
         get_header,
         serve_request,
-        test_request
+        test_request,
+        with_header,
+        with_text
     routing: Endpoint, Routed(Answered, Found), and_on, on, routed
+    service: ActionStep(Reply)
+    testing: TestFailure
 
 
 union Route:
@@ -218,3 +227,72 @@ test "HEAD and OPTIONS wire framing through serve_request":
             assert res.get_header("allow") == Some("GET, HEAD, POST, OPTIONS")
         Err(_):
             assert False, "unreadable OPTIONS"
+
+
+private union AuthAction:
+    Verify(String)
+
+
+private union AuthReply:
+    Allowed(String)
+    Denied
+
+
+private service AuthService():
+    workers = 1
+    init = func(): 0
+
+    on action = func(s: Int, _: AuthAction) -> ActionStep[Int, AuthReply]:
+        Reply(s, Denied)
+
+
+private func handle_authed_order(auth: AuthService, req: Request) -> Response:
+    match req.routed(endpoint_at):
+        Answered(response):
+            response
+        Found(Named("create")):
+            token = find_field(req.head.fields, "authorization").get_or("")
+
+            match auth.call(Verify(token)):
+                Some(Allowed(user)):
+                    item = req.body
+                        .to_text()
+                        .get_or("")
+
+                    {
+                        status = CREATED,
+                        fields = to_fields([("content-type", "application/json")]).get_or([]),
+                        body = "{\"owner\":\"${user}\",\"item\":\"${item}\"}".to_bytes()
+                    }
+                _:
+                    { status = BAD_REQUEST, fields = [], body = "denied".to_bytes() }
+        Found(_):
+            { status = OK, fields = [], body = "ok".to_bytes() }
+
+
+test func zero_permission_routing_and_mock_service_integration() -> Result[Void, TestFailure]:
+    req ?= test_request(POST, "/orders")
+        .with_header("authorization", "Bearer tok_123")
+        .with_text("widget")
+        .build()
+
+    res = mock (
+        AuthService = pure func(action: AuthAction) -> AuthReply:
+            match action:
+                Verify("Bearer tok_123"): Allowed("ada")
+                Verify(_): Denied
+    ):
+        with AuthService.start() as auth:
+            serve_request(req, func(r: Request) -> Response:
+                handle_authed_order(auth, r)
+            )
+
+    assert res.status == CREATED
+    assert res.get_header("content-type") == Some("application/json")
+    doc ?= res.body_json()
+    assert doc == Object({ "owner" => Text("ada"), "item" => Text("widget") })
+    Ok(void)
+
+
+test "zero-permission handler integration with routing, http_test, and mock service":
+    assert zero_permission_routing_and_mock_service_integration()

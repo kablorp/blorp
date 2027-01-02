@@ -6,7 +6,9 @@ BLORP_CC ?= clang
 .NOTPARALLEL:
 # A generator that fails halfway must not leave a module that looks up to date.
 .DELETE_ON_ERROR:
-# Paths are relative to the repository root, where every recipe runs.
+# Recipes run in blorp/ against blorp/blorp.toml. The BLORP_COMPILER* override
+# variables stay repo-root-relative for callers such as scripts/blorp-fixpoint
+# and scripts/blorp-seed-qualify, and RESOLVE_BLORP_PATHS maps them to blorp/.
 # BLORP_COMPILER_C is linked at two paths, so that neither link replaces the
 # other: BLORP_COMPILER, the blorp command, without memory diagnostics, and
 # BLORP_TEST_COMPILER with them. Every test target runs BLORP_TEST_COMPILER,
@@ -41,7 +43,7 @@ COMPILER_LINK_LIBRARIES := $(TEST_COMPILER_LIBRARIES) $(if $(filter Darwin,$(she
 # both are read from the environment.
 BLORP_LINK_CACHE ?=
 BLORP_LINK_TOOLCHAIN ?=
-CACHED_LINK = scripts/cached-link "$(BLORP_LINK_CACHE)" "$(BLORP_LINK_TOOLCHAIN)"
+CACHED_LINK = ../scripts/cached-link "$(BLORP_LINK_CACHE)" "$(BLORP_LINK_TOOLCHAIN)"
 # Stack probing, for every C build of a program that may run fibers or threads:
 # a frame larger than a page touches each page as it grows, so a frame larger
 # than the guard below a fiber's or pool thread's stack faults in the guard
@@ -70,24 +72,27 @@ TARGET_E2E_SUITES :=
 TARGET_TSAN_SOURCES :=
 # Beside the component programs, which are built below targets/
 # (COMPONENT_BUILD_ROOT in test/driver/selection.brp), so none overwrites driver/.
-TEST_DRIVER_DIRECTORY := blorp/build/self-hosted-tests/driver
+TEST_DRIVER_DIRECTORY := build/self-hosted-tests/driver
 TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
 # How many drivers share a test group's cases at once (TEST_SPEED_PLAN.md,
 # T4a). Four ran clean on macOS, whose first-run check of new binaries has hung
 # when ten or more start together. TEST_SHARDS=1 runs one driver, as before.
 TEST_SHARDS := 4
 # Where the shards after the first write their output.
-TEST_SHARD_LOGS := blorp/build/test-shards
+TEST_SHARD_LOGS := build/test-shards
 
-# Package cache for Blorp's own test runs (resolving local workspace packages
-# in blorp.toml without writing to $HOME or failing in sandboxed environments).
+# Official packages under ../packages/, each tested from its own directory
+# against its own blorp.toml (never bundled into the blorp binary).
+OFFICIAL_PACKAGES := postgres routing yaml
+
+# Package cache for Blorp's own test runs (such as test-packages against
+# packages/*/blorp.toml, without writing to $HOME or failing in sandboxes).
 export BLORP_PACKAGE_CACHE ?= $(CURDIR)/build/package-cache
 
 # The standard library embedded in the compiler: a generator the pinned seed
 # builds, and the module it writes, which src/common/analysis/load/load.brp imports.
 # Both are file targets, so they are rebuilt only when the library or the
-# generator changes. These are targets, so relative to blorp/ where make runs;
-# the recipes run in the repository root and prefix them with blorp/.
+# generator changes. Paths are relative to blorp/, where Make and its recipes run.
 EMBED_LIBRARY := build/generated/embed_library
 EMBEDDED_LIBRARY := build/generated/embedded_library.brp
 
@@ -101,7 +106,17 @@ BUILD_STAMP :=
 BUILD_STAMP_MODULE := build/generated/build_stamp.brp
 BUILD_STAMP_VALUE := $(if $(BUILD_STAMP),Some("$(BUILD_STAMP)"),None)
 
-.PHONY: FORCE compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e test-e2e-platform test-e2e-language test-target-e2e test-runtime-tsan build-test-driver
+.PHONY: FORCE compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-packages test-compiler link-test-compiler test-e2e test-e2e-platform test-e2e-language test-target-e2e test-runtime-tsan build-test-driver
+
+# Resolve repo-root-relative (or absolute) override paths for recipes running in blorp/.
+define RESOLVE_BLORP_PATHS
+compiler_c="$(BLORP_COMPILER_C)"; \
+	case "$$compiler_c" in /*) ;; blorp/*) compiler_c="$${compiler_c#blorp/}" ;; *) compiler_c="../$$compiler_c" ;; esac; \
+	compiler_bin="$(BLORP_COMPILER)"; \
+	case "$$compiler_bin" in /*) ;; blorp/*) compiler_bin="$${compiler_bin#blorp/}" ;; *) compiler_bin="../$$compiler_bin" ;; esac; \
+	test_compiler_bin="$(BLORP_TEST_COMPILER)"; \
+	case "$$test_compiler_bin" in /*) ;; blorp/*) test_compiler_bin="$${test_compiler_bin#blorp/}" ;; *) test_compiler_bin="../$$test_compiler_bin" ;; esac
+endef
 
 # Links the test compiler too, so that a test target run after `make compiler`
 # tests this C, not whatever test compiler an earlier build left.
@@ -112,10 +127,10 @@ compiler: generate-compiler
 # generator loops over every library byte, which -O0 makes needlessly slow.
 $(EMBED_LIBRARY): scripts/embed_library.brp bootstrap.env
 	@echo 'Build blorp/$(EMBED_LIBRARY)'
-	@cd .. && mkdir -p "$$(dirname "blorp/$(EMBED_LIBRARY)")" \
-		&& scripts/blorp-compiler-bootstrap compile blorp/scripts/embed_library.brp \
-			--library-root blorp/standard_library -o "blorp/$(EMBED_LIBRARY).c" \
-		&& "$(BLORP_CC)" -O1 "blorp/$(EMBED_LIBRARY).c" -o "blorp/$(EMBED_LIBRARY)" $(TEST_COMPILER_LIBRARIES)
+	@mkdir -p "$$(dirname "$(EMBED_LIBRARY)")" \
+		&& ../scripts/blorp-compiler-bootstrap compile --program embed_library \
+			--library-root standard_library -o "$(EMBED_LIBRARY).c" \
+		&& "$(BLORP_CC)" -O1 "$(EMBED_LIBRARY).c" -o "$(EMBED_LIBRARY)" $(TEST_COMPILER_LIBRARIES)
 
 # Every folder under the library is a prerequisite so that a deleted or renamed
 # library file, which no match can name, regenerates the module; the files are
@@ -124,7 +139,7 @@ $(EMBED_LIBRARY): scripts/embed_library.brp bootstrap.env
 # rebuild.
 $(EMBEDDED_LIBRARY): $(EMBED_LIBRARY) $(shell find standard_library \( -type d -o \( -name '*.brp' ! -name '*.test.brp' \) \))
 	@echo 'Generate blorp/$(EMBEDDED_LIBRARY)'
-	@cd .. && "blorp/$(EMBED_LIBRARY)" blorp/standard_library "blorp/$(EMBEDDED_LIBRARY)"
+	@"./$(EMBED_LIBRARY)" standard_library "$(EMBEDDED_LIBRARY)"
 
 # The recipe runs every time, because BUILD_STAMP is not a file, and writes
 # the module only when its text changes.
@@ -139,20 +154,24 @@ FORCE:
 
 generate-compiler: $(EMBEDDED_LIBRARY) $(BUILD_STAMP_MODULE)
 	@echo 'Generate $(BLORP_COMPILER_C)'
-	@cd .. && mkdir -p "$$(dirname "$(BLORP_COMPILER_C)")" \
-		&& scripts/blorp-compiler-bootstrap compile blorp/src/main.brp \
-			--library-root blorp/standard_library -o "$(BLORP_COMPILER_C)"
+	@set -eu; $(RESOLVE_BLORP_PATHS); \
+		mkdir -p "$$(dirname "$$compiler_c")"; \
+		../scripts/blorp-compiler-bootstrap compile --program blorp \
+			--library-root standard_library -o "$$compiler_c"
 
 link-compiler:
 	@echo 'Link $(BLORP_COMPILER)'
-	@cd .. && mkdir -p "$$(dirname "$(BLORP_COMPILER)")" \
-		&& "$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=0 \
-			"$(BLORP_COMPILER_C)" -o "$(BLORP_COMPILER)" $(COMPILER_LINK_LIBRARIES)
+	@set -eu; $(RESOLVE_BLORP_PATHS); \
+		mkdir -p "$$(dirname "$$compiler_bin")"; \
+		"$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=0 \
+			"$$compiler_c" -o "$$compiler_bin" $(COMPILER_LINK_LIBRARIES)
 
 example: compiler
 	@mkdir -p build
-	@cd .. && "$(BLORP_COMPILER)" compile blorp/test/test_compile/fixtures/return/zero.brp \
-		--library-root blorp/standard_library -o blorp/build/return_zero.c
+	@set -eu; $(RESOLVE_BLORP_PATHS); \
+		case "$$compiler_bin" in /*|./*|../*) ;; *) compiler_bin="./$$compiler_bin" ;; esac; \
+		"$$compiler_bin" compile test/test_compile/fixtures/return/zero.brp \
+			--library-root standard_library -o build/return_zero.c
 	@"$(BLORP_CC)" -std=c11 -Wall -Wextra -Werror -pedantic -O0 $(STACK_PROBE_FLAG) \
 		build/return_zero.c -o build/return_zero
 	@build/return_zero
@@ -161,11 +180,12 @@ example: compiler
 stack-probe-flag:
 	@echo '$(STACK_PROBE_FLAG)'
 
-# Straight-line shell that gives the test recipes absolute tool paths.
+# Straight-line shell that gives the test recipes absolute tool paths while
+# keeping the working directory in blorp/ (where blorp/blorp.toml lives).
 define RESOLVE_TEST_TOOLS
-cd ..; \
+repo_root=$$(cd .. && pwd -P); \
 	compiler_path="$(BLORP_TEST_COMPILER)"; \
-	case "$$compiler_path" in /*) ;; *) compiler_path="$$PWD/$$compiler_path";; esac; \
+	case "$$compiler_path" in /*) ;; *) compiler_path="$$repo_root/$$compiler_path";; esac; \
 	if [ ! -x "$$compiler_path" ]; then \
 		printf '%s\n' 'missing Blorp test compiler; run make -C blorp test-compiler first' >&2; exit 1; \
 	fi; \
@@ -178,7 +198,7 @@ endef
 # name it as a prerequisite, so they share one build when given together.
 test:
 	@$(MAKE) --no-print-directory test-compiler
-	@$(MAKE) --no-print-directory format-check test-target-components test-e2e
+	@$(MAKE) --no-print-directory format-check test-target-components test-packages test-e2e
 
 # The formatting gate. The roots are named so the walk never reaches build
 # output. FORMAT_EXCLUDED holds the sources that are unformatted on purpose:
@@ -199,8 +219,19 @@ FORMAT_EXCLUDED := \
 
 format-check:
 	@$(RESOLVE_TEST_TOOLS); \
-	"$$compiler_path" format --check \
+	cd .. && "$$compiler_path" format --check \
 		$(addprefix --exclude ,$(FORMAT_EXCLUDED)) $(FORMAT_ROOTS)
+
+# Test each standalone official package under ../packages/ against its own
+# blorp.toml and strict leak checking.
+test-packages:
+	@set -eu; ulimit -S -s $(DEFAULT_STACK_KIB); $(RESOLVE_TEST_TOOLS); \
+		library_root="$$PWD/standard_library"; \
+		for pkg in $(OFFICIAL_PACKAGES); do \
+			echo "== package $$pkg"; \
+			(cd "../packages/$$pkg" && BLORP_LEAK_CHECK=strict "$$compiler_path" test \
+				--no-cache --cc "$$cc_path" --library-root "$$library_root"); \
+		done
 
 # The driver is an ordinary Blorp main(args) orchestrating the test programs of
 # blorp.toml's targets; fixtures retain their own real mains. It receives all
@@ -217,15 +248,15 @@ format-check:
 build-test-driver: $(EMBEDDED_LIBRARY)
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		mkdir -p "$(TEST_DRIVER_DIRECTORY)"; rm -f "$(TEST_DRIVER)"; \
-		BLORP_LEAK_CHECK=strict "$$compiler_path" compile blorp/test/driver/driver.brp \
-			--library-root blorp/standard_library -o "$(TEST_DRIVER).c"; \
+		BLORP_LEAK_CHECK=strict "$$compiler_path" compile --program driver \
+			--library-root standard_library -o "$(TEST_DRIVER).c"; \
 		$(CACHED_LINK) "$(TEST_DRIVER).c" "$(TEST_DRIVER)" -- \
 			"$$cc_path" -std=c11 -Wall -Wextra -Werror -pedantic -O0 \
 			$(STACK_PROBE_FLAG) -fsanitize=undefined -fno-sanitize-recover=all \
 			-DBLORP_MEMORY_DIAGNOSTICS=1 "$(TEST_DRIVER).c" -o "$(TEST_DRIVER)" $(TEST_COMPILER_LIBRARIES)
 
 # One program per component target of blorp.toml and source directory, built and
-# run under strict leak checking in blorp/build/self-hosted-tests/targets/, where a
+# run under strict leak checking in build/self-hosted-tests/targets/, where a
 # failure can be inspected. With no TARGET_COMPONENT_SOURCES the driver runs them
 # all, and first fails on any *.test.brp that is not in exactly one target.
 test-target-components: build-test-driver
@@ -241,10 +272,11 @@ test-compiler: generate-compiler
 
 link-test-compiler:
 	@echo 'Link $(BLORP_TEST_COMPILER)'
-	@cd .. && mkdir -p "$$(dirname "$(BLORP_TEST_COMPILER)")" \
-		&& $(CACHED_LINK) "$(BLORP_COMPILER_C)" "$(BLORP_TEST_COMPILER)" -- \
+	@set -eu; $(RESOLVE_BLORP_PATHS); \
+		mkdir -p "$$(dirname "$$test_compiler_bin")"; \
+		$(CACHED_LINK) "$$compiler_c" "$$test_compiler_bin" -- \
 			"$(BLORP_CC)" $(TEST_COMPILER_FLAGS) $(TEST_COMPILER_LTO_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
-			"$(BLORP_COMPILER_C)" -o "$(BLORP_TEST_COMPILER)" $(COMPILER_LINK_LIBRARIES)
+			"$$compiler_c" -o "$$test_compiler_bin" $(COMPILER_LINK_LIBRARIES)
 
 # Runs TEST_SHARDS drivers in the mode $(1), each with its shard and then the
 # shell's positional arguments. Shard 0 runs in the foreground, so its output

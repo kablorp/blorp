@@ -80,7 +80,8 @@ Commands, from the repository root:
 make -C blorp compiler                                              # build compiler + test-compiler from pinned seed
 make -C blorp format-check                                          # check formatting across blorp/ and packages/ (needs built compiler)
 blorp/build/blorp-test doc --check ./blorp/standard_library ./blorp/src ./packages
-make -C blorp test                                                  # format-check + components + both e2e groups (memory diagnostics on)
+make -C blorp test                                                  # format-check + components + packages + both e2e groups (memory diagnostics on)
+make -C blorp test-packages                                         # test standalone official packages under packages/
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=<paths>
 make -C blorp test-target-e2e TARGET_E2E_SUITES=<names or paths>
 make -C blorp test-runtime-tsan                                     # threaded runtime suites under Clang TSan
@@ -108,7 +109,10 @@ test shell tooling: `test/test_bootstrap/test_bootstrap.sh`,
 - Standard library unit tests live beside their modules as sibling `*.test.brp`
   files under [`standard_library/`](standard_library/) (compiler-assisted
   audits remain in `test/test_standard_library/`).
-- Compiler, package, and tooling suites live under [`test/`](test/) mirroring
+- Standalone official packages (`postgres`, `routing`, `yaml`) live under
+  [`../packages/`](../packages/), each with its own `blorp.toml` and `tests/`
+  directory, tested via `make -C blorp test-packages`.
+- Compiler and tooling suites live under [`test/`](test/) mirroring
   `src/` (`test_common/...`, `test_main/`, `test_compile/`, `test_doc/`,
   `test_format/`, `test_lsp/`, `test_test/`, `test_dep/`, `test_packages/`,
   `test_layout/`, `test_grammar/`, `test_driver/`, `test_scripts/`,
@@ -116,14 +120,17 @@ test shell tooling: `test/test_bootstrap/test_bootstrap.sh`,
   (`test/driver/`, `test/support/`).
 - [`test/test_layout/`](test/test_layout/) enforces layer import boundaries
   under `src/` and rejects unowned non-test `.brp` files.
-- Every `*.test.brp` under `blorp/standard_library/`, `blorp/src/`,
-  `blorp/scripts/`, and `blorp/test/` (outside `fixtures/`) must belong to
-  exactly one target in root [`blorp.toml`](../blorp.toml), which enforces its
-  `restrict_to` permission ceiling.
+- Every `*.test.brp` under `standard_library/`, `src/`, `scripts/`, and `test/`
+  (outside `fixtures/`) must belong to exactly one target in
+  [`blorp.toml`](blorp.toml) (paths relative to `blorp/`), which enforces its
+  `restrict_to` permission ceiling. `TARGET_COMPONENT_SOURCES`,
+  `TARGET_E2E_SUITES`, and `TARGET_TSAN_SOURCES` take `blorp/`-relative paths
+  (or `test/test_compile/` suite names).
 - `make -C blorp test` runs `blorp/build/blorp-test` (memory diagnostics on)
-  across `format-check`, component targets, and the two e2e groups
-  (`e2e-platform` and `e2e-language`), sharded across `TEST_SHARDS` drivers
-  (default 4; `TEST_SHARDS=1` runs one). Language/feature e2e suites live in
+  across `format-check`, component targets, standalone official packages
+  (`test-packages`), and the two e2e groups (`e2e-platform` and
+  `e2e-language`), sharded across `TEST_SHARDS` drivers (default 4;
+  `TEST_SHARDS=1` runs one). Language/feature e2e suites live in
   `test/test_compile/` (fixtures in `test/test_compile/fixtures/`);
   `e2e-platform` also includes runtime, CLI, and script suites under
   `test/test_common/test_codegen/test_runtime/`, `test/test_main/`, and
@@ -168,10 +175,11 @@ documents point here.
 - **Before review (`blorp/` or `packages/`):** owning test suites plus
   `make -C blorp format-check`.
 - **Before pushing to `main`:** `make -C blorp test` (which runs `format-check`,
-  components, and both e2e groups) and `blorp/build/blorp-test doc --check` on
-  touched module folders (`./blorp/standard_library`, `./blorp/src`,
-  `./packages`). Run `scripts/ci` for local Linux Docker lanes and
-  ThreadSanitizer when touching platform, concurrency, or runtime code.
+  components, `test-packages`, and both e2e groups) and
+  `blorp/build/blorp-test doc --check` on touched module folders
+  (`./blorp/standard_library`, `./blorp/src`, `./packages`). Run `scripts/ci`
+  for local Linux Docker lanes and ThreadSanitizer when touching platform,
+  concurrency, or runtime code.
 - **After push to `main`:** `.github/workflows/after-landing.yml` runs Linux
   after-landing lanes, verifies self-reproducing seeds via
   `scripts/blorp-seed-build`, and publishes `blorp-seed-<commit12>`. Changes to

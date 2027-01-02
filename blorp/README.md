@@ -315,8 +315,8 @@ and its narrower targets run, always prints a timings line and the three slowest
 tests for each of its programs. A program that fails to compile or link prints none:
 
 ```text
-  timings blorp/test/test_test [unit]: compile 2210.004 ms, link 9120.113 ms, run 311.870 ms
-  slowest blorp/test/test_test/directory_end.test.brp:60:1 "a report lists the tests" 0.212 ms
+  timings test/test_test [unit]: compile 2210.004 ms, link 9120.113 ms, run 311.870 ms
+  slowest test/test_test/directory_end.test.brp:60:1 "a report lists the tests" 0.212 ms
 ```
 
 A component program has all three steps on one line. An end-to-end program is built
