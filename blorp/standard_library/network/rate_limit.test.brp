@@ -1,0 +1,313 @@
+---
+`BasicIpRateLimiter`: what each client is allowed as time passes, which addresses
+share a bucket, and what happens when the table of clients is full.
+---
+import:
+    int64: INT_MAX
+    network/ip_address: to_ip_address
+    network/rate_limit: Admission(Admitted, Limited, Untracked), admit, basic_ip_rate_limiter
+    time: Duration, milliseconds, nanoseconds, seconds, to_nanoseconds
+
+
+private ADMITTED: String = "admitted"
+private UNTRACKED: String = "untracked"
+
+
+private pure func limited(wait: Duration) -> String:
+    "limited ${wait.to_nanoseconds()}"
+
+
+-- What one limiter answers to each request in turn; empty when the limiter is refused
+-- or a client is not an address, which no expected answer equals.
+private pure func answers(
+    burst: Int,
+    refill_every: Duration,
+    max_clients: Int,
+    requests: List[(String, Duration)]
+) -> List[String]:
+    match basic_ip_rate_limiter(burst, refill_every, max_clients):
+        None:
+            []
+        Some(fresh):
+            var limiter = fresh
+            var given: List[String] = []
+
+            for (text, at) in requests:
+                match text.to_ip_address():
+                    None:
+                        given = []
+                        break
+                    Some(client):
+                        match limiter.admit(client, at):
+                            Admitted(next):
+                                limiter = next
+                                given = given.append(ADMITTED)
+                            Limited(next, wait):
+                                limiter = next
+                                given = given.append(limited(wait))
+                            Untracked(next):
+                                limiter = next
+                                given = given.append(UNTRACKED)
+
+            given
+
+
+private A: String = "203.0.113.1"
+private B: String = "203.0.113.2"
+private C: String = "203.0.113.3"
+
+
+private pure func is_refused(burst: Int, refill_every: Duration, max_clients: Int) -> Bool:
+    match basic_ip_rate_limiter(burst, refill_every, max_clients):
+        None: True
+        Some(_): False
+
+
+pure test "a burst or a table below 1, or no refill time, is refused":
+    assert is_refused(0, seconds(1), 1)
+    assert is_refused(-1, seconds(1), 1)
+    assert is_refused(1, seconds(0), 1)
+    assert is_refused(1, seconds(1), 0)
+    assert is_refused(1, nanoseconds(1), 1).not()
+
+
+pure test "a burst that takes longer than the largest Duration to refill is refused":
+    assert is_refused(2, nanoseconds(INT_MAX), 1)
+    assert is_refused(INT_MAX, nanoseconds(2), 1)
+    assert is_refused(INT_MAX, nanoseconds(1), 1).not()
+
+
+pure test "a new client makes burst requests, then waits for one refill":
+    requests = [(A, seconds(0)), (A, seconds(0)), (A, seconds(0)), (A, seconds(0))]
+
+    assert (
+        answers(3, seconds(10), 5, requests)
+        == [ADMITTED, ADMITTED, ADMITTED, limited(seconds(10))]
+    )
+
+
+pure test "a request is regained after exactly refill_every, and no sooner":
+    requests = [
+        (A, seconds(0)),
+        (A, milliseconds(400)),
+        (A, nanoseconds(999_999_999)),
+        (A, seconds(1))
+    ]
+
+    assert (
+        answers(1, seconds(1), 5, requests)
+        == [ADMITTED, limited(milliseconds(600)), limited(nanoseconds(1)), ADMITTED]
+    )
+
+
+pure test "a long gap does not refill past burst":
+    later = seconds(1000)
+    requests = [(A, seconds(0)), (A, later), (A, later), (A, later)]
+
+    assert (
+        answers(2, seconds(1), 5, requests)
+        == [ADMITTED, ADMITTED, ADMITTED, limited(seconds(1))]
+    )
+
+
+pure test "the part of a refill already waited for is never lost":
+    var requests: List[(String, Duration)] = []
+
+    -- Every 400 ms up to 100 s, against one refill a second and a burst of 3.
+    for step in 0..251:
+        requests = requests.append((A, milliseconds(step * 400)))
+
+    admitted = answers(3, seconds(1), 5, requests).filter(pure func(given: String) -> Bool:
+        given == ADMITTED
+    )
+
+    assert admitted.length() == 103
+
+
+pure test "a time earlier than the client's last counts as no time passing":
+    requests = [
+        (A, seconds(10)),
+        (A, seconds(5)),
+        (A, seconds(5)),
+        (A, seconds(10)),
+        (A, seconds(11))
+    ]
+
+    assert (
+        answers(2, seconds(1), 5, requests)
+        == [ADMITTED, ADMITTED, limited(seconds(1)), limited(seconds(1)), ADMITTED]
+    )
+
+
+pure test "a refused request's time is a client's last too":
+    requests = [(A, seconds(0)), (A, seconds(4)), (A, seconds(2))]
+
+    assert (
+        answers(1, seconds(10), 5, requests)
+        == [ADMITTED, limited(seconds(6)), limited(seconds(6))]
+    )
+
+
+pure test "an earlier time never regains a dropped client its request early":
+    requests = [
+        (A, seconds(1)),
+        (B, seconds(1)),
+        -- A table of 2 drops A and B here.
+        (C, seconds(2)),
+        (A, milliseconds(1999)),
+        (A, milliseconds(2999))
+    ]
+
+    expected = [ADMITTED, ADMITTED, ADMITTED, ADMITTED, limited(milliseconds(1))]
+
+    assert answers(1, seconds(1), 2, requests) == expected
+    assert answers(1, seconds(1), 9, requests) == expected
+
+
+pure test "each IPv4 address has its own bucket":
+    requests = [(A, seconds(0)), (B, seconds(0)), (A, seconds(0))]
+
+    assert answers(1, seconds(1), 5, requests) == [ADMITTED, ADMITTED, limited(seconds(1))]
+
+
+pure test "IPv6 addresses in one /64 share a bucket, and in two /64s do not":
+    requests = [
+        ("2001:db8::1", seconds(0)),
+        ("2001:db8:0:0:ffff:ffff:ffff:ffff", seconds(0)),
+        ("2001:db8:0:1::1", seconds(0))
+    ]
+
+    assert answers(1, seconds(1), 5, requests) == [ADMITTED, limited(seconds(1)), ADMITTED]
+
+
+pure test "an IPv4-mapped IPv6 address is its IPv4 client":
+    requests = [
+        ("::ffff:203.0.113.1", seconds(0)),
+        ("::ffff:203.0.113.2", seconds(0)),
+        (A, seconds(0))
+    ]
+
+    assert answers(1, seconds(1), 5, requests) == [ADMITTED, ADMITTED, limited(seconds(1))]
+
+
+pure test "the /64 of zeros is not the IPv4 address 0.0.0.0":
+    requests = [("::1", seconds(0)), ("0.0.0.0", seconds(0))]
+
+    assert answers(1, seconds(1), 5, requests) == [ADMITTED, ADMITTED]
+
+
+pure test "clients of both families are each found again in one table":
+    texts = [
+        "2001:db8:0:5::1",
+        "203.0.113.5",
+        "2001:db8:0:1::1",
+        "203.0.113.1",
+        "fe80::1",
+        "255.255.255.255",
+        "::1",
+        "0.0.0.0",
+        "2001:db8:0:3::1",
+        "203.0.113.3"
+    ]
+
+    var requests: List[(String, Duration)] = []
+    var expected: List[String] = []
+
+    for text in texts:
+        requests = requests.append((text, seconds(0)))
+        expected = expected.append(ADMITTED)
+
+    for text in texts:
+        requests = requests.append((text, seconds(0)))
+        expected = expected.append(limited(seconds(1)))
+
+    assert answers(1, seconds(1), 20, requests) == expected
+
+
+pure test "a table full of clients mid-limit leaves a new client uncounted":
+    requests = [(A, seconds(0)), (B, seconds(0)), (C, seconds(0)), (C, seconds(0)), (A, seconds(0))]
+
+    assert (
+        answers(1, seconds(1), 2, requests)
+        == [ADMITTED, ADMITTED, UNTRACKED, UNTRACKED, limited(seconds(1))]
+    )
+
+
+pure test "a full table drops refilled clients to make room, and keeps the others":
+    requests = [
+        (A, seconds(0)),
+        (B, milliseconds(500)),
+        -- A has refilled and B has not.
+        (C, seconds(1)),
+        (B, seconds(1)),
+        (C, seconds(1))
+    ]
+
+    assert (
+        answers(1, seconds(1), 2, requests)
+        == [ADMITTED, ADMITTED, ADMITTED, limited(milliseconds(500)), limited(seconds(1))]
+    )
+
+
+pure test "a client that spent again keeps its place until it refills again":
+    requests = [
+        (B, seconds(0)),
+        (B, seconds(0)),
+        (A, seconds(0)),
+        (A, milliseconds(1500)),
+        -- B is full at 2 s, A not until 2.5 s.
+        (C, milliseconds(1900)),
+        (C, seconds(2)),
+        -- B was dropped, and is now the one that does not fit.
+        (B, seconds(2))
+    ]
+
+    assert (
+        answers(2, seconds(1), 2, requests)
+        == [ADMITTED, ADMITTED, ADMITTED, ADMITTED, UNTRACKED, ADMITTED, UNTRACKED]
+    )
+
+
+pure test "a full table is searched for room at most once in a hundredth of refill_every":
+    requests = [
+        (A, seconds(0)),
+        (B, milliseconds(5)),
+        -- The search here drops A. The next is due 10 ms later.
+        (C, seconds(1)),
+        -- B has refilled, but no search is due.
+        (A, milliseconds(1005)),
+        (A, nanoseconds(1_009_999_999)),
+        (A, milliseconds(1010))
+    ]
+
+    assert (
+        answers(1, seconds(1), 2, requests)
+        == [ADMITTED, ADMITTED, ADMITTED, UNTRACKED, UNTRACKED, ADMITTED]
+    )
+
+
+pure test "a search that finds no room also puts off the next one":
+    requests = [
+        (A, seconds(0)),
+        -- A is full at 2 s, later than the first search is due.
+        (A, seconds(0)),
+        (B, milliseconds(1995)),
+        -- A has refilled, but the search above was under 10 ms ago.
+        (B, seconds(2)),
+        (B, milliseconds(2005))
+    ]
+
+    assert (
+        answers(2, seconds(1), 1, requests)
+        == [ADMITTED, ADMITTED, UNTRACKED, UNTRACKED, ADMITTED]
+    )
+
+
+pure test "times and gaps near the largest Duration do not overflow":
+    longest = nanoseconds(INT_MAX)
+    requests = [(A, seconds(0)), (A, seconds(0)), (A, longest), (A, longest), (B, longest)]
+
+    assert (
+        answers(1, longest, 1, requests)
+        == [ADMITTED, limited(longest), ADMITTED, limited(longest), UNTRACKED]
+    )

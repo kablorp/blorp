@@ -1,0 +1,260 @@
+---
+A basic rate limit per client address: a token bucket each, for slowing one client
+that sends too many requests. It is not authoritative: it counts in one process and
+forgets on restart, clients behind one address share a bucket (behind a trusted proxy,
+pass `network/forwarded`'s client address), IPv6 is counted by /64, of which one party
+may hold many, and it is no defence against a flood from many addresses.
+
+The caller gives the time, such as `time.elapsed()`, and keeps the limiter each
+answer carries, typically in a `service`.
+
+Import it as `network/rate_limit: BasicIpRateLimiter, Admission(Admitted, Limited,
+Untracked), admit, basic_ip_rate_limiter`.
+---
+import:
+    _base: Int, List, Bool(True, False), Option(Some, None), Orderable
+    int64: Int methods, INT_MAX
+    list: List methods
+    network/ip_address: IpAddress, AddressBits(Ipv4Bits, Ipv6Bits), to_bits
+    order: max, min
+    time: Duration, nanoseconds, to_nanoseconds
+
+
+-- A search for room reads every client, so a stream of new ones must not buy one each.
+private SEARCHES_PER_REFILL: Int = 100
+
+
+private fixed union ClientKey:
+    Ipv4Client(Int)
+    -- One subscriber usually holds a whole /64, so a longer key would let it pick a
+    -- fresh bucket.
+    Ipv6Slash64(Int)
+
+
+-- IPv4 clients first, each family by its bits.
+implements Orderable for ClientKey:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (Ipv4Client(left_bits), Ipv4Client(right_bits)): left_bits < right_bits
+            (Ipv6Slash64(left_bits), Ipv6Slash64(right_bits)): left_bits < right_bits
+            (Ipv4Client(_), Ipv6Slash64(_)): True
+            (Ipv6Slash64(_), Ipv4Client(_)): False
+
+
+-- A bucket is kept as the refill time it is short of full, so a part of a refill
+-- already waited for is kept to the nanosecond, with no token count to round.
+private record Client {
+    key: ClientKey,
+    seen: Duration,
+    -- How long after `seen` the bucket is full again.
+    owed: Duration
+}
+
+
+private record Table {
+    refill_every: Duration,
+    -- A bucket owing more than this holds no whole token: `burst - 1` refills.
+    slack: Duration,
+    max_clients: Int,
+    -- The latest time any call gave, which is the limiter's clock. It never goes back,
+    -- so a client that was dropped as full is full at every later call.
+    latest: Duration,
+    -- In ascending order of key, so that a search costs the same whatever addresses
+    -- an outside party picks. A hash table without a random seed would not.
+    clients: List[Client],
+    -- No search for a full bucket to drop is made before this time: none is full
+    -- until then, or the last search was under a hundredth of a refill ago.
+    next_search: Duration
+}
+
+
+---
+A token bucket for each client address, for at most `max_clients` addresses.
+
+A full table is searched for refilled clients at most once in a hundredth of
+`refill_every`, and one search drops them all.
+---
+union BasicIpRateLimiter:
+    private Underlying(Table)
+
+
+---
+`admit`'s answer. Each carries the limiter to keep for the next request.
+---
+union Admission:
+    -- The request is within the client's limit.
+    Admitted(BasicIpRateLimiter)
+    -- Over the limit; the client regains a request after this long.
+    Limited(BasicIpRateLimiter, Duration)
+    -- No room, so this client is not counted; the caller chooses whether to serve it.
+    -- One holder of `max_clients` addresses (IPv6: /64s) can fill the table: serving
+    -- `Untracked` then gives it unlimited requests, and refusing locks out newcomers.
+    Untracked(BasicIpRateLimiter)
+
+
+---
+A limiter that lets each client make `burst` requests at once and regain one every
+`refill_every`. `None` unless `burst` and `max_clients` are at least 1,
+`refill_every` is positive, and `burst` refills fit in a `Duration`.
+---
+pure func basic_ip_rate_limiter(
+    burst: Int,
+    refill_every: Duration,
+    max_clients: Int
+) -> Option[BasicIpRateLimiter]:
+    refill = refill_every.to_nanoseconds()
+
+    if (
+        (burst >= 1)
+            .and(max_clients >= 1)
+            .and(refill >= 1)
+            .and(burst <= INT_MAX / refill)
+    ):
+        table: Table = {
+            refill_every = refill_every,
+            slack = nanoseconds((burst - 1) * refill),
+            max_clients = max_clients,
+            latest = nanoseconds(0),
+            clients = [],
+            next_search = nanoseconds(INT_MAX)
+        }
+
+        Some(Underlying(table))
+    else:
+        None
+
+
+private pure func client_key(address: IpAddress) -> ClientKey:
+    match address.to_bits():
+        Ipv4Bits(bits): Ipv4Client(bits)
+        Ipv6Bits(high, _): Ipv6Slash64(high)
+
+
+-- The index of the first client whose key is not below `key`.
+private pure func position(clients: List[Client], key: ClientKey) -> Int:
+    var low = 0
+    var high = clients.length()
+
+    while low < high:
+        middle = low + (high - low) / 2
+
+        below = match clients.get(middle):
+            Some(client): client.key < key
+            None: False
+
+        if below:
+            low = middle + 1
+        else:
+            high = middle
+
+    low
+
+
+-- `Duration`'s `+` and `-` saturate, so no time or gap overflows.
+private pure func is_full(client: Client, at: Duration) -> Bool:
+    at - client.seen >= client.owed
+
+
+-- Takes a token from the bucket at `index` when it holds one.
+private pure func serve(table: Table, index: Int, client: Client) -> Admission:
+    owed = client.owed - (table.latest - client.seen)
+    admitted = owed <= table.slack
+    -- Read before the update: a later use of `table` would make it copy every client.
+    wait = owed - table.slack
+
+    next_owed = if admitted:
+        owed + table.refill_every
+    else:
+        owed
+
+    bucket: Client = { key = client.key, seen = table.latest, owed = next_owed }
+
+    -- `next_search` stands: spending never makes a bucket full sooner.
+    kept: Table = { table | clients = table.clients.set(index, bucket) }
+    next: BasicIpRateLimiter = Underlying(kept)
+
+    if admitted:
+        Admitted(next)
+    else:
+        Limited(next, wait)
+
+
+-- `values` with `client` at `index`, shifting the later ones in place, since
+-- `take` and `concat` would copy the whole list.
+private pure func placed(values: List[Client], index: Int, client: Client) -> List[Client]:
+    var clients = values.append(client)
+    var hole = clients.length() - 1
+
+    while hole > index:
+        clients = clients.set(hole, clients.get_or(hole - 1, client))
+        hole = hole - 1
+
+    clients.set(index, client)
+
+
+-- Adds a client with one token taken. The table has room.
+private pure func insert(table: Table, key: ClientKey) -> Admission:
+    index = table.clients.position(key)
+    client: Client = { key = key, seen = table.latest, owed = table.refill_every }
+    -- Read before the update, as in `serve`.
+    sooner = min(table.next_search, table.latest + table.refill_every)
+
+    grown: Table = { table | clients = table.clients.placed(index, client), next_search = sooner }
+
+    Admitted(Underlying(grown))
+
+
+-- A full bucket says nothing that a new one would not, so its client can go.
+private pure func drop_full(table: Table) -> Table:
+    at = table.latest
+
+    refilling = table.clients.filter(pure func(client: Client) -> Bool:
+        is_full(client, at).not()
+    )
+
+    first_full = refilling.fold(
+        nanoseconds(INT_MAX),
+        pure func(earliest: Duration, client: Client) -> Duration:
+            min(earliest, client.seen + client.owed)
+    )
+
+    spacing = nanoseconds(table.refill_every.to_nanoseconds() / SEARCHES_PER_REFILL)
+
+    { table | clients = refilling, next_search = max(first_full, at + spacing) }
+
+
+private pure func admit_new(table: Table, key: ClientKey) -> Admission:
+    if table.clients.length() < table.max_clients:
+        table.insert(key)
+    else if table.latest < table.next_search:
+        Untracked(Underlying(table))
+    else:
+        swept = table.drop_full()
+
+        if swept.clients.length() < swept.max_clients:
+            swept.insert(key)
+        else:
+            Untracked(Underlying(swept))
+
+
+---
+Counts one request from `client` at the time `at`, from a monotonic clock such as
+`time.elapsed()`. The limiter's clock is the latest time any call gave: an earlier
+`at` counts as that time. Counting a new client costs time in proportion to
+`max_clients`.
+---
+pure func admit(limiter: BasicIpRateLimiter, client: IpAddress, at: Duration) -> Admission:
+    match limiter:
+        Underlying(table):
+            clocked: Table = { table | latest = max(table.latest, at) }
+            key = client.client_key()
+            index = clocked.clients.position(key)
+
+            match clocked.clients.get(index):
+                Some(known):
+                    if known.key == key:
+                        clocked.serve(index, known)
+                    else:
+                        clocked.admit_new(key)
+                None:
+                    clocked.admit_new(key)

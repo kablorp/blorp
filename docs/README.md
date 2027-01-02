@@ -4733,7 +4733,8 @@ and a cookie that browsers would silently ignore, and writes a positive max age 
 second as one second.
 The `network/forwarded` module
 reads the client's address from `x-forwarded-for`, believing only what the number of proxies
-the caller names appended.
+the caller names appended. The `network/rate_limit` module is a basic limit on each client
+address's requests, counted in one process and no defence against many addresses.
 
 The `network/cors` module lets pages of other
 origins read a server's answers: a `CorsPolicy` says who may call, `preflight_response`
