@@ -99,6 +99,10 @@ private UNTIL_CLOSING: Duration = seconds(120)
 
 private PATIENCE: Duration = seconds(5)
 private RACE_LIMIT: Duration = seconds(60)
+
+-- How long a client waits for a handler to make a large head and fail to send it: more than
+-- a slow machine needs, since a client that gave up would take the head and see it whole.
+private LARGE_HEAD_PATIENCE: Duration = seconds(30)
 private HANDLERS: Int = 4
 
 private LAST_CHUNK_TEXT: String = "0\r\n\r\n"
@@ -120,8 +124,10 @@ func report_rejection(rejection: Rejection, _: IpAddress) -> Void:
 
 union FeedAction:
     NextLine
-    Begin
-    HasBegun
+    -- The handler of this path has begun, or is done.
+    Begin(String)
+    -- Asks whether it has, and takes the answer with it: the next to ask is told no.
+    HasBegun(String)
 
 
 union FeedReply:
@@ -129,20 +135,35 @@ union FeedReply:
     Begun(Bool)
 
 
--- Numbers the lines it gives, and says once that a handler has begun, or is done.
+-- Numbers the lines it gives, and says once for each path that its handler has begun, or is
+-- done. It keeps them by path so that a handler that is late to say so, after its client
+-- stopped waiting, is not taken for the next client's.
 service Feed():
     workers = 1
 
-    init = func() -> (Int, Bool):
-        (0, False)
+    init = func() -> (Int, List[String]):
+        (0, [])
 
-    on action = func(state: (Int, Bool), action: FeedAction) -> ActionStep[(Int, Bool), FeedReply]:
+    on action = func(
+        state: (Int, List[String]),
+        action: FeedAction
+    ) -> ActionStep[(Int, List[String]), FeedReply]:
         (lines, begun) = state
 
         match action:
-            NextLine: Reply((lines + 1, begun), Line(lines + 1))
-            Begin: Reply((lines, True), Begun(True))
-            HasBegun: Reply((lines, False), Begun(begun))
+            NextLine:
+                Reply((lines + 1, begun), Line(lines + 1))
+            Begin(path):
+                if begun.contains(path):
+                    Reply(state, Begun(True))
+                else:
+                    Reply((lines, begun.append(path)), Begun(True))
+            HasBegun(path):
+                others = begun.filter(pure func(other: String) -> Bool:
+                    other != path
+                )
+
+                Reply((lines, others), Begun(begun.contains(path)))
 
 
 pure func text_of(content: Bytes) -> String:
@@ -284,13 +305,13 @@ func large_parts(exchange: HttpExchange) -> Answer:
 
 
 -- A writer with no end, which the server's closing ends; it gives Ok even then.
-func endless(exchange: HttpExchange, feed: Feed) -> Answer:
+func endless(exchange: HttpExchange, feed: Feed, path: String) -> Answer:
     exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
         var sent: Result[Void, SendError] = Ok(void)
 
         while sent.is_ok():
             sent = body.send_part("tick;".to_bytes())
-            told = feed.call(Begin)
+            told = feed.call(Begin(path))
             sleep(milliseconds(1))
 
         match sent:
@@ -391,16 +412,16 @@ func answer(head: RequestHead, exchange: HttpExchange, feed: Feed, folder: Path)
             value = repeat(repeat("x", 1_024).join(""), LARGE_HEAD_KIB).join("")
             fields = to_fields([("x-large", value)]).get_or([])
             cut = exchange.respond_streamed(OK, fields, two_parts)
-            told = feed.call(Begin)
+            told = feed.call(Begin(head.target.path))
             cut
         "/left":
             cut = exchange.large_parts()
-            told = feed.call(Begin)
+            told = feed.call(Begin(head.target.path))
             cut
         "/endless":
-            exchange.endless(feed)
+            exchange.endless(feed, head.target.path)
         "/once-closing":
-            told = feed.call(Begin)
+            told = feed.call(Begin(head.target.path))
             sleep(UNTIL_CLOSING)
 
             exchange.respond_streamed(OK, [], func(body: ResponseBody) -> Result[Void, SendError]:
@@ -569,7 +590,8 @@ func stopped_reading(port: Int) -> String:
 
 
 -- Takes nothing until the handler is done with a head that was not taken, however long this
--- machine needs to make one. A handler that waits for longer than PATIENCE is given the rest.
+-- machine needs to make one. A handler that waits for longer than LARGE_HEAD_PATIENCE is
+-- given the rest.
 -- With `HEAD` nothing but the head can fail: there is no part, and no last chunk.
 func head_not_taken(port: Int, feed: Feed) -> String:
     on_connection(port, func(conn: Connection) -> String:
@@ -577,8 +599,8 @@ func head_not_taken(port: Int, feed: Feed) -> String:
         asked = conn.send(request.to_bytes(), PATIENCE)
 
         waited: First[Void] = first:
-            timeout(PATIENCE)
-            handler_began(feed)
+            timeout(LARGE_HEAD_PATIENCE)
+            handler_began(feed, "/large-head")
 
         (is_whole, is_all) = conn.take(milliseconds(0))
         "whole: ${is_whole}, every part: ${is_all}"
@@ -595,7 +617,7 @@ func leave(port: Int, feed: Feed) -> String:
             _: "no response"
     )
 
-    handler_began(feed)
+    handler_began(feed, "/left")
     left
 
 
@@ -721,12 +743,12 @@ func ask_all(port: Int, feed: Feed) -> Void:
     print("a client that leaves: ${leave(port, feed)}")
 
 
--- Wins its race once a handler has begun, and ends when another branch has won.
-func handler_began(feed: Feed) -> Void:
+-- Wins its race once the handler of `path` has begun, and ends when another branch has won.
+func handler_began(feed: Feed, path: String) -> Void:
     while (
         cancelled()
             .not()
-            .and(feed.call(HasBegun) != Some(Begun(True)))
+            .and(feed.call(HasBegun(path)) != Some(Begun(True)))
     ):
         sleep(milliseconds(1))
 
@@ -749,7 +771,7 @@ func while_closing(listener: Listener, path: String, folder: Path) -> String:
                         answer(head, exchange, feed, folder)
                 )
 
-                handler_began(feed)
+                handler_began(feed, path)
 
             Ok(void)
         )
