@@ -1092,7 +1092,8 @@ compiling reports it.
 The standard library's [`html` module](../blorp/standard_library/README.md)
 declares `html"..."`, whose holes `render` escapes for the place in the markup
 where each lands, and the [`sql` module](../blorp/standard_library/README.md)
-declares `sql"..."`, whose holes are always bound parameters.
+declares `sql"..."`, whose holes are always bound parameters. The `decimal`
+module declares the checked template `decimal"19.99"`.
 
 #### Hex literals
 
@@ -4782,7 +4783,8 @@ checks JSON Web Tokens signed with HS256, each with an expiry (`to_jwt`,
 The explicit `log` module writes one JSON
 line to standard error for each event, with its time, level, message and the caller's fields.
 The explicit `decimal` module is an exact fixed-point number with six decimal places, for
-money: nothing wraps, and multiplying and dividing take a rounding mode.
+money: `decimal"19.99"` is checked while compiling, nothing wraps, and multiplying and
+dividing take a rounding mode.
 The explicit `metrics` module writes
 counters, gauges and histograms as a page in the Prometheus text format (`to_exposition`),
 refusing what a scraper would.
