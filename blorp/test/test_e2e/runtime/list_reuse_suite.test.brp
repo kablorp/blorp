@@ -1,0 +1,369 @@
+import:
+    bool: and
+    process: Captured
+    testing: TestFailure
+    ../../../src/common/codegen/emit/emit: aggregate_runtime
+    ../../../src/common/codegen/own/own: own
+    ../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../src/common/codegen/specialize/specialize as specialized
+    ../../../src/common/codegen/verify/verify: verify, verified_contents, VerifiedProgram
+    ../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../driver/e2e: from_harness_error
+    ../../driver/file_access: write_file
+    ../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ../../driver/reports: verify_accounting
+    ../../support/list_update_inputs: lowered_with
+    ../../support/module_input: TestOperations
+    ../../test_common/test_codegen/test_runtime/probe_cache: cached_probe
+
+
+-- Shared with the native probe's EXPECTED_CAPACITY_ABORT status.
+private EXPECTED_CAPACITY_ABORT: Int = 73
+-- The memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS.
+private STRICT_LEAK_EXIT_STATUS: Int = 99
+private UNBALANCED_EMPTY_PREFIX: String = "blorp: leak check: unbalanced empty list owners: "
+private BUILD_TIMEOUT_MS: Int = 600000
+private PROBE_TIMEOUT_MS: Int = 10000
+
+
+private SOURCE_DECLARATIONS: String =
+    |pure func repeat(element: t, count: Int) -> List[t]:
+    |    builtin("list.repeat")
+    |pure func append(values: List[t], element: t) -> List[t]:
+    |    builtin("list.append")
+    |pure func set(values: List[t], index: Int, element: t) -> List[t]:
+    |    builtin("list.set")
+    |pure func concat(left: List[t], right: List[t]) -> List[t]:
+    |    builtin("list.concat")
+    |pure func slice(values: List[t], start: Int, end: Int) -> List[t]:
+    |    builtin("list.slice")
+    |
+
+
+private SOURCE_OPERATIONS: TestOperations = {
+    declarations = SOURCE_DECLARATIONS,
+    selection = ["repeat", "append", "set", "concat", "slice"]
+}
+
+
+-- Only the public phases establish the concrete aggregate helpers. The C probe
+-- includes their runtime fragment and never a generated language function.
+private SOURCE: String =
+    |record Entry { text: String, note: String }
+    |record Point { number: Int }
+    |union Choice:
+    |    Text(String)
+    |    Empty
+    |pure func rest(values: List[t]) -> List[t]:
+    |    match values:
+    |        []: []
+    |        [_, ...remaining]: remaining
+    |pure func identity() -> Int:
+    |    0
+    |func main(args: List[String]) -> Int:
+    |    entry: Entry = { text = "text", note = "note" }
+    |    point: Point = { number = 1 }
+    |    entries = append(repeat(entry, 0), entry)
+    |    points = append(repeat(point, 0), point)
+    |    choices: List[Choice] = append(repeat(Text("text"), 0), Text("other"))
+    |    ints = append(repeat(0, 0), 1)
+    |    replaced = set(ints, 0, 2)
+    |    joined = concat(ints, ints)
+    |    texts = append(repeat("text", 0), "other")
+    |    nested = append(repeat(texts, 0), texts)
+    |    units = append(repeat(void, 0), void)
+    |    callbacks = append(repeat(identity, 0), identity)
+    |    updated_texts = set(texts, 0, "replacement")
+    |    joined_texts = concat(texts, texts)
+    |    updated_nested = set(nested, 0, texts)
+    |    joined_nested = concat(nested, nested)
+    |    updated_entries = set(entries, 0, entry)
+    |    joined_entries = concat(entries, entries)
+    |    updated_points = set(points, 0, point)
+    |    joined_points = concat(points, points)
+    |    updated_choices = set(choices, 0, Empty)
+    |    joined_choices = concat(choices, choices)
+    |    updated_units = set(units, 0, void)
+    |    joined_units = concat(units, units)
+    |    updated_callbacks = set(callbacks, 0, identity)
+    |    joined_callbacks = concat(callbacks, callbacks)
+    |    tail = rest(texts)
+    |    sliced = slice(ints, 0, 1)
+    |    sliced_texts = slice(texts, 0, 1)
+    |    sliced_nested = slice(nested, 0, 1)
+    |    sliced_entries = slice(entries, 0, 1)
+    |    0
+    |
+
+
+-- The probe's concrete C names are admitted only after this typed catalogue.
+-- Entry holds two Strings, so a copy would acquire two counts and it stays a
+-- counted record, the managed element the probe checks.
+private pure func catalogue(program: VerifiedProgram) -> Bool:
+    contents = verified_contents(program)
+
+    match (contents.records, contents.unions):
+        ([entry, point], [choice]):
+            match (
+                (entry, specialized.record_fields(entry)),
+                (point, specialized.record_fields(point)),
+                (choice, specialized.union_variants(choice))
+            ):
+                ((specialized.CountedFields(_), [specialized.StringType, specialized.StringType]), (specialized.InlineFields(_), [specialized.IntegerType(Int64Format)]), (specialized.OwningCases(_), [[specialized.StringType], []])):
+                    True
+                _:
+                    False
+        _:
+            False
+
+
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        program ?= lowered_with(SOURCE, SOURCE_OPERATIONS)
+            .and_then(own)
+            .and_then(verify)
+            .map_err(pure func(error) -> String:
+                error.message + "; " + error.help
+            )
+
+        _: Void ?= if catalogue(program):
+            Ok(void)
+        else:
+            Err("list runtime concrete catalogue differs")
+
+        aggregates ?= aggregate_runtime(program).map_err(pure func(error) -> String:
+            error.message + "; " + error.help
+        )
+
+        _ ?= write_file(directory + "/list_memory.c", MEMORY_RUNTIME)
+        _ ?= write_file(directory + "/list_values.c", (STRING_RUNTIME + aggregates) + "\n")
+        executable = directory + "/list_reuse_probe"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "test/test_common/test_codegen/test_runtime/fixtures/list_reuse_test.c",
+            "-o",
+            executable
+        ])
+
+        built ?= run_expecting("list reuse native build", build, BUILD_TIMEOUT_MS, 0)
+
+        if and(built.stdout == "", built.stderr == ""):
+            Ok(executable)
+        else:
+            Err("list reuse native build: " + built.stderr)
+
+
+-- Runs the probe in `mode`, strictly when `strict`, requiring `status`.
+private func run_probe(
+    executable: String,
+    mode: String,
+    strict: Bool,
+    status: Int
+) -> Result[Captured, String]:
+    run ?= isolated(executable, [mode])
+
+    if strict:
+        run_expecting(
+            "list reuse " + mode,
+            { run | environment = strict_leak_check() },
+            PROBE_TIMEOUT_MS,
+            status
+        )
+    else:
+        run_expecting("list reuse " + mode, run, PROBE_TIMEOUT_MS, status)
+
+
+private func probe(executable: String, name: String) -> Result[Void, String]:
+    ran ?= run_probe(executable, name, True, 0)
+
+    if ran.stdout == "":
+        verify_accounting(ran.stderr, False)
+    else:
+        Err("list reuse " + name + " wrote stdout: " + ran.stdout)
+
+
+-- A strict run whose `[]` owners end at `owners` instead of 0 must report that
+-- balance before an otherwise balanced allocation report and fail.
+private func unbalanced_empty(
+    executable: String,
+    name: String,
+    owners: String
+) -> Result[Void, String]:
+    line = (UNBALANCED_EMPTY_PREFIX + owners) + "\n"
+    ran ?= run_probe(executable, name, True, STRICT_LEAK_EXIT_STATUS)
+
+    if and(ran.stdout == "", ran.stderr.starts_with(line)):
+        match ran.stderr.byte_slice(line.byte_length(), ran.stderr.byte_length()):
+            Some(accounting): verify_accounting(accounting, False)
+            None: Err("list reuse " + name + ": truncated report")
+    else:
+        Err("list reuse " + name + ": " + ran.stderr)
+
+
+-- The quiet check fails for the same balance, and with the allocations balanced
+-- writes that line alone.
+private func quiet_unbalanced_empty(executable: String) -> Result[Void, String]:
+    run ?= isolated(executable, ["static-empty-missing-drop"])
+
+    ran ?= run_expecting(
+        "list reuse quiet static-empty-missing-drop",
+        { run | environment = run.environment.set("BLORP_LEAK_CHECK", Some("quiet")) },
+        PROBE_TIMEOUT_MS,
+        STRICT_LEAK_EXIT_STATUS
+    )
+
+    if and(ran.stdout == "", ran.stderr == UNBALANCED_EMPTY_PREFIX + "1\n"):
+        Ok(void)
+    else:
+        Err("list reuse quiet static-empty-missing-drop: " + ran.stdout + ran.stderr)
+
+
+-- The C probe maps SIGABRT to this fixed status before invoking only the
+-- checked helper. A normal return and any other signal fail this oracle.
+private func rejected_capacity(executable: String, mode: String) -> Result[Void, String]:
+    ran ?= run_probe(executable, mode, False, EXPECTED_CAPACITY_ABORT)
+
+    if and(ran.stdout == "", ran.stderr == ""):
+        Ok(void)
+    else:
+        Err("list reuse " + mode + " printed: " + ran.stdout + ran.stderr)
+
+
+private func check_probe(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(probe(executable, name))
+
+
+private func check_unbalanced_empty(name: String, owners: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(unbalanced_empty(executable, name, owners))
+
+
+private func check_quiet_unbalanced_empty() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(quiet_unbalanced_empty(executable))
+
+
+private func check_rejected_capacity(mode: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(rejected_capacity(executable, mode))
+
+
+test "capacity boundaries 0 1 3 4 5 8 9":
+    assert check_probe("boundaries")
+
+
+test "unique relocation preserves child obligations":
+    assert check_probe("strings")
+
+
+test "shared roots preserve aliases and acquire once":
+    assert check_probe("shared")
+
+
+test "nested root occurrence remains independently owned":
+    assert check_probe("nested")
+
+
+test "inline record slots move by value":
+    assert check_probe("inline")
+
+
+test "managed records and owning unions retain exact children":
+    assert check_probe("managed")
+
+
+test "callable environments and Void slots":
+    assert check_probe("callable")
+
+
+test "unique set has constant slot work and invalid indices have no hooks":
+    assert check_probe("set-work")
+
+
+test "same child replacement acquires before its last release":
+    assert check_probe("set-equal")
+
+
+test "set and concat preserve every aggregate element family":
+    assert check_probe("update-families")
+
+
+test "unique concat acquires only right slots with at most one relocation":
+    assert check_probe("concat-work")
+
+
+test "shared set and concat preserve counted aliases":
+    assert check_probe("updates-shared")
+
+
+test "empty update operands preserve roots and obligations":
+    assert check_probe("updates-empty")
+
+
+test "the immortal empty root is never written, freed or resized":
+    assert check_probe("static-empty")
+
+
+test "an extra drop of an empty literal fails the strict check":
+    assert check_unbalanced_empty("static-empty-extra-drop", "-1")
+
+
+test "a missing drop of an empty literal fails the strict check":
+    assert check_unbalanced_empty("static-empty-missing-drop", "1")
+
+
+test "a missing drop of an empty literal fails the quiet check too":
+    assert check_quiet_unbalanced_empty()
+
+
+test "copying append and concat start at the first-growth capacity":
+    assert check_probe("copy-floor")
+
+
+test "a concat with an empty operand and an empty suffix share instead of allocating":
+    assert check_probe("empty-operands-share")
+
+
+test "concat Int64 bound aborts before storage access":
+    assert check_rejected_capacity("concat-length-overflow")
+
+
+test "concat byte bound aborts before storage access":
+    assert check_rejected_capacity("concat-byte-overflow")
+
+
+test "a slice clamps its bounds and owns each kept element once":
+    assert check_probe("slices")
+
+
+test "capacity clamps to byte and Int64 bounds":
+    assert check_probe("bounds")
+
+
+test "required capacity beyond byte limit aborts":
+    assert check_rejected_capacity("required-overflow")
+
+
+test "invalid current capacity aborts before growth":
+    assert check_rejected_capacity("current-overflow")
