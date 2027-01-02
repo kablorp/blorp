@@ -25,8 +25,9 @@ and a change to `scripts/blorp-compiler-bootstrap`, `blorp/Makefile`, or
 `blorp/bootstrap.env` runs `bash blorp/test/test_bootstrap/test_bootstrap.sh`.
 
 `scripts/ci` runs Linux jobs in containers built from `ci-image/Dockerfile`:
-`linux-arm64-clang`, `linux-arm64-gcc`, `linux-amd64-gcc`, `tsan`, and
-`bootstrap` (plus `seed-arm64` and `seed-amd64` with `--release`). Each job
+`linux-arm64-clang`, `linux-arm64-gcc`, `linux-amd64-gcc-components`,
+`linux-amd64-gcc-platform`, `linux-amd64-gcc-language`, `tsan`, and `bootstrap`
+(plus `seed-arm64` and `seed-amd64` with `--release`). Each job
 archives the tested commit with `git archive`, mounts the local seed store
 (`~/blorp-seeds`, or `BLORP_CI_SEED_STORE`) read-only, and mounts
 `~/blorp-link-cache` read-write for `cached-link`. Deleting `~/blorp-link-cache`

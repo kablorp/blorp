@@ -21,18 +21,21 @@
 #              components and `make -C blorp test-e2e-platform`).
 #   --after    After landing: only what before-landing skipped. The two arm64
 #              test lanes run `make -C blorp test-e2e-language` (reusing the
-#              cached test compiler and driver), `linux-amd64-gcc` runs all of
-#              `make test`, and `bootstrap` runs the shell suite.
+#              cached test compiler and driver), the three `linux-amd64-gcc`
+#              jobs run all of `make test` between them, and `bootstrap` runs
+#              the shell suite.
 #   --release  Seed qualification: `seed-arm64` and `seed-amd64` run
 #              `scripts/blorp-seed-qualify`.
 # --job NAME runs only the named jobs, in the selected mode's form: in default
-# mode any test lane skips the language fixtures; in --after mode the arm64
-# test lanes run only the language fixtures.
+# mode an arm64 test lane skips the language fixtures; in --after mode it runs
+# only those. Every other job is the same in each mode.
 #
 # The jobs:
 #   linux-arm64-clang  arm64, Clang; before (platform) and after (language)
 #   linux-arm64-gcc    arm64, GCC; before (platform) and after (language)
-#   linux-amd64-gcc    make test, amd64, GCC; after (emulated on Apple Silicon)
+#   linux-amd64-gcc-components, linux-amd64-gcc-platform, linux-amd64-gcc-language
+#                      the three parts of make test, amd64, GCC; after (emulated
+#                      on Apple Silicon)
 #   tsan               the threaded runtime suites under ThreadSanitizer; before
 #   bootstrap          the bootstrap resolver and recipe tests; after
 #   seed-arm64         scripts/blorp-seed-qualify, the Seed job, on arm64; release
@@ -69,7 +72,9 @@ cd "$root"
 jobs_table=(
     "linux-arm64-clang linux/arm64 clang test"
     "linux-arm64-gcc linux/arm64 gcc test"
-    "linux-amd64-gcc linux/amd64 gcc test"
+    "linux-amd64-gcc-components linux/amd64 gcc components"
+    "linux-amd64-gcc-platform linux/amd64 gcc platform"
+    "linux-amd64-gcc-language linux/amd64 gcc language"
     "tsan linux/arm64 clang tsan"
     "bootstrap linux/arm64 clang bootstrap"
     "seed-arm64 linux/arm64 clang seed"
@@ -77,7 +82,8 @@ jobs_table=(
 )
 # The jobs each mode starts by default, matching the help above.
 before_landing_jobs="linux-arm64-clang linux-arm64-gcc tsan"
-after_landing_jobs="linux-arm64-clang linux-arm64-gcc linux-amd64-gcc bootstrap"
+after_landing_jobs="linux-arm64-clang linux-arm64-gcc linux-amd64-gcc-components \
+    linux-amd64-gcc-platform linux-amd64-gcc-language bootstrap"
 release_jobs="seed-arm64 seed-amd64"
 records_dir=$root/build/ci
 seed_store_name=blorp-seeds
@@ -123,7 +129,7 @@ print_running_jobs() {
     local name job docker_status
     while read -r name job docker_status; do
         [ "$name" = "$1" ] || continue
-        printf '  %-18s %-12s %s\n' "$job" running "$docker_status"
+        printf '  %-26s %-12s %s\n' "$job" running "$docker_status"
     done <<< "$2"
 }
 
@@ -291,13 +297,20 @@ export BLORP_COMPILER_BOOTSTRAP_CACHE_DIR=/seeds
 # GCC optimizes the test compiler's one C file at link time on every core.
 if [ "$BLORP_CC" = gcc ]; then export TEST_COMPILER_LTO_FLAGS=-flto=auto; fi
 case $1 in
+    # Everything, for a test lane named with --release.
     test) make -C blorp test ;;
     # make test without the language fixtures, which wait until after landing.
     test-before-landing)
         make -C blorp test-compiler
         make -C blorp format-check test-target-components test-packages test-e2e-platform ;;
-    # Only the language fixtures: format, components and platform e2e ran before landing.
-    test-after-landing)
+    # make test in three parts, which between them run each of its targets once.
+    components)
+        make -C blorp test-compiler
+        make -C blorp format-check test-target-components test-packages ;;
+    platform)
+        make -C blorp test-compiler
+        make -C blorp test-e2e-platform ;;
+    language)
         make -C blorp test-compiler
         make -C blorp test-e2e-language ;;
     tsan) make -C blorp test-compiler && make -C blorp test-runtime-tsan ;;
@@ -319,7 +332,7 @@ run_job() {
         # The image's ID names the toolchain in the cache's keys, since the
         # image fixes the compilers, their headers and their libraries.
         case $kind in
-            test | test-before-landing | test-after-landing | tsan)
+            test | test-before-landing | components | platform | language | tsan)
                 cache_arguments=(--volume "$link_cache:/link-cache" --env BLORP_LINK_CACHE=/link-cache
                     --env BLORP_LINK_TOOLCHAIN="$(docker image inspect --format '{{.Id}}' "$image")") ;;
         esac
@@ -353,10 +366,7 @@ for row in "${run_jobs[@]}"; do
     if [ "$kind" = test ]; then
         case $landing in
             before) kind=test-before-landing ;;
-            after)
-                case " $before_landing_jobs " in
-                    *" $1 "*) kind=test-after-landing ;;
-                esac ;;
+            after) kind=language ;;
         esac
     fi
     container=blorp-ci-$short_commit-$1-$$
@@ -371,7 +381,7 @@ for row in "${run_jobs[@]}"; do
     set -- $row
     read -r status seconds < "$record/$1.result"
     if [ "$status" = 0 ]; then result=passed; else result="failed ($status)"; state=failed; fi
-    printf '%-18s %-12s %5d s\n' "$1" "$result" "$seconds" >> "$record/summary.txt"
+    printf '%-26s %-12s %5d s\n' "$1" "$result" "$seconds" >> "$record/summary.txt"
     rm "$record/$1.result"
 done
 echo "$state" > "$record/status"

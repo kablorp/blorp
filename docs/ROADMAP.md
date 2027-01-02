@@ -32,8 +32,8 @@ lasting architectural choices in [`DECISIONS.md`](DECISIONS.md).
 ## Compiler, Tests, and CI
 
 - **Compile speed:** Skip lexing and parsing unused standard library bodies
-  until referenced; finish `label_solving` pre-checks; keep GitHub Actions
-  `linux-amd64-gcc` within target runtime budget.
+  until referenced; finish `label_solving` pre-checks; keep GitHub Actions'
+  `linux-amd64-gcc` jobs within target runtime budget.
 - **Ownership and codegen:** Field/payload moves out of uniquely owned records
   and unions, borrowed arm inputs on `.get` matches, hoisting copy-on-write
   sharing checks out of tight loops, optional `static` C functions, and
