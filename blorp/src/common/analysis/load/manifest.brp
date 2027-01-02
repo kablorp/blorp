@@ -7,8 +7,9 @@ resolution.
 import:
     bytes: String methods
     dict: Dict
+    files/entry: EntryKind(Directory, File, Symlink), entry_kind
     files/read: read_text
-    path as path_ops: Path, is_absolute, join, normalize, parent, to_path
+    path as path_ops: Path, is_absolute, join, join_segment, normalize, parent, to_path
     toml as toml_ops: ParseError, Toml, get_array, get_table, get_text
     uint8: to_int
     url: Url, UrlError(MissingScheme), to_url
@@ -89,15 +90,26 @@ private LOOPBACK_IPV6_HOST: String = "[::1]"
 union DependencyOrigin:
     RemoteArchive(String, String)
     LocalArchive(String, String)
-    LocalPackage(String)
     LocalPath(String, Option[String])
+
+
+union PackageSource:
+    CachedArchive(List[PackageFile])
+    LocalDirectory
+
+
+record PackageRestrictTo {
+    spec: ManifestPermissionSpec,
+    span: Span
+}
 
 
 record PackageSpec {
     name: String,
     path: String,
-    version: String,
-    license: String,
+    version: Option[String],
+    license: Option[String],
+    restrict_to: Option[PackageRestrictTo],
     span: Span
 }
 
@@ -115,6 +127,7 @@ record ProgramTargetSpec {
     name: String,
     main: String,
     restrict_to: ManifestPermissionSpec,
+    packages: List[String],
     dependencies: List[String],
     span: Span
 }
@@ -124,6 +137,7 @@ record TestTargetSpec {
     name: String,
     paths: List[String],
     restrict_to: ManifestPermissionSpec,
+    packages: List[String],
     dependencies: List[String],
     span: Span
 }
@@ -140,11 +154,8 @@ record Manifest {
 record DependencyRoot {
     name: String,
     entry_name: String,
-    cache_hash: String,
     virtual_prefix: String,
-    files: List[PackageFile],
-    restrict_to: ManifestPermissionSpec,
-    span: Span
+    source: PackageSource
 }
 
 
@@ -158,6 +169,7 @@ record ManifestLoadContext {
     manifest_file: SourceFile,
     dependencies: List[DependencyRoot],
     all_declared_dependencies: List[DeclaredDependency],
+    all_declared_packages: List[DeclaredDependency],
     policy: ManifestPolicy
 }
 
@@ -716,25 +728,26 @@ private pure func is_valid_license_string(text: String) -> Bool:
         ok
 
 
-private pure func required_package_string(
+private pure func optional_package_string(
     table: Dict[String, Toml],
     section: String,
     key: String,
     help: String,
     text: String,
     fallback: Span
-) -> Result[(String, Span), Diagnostic]:
-    raw ?= table
-        .get(key)
-        .to_result(diagnostic(fallback, "`[${section}]` is missing required field `${key}`", help))
+) -> Result[Option[(String, Span)], Diagnostic]:
+    match table.get(key):
+        None:
+            Ok(None)
+        Some(raw):
+            field_span = manifest_key_span_or(text, section, Some(key), fallback)
 
-    field_span = manifest_key_span_or(text, section, Some(key), fallback)
-
-    value ?= raw
-        .get_text()
-        .to_result(diagnostic(field_span, "`[${section}].${key}` must be a string", help))
-
-    Ok((value, field_span))
+            raw
+                .get_text()
+                .map(pure func(value: String) -> Option[(String, Span)]:
+                    Some((value, field_span))
+                )
+                .to_result(diagnostic(field_span, "`[${section}].${key}` must be a string", help))
 
 
 private pure func parse_package_entry(
@@ -773,29 +786,30 @@ private pure func parse_package_entry(
             diagnostic(
                 span,
                 "`[${section}]` must be a table",
-                "declare `[${section}]` with `path`, `version`, and `license`"
+                "declare `[${section}]` with `path` (and optional `version`, `license`, and `restrict_to`)"
             )
         )
 
     _ ?= reject_unknown_keys(
         table,
-        ["path", "version", "license"],
+        ["path", "version", "license", "restrict_to"],
         section,
         "`[${section}]`",
         text,
         span
     )
 
-    path_field ?= required_package_string(
-        table,
-        section,
-        "path",
-        "add `path = \"packages/${pkg_name}\"` (or `path = \".\"` for a single-package repository)",
-        text,
-        span
-    )
+    path_help = "add `path = \"packages/${pkg_name}\"` (or `path = \".\"` for a single-package repository)"
 
-    (raw_path, path_span) = path_field
+    raw_path_toml ?= table
+        .get("path")
+        .to_result(diagnostic(span, "`[${section}]` is missing required field `path`", path_help))
+
+    path_span = manifest_key_span_or(text, section, Some("path"), span)
+
+    raw_path ?= raw_path_toml
+        .get_text()
+        .to_result(diagnostic(path_span, "`[${section}].path` must be a string", path_help))
 
     parsed_path ?= raw_path
         .to_path()
@@ -818,7 +832,7 @@ private pure func parse_package_entry(
     else:
         Ok(void)
 
-    version_field ?= required_package_string(
+    version_field ?= optional_package_string(
         table,
         section,
         "version",
@@ -827,17 +841,23 @@ private pure func parse_package_entry(
         span
     )
 
-    (raw_version, version_span) = version_field
+    version: Option[String] ?= match version_field:
+        None:
+            Ok(None)
+        Some((raw_version, version_span)):
+            parse_semver(raw_version)
+                .map(pure func(v: String) -> Option[String]:
+                    Some(v)
+                )
+                .map_err(pure func(err: String) -> Diagnostic:
+                    diagnostic(
+                        version_span,
+                        "`[${section}].version`: ${err}",
+                        "write strict MAJOR.MINOR.PATCH such as `version = \"0.1.0\"`"
+                    )
+                )
 
-    version ?= parse_semver(raw_version).map_err(pure func(err: String) -> Diagnostic:
-        diagnostic(
-            version_span,
-            "`[${section}].version`: ${err}",
-            "write strict MAJOR.MINOR.PATCH such as `version = \"0.1.0\"`"
-        )
-    )
-
-    license_field ?= required_package_string(
+    license_field ?= optional_package_string(
         table,
         section,
         "license",
@@ -846,20 +866,40 @@ private pure func parse_package_entry(
         span
     )
 
-    (raw_license, license_span) = license_field
+    license: Option[String] ?= match license_field:
+        None:
+            Ok(None)
+        Some((raw_license, license_span)):
+            if is_valid_license_string(raw_license):
+                Ok(Some(raw_license))
+            else:
+                Err(
+                    diagnostic(
+                        license_span,
+                        "invalid `[${section}].license`: must be a non-empty single-line string without control characters",
+                        "write an SPDX license identifier such as `license = \"MIT\"` or `license = \"Apache-2.0\"`"
+                    )
+                )
 
-    _: Void ?= if is_valid_license_string(raw_license):
-        Ok(void)
-    else:
-        Err(
-            diagnostic(
-                license_span,
-                "invalid `[${section}].license`: must be a non-empty single-line string without control characters",
-                "write an SPDX license identifier such as `license = \"MIT\"` or `license = \"Apache-2.0\"`"
+    restrict_to: Option[PackageRestrictTo] ?= match table.get("restrict_to"):
+        None:
+            Ok(None)
+        Some(_):
+            restrict_span = manifest_key_span_or(text, section, Some("restrict_to"), span)
+
+            parse_permission_array(table, section, text, span).map(
+                pure func(spec: ManifestPermissionSpec) -> Option[PackageRestrictTo]:
+                    Some({ spec = spec, span = restrict_span })
             )
-        )
 
-    Ok({ name = pkg_name, path = raw_path, version = version, license = raw_license, span = span })
+    Ok({
+        name = pkg_name,
+        path = raw_path,
+        version = version,
+        license = license,
+        restrict_to = restrict_to,
+        span = span
+    })
 
 
 private pure func path_basename(raw: String) -> String:
@@ -965,7 +1005,6 @@ private pure func parse_from_location(
 private pure func parse_dependency_entry(
     dep_name: String,
     raw: Toml,
-    packages: List[PackageSpec],
     text: String
 ) -> Result[DependencySpec, Diagnostic]:
     span = manifest_key_span_or(text, "dependencies", Some(dep_name), manifest_span_at(0))
@@ -987,13 +1026,29 @@ private pure func parse_dependency_entry(
             diagnostic(
                 span,
                 "dependency `${dep_name}` must be a table",
-                "write `${dep_name} = { path = \"...\" }`, `${dep_name} = { package = \"...\" }`, or `${dep_name} = { from = \"...\", hash = \"sha256:...\" }`"
+                "write `${dep_name} = { path = \"...\" }` or `${dep_name} = { from = \"...\", hash = \"sha256:...\" }`"
             )
         )
 
+    _: Void ?= match table.get("package"):
+        None:
+            Ok(void)
+        Some(raw_pkg):
+            pkg_hint = raw_pkg
+                .get_text()
+                .get_or(dep_name)
+
+            Err(
+                diagnostic(
+                    span,
+                    "`package` is not supported in `[dependencies]` (`${dep_name}`)",
+                    "declare `[packages.${pkg_hint}]` and add `\"${pkg_hint}\"` to `packages = [...]` on your `[programs.*]` or `[tests.*]` target"
+                )
+            )
+
     _ ?= reject_unknown_keys(
         table,
-        ["from", "path", "package", "hash", "entry", "restrict_to"],
+        ["from", "path", "hash", "entry", "restrict_to"],
         "dependencies.${dep_name}",
         "dependency `${dep_name}`",
         text,
@@ -1014,14 +1069,6 @@ private pure func parse_dependency_entry(
         dep_name,
         span,
         "provide a directory path string for `path`"
-    )
-
-    package_opt ?= optional_string_field(
-        table,
-        "package",
-        dep_name,
-        span,
-        "provide the name of a package declared under `[packages.<name>]`"
     )
 
     raw_hash ?= optional_string_field(
@@ -1048,8 +1095,8 @@ private pure func parse_dependency_entry(
                 Some(hex)
             )
 
-    resolved_origin: (DependencyOrigin, String) ?= match (from_opt, path_opt, package_opt):
-        (Some(from_loc), None, None):
+    resolved_origin: (DependencyOrigin, String) ?= match (from_opt, path_opt):
+        (Some(from_loc), None):
             if from_loc.is_empty():
                 Err(
                     diagnostic(
@@ -1078,7 +1125,7 @@ private pure func parse_dependency_entry(
                                 "add `hash = \"sha256:<64 lowercase hex digits>\"` to pin its contents"
                             )
                         )
-        (None, Some(local_path), None):
+        (None, Some(local_path)):
             if local_path.is_empty():
                 Err(
                     diagnostic(
@@ -1120,53 +1167,20 @@ private pure func parse_dependency_entry(
                                             "use a lowercase identifier starting with a letter (letters, digits, underscores; not a keyword)"
                                         )
                                     )
-        (None, None, Some(pkg_name)):
-            if hash_opt.is_some():
-                Err(
-                    diagnostic(
-                        span,
-                        "dependency `${dep_name}` using `package` cannot specify `hash`",
-                        "remove `hash`; local `[packages.${pkg_name}]` dependencies are re-hashed and cached automatically"
-                    )
-                )
-            else if entry_opt.is_some():
-                Err(
-                    diagnostic(
-                        span,
-                        "dependency `${dep_name}` using `package` cannot specify `entry`",
-                        "remove `entry`; its entry module name is `${pkg_name}` from `[packages.${pkg_name}]`"
-                    )
-                )
-            else if (
-                packages
-                    .any_match(pure func(p: PackageSpec) -> Bool:
-                        p.name == pkg_name
-                    )
-                    .not()
-            ):
-                Err(
-                    diagnostic(
-                        span,
-                        "unknown workspace package `${pkg_name}` in dependency `${dep_name}`",
-                        "declare `[packages.${pkg_name}]` in blorp.toml"
-                    )
-                )
-            else:
-                Ok((LocalPackage(pkg_name), pkg_name))
-        (None, None, None):
+        (None, None):
             Err(
                 diagnostic(
                     span,
-                    "dependency `${dep_name}` must specify one of `from`, `path`, or `package`",
-                    "add `path = \"...\"`, `package = \"...\"`, or `from = \"...\", hash = \"sha256:...\"`"
+                    "dependency `${dep_name}` must specify either `from` or `path`",
+                    "add `path = \"...\"` or `from = \"...\", hash = \"sha256:...\"`"
                 )
             )
-        _:
+        (Some(_), Some(_)):
             Err(
                 diagnostic(
                     span,
-                    "dependency `${dep_name}` can specify only one of `from`, `path`, or `package`",
-                    "specify exactly one of `from` (with `hash`), `path`, or `package`"
+                    "dependency `${dep_name}` can specify only one of `from` or `path`",
+                    "specify either `from` (with `hash`) or `path`, not both"
                 )
             )
 
@@ -1180,6 +1194,109 @@ private pure func parse_dependency_entry(
         restrict_to = restrict_to,
         span = span
     })
+
+
+private pure func find_package(
+    packages: List[PackageSpec],
+    pkg_name: String
+) -> Option[PackageSpec]:
+    packages.find(pure func(p: PackageSpec): p.name == pkg_name)
+
+
+private pure func validate_target_package(
+    item: Toml,
+    chosen: List[String],
+    packages: List[PackageSpec],
+    dep_aliases: List[String],
+    section: String,
+    pkg_span: Span
+) -> Result[String, Diagnostic]:
+    pkg_name ?= item
+        .get_text()
+        .to_result(
+            diagnostic(
+                pkg_span,
+                "each entry in `[${section}].packages` must be a package name string",
+                "list package names declared under `[packages.<name>]`"
+            )
+        )
+
+    _: Void ?= if chosen.contains(pkg_name):
+        Err(
+            diagnostic(
+                pkg_span,
+                "duplicate package `${pkg_name}` in `[${section}].packages`",
+                "list each package name once"
+            )
+        )
+    else:
+        Ok(void)
+
+    _ ?= find_package(packages, pkg_name).to_result(
+        diagnostic(
+            pkg_span,
+            "unknown package `${pkg_name}` in `[${section}].packages`",
+            "declare `[packages.${pkg_name}]` in blorp.toml"
+        )
+    )
+
+    if dep_aliases.contains(pkg_name):
+        Err(
+            diagnostic(
+                pkg_span,
+                "target `[${section}]` cannot list `${pkg_name}` in both `packages` and `dependencies`",
+                "rename the dependency alias under `[dependencies]` or remove the duplicate"
+            )
+        )
+    else:
+        Ok(pkg_name)
+
+
+private pure func parse_target_packages(
+    table: Dict[String, Toml],
+    packages: List[PackageSpec],
+    dep_aliases: List[String],
+    section: String,
+    text: String,
+    fallback: Span
+) -> Result[List[String], Diagnostic]:
+    match table.get("packages"):
+        None:
+            Ok([])
+        Some(raw_pkgs):
+            pkg_span = manifest_key_span_or(text, section, Some("packages"), fallback)
+
+            match raw_pkgs.get_array():
+                None:
+                    Err(
+                        diagnostic(
+                            pkg_span,
+                            "`[${section}].packages` must be an array of package name strings",
+                            "write `packages = [\"pkg_a\", \"pkg_b\"]`"
+                        )
+                    )
+                Some(arr):
+                    var chosen: List[String] = []
+                    var failure: Option[Diagnostic] = None
+
+                    for item in arr:
+                        match validate_target_package(
+                            item,
+                            chosen,
+                            packages,
+                            dep_aliases,
+                            section,
+                            pkg_span
+                        ):
+                            Ok(pkg_name):
+                                chosen = chosen.append(pkg_name)
+                            Err(err):
+                                failure = Some(err)
+                                break
+
+                    match failure:
+                        Some(err): Err(err)
+                        None: Ok(chosen)
 
 
 private pure func find_dependency(
@@ -1337,6 +1454,7 @@ private pure func open_target_table(
 private pure func parse_program_entry(
     name: String,
     raw: Toml,
+    packages: List[PackageSpec],
     deps: List[DependencySpec],
     text: String
 ) -> Result[ProgramTargetSpec, Diagnostic]:
@@ -1346,7 +1464,7 @@ private pure func parse_program_entry(
 
     _ ?= reject_unknown_keys(
         table,
-        ["main", "restrict_to", "dependencies"],
+        ["main", "restrict_to", "packages", "dependencies"],
         section,
         "`[${section}]`",
         text,
@@ -1392,11 +1510,13 @@ private pure func parse_program_entry(
 
     restrict_to ?= parse_permission_array(table, section, text, span)
     dep_aliases ?= parse_target_dependencies(table, deps, restrict_to, section, text, span)
+    pkg_names ?= parse_target_packages(table, packages, dep_aliases, section, text, span)
 
     Ok({
         name = name,
         main = main_path,
         restrict_to = restrict_to,
+        packages = pkg_names,
         dependencies = dep_aliases,
         span = span
     })
@@ -1479,6 +1599,7 @@ private pure func parse_test_paths(
 private pure func parse_test_entry(
     name: String,
     raw: Toml,
+    packages: List[PackageSpec],
     deps: List[DependencySpec],
     text: String
 ) -> Result[TestTargetSpec, Diagnostic]:
@@ -1501,7 +1622,7 @@ private pure func parse_test_entry(
 
     _ ?= reject_unknown_keys(
         table,
-        ["paths", "restrict_to", "dependencies"],
+        ["paths", "restrict_to", "packages", "dependencies"],
         section,
         "`[${section}]`",
         text,
@@ -1511,11 +1632,13 @@ private pure func parse_test_entry(
     paths ?= parse_test_paths(table, section, text, span)
     restrict_to ?= parse_permission_array(table, section, text, span)
     dep_aliases ?= parse_target_dependencies(table, deps, restrict_to, section, text, span)
+    pkg_names ?= parse_target_packages(table, packages, dep_aliases, section, text, span)
 
     Ok({
         name = name,
         paths = paths,
         restrict_to = restrict_to,
+        packages = pkg_names,
         dependencies = dep_aliases,
         span = span
     })
@@ -1626,7 +1749,7 @@ pure func parse_manifest(text: String) -> Result[Manifest, Diagnostic]:
                     )
                 Some(dep_table):
                     for (dep_name, raw_dep) in dep_table.entries():
-                        match parse_dependency_entry(dep_name, raw_dep, packages, text):
+                        match parse_dependency_entry(dep_name, raw_dep, text):
                             Ok(spec):
                                 deps = deps.append(spec)
                             Err(err):
@@ -1646,7 +1769,7 @@ pure func parse_manifest(text: String) -> Result[Manifest, Diagnostic]:
         "app",
         text,
         pure func(name: String, raw: Toml) -> Result[ProgramTargetSpec, Diagnostic]:
-            parse_program_entry(name, raw, declared_deps, text)
+            parse_program_entry(name, raw, packages, declared_deps, text)
     )
 
     tests ?= parse_table_group(
@@ -1656,7 +1779,7 @@ pure func parse_manifest(text: String) -> Result[Manifest, Diagnostic]:
         "unit",
         text,
         pure func(name: String, raw: Toml) -> Result[TestTargetSpec, Diagnostic]:
-            parse_test_entry(name, raw, declared_deps, text)
+            parse_test_entry(name, raw, packages, declared_deps, text)
     )
 
     Ok({ packages = packages, dependencies = declared_deps, programs = programs, tests = tests })
@@ -1812,39 +1935,148 @@ private func resolve_local_directory_dependency(
     Ok(archive)
 
 
+private func resolve_workspace_package_root(
+    base_dir: Path,
+    pkg: PackageSpec
+) -> Result[DependencyRoot, Diagnostic]:
+    pkg_dir ?= resolve_relative(base_dir, pkg.path, pkg.span)
+
+    _: Void ?= match pkg_dir.entry_kind():
+        Ok(Some(Directory)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` at `${pkg_dir}` cannot be a symbolic link",
+                    "point `[packages.${pkg.name}].path` to a real directory"
+                )
+            )
+        Ok(Some(_)):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` path `${pkg_dir}` is not a directory",
+                    "point `[packages.${pkg.name}].path` to the package directory"
+                )
+            )
+        Ok(None):
+            Err(
+                path_error(
+                    pkg.span,
+                    "package `${pkg.name}` directory `${pkg_dir}` does not exist",
+                    "check `[packages.${pkg.name}].path` in blorp.toml"
+                )
+            )
+        Err(err):
+            Err(
+                path_error(
+                    pkg.span,
+                    "could not inspect package `${pkg.name}` at `${pkg_dir}`: ${err}",
+                    "check filesystem permissions for `${pkg_dir}`"
+                )
+            )
+
+    src_dir ?= path_ops
+        .join_segment(pkg_dir, "src")
+        .map_err(pure func(err) -> Diagnostic:
+            path_error(
+                pkg.span,
+                "invalid source path for package `${pkg.name}`: ${err}",
+                "check `[packages.${pkg.name}].path` in blorp.toml"
+            )
+        )
+
+    _: Void ?= match src_dir.entry_kind():
+        Ok(Some(Directory)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` `src/` at `${src_dir}` cannot be a symbolic link",
+                    "use a real `src/` directory under `${pkg_dir}`"
+                )
+            )
+        Ok(Some(_)):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` `src` at `${src_dir}` is not a directory",
+                    "place `.brp` source files under a `src/` directory in `${pkg_dir}`"
+                )
+            )
+        Ok(None):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` at `${pkg_dir}` is missing `src/`",
+                    "create `${pkg_dir}/src/${pkg.name}.brp`"
+                )
+            )
+        Err(err):
+            Err(
+                path_error(
+                    pkg.span,
+                    "could not inspect `${src_dir}` for package `${pkg.name}`: ${err}",
+                    "check filesystem permissions for `${src_dir}`"
+                )
+            )
+
+    entry_file ?= path_ops
+        .join_segment(src_dir, "${pkg.name}${BRP_SUFFIX}")
+        .map_err(pure func(err) -> Diagnostic:
+            path_error(
+                pkg.span,
+                "invalid entry module path for package `${pkg.name}`: ${err}",
+                "check `[packages.${pkg.name}]` in blorp.toml"
+            )
+        )
+
+    _: Void ?= match entry_file.entry_kind():
+        Ok(Some(File)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` entry module `src/${pkg.name}.brp` cannot be a symbolic link",
+                    "replace the symbolic link with a regular `.brp` file"
+                )
+            )
+        Ok(Some(_)) | Ok(None):
+            Err(
+                diagnostic(
+                    pkg.span,
+                    "package `${pkg.name}` is missing its entry module `src/${pkg.name}.brp`",
+                    "add `src/${pkg.name}.brp` under `${pkg_dir}`"
+                )
+            )
+        Err(err):
+            Err(
+                path_error(
+                    pkg.span,
+                    "could not inspect `src/${pkg.name}.brp` for package `${pkg.name}`: ${err}",
+                    "check filesystem permissions for `${entry_file}`"
+                )
+            )
+
+    Ok({
+        name = pkg.name,
+        entry_name = pkg.name,
+        virtual_prefix = directory_prefix(src_dir),
+        source = LocalDirectory
+    })
+
+
 private func resolve_dependency_root(
     base_dir: Path,
     cache_root: Path,
-    packages: List[PackageSpec],
     dep: DependencySpec
 ) -> Result[DependencyRoot, Diagnostic]:
     archive: PackageArchive ?= match dep.origin:
         RemoteArchive(_, hex) | LocalArchive(_, hex):
             resolve_cached_archive_dependency(cache_root, dep, hex)
-        LocalPackage(pkg_name):
-            match packages.find(pure func(p: PackageSpec) -> Bool:
-                p.name == pkg_name
-            ):
-                None:
-                    Err(
-                        diagnostic(
-                            dep.span,
-                            "unknown workspace package `${pkg_name}` in dependency `${dep.name}`",
-                            "declare `[packages.${pkg_name}]` in blorp.toml"
-                        )
-                    )
-                Some(pkg):
-                    match resolve_relative(base_dir, pkg.path, dep.span):
-                        Err(err):
-                            Err(err)
-                        Ok(pkg_dir):
-                            resolve_local_directory_dependency(
-                                cache_root,
-                                dep,
-                                pkg_dir,
-                                None,
-                                False
-                            )
         LocalPath(raw_dir, expected_hash):
             match resolve_relative(base_dir, raw_dir, dep.span):
                 Err(err):
@@ -1855,11 +2087,8 @@ private func resolve_dependency_root(
     Ok({
         name = dep.name,
         entry_name = dep.entry_name,
-        cache_hash = archive.sha256_hex,
         virtual_prefix = "<dep:${dep.name}>/src/",
-        files = source_files_only(archive.files),
-        restrict_to = dep.restrict_to,
-        span = dep.span
+        source = CachedArchive(source_files_only(archive.files))
     })
 
 
@@ -1916,16 +2145,51 @@ private func build_load_context(
     target_kind: ManifestTargetKind,
     restrict_to: ManifestPermissionSpec,
     target_span: Span,
+    package_names: List[String],
     dependency_aliases: List[String]
 ) -> Result[ManifestLoadContext, (Option[SourceFile], Diagnostic)]:
     var resolved_deps: List[DependencyRoot] = []
     var dep_policies: List[DependencyPolicy] = []
     var dep_failure: Option[Diagnostic] = None
 
+    for pkg_name in package_names:
+        match find_package(manifest.packages, pkg_name):
+            Some(pkg):
+                match resolve_workspace_package_root(base_dir, pkg):
+                    Err(err):
+                        dep_failure = Some(err)
+                        break
+                    Ok(pkg_root):
+                        overlap = resolved_deps.find(pure func(existing: DependencyRoot) -> Bool:
+                            existing.virtual_prefix
+                                .starts_with(pkg_root.virtual_prefix)
+                                .or(pkg_root.virtual_prefix.starts_with(existing.virtual_prefix))
+                        )
+
+                        match overlap:
+                            Some(other):
+                                dep_failure = Some(
+                                    diagnostic(
+                                        pkg.span,
+                                        "workspace packages `${other.name}` and `${pkg.name}` have overlapping source directories",
+                                        "give each `[packages.<name>]` its own separate directory"
+                                    )
+                                )
+
+                                break
+                            None:
+                                resolved_deps = resolved_deps.append(pkg_root)
+            None:
+                void
+
     if (
-        dependency_aliases
-            .is_empty()
-            .not()
+        dep_failure
+            .is_none()
+            .and(
+                dependency_aliases
+                    .is_empty()
+                    .not()
+            )
     ):
         match resolve_cache_for_dependencies(explicit_cache_root, target_span):
             Err(err):
@@ -1934,12 +2198,7 @@ private func build_load_context(
                 for dep_name in dependency_aliases:
                     match find_dependency(manifest.dependencies, dep_name):
                         Some(spec):
-                            match resolve_dependency_root(
-                                base_dir,
-                                cache_root,
-                                manifest.packages,
-                                spec
-                            ):
+                            match resolve_dependency_root(base_dir, cache_root, spec):
                                 Err(err):
                                     dep_failure = Some(err)
                                     break
@@ -1964,6 +2223,10 @@ private func build_load_context(
         all_declared_dependencies = manifest.dependencies.map(
             pure func(d: DependencySpec) -> DeclaredDependency:
                 { name = d.name, span = d.span }
+        ),
+        all_declared_packages = manifest.packages.map(
+            pure func(p: PackageSpec) -> DeclaredDependency:
+                { name = p.name, span = p.span }
         ),
         policy = {
             target_name = target_name,
@@ -2007,6 +2270,7 @@ private func resolve_test_target_spec(
         TestTarget,
         target.restrict_to,
         target.span,
+        target.packages,
         target.dependencies
     )
 
@@ -2056,6 +2320,7 @@ func resolve_manifest_program_with_cache(
         ProgramTarget,
         target.restrict_to,
         target.span,
+        target.packages,
         target.dependencies
     )
 

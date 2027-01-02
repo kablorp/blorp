@@ -10,12 +10,18 @@ import:
     files/entry: EntryKind(Directory, File, Other, Symlink), entry_kind
     files/write: write_bytes
     path as path_ops: Path, is_absolute, join, join_segment, normalize, to_path
+    ../common/analysis/assemble:
+        ManifestGatewaySpec,
+        ManifestPermissionSpec,
+        manifest_excess_names,
+        manifest_spec_names
     ../common/analysis/check/check: check_dependency_package
     ../common/analysis/check/render: render_failure
     ../common/analysis/load/load: LibrarySource, load_dependency_package_for_check
     ../common/analysis/load/manifest:
         MANIFEST_FILENAME,
         Manifest,
+        PackageRestrictTo,
         PackageSpec,
         read_and_parse_manifest
     ../common/analysis/load/package_archive:
@@ -31,7 +37,7 @@ import:
     ../common/cli/report: rendered_failure
     ../common/cli/usage: EXIT_PATH, EXIT_REJECTED, EXIT_USAGE, error_message
     ../common/syntax/source: SourceFile, SourceInputs
-    ../common/syntax/syntax: Diagnostics, singleton_diagnostic
+    ../common/syntax/syntax: Diagnostics, Span, diagnostic, singleton_diagnostic
     ./dep_command: DepCheckRequest, DepHashRequest, DepPackRequest
 
 
@@ -52,7 +58,7 @@ record DepFailure {
 record CheckedPackage {
     spec: PackageSpec,
     archive: PackageArchive,
-    permissions: List[String]
+    permissions: ManifestPermissionSpec
 }
 
 
@@ -479,6 +485,7 @@ type and permission checking.
 ---
 func check_workspace_package(
     base_dir: Path,
+    manifest_file: SourceFile,
     pkg: PackageSpec,
     library: LibrarySource
 ) -> Result[CheckedPackage, DepFailure]:
@@ -505,15 +512,46 @@ func check_workspace_package(
             dep_diagnostic_err(err.sources, err.diagnostic.singleton_diagnostic())
     )
 
-    permissions ?= check_dependency_package(loaded.program).map_err(pure func(err) -> DepFailure:
-        dep_diagnostic_err(loaded.sources, err.render_failure())
+    package_gateways = pkg.restrict_to.map(
+        pure func(cap: PackageRestrictTo) -> (List[ManifestGatewaySpec], Span):
+            (cap.spec.gateways, cap.span)
     )
+
+    permissions ?= check_dependency_package(loaded.program, package_gateways).map_err(
+        pure func(err) -> DepFailure:
+            dep_diagnostic_err(
+                { loaded.sources | manifest = Some(manifest_file) },
+                err.render_failure()
+            )
+    )
+
+    _: Void ?= match pkg.restrict_to:
+        None:
+            Ok(void)
+        Some(cap):
+            excess = manifest_excess_names(permissions, cap.spec)
+
+            if excess.is_empty():
+                Ok(void)
+            else:
+                excess_text = excess.join(", ")
+                actual_text = format_toml_string_array(manifest_spec_names(permissions))
+
+                diag = diagnostic(
+                    cap.span,
+                    "package `${pkg.name}` requires `${excess_text}`, which exceeds `[packages.${pkg.name}].restrict_to`",
+                    "remove the extra permission use, or update `[packages.${pkg.name}].restrict_to` to `${actual_text}`"
+                )
+
+                inputs: SourceInputs = { modules = [], manifest = Some(manifest_file) }
+                Err(dep_diagnostic_err(inputs, diag.singleton_diagnostic()))
 
     Ok({ spec = pkg, archive = archive, permissions = permissions })
 
 
 private func check_selected_packages(
     base_dir: Path,
+    manifest_file: SourceFile,
     specs: List[PackageSpec],
     library: LibrarySource
 ) -> Result[List[CheckedPackage], DepFailure]:
@@ -521,7 +559,7 @@ private func check_selected_packages(
     var failure: Option[DepFailure] = None
 
     for spec in specs:
-        match check_workspace_package(base_dir, spec, library):
+        match check_workspace_package(base_dir, manifest_file, spec, library):
             Err(err):
                 failure = Some(err)
                 break
@@ -539,19 +577,23 @@ structured failure.
 ---
 func dep_check_at(base_dir: Path, request: DepCheckRequest) -> Result[List[String], DepFailure]:
     parsed ?= load_manifest_in(base_dir)
-    (_, manifest) = parsed
+    (manifest_file, manifest) = parsed
     specs ?= select_packages(manifest, request.package_name)
-    checked_list ?= check_selected_packages(base_dir, specs, request.library)
+    checked_list ?= check_selected_packages(base_dir, manifest_file, specs, request.library)
     var lines: List[String] = []
 
     for checked in checked_list:
         files_label = file_count_label(checked.archive.files.length())
         byte_len = checked.archive.encoded.length()
-        restrict_text = format_toml_string_array(checked.permissions)
+        restrict_text = format_toml_string_array(manifest_spec_names(checked.permissions))
+
+        header_name = match checked.spec.version:
+            Some(ver): "${checked.spec.name} ${ver}"
+            None: checked.spec.name
 
         lines = lines
             .append(
-                "ok ${checked.spec.name} ${checked.spec.version} (${files_label}, ${byte_len} / ${MAX_PACKAGE_ARCHIVE_BYTES} bytes)"
+                "ok ${header_name} (${files_label}, ${byte_len} / ${MAX_PACKAGE_ARCHIVE_BYTES} bytes)"
             )
             .append("  hash: sha256:${checked.archive.sha256_hex}")
             .append("  restrict_to = ${restrict_text}")
@@ -568,8 +610,44 @@ func run_dep_check(request: DepCheckRequest) -> Int:
         Ok(cwd): finish_dep(dep_check_at(cwd, request))
 
 
+private pure func require_pack_metadata(
+    manifest_file: SourceFile,
+    spec: PackageSpec
+) -> Result[String, DepFailure]:
+    version_result: Result[String, DepFailure] = match spec.version:
+        Some(ver):
+            Ok(ver)
+        None:
+            diag = diagnostic(
+                spec.span,
+                "`[packages.${spec.name}]` is missing `version`, which `blorp dep pack` requires",
+                "add `version = \"0.0.1\"` under `[packages.${spec.name}]` in blorp.toml"
+            )
+
+            inputs: SourceInputs = { modules = [], manifest = Some(manifest_file) }
+            Err(dep_diagnostic_err(inputs, diag.singleton_diagnostic()))
+
+    version ?= version_result
+
+    _: Void ?= match spec.license:
+        Some(_):
+            Ok(void)
+        None:
+            diag = diagnostic(
+                spec.span,
+                "`[packages.${spec.name}]` is missing `license`, which `blorp dep pack` requires",
+                "add `license = \"MIT\"` (or another SPDX license identifier) under `[packages.${spec.name}]` in blorp.toml"
+            )
+
+            inputs: SourceInputs = { modules = [], manifest = Some(manifest_file) }
+            Err(dep_diagnostic_err(inputs, diag.singleton_diagnostic()))
+
+    Ok(version)
+
+
 private func write_packed_archive(
     out_dir: Path,
+    version: String,
     checked: CheckedPackage
 ) -> Result[Path, DepFailure]:
     _ ?= out_dir
@@ -582,7 +660,7 @@ private func write_packed_archive(
             )
         )
 
-    filename = "${checked.spec.name}-${checked.spec.version}${ARCHIVE_SUFFIX}"
+    filename = "${checked.spec.name}-${version}${ARCHIVE_SUFFIX}"
     out_path ?= join_dep_segment(out_dir, filename, EXIT_PATH)
 
     _ ?= write_bytes(out_path, checked.archive.encoded).map_err(pure func(err) -> DepFailure:
@@ -596,8 +674,9 @@ private func write_packed_archive(
     Ok(out_path)
 
 
-private pure func format_pack_toml(checked: CheckedPackage) -> String:
-    filename = "${checked.spec.name}-${checked.spec.version}${ARCHIVE_SUFFIX}"
+private pure func format_pack_toml(version: String, checked: CheckedPackage) -> String:
+    filename = "${checked.spec.name}-${version}${ARCHIVE_SUFFIX}"
+    perm_names = manifest_spec_names(checked.permissions)
 
     var parts: List[String] = [
         "from = \"<URL>/${filename}\"",
@@ -605,11 +684,11 @@ private pure func format_pack_toml(checked: CheckedPackage) -> String:
     ]
 
     if (
-        checked.permissions
+        perm_names
             .is_empty()
             .not()
     ):
-        parts = parts.append("restrict_to = ${format_toml_string_array(checked.permissions)}")
+        parts = parts.append("restrict_to = ${format_toml_string_array(perm_names)}")
 
     "${checked.spec.name} = { ${parts.join(", ")} }"
 
@@ -620,33 +699,62 @@ structured failure.
 ---
 func dep_pack_at(base_dir: Path, request: DepPackRequest) -> Result[List[String], DepFailure]:
     parsed ?= load_manifest_in(base_dir)
-    (_, manifest) = parsed
+    (manifest_file, manifest) = parsed
     specs ?= select_packages(manifest, request.package_name)
+
+    var pack_specs: List[(PackageSpec, String)] = []
+    var meta_failure: Option[DepFailure] = None
+
+    for spec in specs:
+        match require_pack_metadata(manifest_file, spec):
+            Err(err):
+                meta_failure = Some(err)
+                break
+            Ok(ver):
+                pack_specs = pack_specs.append((spec, ver))
+
+    _: Void ?= match meta_failure:
+        Some(err): Err(err)
+        None: Ok(void)
 
     out_dir ?= resolve_under(base_dir, request.out_dir).map_err(
         pure func(msg: String) -> DepFailure:
             dep_err(EXIT_USAGE, msg, "pass a valid directory for `--out-dir`")
     )
 
-    checked_list ?= check_selected_packages(base_dir, specs, request.library)
+    var checked_pairs: List[(CheckedPackage, String)] = []
+    var check_failure: Option[DepFailure] = None
+
+    for (spec, ver) in pack_specs:
+        match check_workspace_package(base_dir, manifest_file, spec, request.library):
+            Err(err):
+                check_failure = Some(err)
+                break
+            Ok(checked):
+                checked_pairs = checked_pairs.append((checked, ver))
+
+    _: Void ?= match check_failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
     var lines: List[String] = []
     var failure: Option[DepFailure] = None
 
-    for checked in checked_list:
-        match write_packed_archive(out_dir, checked):
+    for (checked, ver) in checked_pairs:
+        match write_packed_archive(out_dir, ver, checked):
             Err(err):
                 failure = Some(err)
                 break
             Ok(out_path):
                 files_label = file_count_label(checked.archive.files.length())
                 byte_len = checked.archive.encoded.length()
-                restrict_text = format_toml_string_array(checked.permissions)
+                restrict_text = format_toml_string_array(manifest_spec_names(checked.permissions))
 
                 lines = lines
                     .append("packed ${out_path} (${files_label}, ${byte_len} bytes)")
                     .append("  hash: sha256:${checked.archive.sha256_hex}")
                     .append("  restrict_to = ${restrict_text}")
-                    .append("  ${format_pack_toml(checked)}")
+                    .append("  ${format_pack_toml(ver, checked)}")
 
     match failure:
         Some(err): Err(err)

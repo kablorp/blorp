@@ -99,7 +99,8 @@ The times are wall-clock milliseconds and move with the machine's load. The C
 is the same with or without the option.
 `blorp compile --program NAME [-o OUTPUT.c]` builds `[programs.NAME]` declared
 in `blorp.toml` in the current directory (defaulting `-o` to `NAME.c`),
-enforcing the program's `restrict_to` ceiling and its pinned dependency ceilings.
+enforcing the program's `restrict_to` ceiling, workspace packages, and pinned
+dependency ceilings.
 
 `blorp run [--cc PATH] [--release] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
 (or `--program NAME [ARGUMENT ...]`)
@@ -117,8 +118,8 @@ its warnings about the generated C are off.
 `blorp test [--target NAME] [--filter TEXT] [--list] [--verbose] [--timings] [--timeout SECONDS] [--exclude PATH]... [--no-cache] [--cc PATH] [--release] [--library-root DIRECTORY] [PATH ...]`
 runs the tests of the `.test.brp` files that it is given, finds, or resolves from
 `blorp.toml` ([Choosing tests](#choosing-tests)). With `--target NAME`, it runs
-`[tests.NAME]` from `./blorp.toml` with its declared `paths`, `dependencies`, and
-`restrict_to` ceiling; with neither `--target` nor `PATH`, it runs every
+`[tests.NAME]` from `./blorp.toml` with its declared `paths`, `packages`,
+`dependencies`, and `restrict_to` ceiling; with neither `--target` nor `PATH`, it runs every
 `[tests.*]` target in `./blorp.toml` when present, or searches `.` otherwise. The
 test files of one directory become one
 program, linked as `blorp run` links one but with memory diagnostics, and kept for
@@ -133,16 +134,17 @@ highest. Ctrl-C ends `blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the
 directories that follow, and the total.
 
 `blorp dep SUBCOMMAND [...]` checks, hashes, packs, installs and vendors
-third-party packages and dependencies ([Packages and dependencies](#packages-and-dependencies)):
+packages and external dependencies ([Packages and dependencies](#packages-and-dependencies)):
 - `blorp dep check [PACKAGE]` validates `[packages.<name>]` from `blorp.toml`
-  (checking every `.brp` file under `src/`, file-type and 10 MiB bounds, and
-  `DependencyModule` rules) and prints its `sha256:...` digest and pasteable
-  `restrict_to = [...]` ceiling.
+  (checking every `.brp` file under `src/`, file-type and 10 MiB bounds,
+  `DependencyModule` rules, and optional `[packages.<name>].restrict_to`) and
+  prints its `sha256:...` digest and pasteable `restrict_to = [...]` ceiling.
 - `blorp dep hash [PACKAGE | PATH]` prints the canonical `sha256:...` digest
   of a declared package, directory, or `.blorpkg` archive.
-- `blorp dep pack [PACKAGE] [--out-dir DIR]` checks, writes deterministic
-  `<name>-<version>.blorpkg` archives (ignoring `*.test.brp`), and prints the
-  digest, inferred `restrict_to`, and a pasteable `blorp.toml` dependency entry.
+- `blorp dep pack [PACKAGE] [--out-dir DIR]` checks (requiring `version` and
+  `license`), writes deterministic `<name>-<version>.blorpkg` archives
+  (ignoring `*.test.brp`), and prints the digest, inferred `restrict_to`, and a
+  pasteable `blorp.toml` dependency entry.
 - `blorp dep install [ALIAS]` fetches remote `.blorpkg` archives over HTTPS
   (verifying exact `sha256` before decoding or unpacking) and populates the
   content-addressed package cache at `~/.cache/blorp/packages` (overridable
@@ -3290,17 +3292,33 @@ validates the publishable `.brp`/`.md` tree (excluding `*.test.brp`), checks
 every `.brp` file under `src/` under the `DependencyModule` trust tier, and
 prints the exact `sha256:...` hash and pasteable `restrict_to = [...]` ceiling.
 
-Publishable packages are declared in `blorp.toml` under `[packages.<name>]`
-with relative `path`, SemVer `version`, and `license` — supporting both
-single-package repositories (`path = "."`) and monorepos
-(`path = "packages/postgres"`). While Blorp is pre-`0.1.0`, official packages in
-[`packages/README.md`](../packages/README.md) follow a `0.0.x` policy (starting
-at `0.0.1`, incrementing `x` independently on every release with no stability
-promise); `blorp dep` itself accepts any strict `MAJOR.MINOR.PATCH` version for
-third-party packages. Third-party dependencies are pinned once under
-`[dependencies]` and enabled per target via `dependencies = [...]` under
-`[programs.<name>]` or `[tests.<name>]`. Each dependency specifies exactly one
-origin, plus `restrict_to` (defaulting to `[]`):
+Workspace packages — whether internal shared libraries or publishable packages
+— are declared in `blorp.toml` under `[packages.<name>]` with a required
+relative `path` (supporting both single-package repositories with `path = "."`
+and monorepos with `path = "packages/postgres"`). `version`, `license`, and
+`restrict_to` are optional on `[packages.<name>]`:
+
+- `version` (strict `MAJOR.MINOR.PATCH`) and `license` are required only by
+  `blorp dep pack` when publishing a `.blorpkg` archive. While Blorp is
+  pre-`0.1.0`, official packages in [`packages/README.md`](../packages/README.md)
+  follow a `0.0.x` policy (starting at `0.0.1`, incrementing `x` independently
+  on every release with no stability promise); `blorp dep` itself accepts any
+  strict `MAJOR.MINOR.PATCH` version for third-party packages.
+- `restrict_to` on `[packages.<name>]` is an optional permission assertion
+  enforced during `blorp dep check` and `blorp dep pack` (when omitted, Blorp
+  computes and reports the package's exact required permissions).
+
+Programs and tests enable workspace packages via `packages = [...]` under
+`[programs.<name>]` or `[tests.<name>]`. Local workspace packages load directly
+from disk without touching the package cache, are bounded by the consuming
+target's `restrict_to`, and still obey `DependencyModule` rules (no `allow`,
+`disallow`, `mock`, `builtin(...)`, `test func`, bare self-imports, or imports
+of other packages or user modules).
+
+External dependencies are pinned once under `[dependencies]` and enabled per
+target via `dependencies = [...]` under `[programs.<name>]` or `[tests.<name>]`.
+Each dependency specifies either `from` or `path`, plus `restrict_to`
+(defaulting to `[]` — sandboxed pure code by default):
 
 - `from = "<url-or-path>/<pkg>-<ver>.blorpkg"` with required `hash = "sha256:..."`:
   remote HTTPS `.blorpkg` archive (plaintext `http://` is permitted only for
@@ -3308,22 +3326,20 @@ origin, plus `restrict_to` (defaulting to `[]`):
   re-checks this policy) or local `.blorpkg` file. Fetched and verified by
   `blorp dep install` into `~/.cache/blorp/packages/sha256/<hash>/`
   (`BLORP_PACKAGE_CACHE` overrides the cache root).
-- `package = "<name>"`: local workspace package declared under
-  `[packages.<name>]` in the same `blorp.toml` (copied into the package cache
-  and refreshed automatically offline whenever its source changes).
 - `path = "<dir>"` with optional `entry = "<name>"` (defaults to the alias) and
-  optional `hash = "sha256:..."`: local or vendored directory, likewise copied
+  optional `hash = "sha256:..."`: local or vendored external directory, copied
   and cached offline rather than compiled directly from the working tree.
 
 `blorp compile`, `blorp run`, and `blorp test` are strictly offline: `from`
 dependencies must already be present and verified in the package cache (run
-`blorp dep install` first), while `package` and `path` dependencies refresh the
-cache locally without network access. Each dependency resolves under
-`<dep>/src/` (`import: <alias>` resolves `src/<entry_name>.brp`;
-`import: <alias>/<sub>` resolves `src/<sub>.brp`), receives the prelude
-automatically, and cannot shadow standard-library names, import `_base`, internal
-modules of other roots, user modules, or other dependencies, declare
-any `builtin(...)`, declare a `test func`, or use `allow`, `disallow`, or `mock`:
+`blorp dep install` first), `path` dependencies refresh the cache locally
+without network access, and local `[packages.<name>]` entries load straight from
+disk. Each package or dependency resolves under `<pkg>/src/` (`import: <name>`
+resolves `src/<entry_name>.brp`; `import: <name>/<sub>` resolves `src/<sub>.brp`),
+receives the prelude automatically, and cannot shadow standard-library names,
+import `_base`, internal modules of other roots, user modules, or other
+packages/dependencies, declare any `builtin(...)`, declare a `test func`, or
+use `allow`, `disallow`, or `mock`:
 
 ```toml
 [packages.postgres]
@@ -3333,18 +3349,17 @@ license = "MIT"
 
 [dependencies]
 pg_remote = { from = "https://example.com/postgres-0.0.1.blorpkg", hash = "sha256:...", restrict_to = ["Network(network/tcp.connection)", "Random"] }
-pg_local = { package = "postgres", restrict_to = ["Network(network/tcp.connection)", "Random"] }
 pg_vendor = { path = "vendor/pg_vendor", entry = "postgres", hash = "sha256:...", restrict_to = ["Network(network/tcp.connection)", "Random"] }
 
 [programs.app]
 main = "src/main.brp"
 restrict_to = ["Console", "Network(network/tcp.connection)", "Random"]
-dependencies = ["pg_local"]
+packages = ["postgres"]
 
 [tests.unit]
 paths = ["tests/unit"]
 restrict_to = ["Network(network/tcp.connection)", "Random"]
-dependencies = ["pg_local"]
+packages = ["postgres"]
 ```
 
 ### Dict
@@ -4350,7 +4365,7 @@ otherwise 1. People use `blorp test`, which does this for each directory.
 
 `blorp compile --test-target NAME FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c` writes
 the same C under `[tests.NAME]` of `blorp.toml` in the current directory: the files may
-import the target's `dependencies`, and an `allow` beyond its `restrict_to` is an error.
+import the target's `packages` and `dependencies`, and an `allow` beyond its `restrict_to` is an error.
 The files need not lie under the target's `paths`. Blorp's own test driver builds its
 programs this way.
 

@@ -828,7 +828,7 @@ test "no help suggests importing a dependency's internal module":
                 write_fixture(
                     dir,
                     "deps/acme/src/acme.brp",
-                    "import:\n    acme/_third: plain\npure func go() -> Int:\n    plain()\n"
+                    "import:\n    ./_third: plain\npure func go() -> Int:\n    plain()\n"
                 )
             ),
             and(
@@ -853,4 +853,112 @@ test "no help suggests importing a dependency's internal module":
                 )
 
         and(written, refused)
+    )
+
+
+test "local workspace packages are bounded by target restrict_to without a per-dep ceiling and enforce DependencyModule bans":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        -- `say_capped` sets `restrict_to = []` on `[packages.say_capped]`, yet compiles
+        -- cleanly under `[programs.allowed_capped]` because `[packages.*].restrict_to`
+        -- is checked only by `blorp dep check` / `blorp dep pack`, not compile/test.
+        manifest_text =
+            |[packages.say]
+            |path = "packages/say"
+            |
+            |[packages.say_capped]
+            |path = "packages/say_capped"
+            |restrict_to = []
+            |
+            |[packages.sneaky]
+            |path = "packages/sneaky"
+            |
+            |[programs.allowed]
+            |main = "src/use_say.brp"
+            |packages = ["say"]
+            |restrict_to = ["Console(console/output.print)"]
+            |
+            |[programs.allowed_capped]
+            |main = "src/use_say_capped.brp"
+            |packages = ["say_capped"]
+            |restrict_to = ["Console(console/output.print)"]
+            |
+            |[programs.blocked]
+            |main = "src/use_say.brp"
+            |packages = ["say"]
+            |restrict_to = []
+            |
+            |[programs.sneaky_allow]
+            |main = "src/use_sneaky.brp"
+            |packages = ["sneaky"]
+            |restrict_to = ["Console"]
+            |
+
+        written = and(
+            and(
+                write_fixture(
+                    dir,
+                    "packages/say/src/say.brp",
+                    "import:\n    console/output: print\nfunc greet() -> Void:\n    print(\"hi\")\n"
+                ),
+                and(
+                    write_fixture(
+                        dir,
+                        "packages/say_capped/src/say_capped.brp",
+                        "import:\n    console/output: print\nfunc greet() -> Void:\n    print(\"hi\")\n"
+                    ),
+                    write_fixture(
+                        dir,
+                        "packages/sneaky/src/sneaky.brp",
+                        "import:\n    console/output: print\nfunc bad() -> Void:\n    allow Console:\n        print(\"hi\")\n"
+                    )
+                )
+            ),
+            and(
+                and(
+                    write_fixture(
+                        dir,
+                        "src/use_say.brp",
+                        "import:\n    say: greet\nfunc main() -> Int:\n    allow Console(console/output.print):\n        greet()\n    0\n"
+                    ),
+                    and(
+                        write_fixture(
+                            dir,
+                            "src/use_say_capped.brp",
+                            "import:\n    say_capped: greet\nfunc main() -> Int:\n    allow Console(console/output.print):\n        greet()\n    0\n"
+                        ),
+                        write_fixture(
+                            dir,
+                            "src/use_sneaky.brp",
+                            "import:\n    sneaky: bad\nfunc main() -> Int:\n    bad()\n    0\n"
+                        )
+                    )
+                ),
+                write_fixture(dir, "blorp.toml", manifest_text)
+            )
+        )
+
+        allowed_ok = compile_manifest_program(dir, "allowed").is_ok()
+        allowed_capped_ok = compile_manifest_program(dir, "allowed_capped").is_ok()
+
+        blocked_by_target = match compile_manifest_program(dir, "blocked"):
+            Ok(_):
+                False
+            Err(msg):
+                msg.contains(
+                    "`allow` requests permission `Console(console/output.print)`, which exceeds `restrict_to` for `blocked` in blorp.toml"
+                )
+
+        sneaky_rejected = match compile_manifest_program(dir, "sneaky_allow"):
+            Ok(_):
+                False
+            Err(msg):
+                and(
+                    msg.contains("packages/sneaky/src/sneaky.brp:"),
+                    msg.contains("dependency modules cannot use `allow`")
+                )
+
+        and(
+            written,
+            and(and(allowed_ok, allowed_capped_ok), and(blocked_by_target, sneaky_rejected))
+        )
     )

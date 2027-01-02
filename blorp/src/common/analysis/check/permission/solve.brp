@@ -15,7 +15,6 @@ import:
         Permission,
         PermissionSet,
         has_gateway_capability,
-        permission_names_with_gateways,
         residual_permissions,
         single_gateway_capability,
         subtract_capabilities,
@@ -24,6 +23,9 @@ import:
     ../../../syntax/syntax: Purity(Impure), Span, Visibility(Private, Public), COMPILER_SPAN
     ../../assemble:
         DependencyPolicy,
+        EMPTY_MANIFEST_PERMISSIONS,
+        ManifestGatewaySpec,
+        ManifestPermissionSpec,
         ManifestPolicy,
         ParsedContents,
         ParsedModuleRow,
@@ -45,6 +47,7 @@ import:
     ../errors:
         CheckError,
         CheckerInvariant(InvalidResolvedFunction),
+        GatewayLabel,
         PermissionError(DependencyPermissionDenied, UnguardedDomain),
         PermissionNote,
         ScopeBound(DisallowedOnly, ScopedTo, Unscoped),
@@ -60,7 +63,7 @@ import:
         TypeRef,
         lambda_number
     ./eval: run_constant, run_function, run_lambda
-    ./gateways: build_gateway_catalog, dep_ceiling_caps
+    ./gateways: build_gateway_catalog, dep_ceiling_caps, validate_manifest_gateways
     ./mocks:
         MockPlan,
         any_generic_mock,
@@ -216,11 +219,29 @@ private pure func is_dep_module_row(row: Option[ParsedModuleRow]) -> Bool:
         None: False
 
 
-private pure func collect_dependency_permission_names(
+private pure func gateway_spec_of(entry: GatewayLabel) -> ManifestGatewaySpec:
+    match entry.canonical_name.split_once("."):
+        Some((mod_path, fn_name)):
+            {
+                permission = entry.id.permission,
+                module_path = mod_path,
+                function_name = fn_name,
+                canonical_name = entry.canonical_name
+            }
+        None:
+            {
+                permission = entry.id.permission,
+                module_path = "",
+                function_name = entry.canonical_name,
+                canonical_name = entry.canonical_name
+            }
+
+
+private pure func collect_dependency_permission_spec(
     parsed: ParsedContents,
     bodies: CheckedBodies,
     env: ProgramEnv
-) -> List[String]:
+) -> ManifestPermissionSpec:
     var required: CapabilitySet = EMPTY_CAPABILITIES
 
     for function in bodies.functions:
@@ -258,17 +279,17 @@ private pure func collect_dependency_permission_names(
 
         const_index = const_index + 1
 
-    var granted: List[(Permission, String)] = []
+    var granted: List[ManifestGatewaySpec] = []
 
     for entry in env.catalog.labels:
         if required.has_gateway_capability(entry.id):
-            granted = granted.append((entry.id.permission, entry.canonical_name))
+            granted = granted.append(gateway_spec_of(entry))
 
-    sorted_granted = granted.sort_by(pure func(item: (Permission, String)) -> String:
-        item[1]
+    sorted_granted = granted.sort_by(pure func(item: ManifestGatewaySpec) -> String:
+        item.canonical_name
     )
 
-    permission_names_with_gateways(required.residual_permissions(), sorted_granted)
+    { coarse = required.residual_permissions(), gateways = sorted_granted }
 
 
 private pure func verify_dependency_ceilings(
@@ -1022,9 +1043,14 @@ pure func solve_permissions(
     bodies: CheckedBodies,
     entrypoint: Option[FunctionId],
     collect_summaries: Bool,
-    collect_dep_permissions: Bool
+    collect_dep_permissions: Bool,
+    package_gateways: Option[(List[ManifestGatewaySpec], Span)]
 ) -> Result[PermissionCheckResult, CheckError]:
     catalog ?= build_gateway_catalog(parsed, bodies)
+
+    _: Void ?= match package_gateways:
+        None: Ok(void)
+        Some((specs, owner_span)): validate_manifest_gateways(specs, owner_span, parsed, catalog)
 
     -- Pass 0: structural checks on every body containing `allow`, `disallow`, or `mock`.
     has_mocks = or(
@@ -1200,10 +1226,10 @@ pure func solve_permissions(
             else:
                 []
 
-            dep_permissions: List[String] = if collect_dep_permissions:
-                collect_dependency_permission_names(parsed, bodies, final_env)
+            dep_permissions: ManifestPermissionSpec = if collect_dep_permissions:
+                collect_dependency_permission_spec(parsed, bodies, final_env)
             else:
-                []
+                EMPTY_MANIFEST_PERMISSIONS
 
             Ok({
                 summaries = summaries,

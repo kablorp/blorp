@@ -14,10 +14,11 @@ import:
     ../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         load_manifest_program_at_with_cache,
+        load_manifest_test_directory,
         resolve_all_manifest_tests_at_with_cache,
         resolve_manifest_test_at_with_cache
     ../../../src/common/analysis/load/manifest:
-        DependencyOrigin(LocalArchive, LocalPackage, LocalPath, RemoteArchive),
+        DependencyOrigin(LocalArchive, LocalPath, RemoteArchive),
         parse_manifest
     ../../../src/common/analysis/load/package_archive: collect_local_package
     ../../../src/common/analysis/load/package_cache: cache_entry_path, install_archive_to_cache
@@ -105,20 +106,28 @@ pure test "valid manifest parses packages, multi-version aliases, programs, and 
         |version = "0.1.0"
         |license = "MIT"
         |
+        |[packages.internal_lib]
+        |path = "packages/internal_lib"
+        |
+        |[packages.capped_lib]
+        |path = "packages/capped_lib"
+        |restrict_to = ["Network(network/tcp.connection)"]
+        |
         |[dependencies]
         |stripe_v1 = { from = "https://example.com/releases/stripe-1.0.0.blorpkg?sig=1", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", restrict_to = ["Network"] }
         |stripe_v2 = { from = "dist/stripe-2.0.0.blorpkg", hash = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", restrict_to = ["Network"] }
         |json_utils = { path = "vendor/json_utils", entry = "json" }
-        |sdk_local = { package = "local_sdk" }
         |
         |[programs.billing]
         |main = "src/billing/main.brp"
         |restrict_to = ["Console", "Network"]
-        |dependencies = ["stripe_v1", "stripe_v2", "json_utils", "sdk_local"]
+        |packages = ["local_sdk", "internal_lib"]
+        |dependencies = ["stripe_v1", "stripe_v2", "json_utils"]
         |
         |[tests.unit]
         |paths = ["tests/unit", "tests/extra.test.brp"]
-        |dependencies = ["json_utils", "sdk_local"]
+        |packages = ["local_sdk"]
+        |dependencies = ["json_utils"]
         |
 
     match parse_manifest(text):
@@ -126,22 +135,31 @@ pure test "valid manifest parses packages, multi-version aliases, programs, and 
             assert False, "expected valid manifest, got: ${diag.message}"
         Ok(manifest):
             match manifest.packages:
-                [pkg]:
-                    assert pkg.name == "local_sdk"
-                    assert pkg.path == "packages/local_sdk"
-                    assert pkg.version == "0.1.0"
-                    assert pkg.license == "MIT"
-                _:
-                    assert False, "expected one package"
+                [pkg1, pkg2, pkg3]:
+                    assert pkg1.name == "local_sdk"
+                    assert pkg1.path == "packages/local_sdk"
+                    assert pkg1.version == Some("0.1.0")
+                    assert pkg1.license == Some("MIT")
+                    assert pkg1.restrict_to.is_none()
 
-            assert manifest.dependencies.length() == 4
+                    assert pkg2.name == "internal_lib"
+                    assert pkg2.path == "packages/internal_lib"
+                    assert pkg2.version.is_none()
+                    assert pkg2.license.is_none()
+                    assert pkg2.restrict_to.is_none()
+
+                    assert pkg3.name == "capped_lib"
+                    assert pkg3.restrict_to.is_some()
+                _:
+                    assert False, "expected three packages"
+
+            assert manifest.dependencies.length() == 3
 
             match manifest.dependencies:
-                [d1, d2, d3, d4]:
+                [d1, d2, d3]:
                     assert d1.entry_name == "stripe"
                     assert d2.entry_name == "stripe"
                     assert d3.entry_name == "json"
-                    assert d4.entry_name == "local_sdk"
 
                     assert match d1.origin:
                         RemoteArchive(_, _): True
@@ -154,12 +172,8 @@ pure test "valid manifest parses packages, multi-version aliases, programs, and 
                     assert match d3.origin:
                         LocalPath(_, None): True
                         _: False
-
-                    assert match d4.origin:
-                        LocalPackage("local_sdk"): True
-                        _: False
                 _:
-                    assert False, "expected four dependencies"
+                    assert False, "expected three dependencies"
 
             match manifest.programs:
                 [prog]:
@@ -167,11 +181,8 @@ pure test "valid manifest parses packages, multi-version aliases, programs, and 
                     assert prog.main == "src/billing/main.brp"
                     assert prog.restrict_to.coarse.has_permission(Console)
                     assert prog.restrict_to.coarse.has_permission(Network)
-
-                    assert (
-                        prog.dependencies
-                        == ["stripe_v1", "stripe_v2", "json_utils", "sdk_local"]
-                    )
+                    assert prog.packages == ["local_sdk", "internal_lib"]
+                    assert prog.dependencies == ["stripe_v1", "stripe_v2", "json_utils"]
                 _:
                     assert False, "expected one program"
 
@@ -180,7 +191,8 @@ pure test "valid manifest parses packages, multi-version aliases, programs, and 
                     assert t.name == "unit"
                     assert t.paths == ["tests/unit", "tests/extra.test.brp"]
                     assert t.restrict_to == EMPTY_MANIFEST_PERMISSIONS
-                    assert t.dependencies == ["json_utils", "sdk_local"]
+                    assert t.packages == ["local_sdk"]
+                    assert t.dependencies == ["json_utils"]
                 _:
                     assert False, "expected one test target"
 
@@ -204,9 +216,7 @@ pure test "rejects unknown keys, inline spans, bad hashes, bad target names, and
         Some(msg):
             and(
                 msg.contains("blorp.toml:2:1: error: unknown key `bogus` in dependency `foo`"),
-                msg.contains(
-                    "help: allowed keys here are: from, path, package, hash, entry, restrict_to"
-                )
+                msg.contains("help: allowed keys here are: from, path, hash, entry, restrict_to")
             )
         None:
             False
@@ -241,11 +251,9 @@ pure test "rejects unknown keys, inline spans, bad hashes, bad target names, and
         Some(msg):
             and(
                 msg.contains(
-                    "blorp.toml:2:1: error: dependency `foo` can specify only one of `from`, `path`, or `package`"
+                    "blorp.toml:2:1: error: dependency `foo` can specify only one of `from` or `path`"
                 ),
-                msg.contains(
-                    "help: specify exactly one of `from` (with `hash`), `path`, or `package`"
-                )
+                msg.contains("help: specify either `from` (with `hash`) or `path`, not both")
             )
         None:
             False
@@ -267,7 +275,9 @@ pure test "rejects unknown keys, inline spans, bad hashes, bad target names, and
         Some(msg):
             and(
                 msg.contains("blorp.toml:2:1: error: unknown key `entry` in `[programs.app]`"),
-                msg.contains("help: allowed keys here are: main, restrict_to, dependencies")
+                msg.contains(
+                    "help: allowed keys here are: main, restrict_to, packages, dependencies"
+                )
             )
         None:
             False
@@ -516,21 +526,42 @@ pure test "validates [packages.*], package =, entry =, and structural from URL p
         Some(msg): msg.contains("invalid `[packages.foo].license`")
         None: False
 
-    -- `package =` errors: unknown package, hash forbidden, entry forbidden.
-    assert match render_manifest_error("[dependencies]\nd = { package = \"missing\" }\n"):
-        Some(msg): msg.contains("unknown workspace package `missing`")
+    -- `package =` inside `[dependencies]` is retired with a clear migration hint.
+    assert match render_manifest_error("[dependencies]\nd = { package = \"foo\" }\n"):
+        Some(msg):
+            and(
+                msg.contains("`package` is not supported in `[dependencies]` (`d`)"),
+                msg.contains("declare `[packages.foo]` and add `\"foo\"` to `packages = [...]`")
+            )
+        None:
+            False
+
+    -- Target `packages = [...]` validation: unknown, duplicate, and collision with `dependencies`.
+    assert match render_manifest_error(
+        "[programs.app]\nmain = \"src/main.brp\"\npackages = [\"missing\"]\n"
+    ):
+        Some(msg): msg.contains("unknown package `missing` in `[programs.app].packages`")
         None: False
 
     assert match render_manifest_error(
-        "[packages.foo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n[dependencies]\nd = { package = \"foo\", hash = \"${h}\" }\n"
+        "[packages.foo]\npath = \".\"\n[programs.app]\nmain = \"src/main.brp\"\npackages = [\"foo\", \"foo\"]\n"
     ):
-        Some(msg): msg.contains("using `package` cannot specify `hash`")
+        Some(msg): msg.contains("duplicate package `foo` in `[programs.app].packages`")
         None: False
 
     assert match render_manifest_error(
-        "[packages.foo]\npath = \".\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n[dependencies]\nd = { package = \"foo\", entry = \"foo\" }\n"
+        "[packages.foo]\npath = \".\"\n[dependencies]\nfoo = { path = \"vendor/foo\" }\n[programs.app]\nmain = \"src/main.brp\"\npackages = [\"foo\"]\ndependencies = [\"foo\"]\n"
     ):
-        Some(msg): msg.contains("using `package` cannot specify `entry`")
+        Some(msg):
+            msg.contains(
+                "target `[programs.app]` cannot list `foo` in both `packages` and `dependencies`"
+            )
+        None:
+            False
+
+    -- Invalid `[packages.foo].restrict_to` is rejected at parse time.
+    assert match render_manifest_error("[packages.foo]\npath = \".\"\nrestrict_to = [\"Magic\"]\n"):
+        Some(msg): msg.contains("unknown permission `Magic` in `restrict_to`")
         None: False
 
     -- `path` ending in `.blorpkg` teaches `from`.
@@ -646,11 +677,12 @@ test "loads cached from, workspace package, and path dependencies with aliased i
         )
 
         -- Notice single-segment aliased imports `stripe_v1 as v1` and `stripe_v2 as v2`
-        -- resolve `src/stripe.brp` without ever naming `stripe` in `src/main.brp`.
+        -- resolve `src/stripe.brp` without ever naming `stripe` in `src/main.brp`,
+        -- while `json_utils` is a local workspace package enabled via `packages = [...]`.
         ok4 = write_fixture(
             dir,
             "src/main.brp",
-            "import:\n    stripe_v1 as v1\n    stripe_v2 as v2\n    ju: tag\nfunc main() -> Int:\n    v1.version() + v2.version() + tag()\n"
+            "import:\n    stripe_v1 as v1\n    stripe_v2 as v2\n    json_utils: tag\nfunc main() -> Int:\n    v1.version() + v2.version() + tag()\n"
         )
 
         ok_redundant = write_fixture(
@@ -687,17 +719,15 @@ test "loads cached from, workspace package, and path dependencies with aliased i
                 manifest_ok =
                     |[packages.json_utils]
                     |path = "packages/json_utils"
-                    |version = "0.1.0"
-                    |license = "MIT"
                     |
                     |[dependencies]
                     |stripe_v1 = { from = "https://example.com/stripe-1.0.0.blorpkg", hash = "sha256:${h1}" }
                     |stripe_v2 = { path = "vendor/stripe-2", entry = "stripe", hash = "sha256:${h2}" }
-                    |ju = { package = "json_utils" }
                     |
                     |[programs.app]
                     |main = "src/main.brp"
-                    |dependencies = ["stripe_v1", "stripe_v2", "ju"]
+                    |packages = ["json_utils"]
+                    |dependencies = ["stripe_v1", "stripe_v2"]
                     |
                     |[programs.redundant]
                     |main = "src/redundant.brp"
@@ -1522,3 +1552,507 @@ test "third-party dependency cannot import internal network/_tls_session":
 
 test "third-party dependency cannot import internal network/_tcp":
     assert dependency_internal_import_refused("network/_tcp", "connect_unchecked")
+
+
+test "workspace packages load from disk without cache, report real paths, and enforce package isolation":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "pkgs/core/src/core.brp",
+                "import:\n    ./_helper: value\npure func answer() -> Int:\n    value()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "pkgs/core/src/_helper.brp", "pure func value() -> Int:\n    42\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "pkgs/core/src/dup_core.brp", "pure func dup() -> Int:\n    43\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "pkgs/core/src/nested/src/nested.brp",
+                "pure func inner() -> Int:\n    44\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "pkgs/core/src/sibling.test.brp",
+                "import:\n    core: answer\n    ../../../src/test_helper: expected\npure test \"sibling test in src\":\n    assert answer() == expected()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "src/test_helper.brp", "pure func expected() -> Int:\n    42\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "pkgs/escape/src/escape.brp",
+                "import:\n    ../../../src/test_helper: expected\npure func bad() -> Int:\n    expected()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "pkgs/bad_self/src/bad_self.brp",
+                "import:\n    bad_self/sub: x\npure func run() -> Int:\n    x()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "pkgs/bad_self/src/sub.brp", "pure func x() -> Int:\n    1\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "pkgs/bad_cross/src/bad_cross.brp",
+                "import:\n    core: answer\npure func run() -> Int:\n    answer()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "pkgs/string/src/string.brp", "pure func fake() -> Int:\n    0\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_core.brp",
+                "import:\n    core: answer\nfunc main() -> Int:\n    answer()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_self.brp",
+                "import:\n    bad_self: run\nfunc main() -> Int:\n    run()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_cross.brp",
+                "import:\n    bad_cross: run\nfunc main() -> Int:\n    run()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_internal.brp",
+                "import:\n    core/_helper: value\nfunc main() -> Int:\n    value()\n"
+            )
+        )
+
+        manifest_text =
+            |[packages.core]
+            |path = "pkgs/core"
+            |
+            |[packages.bad_self]
+            |path = "pkgs/bad_self"
+            |
+            |[packages.bad_cross]
+            |path = "pkgs/bad_cross"
+            |
+            |[packages.dup_core]
+            |path = "pkgs/core"
+            |
+            |[packages.nested]
+            |path = "pkgs/core/src/nested"
+            |
+            |[packages.escape]
+            |path = "pkgs/escape"
+            |
+            |[dependencies]
+            |core = { path = "pkgs/core" }
+            |
+            |[programs.ok]
+            |main = "src/use_core.brp"
+            |packages = ["core"]
+            |
+            |[programs.unlisted_pkg]
+            |main = "src/use_core.brp"
+            |
+            |[programs.unlisted_both]
+            |main = "src/use_core.brp"
+            |
+            |[programs.self_import]
+            |main = "src/use_self.brp"
+            |packages = ["bad_self"]
+            |
+            |[programs.cross_pkg]
+            |main = "src/use_cross.brp"
+            |packages = ["core", "bad_cross"]
+            |
+            |[programs.internal_pkg]
+            |main = "src/use_internal.brp"
+            |packages = ["core"]
+            |
+            |[programs.overlap]
+            |main = "src/use_core.brp"
+            |packages = ["core", "dup_core"]
+            |
+            |[programs.nested_overlap]
+            |main = "src/use_core.brp"
+            |packages = ["core", "nested"]
+            |
+            |[programs.pkg_escape]
+            |main = "src/use_escape.brp"
+            |packages = ["escape"]
+            |
+            |[programs.main_inside_pkg]
+            |main = "pkgs/core/src/core.brp"
+            |packages = ["core"]
+            |
+            |[tests.sibling_in_src]
+            |paths = ["pkgs/core/src/sibling.test.brp"]
+            |packages = ["core"]
+            |
+
+        unlisted_pkg_manifest =
+            |[packages.core]
+            |path = "pkgs/core"
+            |
+            |[programs.unlisted_pkg]
+            |main = "src/use_core.brp"
+            |
+
+        shadow_manifest =
+            |[packages.string]
+            |path = "pkgs/string"
+            |
+            |[programs.app]
+            |main = "src/use_core.brp"
+            |
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_escape.brp",
+                "import:\n    escape: bad\nfunc main() -> Int:\n    bad()\n"
+            )
+        )
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+        written = and(written, write_fixture(dir, "unlisted_pkg.toml", unlisted_pkg_manifest))
+        written = and(written, write_fixture(dir, "shadow.toml", shadow_manifest))
+
+        -- Using `None` cache root succeeds cleanly because local packages never touch the cache,
+        -- and loaded source paths are real disk paths (not `<dep:...>`).
+        loaded_real_path = match load_manifest_program_at_with_cache(
+            "${dir}/blorp.toml",
+            "ok",
+            LibraryDirectory(LIBRARY_ROOT),
+            None
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                and(
+                    loaded.sources.modules.any_match(pure func(m) -> Bool:
+                        m.path.ends_with("/pkgs/core/src/core.brp")
+                    ),
+                    loaded.sources.modules
+                        .any_match(pure func(m) -> Bool:
+                            m.path.starts_with("<dep:")
+                        )
+                        .not()
+                )
+
+        check_err = func(mpath: String, target: String, needle: String) -> Bool:
+            match load_manifest_program_at_with_cache(
+                mpath,
+                target,
+                LibraryDirectory(LIBRARY_ROOT),
+                None
+            ):
+                Ok(_):
+                    False
+                Err(failure):
+                    failure.sources
+                        .render_diagnostics(failure.diagnostic.singleton_diagnostic())
+                        .contains(needle)
+
+        unlisted_err = check_err(
+            "${dir}/unlisted_pkg.toml",
+            "unlisted_pkg",
+            "package `core` is not listed in this target's `packages` in blorp.toml"
+        )
+
+        unlisted_both_err = check_err(
+            "${dir}/blorp.toml",
+            "unlisted_both",
+            "name `core` is declared under both `[packages.core]` and `[dependencies]`"
+        )
+
+        self_err = and(
+            check_err(
+                "${dir}/blorp.toml",
+                "self_import",
+                "pkgs/bad_self/src/bad_self.brp:2:5: error: package `bad_self` cannot import itself by bare name `bad_self`"
+            ),
+            check_err("${dir}/blorp.toml", "self_import", "use a relative import")
+        )
+
+        cross_err = check_err(
+            "${dir}/blorp.toml",
+            "cross_pkg",
+            "pkgs/bad_cross/src/bad_cross.brp:2:5: error: dependency `bad_cross` cannot import another dependency `core`"
+        )
+
+        internal_err = check_err(
+            "${dir}/blorp.toml",
+            "internal_pkg",
+            "internal dependency modules cannot be imported"
+        )
+
+        overlap_err = check_err(
+            "${dir}/blorp.toml",
+            "overlap",
+            "workspace packages `core` and `dup_core` have overlapping source directories"
+        )
+
+        nested_overlap_err = check_err(
+            "${dir}/blorp.toml",
+            "nested_overlap",
+            "workspace packages `core` and `nested` have overlapping source directories"
+        )
+
+        escape_err = check_err(
+            "${dir}/blorp.toml",
+            "pkg_escape",
+            "dependency modules cannot import user modules"
+        )
+
+        main_in_pkg_err = check_err(
+            "${dir}/blorp.toml",
+            "main_inside_pkg",
+            "program entry `pkgs/core/src/core.brp` cannot live inside package `core`'s `src/` directory"
+        )
+
+        sibling_test_ok = match resolve_manifest_test_at_with_cache(
+            "${dir}/blorp.toml",
+            "sibling_in_src",
+            None
+        ):
+            Err(_):
+                False
+            Ok(resolved):
+                load_manifest_test_directory(
+                    "${dir}/pkgs/core/src/sibling.test.brp",
+                    [],
+                    resolved.context,
+                    LibraryDirectory(LIBRARY_ROOT)
+                ).is_ok()
+
+        shadow_err = check_err(
+            "${dir}/shadow.toml",
+            "app",
+            "package name `string` shadows a standard library module"
+        )
+
+        and(
+            and(written, and(loaded_real_path, sibling_test_ok)),
+            and(
+                and(and(unlisted_err, unlisted_both_err), and(self_err, cross_err)),
+                and(
+                    and(internal_err, and(overlap_err, nested_overlap_err)),
+                    and(escape_err, and(main_in_pkg_err, shadow_err))
+                )
+            )
+        )
+    )
+
+
+test "workspace packages reject symlinks at root, src, entry, nested file, and nested directory":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(dir, "outside/secret.brp", "pure func leak() -> Int:\n    99\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "real_pkg/src/real_pkg.brp", "pure func ok() -> Int:\n    1\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "sym_file_pkg/src/sym_file_pkg.brp",
+                "import:\n    ./linked: leak\npure func ok() -> Int:\n    leak()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "sym_dir_pkg/src/sym_dir_pkg.brp",
+                "import:\n    ./sub/secret: leak\npure func ok() -> Int:\n    leak()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "sym_entry_pkg/src/other.brp", "pure func ok() -> Int:\n    1\n")
+        )
+
+        written = and(written, write_fixture(dir, "sym_src_pkg/README.md", "# sym_src\n"))
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_root.brp",
+                "import:\n    sym_root: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_src.brp",
+                "import:\n    sym_src: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_entry.brp",
+                "import:\n    sym_entry: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_file.brp",
+                "import:\n    sym_file_pkg: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/use_dir.brp",
+                "import:\n    sym_dir_pkg: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        l1 = make_symlink("${dir}/real_pkg", "${dir}/sym_root_pkg")
+        l2 = make_symlink("${dir}/real_pkg/src", "${dir}/sym_src_pkg/src")
+        l3 = make_symlink("${dir}/outside/secret.brp", "${dir}/sym_entry_pkg/src/sym_entry.brp")
+        l4 = make_symlink("${dir}/outside/secret.brp", "${dir}/sym_file_pkg/src/linked.brp")
+        l5 = make_symlink("${dir}/outside", "${dir}/sym_dir_pkg/src/sub")
+
+        manifest_text =
+            |[packages.sym_root]
+            |path = "sym_root_pkg"
+            |
+            |[packages.sym_src]
+            |path = "sym_src_pkg"
+            |
+            |[packages.sym_entry]
+            |path = "sym_entry_pkg"
+            |
+            |[packages.sym_file_pkg]
+            |path = "sym_file_pkg"
+            |
+            |[packages.sym_dir_pkg]
+            |path = "sym_dir_pkg"
+            |
+            |[programs.p_root]
+            |main = "src/use_root.brp"
+            |packages = ["sym_root"]
+            |
+            |[programs.p_src]
+            |main = "src/use_src.brp"
+            |packages = ["sym_src"]
+            |
+            |[programs.p_entry]
+            |main = "src/use_entry.brp"
+            |packages = ["sym_entry"]
+            |
+            |[programs.p_file]
+            |main = "src/use_file.brp"
+            |packages = ["sym_file_pkg"]
+            |
+            |[programs.p_dir]
+            |main = "src/use_dir.brp"
+            |packages = ["sym_dir_pkg"]
+            |
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+
+        rejects = func(target: String, needle: String) -> Bool:
+            match load_manifest_program_at_with_cache(
+                "${dir}/blorp.toml",
+                target,
+                LibraryDirectory(LIBRARY_ROOT),
+                None
+            ):
+                Ok(_):
+                    False
+                Err(failure):
+                    failure.sources
+                        .render_diagnostics(failure.diagnostic.singleton_diagnostic())
+                        .contains(needle)
+
+        r_root = rejects("p_root", "cannot be a symbolic link")
+        r_src = rejects("p_src", "cannot be a symbolic link")
+        r_entry = rejects("p_entry", "cannot be a symbolic link")
+
+        r_file = rejects(
+            "p_file",
+            "package module path `${dir}/sym_file_pkg/src/linked.brp` cannot be a symbolic link"
+        )
+
+        r_dir = rejects(
+            "p_dir",
+            "package module path `${dir}/sym_dir_pkg/src/sub` cannot be a symbolic link"
+        )
+
+        and(
+            and(written, and(and(l1, l2), and(l3, and(l4, l5)))),
+            and(and(r_root, r_src), and(r_entry, and(r_file, r_dir)))
+        )
+    )

@@ -1,7 +1,7 @@
 import:
     dict: empty, Dict methods
     environment/current_directory: get_current_directory, CurrentDirectoryError
-    files/entry: EntryKind(File, Directory), entry_kind
+    files/entry: EntryKind(File, Directory, Symlink), entry_kind
     files/read: ReadError, read_text
     path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, is_within, parent, to_path
     uint8: to_int
@@ -47,7 +47,6 @@ import:
         path_error
     ../../utils/results: translated_list
     ../assemble:
-        EMPTY_MANIFEST_PERMISSIONS,
         ParsedAssembly,
         ParsedProgram,
         SealFailure(MalformedBundle, ImportCycle),
@@ -63,6 +62,7 @@ import:
         DependencyRoot,
         MANIFEST_FILENAME,
         ManifestLoadContext,
+        PackageSource(CachedArchive, LocalDirectory),
         ResolvedManifestProgram,
         ResolvedManifestTest,
         directory_prefix,
@@ -218,7 +218,7 @@ private union LibraryChoice:
 
 private union DependenciesChoice:
     NoDependenciesLayout
-    ManifestDependenciesLayout(List[DependencyRoot], List[String])
+    ManifestDependenciesLayout(List[DependencyRoot], List[String], List[String])
     CheckPackageDependenciesLayout(DependencyRoot)
 
 
@@ -314,15 +314,15 @@ pure func library_layout(
 private func attach_dependencies(
     layout: LibraryLayout,
     dependencies: List[DependencyRoot],
-    all_declared: List[DeclaredDependency]
+    all_declared_dependencies: List[DeclaredDependency],
+    all_declared_packages: List[DeclaredDependency]
 ) -> Result[LibraryLayout, Diagnostic]:
     var problem: Option[Diagnostic] = None
 
     -- Reject shadowing eagerly at the manifest declaration so unused shadowing
-    -- aliases cannot hide and shadowing a prelude module blames `blorp.toml`.
-    -- Virtual `<dep:<alias>>/src/` roots are disjoint by alias from disk paths,
-    -- the standard library, and each other (including same-hash aliases).
-    for declared in all_declared:
+    -- aliases or package names cannot hide and shadowing a prelude module
+    -- blames `blorp.toml`.
+    for declared in all_declared_dependencies:
         if layout.library_has_name(declared.name):
             problem = Some(
                 diagnostic(
@@ -334,12 +334,31 @@ private func attach_dependencies(
 
             break
 
+    if problem.is_none():
+        for declared in all_declared_packages:
+            if layout.library_has_name(declared.name):
+                problem = Some(
+                    diagnostic(
+                        declared.span,
+                        "package name `${declared.name}` shadows a standard library module",
+                        "rename the package in blorp.toml so bare imports are unambiguous"
+                    )
+                )
+
+                break
+
     match problem:
         Some(err):
             Err(err)
         None:
-            declared_names = all_declared.map(pure func(d: DeclaredDependency) -> String:
-                d.name
+            declared_dep_names = all_declared_dependencies.map(
+                pure func(d: DeclaredDependency) -> String:
+                    d.name
+            )
+
+            declared_pkg_names = all_declared_packages.map(
+                pure func(p: DeclaredDependency) -> String:
+                    p.name
             )
 
             match layout:
@@ -347,7 +366,11 @@ private func attach_dependencies(
                     Ok(
                         LibraryLayout.Underlying(
                             lib,
-                            ManifestDependenciesLayout(dependencies, declared_names)
+                            ManifestDependenciesLayout(
+                                dependencies,
+                                declared_dep_names,
+                                declared_pkg_names
+                            )
                         )
                     )
 
@@ -385,7 +408,7 @@ private pure func dependency_for_path(layout: LibraryLayout, path: Path) -> Opti
     match layout_dependencies(layout):
         NoDependenciesLayout:
             None
-        ManifestDependenciesLayout(deps, _):
+        ManifestDependenciesLayout(deps, _, _):
             text = path.to_string()
             deps.find(pure func(dep: DependencyRoot): text.starts_with(dep.virtual_prefix))
         CheckPackageDependenciesLayout(dep):
@@ -541,30 +564,34 @@ pure func embedded_stem_ambiguity(
 
 
 private pure func check_dep_stem_ambiguity(dep: DependencyRoot, stem: String) -> Option[Bool]:
-    stem
-        .byte_slice(dep.virtual_prefix.byte_length(), stem.byte_length())
-        .map(pure func(relative: String) -> Bool:
-            file_path = "${PACKAGE_SRC_SEGMENT}/${relative}${LIBRARY_SUFFIX}"
-            folder = "${PACKAGE_SRC_SEGMENT}/${relative}/"
+    match dep.source:
+        LocalDirectory:
+            None
+        CachedArchive(files):
+            stem
+                .byte_slice(dep.virtual_prefix.byte_length(), stem.byte_length())
+                .map(pure func(relative: String) -> Bool:
+                    file_path = "${PACKAGE_SRC_SEGMENT}/${relative}${LIBRARY_SUFFIX}"
+                    folder = "${PACKAGE_SRC_SEGMENT}/${relative}/"
 
-            dep.files
-                .any_match(pure func(f: PackageFile) -> Bool:
-                    f.relpath == file_path
+                    files
+                        .any_match(pure func(f: PackageFile) -> Bool:
+                            f.relpath == file_path
+                        )
+                        .and(
+                            files.any_match(pure func(f: PackageFile) -> Bool:
+                                f.relpath.starts_with(folder)
+                            )
+                        )
                 )
-                .and(
-                    dep.files.any_match(pure func(f: PackageFile) -> Bool:
-                        f.relpath.starts_with(folder)
-                    )
-                )
-        )
 
 
--- In-memory dependency packages' answer for `stem`, or None outside dependency roots.
+-- In-memory dependency packages' answer for `stem`, or None outside cached dependency roots.
 private pure func dependency_stem_ambiguity(layout: LibraryLayout, stem: String) -> Option[Bool]:
     match layout_dependencies(layout):
         NoDependenciesLayout:
             None
-        ManifestDependenciesLayout(deps, _):
+        ManifestDependenciesLayout(deps, _, _):
             match deps.find(pure func(dep: DependencyRoot) -> Bool:
                 stem.starts_with(dep.virtual_prefix)
             ):
@@ -699,6 +726,7 @@ private func package_import_stem(
 
 private func resolve_bare_import_first(
     importer: Path,
+    importer_role: ModuleKind,
     first: String,
     parts: List[NameId],
     names: NameTable,
@@ -717,13 +745,31 @@ private func resolve_bare_import_first(
                 )
             else:
                 Ok(void)
-        NoDependenciesLayout | ManifestDependenciesLayout(_, _):
+        ManifestDependenciesLayout(_, _, _):
+            if importer_role.is_dependency_module():
+                match layout.dependency_name(importer):
+                    Some(imp_name):
+                        if first == imp_name:
+                            Err(
+                                diagnostic(
+                                    site,
+                                    "package `${imp_name}` cannot import itself by bare name `${first}`",
+                                    "use a relative import such as `./<module>` inside the package so callers can alias it"
+                                )
+                            )
+                        else:
+                            Ok(void)
+                    None:
+                        Ok(void)
+            else:
+                Ok(void)
+        NoDependenciesLayout:
             Ok(void)
 
     dep_hit: Option[DependencyRoot] = match layout_dependencies(layout):
         NoDependenciesLayout | CheckPackageDependenciesLayout(_):
             None
-        ManifestDependenciesLayout(deps, _):
+        ManifestDependenciesLayout(deps, _, _):
             deps.find(pure func(d: DependencyRoot): d.name == first)
 
     match dep_hit:
@@ -753,8 +799,8 @@ private func resolve_bare_import_first(
             unlisted_dep: Bool = match layout_dependencies(layout):
                 NoDependenciesLayout | CheckPackageDependenciesLayout(_):
                     False
-                ManifestDependenciesLayout(_, all_declared):
-                    all_declared
+                ManifestDependenciesLayout(_, all_declared_deps, _):
+                    all_declared_deps
                         .contains(first)
                         .and(
                             layout
@@ -762,12 +808,20 @@ private func resolve_bare_import_first(
                                 .not()
                         )
 
-            if unlisted_dep:
-                if (
-                    layout
-                        .module_role(importer)
-                        .is_dependency_module()
-                ):
+            unlisted_pkg: Bool = match layout_dependencies(layout):
+                NoDependenciesLayout | CheckPackageDependenciesLayout(_):
+                    False
+                ManifestDependenciesLayout(_, _, all_declared_pkgs):
+                    all_declared_pkgs
+                        .contains(first)
+                        .and(
+                            layout
+                                .library_has_name(first)
+                                .not()
+                        )
+
+            if unlisted_dep.or(unlisted_pkg):
+                if importer_role.is_dependency_module():
                     imp_name = layout
                         .dependency_name(importer)
                         .get_or("<unknown>")
@@ -779,12 +833,28 @@ private func resolve_bare_import_first(
                             "dependencies may import only standard library modules"
                         )
                     )
-                else:
+                else if unlisted_dep.and(unlisted_pkg):
+                    Err(
+                        diagnostic(
+                            site,
+                            "name `${first}` is declared under both `[packages.${first}]` and `[dependencies]`, but is not listed in this target's `packages` or `dependencies` in blorp.toml",
+                            "add \"${first}\" to either `packages` or `dependencies` on this target in blorp.toml"
+                        )
+                    )
+                else if unlisted_dep:
                     Err(
                         diagnostic(
                             site,
                             "dependency `${first}` is not listed in this target's `dependencies` in blorp.toml",
                             "add \"${first}\" to this program or test's `dependencies` list in blorp.toml"
+                        )
+                    )
+                else:
+                    Err(
+                        diagnostic(
+                            site,
+                            "package `${first}` is not listed in this target's `packages` in blorp.toml",
+                            "add \"${first}\" to this program or test's `packages` list in blorp.toml"
                         )
                     )
             else:
@@ -793,6 +863,7 @@ private func resolve_bare_import_first(
 
 private func bare_import_stem(
     importer: Path,
+    importer_role: ModuleKind,
     parts: List[NameId],
     names: NameTable,
     layout: LibraryLayout,
@@ -800,7 +871,7 @@ private func bare_import_stem(
 ) -> Result[Path, Diagnostic]:
     deps_active: Bool = match layout_dependencies(layout):
         NoDependenciesLayout: False
-        ManifestDependenciesLayout(_, _) | CheckPackageDependenciesLayout(_): True
+        ManifestDependenciesLayout(_, _, _) | CheckPackageDependenciesLayout(_): True
 
     if deps_active.not():
         layout_contents(layout).root.join_parts(parts, 0, names, layout, site)
@@ -813,7 +884,72 @@ private func bare_import_stem(
                     Err(error):
                         Err(error)
                     Ok(first):
-                        resolve_bare_import_first(importer, first, parts, names, layout, site)
+                        resolve_bare_import_first(
+                            importer,
+                            importer_role,
+                            first,
+                            parts,
+                            names,
+                            layout,
+                            site
+                        )
+
+
+private func import_path_with_role(
+    importer: Path,
+    importer_role: ModuleKind,
+    request: ParsedImport,
+    names: NameTable,
+    layout: LibraryLayout
+) -> Result[Path, Diagnostic]:
+    directory ?= match request.path.origin:
+        LibraryImport:
+            bare_import_stem(
+                importer,
+                importer_role,
+                request.path.parts,
+                names,
+                layout,
+                request.span
+            )
+        RelativeImport(parents):
+            var base = path_ops.parent(importer)
+            var remaining = parents
+
+            while remaining > 0:
+                base = path_ops.parent(base)
+                remaining = remaining - 1
+
+            if importer_role.is_dependency_module():
+                match dependency_for_path(layout, importer):
+                    Some(dep):
+                        base_text = base.to_string()
+
+                        inside_dep = ("${base_text}/" == dep.virtual_prefix).or(
+                            base_text.starts_with(dep.virtual_prefix)
+                        )
+
+                        if inside_dep:
+                            base.join_parts(request.path.parts, 0, names, layout, request.span)
+                        else:
+                            Err(
+                                diagnostic(
+                                    request.span,
+                                    "dependency modules cannot import user modules",
+                                    "move shared code into the dependency or pass it as a function argument"
+                                )
+                            )
+                    None:
+                        base.join_parts(request.path.parts, 0, names, layout, request.span)
+            else:
+                base.join_parts(request.path.parts, 0, names, layout, request.span)
+
+    -- Already normal: the importer and roots are normalized, relative parents
+    -- are resolved with parent on that normal path, and the parser admits only
+    -- identifier parts, so normalizing again would only reallocate.
+    match module_file(directory):
+        Ok(file): Ok(file)
+        Err(error): Err(internal_error(COMPILER_SPAN, "import path is not a path: ${error}"))
 
 
 -- This projection belongs to source loading, where filesystem paths are needed.
@@ -824,44 +960,7 @@ func import_path(
     names: NameTable,
     layout: LibraryLayout
 ) -> Result[Path, Diagnostic]:
-    directory ?= match request.path.origin:
-        LibraryImport:
-            bare_import_stem(importer, request.path.parts, names, layout, request.span)
-        RelativeImport(parents):
-            var base = path_ops.parent(importer)
-            var remaining = parents
-
-            while remaining > 0:
-                base = path_ops.parent(base)
-                remaining = remaining - 1
-
-            match dependency_for_path(layout, importer):
-                Some(dep):
-                    base_text = base.to_string()
-
-                    inside_dep = ("${base_text}/" == dep.virtual_prefix).or(
-                        base_text.starts_with(dep.virtual_prefix)
-                    )
-
-                    if inside_dep:
-                        base.join_parts(request.path.parts, 0, names, layout, request.span)
-                    else:
-                        Err(
-                            diagnostic(
-                                request.span,
-                                "dependency modules cannot import user modules",
-                                "move shared code into the dependency or pass it as a function argument"
-                            )
-                        )
-                None:
-                    base.join_parts(request.path.parts, 0, names, layout, request.span)
-
-    -- Already normal: the importer and roots are normalized, relative parents
-    -- are resolved with parent on that normal path, and the parser admits only
-    -- identifier parts, so normalizing again would only reallocate.
-    match module_file(directory):
-        Ok(file): Ok(file)
-        Err(error): Err(internal_error(COMPILER_SPAN, "import path is not a path: ${error}"))
+    import_path_with_role(importer, layout.module_role(importer), request, names, layout)
 
 
 -- The site is the import that discovered the file; designated inputs have none.
@@ -915,40 +1014,31 @@ private pure func known_module(
 -- re-reading disk.
 private union ModuleStore:
     DiskFile
+    LocalPackageFile(String)
     EmbeddedLibraryFile(String)
     CachedDependencyFile(Option[String])
 
 
-private pure func dependency_file_contents(
-    layout: LibraryLayout,
+private pure func cached_dependency_file_contents(
+    dep: DependencyRoot,
+    files: List[PackageFile],
     path: Path
-) -> Result[Option[String], Diagnostic]:
-    match dependency_for_path(layout, path):
+) -> Option[String]:
+    text = path.to_string()
+
+    match text.byte_slice(dep.virtual_prefix.byte_length(), text.byte_length()):
         None:
-            Err(
-                internal_error(
-                    COMPILER_SPAN,
-                    "a dependency module has a path outside any configured dependency root"
+            None
+        Some(relative):
+            relpath = "${PACKAGE_SRC_SEGMENT}/${relative}"
+
+            files
+                .find(pure func(f: PackageFile) -> Bool:
+                    f.relpath == relpath
                 )
-            )
-        Some(dep):
-            text = path.to_string()
-
-            match text.byte_slice(dep.virtual_prefix.byte_length(), text.byte_length()):
-                None:
-                    Ok(None)
-                Some(relative):
-                    relpath = "${PACKAGE_SRC_SEGMENT}/${relative}"
-
-                    Ok(
-                        dep.files
-                            .find(pure func(f: PackageFile) -> Bool:
-                                f.relpath == relpath
-                            )
-                            .map(pure func(f: PackageFile) -> String:
-                                f.text
-                            )
-                    )
+                .map(pure func(f: PackageFile) -> String:
+                    f.text
+                )
 
 
 private pure func module_store(
@@ -972,9 +1062,20 @@ private pure func module_store(
                             )
                         )
     else if role.is_dependency_module():
-        match dependency_file_contents(layout, path):
-            Ok(contents): Ok(CachedDependencyFile(contents))
-            Err(error): Err(error)
+        match dependency_for_path(layout, path):
+            None:
+                Err(
+                    internal_error(
+                        COMPILER_SPAN,
+                        "a dependency module has a path outside any configured dependency root"
+                    )
+                )
+            Some(dep):
+                match dep.source:
+                    LocalDirectory:
+                        Ok(LocalPackageFile(dep.virtual_prefix))
+                    CachedArchive(files):
+                        Ok(CachedDependencyFile(cached_dependency_file_contents(dep, files, path)))
     else:
         Ok(DiskFile)
 
@@ -1018,6 +1119,81 @@ private func read_override_or_disk(
                             Err(unreadable("${current.path}: ${error}", current.site, current.role))
 
 
+private func verify_no_symlinks_under(
+    prefix: String,
+    target: Path,
+    site: Option[Span],
+    role: ModuleKind
+) -> Result[Void, Diagnostic]:
+    target_text = target.to_string()
+
+    match target_text.strip_prefix(prefix):
+        None:
+            Err(
+                internal_error(
+                    COMPILER_SPAN,
+                    "a local package module path is outside its configured source root"
+                )
+            )
+        Some(relative):
+            root_text = prefix
+                .strip_suffix("/")
+                .get_or(prefix)
+
+            match root_text.to_path():
+                Err(err):
+                    Err(
+                        internal_error(
+                            COMPILER_SPAN,
+                            "local package source root is not a path: ${err}"
+                        )
+                    )
+                Ok(root_dir):
+                    var current = root_dir
+                    var problem: Option[Diagnostic] = None
+
+                    for segment in relative.split("/"):
+                        if segment.is_empty():
+                            void
+                        else:
+                            match segment.to_path():
+                                Err(err):
+                                    problem = Some(
+                                        internal_error(
+                                            COMPILER_SPAN,
+                                            "package path segment is not a path: ${err}"
+                                        )
+                                    )
+
+                                    break
+                                Ok(comp):
+                                    current = path_ops.join(current, comp)
+
+                                    match current.entry_kind():
+                                        Ok(Some(Symlink)):
+                                            problem = Some(
+                                                diagnostic(
+                                                    site.get_or(COMPILER_SPAN),
+                                                    "package module path `${current}` cannot be a symbolic link",
+                                                    "replace symbolic links inside a package's `src/` directory with regular files and directories"
+                                                )
+                                            )
+
+                                            break
+                                        Ok(_):
+                                            void
+                                        Err(err):
+                                            problem = Some(
+                                                unreadable("${current}: ${err}", site, role)
+                                            )
+
+                                            break
+
+                    match problem:
+                        Some(err): Err(err)
+                        None: Ok(void)
+
+
 private func read_module(
     layout: LibraryLayout,
     current: RequestedModule,
@@ -1028,6 +1204,10 @@ private func read_module(
     match store:
         DiskFile:
             read_override_or_disk(current, overrides)
+        LocalPackageFile(prefix):
+            match verify_no_symlinks_under(prefix, current.path, current.site, current.role):
+                Err(err): Err(err)
+                Ok(_): read_override_or_disk(current, overrides)
         CachedDependencyFile(Some(contents)):
             Ok(contents)
         CachedDependencyFile(None):
@@ -1226,7 +1406,13 @@ private func resolve_imports(cursor: ImportCursor) -> Result[ImportCursor, Diagn
         None:
             Ok(cursor)
         Some(request):
-            match cursor.importer.path.import_path(request, cursor.names, cursor.layout):
+            match import_path_with_role(
+                cursor.importer.path,
+                cursor.importer.role,
+                request,
+                cursor.names,
+                cursor.layout
+            ):
                 Ok(path):
                     known = cursor.requests.known_module(path)
 
@@ -1534,12 +1720,13 @@ private CHECK_SYNTHETIC_MAIN: String = "func main() -> Int:\n    0\n"
 private pure func queue_dependency_check_modules(
     layout: LibraryLayout,
     dep: DependencyRoot,
+    files: List[PackageFile],
     base_requests: List[RequestedModule]
 ) -> Result[List[RequestedModule], LoadFailure]:
     var queued = base_requests
     var problem: Option[LoadFailure] = None
 
-    for file in dep.files:
+    for file in files:
         match file.relpath.strip_prefix("${PACKAGE_SRC_SEGMENT}/"):
             None:
                 problem = Some(
@@ -1618,14 +1805,13 @@ func load_dependency_package_for_check(
     else:
         Ok(void)
 
+    source_files = source_files_only(archive.files)
+
     checked_dep: DependencyRoot = {
         name = pkg_name,
         entry_name = pkg_name,
-        cache_hash = archive.sha256_hex,
         virtual_prefix = "<dep:${pkg_name}>/src/",
-        files = source_files_only(archive.files),
-        restrict_to = EMPTY_MANIFEST_PERMISSIONS,
-        span = COMPILER_SPAN
+        source = CachedArchive(source_files)
     }
 
     layout: LibraryLayout = match base_layout:
@@ -1651,7 +1837,12 @@ func load_dependency_package_for_check(
         designated(FOUNDATION_METHODS_MODULE_ID, foundation.methods_path, FoundationMethodsModule)
     ]
 
-    all_requests ?= queue_dependency_check_modules(layout, checked_dep, designated_inputs)
+    all_requests ?= queue_dependency_check_modules(
+        layout,
+        checked_dep,
+        source_files,
+        designated_inputs
+    )
 
     loaded ?= load_queue({
         layout = layout,
@@ -2065,13 +2256,20 @@ private func load_input(
             Ok(base_layout)
         Some(ctx):
             base_layout
-                .attach_dependencies(ctx.dependencies, ctx.all_declared_dependencies)
+                .attach_dependencies(
+                    ctx.dependencies,
+                    ctx.all_declared_dependencies,
+                    ctx.all_declared_packages
+                )
                 .map_err(pure func(err): manifest_failure([], manifest_file, err))
 
     foundation = layout_contents(layout)
     root_file = working_directory.resolved_path(root)
 
-    -- Foundation inputs cannot be application roots.
+    -- Foundation inputs cannot be application roots, and non-test entry files
+    -- cannot live inside an enabled package's `src/` directory (which belongs to
+    -- `DependencyModule`). Sibling `*.test.brp` files under `src/` remain valid
+    -- `TestModule` roots because `dep check`/`dep pack` exclude `*.test.brp`.
     _: Void ?= match layout.module_role(root_file):
         FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule:
             Err(
@@ -2085,7 +2283,26 @@ private func load_input(
                     )
                 )
             )
-        LibraryModule | InternalLibraryModule | DependencyModule | InternalDependencyModule | UserModule | TestModule:
+        DependencyModule | InternalDependencyModule:
+            if root_file.is_test_file():
+                Ok(void)
+            else:
+                pkg_name = layout
+                    .dependency_name(root_file)
+                    .get_or("<unknown>")
+
+                Err(
+                    manifest_failure(
+                        [{ path = root_path, contents = "", role = UserModule }],
+                        manifest_file,
+                        diagnostic(
+                            { source = ROOT_MODULE_ID.module_source(), start = 0, end = 0 },
+                            "program entry `${root_path}` cannot live inside package `${pkg_name}`'s `src/` directory",
+                            "place program entrypoints outside package `src/` (for example under `cmd/` or `examples/`)"
+                        )
+                    )
+                )
+        LibraryModule | InternalLibraryModule | UserModule | TestModule:
             Ok(void)
 
     designated_inputs = [

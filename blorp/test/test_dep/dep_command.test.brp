@@ -12,11 +12,13 @@ import:
     path: Path, join, to_path
     sha256: Sha256Digest, sha256
     testing: TestFailure
+    ../../src/common/analysis/assemble: manifest_spec_names
     ../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
     ../../src/common/analysis/load/manifest: PackageSpec, resolve_manifest_program_with_cache
     ../../src/common/analysis/load/package_archive: collect_local_package
     ../../src/common/analysis/load/package_cache: install_archive_to_cache
     ../../src/common/cli/usage: EXIT_PATH, EXIT_REJECTED, EXIT_USAGE
+    ../../src/common/syntax/source: SourceFile
     ../../src/common/syntax/syntax: COMPILER_SPAN
     ../../src/dep/dep_check:
         DepFailure,
@@ -456,9 +458,14 @@ private func run_permission_inference_case(dir: Path) -> Result[Void, TestFailur
     expected_restrict = "restrict_to = [\"Console(console/output.print)\", \"FileRead(files/read.read_text)\", \"Environment(environment/current_directory.get_current_directory)\", \"Random(random.random_seed)\"]"
     _ ?= expect_contains("capdemo restrict_to", out, expected_restrict)
 
-    consumer_toml = "[packages.capdemo]\npath = \"pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[dependencies]\ncapdemo = { package = \"capdemo\", ${expected_restrict} }\n\n[programs.app]\nmain = \"app.brp\"\n${expected_restrict}\ndependencies = [\"capdemo\"]\n"
+    consumer_toml = "[packages.capdemo]\npath = \"pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n${expected_restrict}\n\n[programs.app]\nmain = \"app.brp\"\n${expected_restrict}\npackages = [\"capdemo\"]\n"
     _ ?= write_fixture(dir, "blorp.toml", consumer_toml)
     _ ?= write_fixture(dir, "app.brp", "func main() -> Void:\n    void\n")
+
+    _ ?= expect_dep_ok(
+        "capdemo with matching restrict_to",
+        dep_check_at(dir, { package_name = Some("capdemo"), library = STDLIB })
+    )
 
     match resolve_manifest_program_with_cache(
         child(dir, "blorp.toml"),
@@ -468,6 +475,127 @@ private func run_permission_inference_case(dir: Path) -> Result[Void, TestFailur
     ):
         Ok(_): Ok(void)
         Err((_, diag)): testing.fail("manifest failed: ${diag.message}")
+
+
+private func run_optional_metadata_and_restrict_to_case(dir: Path) -> Result[Void, TestFailure]:
+    _ ?= write_fixture(
+        dir,
+        "pkg/src/mini.brp",
+        "import:\n    random: random_seed\n\nfunc roll() -> Int:\n    random_seed()\n"
+    )
+
+    -- 1. Omitting version, license, and restrict_to works with `dep check` and prints `ok mini (...)`.
+    _ ?= write_fixture(dir, "blorp.toml", "[packages.mini]\npath = \"pkg\"\n")
+
+    check_out ?= expect_dep_ok(
+        "minimal dep check",
+        dep_check_at(dir, { package_name = Some("mini"), library = STDLIB })
+    )
+
+    _ ?= expect_contains("minimal header", check_out, "ok mini (1 file,")
+
+    _ ?= expect_contains(
+        "minimal restrict_to",
+        check_out,
+        "  restrict_to = [\"Random(random.random_seed)\"]"
+    )
+
+    -- 2. `dep pack` rejects missing `version` and missing `license` with actionable diagnostics.
+    _ ?= expect_dep_err(
+        "pack missing version",
+        dep_pack_at(dir, { package_name = Some("mini"), out_dir = "dist", library = STDLIB }),
+        EXIT_REJECTED,
+        "`[packages.mini]` is missing `version`, which `blorp dep pack` requires"
+    )
+
+    _ ?= write_fixture(dir, "blorp.toml", "[packages.mini]\npath = \"pkg\"\nversion = \"0.0.1\"\n")
+
+    _ ?= expect_dep_err(
+        "pack missing license",
+        dep_pack_at(dir, { package_name = Some("mini"), out_dir = "dist", library = STDLIB }),
+        EXIT_REJECTED,
+        "`[packages.mini]` is missing `license`, which `blorp dep pack` requires"
+    )
+
+    -- 3. Explicit `[packages.mini].restrict_to` is checked by `dep check` and `dep pack`:
+    --    coarse `["Random"]` and valid superset gateway lists (including an uncalled
+    --    gateway from a loaded stdlib module) pass without polluting inferred output,
+    --    while `[]` fails naming the excess gateway.
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.mini]\npath = \"pkg\"\nversion = \"0.0.1\"\nlicense = \"MIT\"\nrestrict_to = [\"Random\"]\n"
+    )
+
+    _ ?= expect_dep_ok(
+        "coarse restrict_to passes check",
+        dep_check_at(dir, { package_name = Some("mini"), library = STDLIB })
+    )
+
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.mini]\npath = \"pkg\"\nversion = \"0.0.1\"\nlicense = \"MIT\"\nrestrict_to = [\"Random(random.random_seed, random.random_bytes)\"]\n"
+    )
+
+    superset_out ?= expect_dep_ok(
+        "superset gateway restrict_to passes check",
+        dep_check_at(dir, { package_name = Some("mini"), library = STDLIB })
+    )
+
+    _ ?= expect_contains(
+        "superset does not pollute inferred restrict_to",
+        superset_out,
+        "  restrict_to = [\"Random(random.random_seed)\"]"
+    )
+
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.mini]\npath = \"pkg\"\nversion = \"0.0.1\"\nlicense = \"MIT\"\nrestrict_to = []\n"
+    )
+
+    _ ?= expect_dep_err(
+        "exceeded restrict_to fails check",
+        dep_check_at(dir, { package_name = Some("mini"), library = STDLIB }),
+        EXIT_REJECTED,
+        "blorp.toml:5:1: error: package `mini` requires `Random(random.random_seed)`, which exceeds `[packages.mini].restrict_to`"
+    )
+
+    _ ?= expect_dep_err(
+        "exceeded restrict_to fails pack",
+        dep_pack_at(dir, { package_name = Some("mini"), out_dir = "dist", library = STDLIB }),
+        EXIT_REJECTED,
+        "blorp.toml:5:1: error: package `mini` requires `Random(random.random_seed)`, which exceeds `[packages.mini].restrict_to`"
+    )
+
+    -- 4. Typo or wrong-domain gateway in `[packages.mini].restrict_to` for a loaded
+    --    stdlib module is rejected at the exact `restrict_to` line in `blorp.toml`.
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.mini]\npath = \"pkg\"\nversion = \"0.0.1\"\nlicense = \"MIT\"\nrestrict_to = [\"Random(random.random_seed, random.typo)\"]\n"
+    )
+
+    _ ?= expect_dep_err(
+        "unknown gateway fails check",
+        dep_check_at(dir, { package_name = Some("mini"), library = STDLIB }),
+        EXIT_REJECTED,
+        "blorp.toml:5:1: error: unknown gateway `random.typo` for `Random` in `blorp.toml`"
+    )
+
+    _ ?= write_fixture(
+        dir,
+        "blorp.toml",
+        "[packages.mini]\npath = \"pkg\"\nversion = \"0.0.1\"\nlicense = \"MIT\"\nrestrict_to = [\"Network(random.random_seed)\"]\n"
+    )
+
+    expect_dep_err(
+        "wrong domain gateway fails check",
+        dep_check_at(dir, { package_name = Some("mini"), library = STDLIB }),
+        EXIT_REJECTED,
+        "blorp.toml:5:1: error: unknown gateway `random.random_seed` for `Network` in `blorp.toml`"
+    )
 
 
 private func run_postgres_case(dir: Path) -> Result[Void, TestFailure]:
@@ -496,12 +624,15 @@ private func run_postgres_case(dir: Path) -> Result[Void, TestFailure]:
     net_spec: PackageSpec = {
         name = "netclient",
         path = "netclient",
-        version = "0.1.0",
-        license = "MIT",
+        version = Some("0.1.0"),
+        license = Some("MIT"),
+        restrict_to = None,
         span = COMPILER_SPAN
     }
 
-    checked ?= check_workspace_package(dir, net_spec, STDLIB).map_err(
+    dummy_manifest: SourceFile = { path = "blorp.toml", contents = "" }
+
+    checked ?= check_workspace_package(dir, dummy_manifest, net_spec, STDLIB).map_err(
         pure func(err: DepFailure) -> TestFailure:
             {
                 message = "netclient check failed (${err.status})",
@@ -515,7 +646,7 @@ private func run_postgres_case(dir: Path) -> Result[Void, TestFailure]:
         "netclient archive was ${checked.archive.encoded.length()} bytes"
     )
 
-    _ ?= testing.expect_equal(checked.permissions, [
+    _ ?= testing.expect_equal(manifest_spec_names(checked.permissions), [
         "Network(network/tcp.connection)",
         "Random(random.random_seed)"
     ])
@@ -530,12 +661,13 @@ private func run_postgres_case(dir: Path) -> Result[Void, TestFailure]:
     pg_spec: PackageSpec = {
         name = "postgres",
         path = "packages/postgres",
-        version = "0.0.1",
-        license = "MIT",
+        version = Some("0.0.1"),
+        license = Some("MIT"),
+        restrict_to = None,
         span = COMPILER_SPAN
     }
 
-    pg_checked ?= check_workspace_package(repo_root, pg_spec, STDLIB).map_err(
+    pg_checked ?= check_workspace_package(repo_root, dummy_manifest, pg_spec, STDLIB).map_err(
         pure func(err: DepFailure) -> TestFailure:
             {
                 message = "postgres check failed (${err.status})",
@@ -544,7 +676,7 @@ private func run_postgres_case(dir: Path) -> Result[Void, TestFailure]:
             }
     )
 
-    _ ?= testing.expect_equal(pg_checked.permissions, [
+    _ ?= testing.expect_equal(manifest_spec_names(pg_checked.permissions), [
         "Network(network/tcp.connection)",
         "Certificates(certificates.system_trust)",
         "Clock(time.elapsed, time.now, time.sleep)",
@@ -668,14 +800,13 @@ private func run_install_case(dir: Path) -> Result[Void, TestFailure]:
         .to_hex()
 
     ws = child(dir, "ws")
-    _ ?= write_fixture(ws, "local_pkg/src/local_pkg.brp", "pure func p() -> Int:\n    10\n")
     _ ?= write_fixture(ws, "local_dir/src/local_dir.brp", "pure func q() -> Int:\n    20\n")
     _ ?= write_fixture(ws, "tampered-0.1.0.blorpkg", "NOT A BLORPKG AT ALL")
 
     _ ?= write_fixture(
         ws,
         "blorp.toml",
-        "[packages.local_pkg]\npath = \"local_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[dependencies]\nfrom_local = { from = \"../pack_ws/out/demo-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\nws_dep = { package = \"local_pkg\" }\npath_dep = { path = \"local_dir\", entry = \"local_dir\" }\nbad_hash = { from = \"tampered-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\nremote_dep = { from = \"https://example.com/demo-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\n"
+        "[dependencies]\nfrom_local = { from = \"../pack_ws/out/demo-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\npath_dep = { path = \"local_dir\", entry = \"local_dir\" }\nbad_hash = { from = \"tampered-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\nremote_dep = { from = \"https://example.com/demo-0.1.0.blorpkg\", hash = \"sha256:${demo_hex}\" }\n"
     )
 
     -- 1. LocalArchive installs then caches on rerun.
@@ -710,22 +841,14 @@ private func run_install_case(dir: Path) -> Result[Void, TestFailure]:
         "missing its entry module `src/tampered.brp`"
     )
 
-    -- 3. LocalPackage and LocalPath refresh then cache, and refresh again after edit.
-    ws_dep_1 ?= expect_dep_ok(
-        "ws_dep 1",
-        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("ws_dep") })
-    )
-
-    ws_dep_2 ?= expect_dep_ok(
-        "ws_dep 2",
-        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("ws_dep") })
-    )
-
-    _ ?= expect_contains("ws_dep 1", ws_dep_1, "refreshed ws_dep")
-    _ ?= expect_contains("ws_dep 2", ws_dep_2, "cached ws_dep")
-
+    -- 3. LocalPath refreshes, caches on rerun, and refreshes again after edit.
     path_1 ?= expect_dep_ok(
         "path_dep 1",
+        dep_install_at(ws, Some(cache_dir), { dep_alias = Some("path_dep") })
+    )
+
+    path_cached ?= expect_dep_ok(
+        "path_dep cached",
         dep_install_at(ws, Some(cache_dir), { dep_alias = Some("path_dep") })
     )
 
@@ -737,6 +860,7 @@ private func run_install_case(dir: Path) -> Result[Void, TestFailure]:
     )
 
     _ ?= expect_contains("path_dep 1", path_1, "refreshed path_dep")
+    _ ?= expect_contains("path_dep cached", path_cached, "cached path_dep")
     _ ?= expect_contains("path_dep 2", path_2, "refreshed path_dep")
 
     _ ?= expect_true(path_1 != path_2, "path_2 hash did not change")
@@ -767,16 +891,15 @@ private func run_vendor_case(dir: Path) -> Result[Void, TestFailure]:
 
     pkg_hex = archive.sha256_hex
     ws = child(dir, "ws")
-    _ ?= write_fixture(ws, "local_pkg/src/local_pkg.brp", "pure func p() -> Int:\n    1\n")
     _ ?= write_fixture(ws, "vendor/already/src/already.brp", "pure func a() -> Int:\n    1\n")
 
     _ ?= write_fixture(
         ws,
         "blorp.toml",
-        "[packages.local_pkg]\npath = \"local_pkg\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\n[dependencies]\npg = { from = \"https://example.com/postgres-0.1.0.blorpkg\", hash = \"sha256:${pkg_hex}\", restrict_to = [\"Network(network/tcp.connection)\", \"Random\"] }\nws_dep = { package = \"local_pkg\" }\nalready = { path = \"vendor/already\" }\n"
+        "[dependencies]\npg = { from = \"https://example.com/postgres-0.1.0.blorpkg\", hash = \"sha256:${pkg_hex}\", restrict_to = [\"Network(network/tcp.connection)\", \"Random\"] }\nalready = { path = \"vendor/already\" }\n"
     )
 
-    -- 1. No-arg vendors `pg` only (skipping `ws_dep` and `already`) and prints aliased TOML snippet.
+    -- 1. No-arg vendors `pg` only (skipping `already`) and prints aliased TOML snippet.
     vendor_1 ?= expect_dep_ok("vendor 1", dep_vendor_at(ws, Some(cache_dir), { dep_alias = None }))
     _ ?= expect_contains("vendor 1 header", vendor_1, "vendored vendor/pg (sha256:${pkg_hex})")
 
@@ -788,9 +911,9 @@ private func run_vendor_case(dir: Path) -> Result[Void, TestFailure]:
 
     _ ?= expect_true(
         vendor_1
-            .contains("ws_dep")
+            .contains("already")
             .not(),
-        "vendor 1 unexpectedly vendored ws_dep"
+        "vendor 1 unexpectedly vendored already"
     )
 
     -- 2. Re-running is idempotent (`up to date`).
@@ -819,14 +942,7 @@ private func run_vendor_case(dir: Path) -> Result[Void, TestFailure]:
 
     _ ?= testing.expect_equal(after_text, modified_text)
 
-    -- 4. Explicit `vendor ws_dep` and `vendor already` fail cleanly.
-    _ ?= expect_dep_err(
-        "vendor ws_dep",
-        dep_vendor_at(ws, Some(cache_dir), { dep_alias = Some("ws_dep") }),
-        EXIT_REJECTED,
-        "cannot vendor workspace package dependency"
-    )
-
+    -- 4. Explicit `vendor already` fails cleanly.
     _ ?= expect_dep_err(
         "vendor already",
         dep_vendor_at(ws, Some(cache_dir), { dep_alias = Some("already") }),
@@ -1165,6 +1281,10 @@ test "dep check infers exact restrict_to across direct calls, gateways, returned
     assert with_temp_dir(run_permission_inference_case)
 
 
+test "dep check accepts optional version/license and enforces optional restrict_to, while dep pack requires version and license":
+    assert with_temp_dir(run_optional_metadata_and_restrict_to_case)
+
+
 test "network+random workspace package and packages/postgres both pass dep check with exact restrict_to and deterministic hash":
     assert with_temp_dir(run_postgres_case)
 
@@ -1173,11 +1293,11 @@ test "dep pack writes deterministic <name>-<version>.blorpkg whose raw sha256 ma
     assert with_temp_dir(run_pack_case)
 
 
-test "dep install verifies local archive sha256 before decode, caches local packages/paths, and hits cache for remote archives":
+test "dep install verifies local archive sha256 before decode, caches local paths, and hits cache for remote archives":
     assert with_temp_dir(run_install_case)
 
 
-test "dep vendor copies verified archives with aliased entry and restrict_to, is idempotent, refuses mismatch overwrite, and skips package deps on no-arg":
+test "dep vendor copies verified archives with aliased entry and restrict_to, is idempotent, refuses mismatch overwrite, and skips path deps on no-arg":
     assert with_temp_dir(run_vendor_case)
 
 

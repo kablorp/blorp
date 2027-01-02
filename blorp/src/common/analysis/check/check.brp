@@ -40,6 +40,8 @@ import:
         or_internal_error
     ../assemble:
         FileTest,
+        ManifestGatewaySpec,
+        ManifestPermissionSpec,
         ParsedBuiltinDeclaration,
         ParsedContents,
         ParsedProgram,
@@ -389,7 +391,7 @@ private record AnalysisContents {
     -- Per-function permission summaries for whole-library audit and LSP hover.
     permissions: List[FunctionPermissionSummary],
     gateway_masks: DomainGatewayMasks,
-    dependency_permissions: List[String],
+    dependency_permissions: ManifestPermissionSpec,
     -- Deduplicated concrete declarations targeted by `mock` in this build.
     mocked_targets: List[CheckedMockTarget],
     -- Every gateway a guarded `allow` names in this build.
@@ -760,7 +762,8 @@ private pure func root_is_test_file(parsed: ParsedContents) -> Bool:
 -- `Analysis` (`check`, `analyze_completion`).
 private pure func analyze_program(
     program: ParsedProgram,
-    options: AnalysisOptions
+    options: AnalysisOptions,
+    package_gateways: Option[(List[ManifestGatewaySpec], Span)]
 ) -> Result[Analysis, CheckFailure]:
     raw_parsed = program.parsed_contents()
 
@@ -962,11 +965,16 @@ private pure func analyze_program(
         None:
             None
 
+    extra_manifest_gateways: List[ManifestGatewaySpec] = match package_gateways:
+        Some((specs, _)): specs
+        None: []
+
     functions ?= accepted_functions
         .resolve_functions(
             parsed.modules,
             parsed.names,
             parsed.manifest_policy,
+            extra_manifest_gateways,
             options.whole_library,
             options.whole_dependencies,
             options.collect_uses,
@@ -1033,7 +1041,8 @@ private pure func analyze_program(
             functions,
             entrypoint_id,
             options.collect_uses,
-            options.whole_dependencies
+            options.whole_dependencies,
+            package_gateways
         )
         .map_err(fail_signed)
 
@@ -1101,26 +1110,32 @@ private pure func failed(
 
 
 pure func analyze(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program({
-        whole_library = False,
-        whole_dependencies = False,
-        collect_uses = True,
-        for_completion = False,
-        in_editor = True
-    })
+    program.analyze_program(
+        {
+            whole_library = False,
+            whole_dependencies = False,
+            collect_uses = True,
+            for_completion = False,
+            in_editor = True
+        },
+        None
+    )
 
 
 -- What checking knew at the completion hole of a probe's root. Every
 -- declaration is checked first, then the body that holds the hole, up to the
 -- hole. It fails as `analyze` does when checking stops before the hole.
 pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, CheckFailure]:
-    match program.analyze_program({
-        whole_library = False,
-        whole_dependencies = False,
-        collect_uses = False,
-        for_completion = True,
-        in_editor = True
-    }):
+    match program.analyze_program(
+        {
+            whole_library = False,
+            whole_dependencies = False,
+            collect_uses = False,
+            for_completion = True,
+            in_editor = True
+        },
+        None
+    ):
         Err(failure):
             contents = match failure:
                 CheckFailure.Underlying(contents): contents
@@ -1137,28 +1152,38 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
 -- library error appears without a program that uses it. `make -C blorp test`
 -- runs it over the whole standard library.
 pure func analyze_whole_library(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program({
-        whole_library = True,
-        whole_dependencies = False,
-        collect_uses = True,
-        for_completion = False,
-        in_editor = False
-    })
+    program.analyze_program(
+        {
+            whole_library = True,
+            whole_dependencies = False,
+            collect_uses = True,
+            for_completion = False,
+            in_editor = False
+        },
+        None
+    )
 
 
 ---
 Checks every module of a package loaded via `load_dependency_package_for_check`
-under `DependencyModule` rules and returns its exact required permissions
-formatted as `blorp.toml` `restrict_to` entries.
+under `DependencyModule` rules and returns its exact required permissions.
+When `package_gateways` is provided, also validates those manifest gateways
+against loaded standard library modules.
 ---
-pure func check_dependency_package(program: ParsedProgram) -> Result[List[String], CheckFailure]:
-    analysis ?= program.analyze_program({
-        whole_library = False,
-        whole_dependencies = True,
-        collect_uses = False,
-        for_completion = False,
-        in_editor = False
-    })
+pure func check_dependency_package(
+    program: ParsedProgram,
+    package_gateways: Option[(List[ManifestGatewaySpec], Span)]
+) -> Result[ManifestPermissionSpec, CheckFailure]:
+    analysis ?= program.analyze_program(
+        {
+            whole_library = False,
+            whole_dependencies = True,
+            collect_uses = False,
+            for_completion = False,
+            in_editor = False
+        },
+        package_gateways
+    )
 
     match analysis:
         Analysis.Underlying(contents): Ok(contents.dependency_permissions)
@@ -1532,13 +1557,16 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
     else:
         Ok(void)
 
-    analysis ?= program.analyze_program({
-        whole_library = False,
-        whole_dependencies = False,
-        collect_uses = False,
-        for_completion = False,
-        in_editor = False
-    })
+    analysis ?= program.analyze_program(
+        {
+            whole_library = False,
+            whole_dependencies = False,
+            collect_uses = False,
+            for_completion = False,
+            in_editor = False
+        },
+        None
+    )
 
     match analysis:
         Analysis.Underlying(contents):
