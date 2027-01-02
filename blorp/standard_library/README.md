@@ -30,6 +30,7 @@ state required OS permissions.
 | `url`, `media_type`, `html`, `sql` | RFC 3986 URLs, RFC 9110 media types, `html"..."` and `sql"..."` templates | pure | none |
 | `multipart` | RFC 7578 `multipart/form-data` bodies, as a browser uploads a file, read into parts (`to_form_parts`) | pure | none |
 | `log` | structured JSON lines to standard error | impure | `Console`, `Clock` |
+| `metrics` | counters, gauges and histograms in the Prometheus text format 0.0.4 (`to_exposition`) | pure | none |
 | `certificates` | system trust store and TLS 1.3 certificate verification | mixed | `Certificates`, `Clock` |
 | `network/ip_address` | IPv4/IPv6 addresses (`IpAddress`, `to_ip_address`) | pure | none |
 | `network/dns` | cancellable system DNS lookup | mixed | `Network` |

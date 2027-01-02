@@ -4706,6 +4706,9 @@ checks JSON Web Tokens signed with HS256, each with an expiry (`to_jwt`,
 `to_verified_claims`).
 The explicit `log` module writes one JSON
 line to standard error for each event, with its time, level, message and the caller's fields.
+The explicit `metrics` module writes
+counters, gauges and histograms as a page in the Prometheus text format (`to_exposition`),
+refusing what a scraper would.
 The `url` module parses RFC 3986 URLs,
 resolves relative references, and reads and writes percent-encoding and
 query strings.

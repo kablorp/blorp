@@ -1,0 +1,394 @@
+---
+Prometheus metrics: a whole page, every refusal with its message, each escape, histogram
+counts and how numbers are written.
+
+Expected text comes from the published rules of the text exposition format, version
+0.0.4, never from this module.
+---
+import:
+    list: List methods
+    metrics:
+        EXPOSITION_CONTENT_TYPE,
+        Histogram,
+        Metric,
+        MetricError,
+        Series,
+        counter,
+        gauge,
+        histogram,
+        observed,
+        to_exposition,
+        to_histogram
+    string: String methods
+
+
+-- The page of these metrics, or each refusal.
+private pure func page(built: List[Result[Metric, MetricError]]) -> String:
+    var metrics: List[Metric] = []
+    var refusals = ""
+
+    for result in built:
+        match result:
+            Ok(metric): metrics = metrics.append(metric)
+            Err(error): refusals = refusals + "refused: ${error}\n"
+
+    match metrics.to_exposition():
+        Ok(text): refusals + text
+        Err(error): refusals + "refused: ${error}"
+
+
+private pure func refusal(built: Result[Metric, MetricError]) -> String:
+    match built:
+        Ok(_): "accepted"
+        Err(error): error.to_string()
+
+
+private pure func lines_of(lines: List[String]) -> String:
+    lines.join("\n") + "\n"
+
+
+-- The histogram with these bounds after these observations.
+private pure func filled(
+    bounds: List[Float],
+    values: List[Float]
+) -> List[(List[(String, String)], Histogram)]:
+    match to_histogram(bounds):
+        None:
+            []
+        Some(empty):
+            var counts = empty
+
+            for value in values:
+                counts = counts.observed(value)
+
+            [([], counts)]
+
+
+-- The sample lines of a gauge `g` with one series for each value.
+private pure func gauge_samples(values: List[Float]) -> List[String]:
+    var written: List[String] = []
+
+    for value in values:
+        match page([gauge("g", "h", [{ labels = [], value = value }])]).split("\n"):
+            [_, _, sample, _]: written = written.append(sample)
+            _: written = written.append("no sample")
+
+    written
+
+
+private pure func infinity() -> Float:
+    1.0e308 * 10.0
+
+
+private pure func not_a_number() -> Float:
+    infinity() - infinity()
+
+
+pure test "a page has each metric's help, type and samples":
+    requests = counter("http_requests_total", "Requests answered.", [
+        { labels = [("method", "GET"), ("code", "200")], value = 3.0 },
+        { labels = [("method", "POST"), ("code", "500")], value = 1.0 }
+    ])
+
+    depth = gauge("queue_depth", "Jobs waiting.", [{ labels = [], value = 2.5 }])
+
+    match to_histogram([0.25, 1.0]):
+        None:
+            assert False, "two rising bounds are a histogram"
+        Some(empty):
+            counts = empty
+                .observed(0.125)
+                .observed(0.25)
+                .observed(0.5)
+                .observed(3.0)
+
+            seconds = histogram("request_seconds", "Time to answer.", [([("route", "/")], counts)])
+
+            assert (
+                page([requests, depth, seconds])
+                == lines_of([
+                    "# HELP http_requests_total Requests answered.",
+                    "# TYPE http_requests_total counter",
+                    "http_requests_total{method=\"GET\",code=\"200\"} 3",
+                    "http_requests_total{method=\"POST\",code=\"500\"} 1",
+                    "# HELP queue_depth Jobs waiting.",
+                    "# TYPE queue_depth gauge",
+                    "queue_depth 2.5",
+                    "# HELP request_seconds Time to answer.",
+                    "# TYPE request_seconds histogram",
+                    "request_seconds_bucket{route=\"/\",le=\"0.25\"} 2",
+                    "request_seconds_bucket{route=\"/\",le=\"1\"} 3",
+                    "request_seconds_bucket{route=\"/\",le=\"+Inf\"} 4",
+                    "request_seconds_sum{route=\"/\"} 3.875",
+                    "request_seconds_count{route=\"/\"} 4"
+                ])
+            )
+
+
+pure test "no metrics are an empty page, and a metric with no series has its two comments":
+    assert page([]) == ""
+    assert page([counter("c", "Nothing yet.", [])]) == "# HELP c Nothing yet.\n# TYPE c counter\n"
+
+
+pure test "the content type names version 0.0.4":
+    assert EXPOSITION_CONTENT_TYPE == "text/plain; version=0.0.4; charset=utf-8"
+
+
+pure test "a metric name is letters, digits, _ and :, not starting with a digit":
+    for name in ["a", "_a", ":a", "Az09_:", "__a"]:
+        assert refusal(counter(name, "h", [])) == "accepted"
+
+    for name in ["", "9a", "a-b", "a b", "a.b", "é", "aé", "a€b", "a\n"]:
+        expected = "\"${name}\" is not a metric name: use ASCII letters, digits, _ and :, not starting with a digit"
+
+        assert refusal(counter(name, "h", [])) == expected
+        assert refusal(gauge(name, "h", [])) == expected
+        assert refusal(histogram(name, "h", [])) == expected
+
+
+pure test "a label name is letters, digits and _, not starting with a digit or __":
+    for name in ["a", "_a", "Az09_", "a__b"]:
+        series: List[Series] = [{ labels = [(name, "v")], value = 1.0 }]
+
+        assert refusal(counter("c", "h", series)) == "accepted"
+
+    for name in ["", "9a", "a:b", "a-b", "é", "aé", "__a", "__name__"]:
+        complaint = ": \"${name}\" is not a label name: use ASCII letters, digits and _, not starting with a digit or with __"
+
+        series: List[Series] = [{ labels = [(name, "v")], value = 1.0 }]
+
+        assert refusal(counter("c", "h", series)) == "metric c" + complaint
+        assert refusal(gauge("g", "h", series)) == "metric g" + complaint
+
+        match to_histogram([1.0]):
+            None:
+                assert False, "one bound is a histogram"
+            Some(empty):
+                assert (
+                    refusal(histogram("s", "h", [([(name, "v")], empty)]))
+                    == "metric s" + complaint
+                )
+
+
+pure test "a label name is checked in every series":
+    series: List[Series] = [
+        { labels = [("a", "v")], value = 1.0 },
+        { labels = [("9a", "v")], value = 2.0 }
+    ]
+
+    assert (
+        refusal(counter("c", "h", series))
+        == "metric c: \"9a\" is not a label name: use ASCII letters, digits and _, not starting with a digit or with __"
+    )
+
+
+pure test "a series names each label once":
+    series: List[Series] = [{ labels = [("a", "1"), ("b", "2"), ("a", "3")], value = 1.0 }]
+
+    assert (
+        refusal(gauge("g", "h", series))
+        == "metric g: a series has the label a twice: give each label once"
+    )
+
+
+pure test "a counter is finite and not negative":
+    for (value, written) in [
+        (-1.0, "-1"),
+        (infinity(), "inf"),
+        (-infinity(), "-inf"),
+        (not_a_number(), "nan")
+    ]:
+        assert (
+            refusal(counter("c", "h", [{ labels = [], value = value }]))
+            == "counter c has the value ${written}: a counter is finite and not negative; use a gauge for a number that can fall"
+        )
+
+    assert refusal(counter("c", "h", [{ labels = [], value = 0.0 }])) == "accepted"
+
+
+pure test "two series of one metric may not have one label set, in any order":
+    assert (
+        refusal(
+            counter("c", "h", [
+                { labels = [("b", "2"), ("a", "1")], value = 1.0 },
+                { labels = [("z", "0")], value = 1.0 },
+                { labels = [("a", "1"), ("b", "2")], value = 2.0 }
+            ])
+        )
+        == "metric c has two series labelled {a=\"1\",b=\"2\"}: join them into one or add a label that tells them apart"
+    )
+
+    assert (
+        refusal(gauge("g", "h", [{ labels = [], value = 1.0 }, { labels = [], value = 2.0 }]))
+        == "metric g has two series labelled {}: join them into one or add a label that tells them apart"
+    )
+
+    match to_histogram([1.0]):
+        None:
+            assert False, "one bound is a histogram"
+        Some(empty):
+            assert (
+                refusal(histogram("s", "h", [([("a", "1")], empty), ([("a", "1")], empty)]))
+                == "metric s has two series labelled {a=\"1\"}: join them into one or add a label that tells them apart"
+            )
+
+
+-- Prometheus reads a label with an empty value as no label.
+pure test "a label with an empty value does not tell two series apart":
+    series: List[Series] = [{ labels = [("a", "")], value = 1.0 }, { labels = [], value = 2.0 }]
+
+    assert (
+        refusal(gauge("g", "h", series))
+        == "metric g has two series labelled {}: join them into one or add a label that tells them apart"
+    )
+
+
+pure test "a value that spells out other labels is still its own series":
+    series: List[Series] = [
+        { labels = [("a", "1\",b=\"2")], value = 1.0 },
+        { labels = [("a", "1"), ("b", "2")], value = 2.0 }
+    ]
+
+    assert refusal(gauge("g", "h", series)) == "accepted"
+
+
+pure test "two metrics may not write one name":
+    taken = "two metrics would write the name "
+    advice = ": give each metric its own, and none a histogram's name with _bucket, _sum or _count added"
+
+    assert page([counter("a", "h", []), gauge("a", "h", [])]) == "refused: ${taken}a${advice}"
+
+    for suffix in ["_bucket", "_sum", "_count"]:
+        expected = "refused: ${taken}s${suffix}${advice}"
+
+        assert page([histogram("s", "h", []), gauge("s${suffix}", "h", [])]) == expected
+        assert page([gauge("s${suffix}", "h", []), histogram("s", "h", [])]) == expected
+        assert page([histogram("s", "h", []), histogram("s${suffix}", "h", [])]) == expected
+
+    -- Only a histogram has the generated names.
+    assert page([counter("s", "h", []), gauge("s_sum", "h", [])]).starts_with("# HELP s h\n")
+
+
+pure test "a histogram series may not use the label le":
+    match to_histogram([1.0]):
+        None:
+            assert False, "one bound is a histogram"
+        Some(empty):
+            assert (
+                refusal(histogram("s", "h", [([("le", "1")], empty)]))
+                == "histogram s: a series has the label le, which its buckets use: rename the label"
+            )
+
+    assert refusal(gauge("g", "h", [{ labels = [("le", "1")], value = 1.0 }])) == "accepted"
+
+
+pure test "help text escapes backslashes and line ends, and nothing else":
+    assert (
+        page([counter("c", "a \\ b\nc \"d\"", [])])
+        == "# HELP c a \\\\ b\\nc \"d\"\n# TYPE c counter\n"
+    )
+
+
+pure test "help may not start or end with a space or a tab":
+    for help in [" h", "h ", "\th", "h\t", " "]:
+        expected = "metric m: the help starts or ends with a space or a tab, which a scraper may drop: trim it"
+
+        assert refusal(counter("m", help, [])) == expected
+        assert refusal(gauge("m", help, [])) == expected
+        assert refusal(histogram("m", help, [])) == expected
+
+    assert page([counter("c", "a  b\tc", [])]) == "# HELP c a  b\tc\n# TYPE c counter\n"
+    assert refusal(counter("c", "", [])) == "accepted"
+
+
+pure test "label values escape backslashes, quotes and line ends":
+    series: List[Series] = [{ labels = [("a", "x\\y \"z\"\nw\\n"), ("b", "é {,}")], value = 1.0 }]
+
+    assert (
+        page([gauge("g", "h", series)])
+        == lines_of([
+            "# HELP g h",
+            "# TYPE g gauge",
+            "g{a=\"x\\\\y \\\"z\\\"\\nw\\\\n\",b=\"é {,}\"} 1"
+        ])
+    )
+
+
+pure test "a histogram's bounds are finite, strictly rising and not empty":
+    for bounds in [[1.0], [-2.0, 0.0, 0.5]]:
+        assert to_histogram(bounds).is_some()
+
+    rejected: List[List[Float]] = [
+        [],
+        [1.0, 1.0],
+        [2.0, 1.0],
+        [0.0, 2.0, 1.0],
+        [1.0, infinity()],
+        [-infinity(), 1.0],
+        [not_a_number()],
+        [1.0, not_a_number()]
+    ]
+
+    for bounds in rejected:
+        assert to_histogram(bounds).is_none()
+
+
+pure test "a histogram with no observations counts nothing":
+    assert (
+        page([histogram("s", "h", filled([1.0], []))])
+        == lines_of([
+            "# HELP s h",
+            "# TYPE s histogram",
+            "s_bucket{le=\"1\"} 0",
+            "s_bucket{le=\"+Inf\"} 0",
+            "s_sum 0",
+            "s_count 0"
+        ])
+    )
+
+
+-- As Prometheus's clients count them: NaN is under no bound and makes the sum NaN.
+pure test "an observed NaN is counted in +Inf only and makes the sum NaN":
+    assert (
+        page([histogram("s", "h", filled([1.0], [0.5, not_a_number(), 0.5]))])
+        == lines_of([
+            "# HELP s h",
+            "# TYPE s histogram",
+            "s_bucket{le=\"1\"} 2",
+            "s_bucket{le=\"+Inf\"} 3",
+            "s_sum NaN",
+            "s_count 3"
+        ])
+    )
+
+
+pure test "observed infinities are counted and summed":
+    assert page([histogram("s", "h", filled([1.0], [infinity()]))]).ends_with(
+        "s_bucket{le=\"1\"} 0\ns_bucket{le=\"+Inf\"} 1\ns_sum +Inf\ns_count 1\n"
+    )
+
+    assert page([histogram("s", "h", filled([1.0], [-infinity()]))]).ends_with(
+        "s_bucket{le=\"1\"} 1\ns_bucket{le=\"+Inf\"} 1\ns_sum -Inf\ns_count 1\n"
+    )
+
+
+pure test "whole numbers up to 2^53 have no fraction or exponent":
+    assert (
+        gauge_samples([0.0, 1.0, -3.0, 1000000.0, 9007199254740992.0, -9007199254740992.0])
+        == ["g 0", "g 1", "g -3", "g 1000000", "g 9007199254740992", "g -9007199254740992"]
+    )
+
+    assert page([counter("c", "h", [{ labels = [], value = 9007199254740992.0 }])]).ends_with(
+        "\nc 9007199254740992\n"
+    )
+
+
+pure test "other numbers are written so that they read back the same":
+    assert (
+        gauge_samples([0.1, 0.30000000000000004, -0.0, 1.0e-7, 18014398509481984.0, 1.0e300])
+        == ["g 0.1", "g 0.30000000000000004", "g -0", "g 1e-07", "g 18014398509481984", "g 1e+300"]
+    )
+
+
+pure test "a gauge writes NaN and the infinities as Prometheus spells them":
+    assert gauge_samples([not_a_number(), infinity(), -infinity()]) == ["g NaN", "g +Inf", "g -Inf"]

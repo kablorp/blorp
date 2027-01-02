@@ -1,0 +1,463 @@
+---
+The Prometheus text exposition format, version 0.0.4: `counter`, `gauge` and `histogram`
+check a metric, and `to_exposition` writes the page a scraper reads. The program keeps
+its own numbers, in a `service` for instance, and builds the metrics for each page.
+
+Nothing is repaired or left out: what a scraper would refuse is a `MetricError`.
+
+Not here: a route that serves the page, a registry, OpenMetrics, summaries, timestamps
+and exemplars.
+
+Import it as `metrics: counter, gauge, histogram, to_histogram, observed, to_exposition, Series`;
+`Histogram`, `Metric`, `MetricError` and `EXPOSITION_CONTENT_TYPE` are there to name.
+---
+import:
+    _base:
+        Int,
+        Float,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    float64: Float methods, is_finite
+    list: List methods
+    string: String methods
+
+
+---
+One value of a counter or gauge, told apart from the metric's others by its labels,
+each a name and a value.
+---
+record Series {
+    labels: List[(String, String)],
+    value: Float
+}
+
+
+---
+A checked metric and its lines of the page.
+---
+union Metric:
+    -- The names its lines use, and the lines.
+    private Written(List[String], String)
+
+
+private record Bucket {
+    upper_bound: Float,
+    -- The observations at or under the bound, so a bucket counts those below it too.
+    count: Int
+}
+
+
+---
+One histogram series so far: the count at or under each bound, the count of all, the sum.
+---
+union Histogram:
+    private Observations(List[Bucket], Int, Float)
+
+
+---
+Why a metric or a page was refused. The first `String` of each is a metric's name.
+
+A metric name matches `[a-zA-Z_:][a-zA-Z0-9_:]*` and a label name `[a-zA-Z_][a-zA-Z0-9_]*`.
+A label name that starts with `__` is refused, and so is `le` on a histogram.
+---
+union MetricError:
+    InvalidMetricName(String)
+    -- Help that starts or ends with a space or a tab.
+    UntrimmedHelp(String)
+    -- The metric and the label name.
+    InvalidLabelName(String, String)
+    -- The metric and the label.
+    RepeatedLabel(String, String)
+    ReservedLeLabel(String)
+    InvalidCounterValue(String, Float)
+    -- The labels of both, in name order and without braces. A label with an empty value
+    -- is left out, as Prometheus reads it.
+    RepeatedSeries(String, String)
+    -- A name two metrics would write, a histogram's `_bucket`, `_sum` and `_count` included.
+    RepeatedName(String)
+
+
+implements Stringable for MetricError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidMetricName(name):
+                "\"${name}\" is not a metric name: use ASCII letters, digits, _ and :, not starting with a digit"
+            UntrimmedHelp(metric):
+                "metric ${metric}: the help starts or ends with a space or a tab, which a scraper may drop: trim it"
+            InvalidLabelName(metric, name):
+                "metric ${metric}: \"${name}\" is not a label name: use ASCII letters, digits and _, not starting with a digit or with __"
+            RepeatedLabel(metric, label):
+                "metric ${metric}: a series has the label ${label} twice: give each label once"
+            ReservedLeLabel(metric):
+                "histogram ${metric}: a series has the label le, which its buckets use: rename the label"
+            InvalidCounterValue(metric, number):
+                "counter ${metric} has the value ${number}: a counter is finite and not negative; use a gauge for a number that can fall"
+            RepeatedSeries(metric, labels):
+                "metric ${metric} has two series labelled {${labels}}: join them into one or add a label that tells them apart"
+            RepeatedName(name):
+                "two metrics would write the name ${name}: give each metric its own, and none a histogram's name with _bucket, _sum or _count added"
+
+
+---
+The `content-type` of the page `to_exposition` writes.
+---
+EXPOSITION_CONTENT_TYPE: String = "text/plain; version=0.0.4; charset=utf-8"
+
+
+private DIGITS: String = "0123456789"
+private LABEL_NAME_START: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+private METRIC_NAME_START: String = "${LABEL_NAME_START}:"
+
+private RESERVED_LABEL_PREFIX: String = "__"
+private BUCKET_LABEL: String = "le"
+
+-- What a histogram adds to its name for the names of its samples.
+private BUCKET: String = "_bucket"
+private SUM: String = "_sum"
+private COUNT: String = "_count"
+
+-- 2^53: every whole number up to it is a Float, so its digits are the value.
+private EXACT_WHOLE_LIMIT: Float = 9007199254740992.0
+
+
+-- Whether `name` starts with a character of `start` and goes on with those or digits.
+private pure func is_name(name: String, start: String) -> Bool:
+    rest = start + DIGITS
+
+    -- A multi-byte character is never legal, and slicing is only linear without one.
+    var valid = (name != "")
+        .and(name.is_ascii())
+        .and(start.contains(name.slice(0, 1)))
+
+    for index in 1..name.length():
+        if valid.not():
+            break
+
+        valid = rest.contains(name.slice(index, index + 1))
+
+    valid
+
+
+private pure func is_refused_label_name(name: String) -> Bool:
+    is_name(name, LABEL_NAME_START)
+        .not()
+        .or(name.starts_with(RESERVED_LABEL_PREFIX))
+
+
+private pure func is_untrimmed(help: String) -> Bool:
+    [" ", "\t"].any_match(pure func(blank: String) -> Bool:
+        help
+            .starts_with(blank)
+            .or(help.ends_with(blank))
+    )
+
+
+private pure func first_repeated(texts: List[String]) -> Option[String]:
+    sorted = texts.sort()
+    var repeated: Option[String] = None
+
+    for (left, right) in sorted.zip(sorted.drop(1)):
+        if left == right:
+            repeated = Some(left)
+            break
+
+    repeated
+
+
+-- Help text escapes these two; a label value escapes `"` as well. The backslash goes
+-- first, or it would escape the others' backslashes.
+private pure func escaped(text: String) -> String:
+    text
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+
+
+private pure func label_pair(label: (String, String)) -> String:
+    (name, value) = label
+
+    quoted = value
+        .escaped()
+        .replace("\"", "\\\"")
+
+    "${name}=\"${quoted}\""
+
+
+private pure func label_text(labels: List[(String, String)]) -> String:
+    labels
+        .map(label_pair)
+        .join(",")
+
+
+private pure func label_name(label: (String, String)) -> String:
+    (name, _) = label
+
+    name
+
+
+private pure func has_value(label: (String, String)) -> Bool:
+    (_, value) = label
+
+    value != ""
+
+
+-- The same text for two series Prometheus takes for one: names in order, and no label
+-- whose value is empty. Values are escaped, so no two label sets share a text.
+private pure func identity_text(labels: List[(String, String)]) -> String:
+    labels
+        .filter(has_value)
+        .sort_by(label_name)
+        .label_text()
+
+
+private pure func label_fault(
+    metric: String,
+    labels: List[(String, String)]
+) -> Option[MetricError]:
+    names = labels.map(label_name)
+
+    match names.find(is_refused_label_name):
+        Some(name):
+            Some(InvalidLabelName(metric, name))
+        None:
+            match first_repeated(names):
+                Some(name): Some(RepeatedLabel(metric, name))
+                None: None
+
+
+-- The label text of each series of `metric`, once its name, help and labels pass.
+private pure func checked_labels(
+    metric: String,
+    help: String,
+    label_sets: List[List[(String, String)]]
+) -> Result[List[String], MetricError]:
+    var fault: Option[MetricError] = None
+
+    if is_name(metric, METRIC_NAME_START).not():
+        fault = Some(InvalidMetricName(metric))
+    else if is_untrimmed(help):
+        fault = Some(UntrimmedHelp(metric))
+
+    for labels in label_sets:
+        if fault.is_some():
+            break
+
+        fault = label_fault(metric, labels)
+
+    match fault:
+        Some(first):
+            Err(first)
+        None:
+            match first_repeated(label_sets.map(identity_text)):
+                Some(labels): Err(RepeatedSeries(metric, labels))
+                None: Ok(label_sets.map(label_text))
+
+
+-- A number as Go's `ParseFloat`, which Prometheus uses, reads it back.
+private pure func number_text(value: Float) -> String:
+    -- `to_string` would write the whole number 1000000.0 as 1e+06. Zeros are left to it:
+    -- an `Int` has no -0.
+    exact_whole = (value != 0.0)
+        .and(value.abs() <= EXACT_WHOLE_LIMIT)
+        .and(value.floor_float() == value)
+
+    if value.is_nan():
+        "NaN"
+    else if exact_whole:
+        "${value.truncate()}"
+    else if value.is_finite():
+        -- The shortest of `%g`'s forms that reads back the same.
+        value.to_string()
+    else if value > 0.0:
+        "+Inf"
+    else:
+        "-Inf"
+
+
+private pure func sample(name: String, labels: String, value: String) -> String:
+    if labels == "":
+        "${name} ${value}\n"
+    else:
+        "${name}{${labels}} ${value}\n"
+
+
+private pure func comments(name: String, help: String, kind: String) -> String:
+    "# HELP ${name} ${help.escaped()}\n# TYPE ${name} ${kind}\n"
+
+
+-- What a counter and a gauge share: the checks of names and labels, and the lines.
+private pure func single_valued(
+    name: String,
+    help: String,
+    kind: String,
+    series: List[Series]
+) -> Result[Metric, MetricError]:
+    labels ?= checked_labels(name, help, series.map(labels_of))
+
+    var lines = [comments(name, help, kind)]
+
+    for (one, text) in series.zip(labels):
+        lines = lines.append(sample(name, text, number_text(one.value)))
+
+    Ok(Written([name], lines.join("")))
+
+
+private pure func labels_of(one: Series) -> List[(String, String)]:
+    one.labels
+
+
+private pure func is_no_count(one: Series) -> Bool:
+    one.value
+        .is_finite()
+        .not()
+        .or(one.value < 0.0)
+
+
+---
+A counter, a number that only rises, with its series in the order to write them. Every
+value is finite and not negative.
+---
+pure func counter(name: String, help: String, series: List[Series]) -> Result[Metric, MetricError]:
+    metric ?= single_valued(name, help, "counter", series)
+
+    match series.find(is_no_count):
+        Some(one): Err(InvalidCounterValue(name, one.value))
+        None: Ok(metric)
+
+
+---
+A gauge, a number that rises and falls, with its series in the order to write them. Any
+`Float` is a value.
+---
+pure func gauge(name: String, help: String, series: List[Series]) -> Result[Metric, MetricError]:
+    single_valued(name, help, "gauge", series)
+
+
+private pure func is_rising(pair: (Float, Float)) -> Bool:
+    (lower, higher) = pair
+
+    lower < higher
+
+
+private pure func empty_bucket(bound: Float) -> Bucket:
+    { upper_bound = bound, count = 0 }
+
+
+---
+A histogram with no observations, with a bucket for each bound and one above them all.
+None unless the bounds are finite, strictly rising and not empty.
+---
+pure func to_histogram(upper_bounds: List[Float]) -> Option[Histogram]:
+    rising = upper_bounds
+        .zip(upper_bounds.drop(1))
+        .all_match(is_rising)
+
+    valid = upper_bounds
+        .is_empty()
+        .not()
+        .and(upper_bounds.all_match(is_finite))
+        .and(rising)
+
+    if valid:
+        Some(Observations(upper_bounds.map(empty_bucket), 0, 0.0))
+    else:
+        None
+
+
+---
+`histogram` with one more observation. A NaN is not dropped: as Prometheus's clients
+count it, it is under no bound, adds to the count and makes the sum NaN for good.
+---
+pure func observed(counts: Histogram, value: Float) -> Histogram:
+    match counts:
+        Observations(buckets, count, sum):
+            counted = buckets.map(pure func(bucket: Bucket) -> Bucket:
+                if value <= bucket.upper_bound:
+                    { bucket | count = bucket.count + 1 }
+                else:
+                    bucket
+            )
+
+            Observations(counted, count + 1, sum + value)
+
+
+private pure func histogram_lines(name: String, labels: String, counts: Histogram) -> String:
+    match counts:
+        Observations(buckets, count, sum):
+            before_bound = if labels == "":
+                ""
+            else:
+                "${labels},"
+
+            var lines: List[String] = []
+
+            for bucket in buckets:
+                bound = "${before_bound}${BUCKET_LABEL}=\"${number_text(bucket.upper_bound)}\""
+
+                lines = lines.append(sample(name + BUCKET, bound, "${bucket.count}"))
+
+            lines
+                .append(
+                    sample(name + BUCKET, "${before_bound}${BUCKET_LABEL}=\"+Inf\"", "${count}")
+                )
+                .append(sample(name + SUM, labels, number_text(sum)))
+                .append(sample(name + COUNT, labels, "${count}"))
+                .join("")
+
+
+private pure func series_labels(one: (List[(String, String)], Histogram)) -> List[(String, String)]:
+    (labels, _) = one
+
+    labels
+
+
+private pure func uses_bucket_label(labels: List[(String, String)]) -> Bool:
+    labels
+        .map(label_name)
+        .contains(BUCKET_LABEL)
+
+
+---
+A histogram, with each series in the order to write it: its labels and observations, as
+in `[([("route", "/")], durations)]`.
+---
+pure func histogram(
+    name: String,
+    help: String,
+    series: List[(List[(String, String)], Histogram)]
+) -> Result[Metric, MetricError]:
+    label_sets = series.map(series_labels)
+    labels ?= checked_labels(name, help, label_sets)
+
+    if label_sets.any_match(uses_bucket_label):
+        Err(ReservedLeLabel(name))
+    else:
+        var lines = [comments(name, help, "histogram")]
+
+        for (one, text) in series.zip(labels):
+            (_, counts) = one
+            lines = lines.append(histogram_lines(name, text, counts))
+
+        Ok(Written([name, name + BUCKET, name + SUM, name + COUNT], lines.join("")))
+
+
+---
+The page for a scraper: each metric's `# HELP` and `# TYPE` lines and samples, in the
+order given. Every line ends with a newline, and no metrics are an empty page.
+---
+pure func to_exposition(metrics: List[Metric]) -> Result[String, MetricError]:
+    var names: List[String] = []
+    var pages: List[String] = []
+
+    for metric in metrics:
+        match metric:
+            Written(used, lines):
+                names = names.concat(used)
+                pages = pages.append(lines)
+
+    match first_repeated(names):
+        Some(name): Err(RepeatedName(name))
+        None: Ok(pages.join(""))
