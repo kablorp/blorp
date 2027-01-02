@@ -14,8 +14,9 @@ what the commands share (the front end, the analysis and code-generation
 phases, and command-line reporting). Programs compile
 against [`standard_library/`](standard_library/), indexed in
 [`standard_library/README.md`](standard_library/README.md) (with API contracts
-in source docstrings, viewable via `blorp doc <module>`) and whose unit tests
-live beside their modules as `*.test.brp` files. Remaining compiler, e2e and
+in source docstrings, viewable via `blorp doc <module>`) and whose pure unit tests
+live beside their modules as `*.test.brp` files (OS-touching standard library tests
+live in `test/test_system/`). Remaining compiler, e2e and
 tooling tests are in [`test/`](test/), and [`grammar.ebnf`](grammar.ebnf) is
 the formal grammar. [`Makefile`](Makefile) builds the compiler and runs the
 tests.

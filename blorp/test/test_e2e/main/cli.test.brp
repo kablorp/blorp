@@ -1,0 +1,5471 @@
+-- The `blorp` command, run as a user runs it: exact stdout, stderr and status
+-- for compile, format, lsp, help and bad usage, on files in the work directory.
+import:
+    bool: and
+    bytes: Bytes, String methods, from_list
+    files/write: WriteError, write_bytes
+    hex: from_hex
+    json: Json(Text, Object), parse, render
+    list: repeat
+    path: Path, to_path
+    process: Captured, FindProgramError, command, find_program
+    testing: TestFailure
+    ../../../src/common/cli/usage: EXIT_INTERNAL, EXIT_PATH, EXIT_REJECTED, EXIT_USAGE
+    ../../../src/common/utils/results: translated_list
+    ../../../src/doc/doc_command: DOC_HELP
+    ../../../src/lsp/protocol: file_uri
+    ../../../src/lsp/server: EXIT_ABANDONED
+    ../../../src/run/run_command: RUN_HELP
+    ../../../src/test/test_command: TEST_HELP
+    ../../driver/e2e: E2eContext, check_in_context
+    ../../driver/file_access: read_file, write_file, kind_of, make_directories
+    ../../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        LIBRARY_ROOT,
+        build_c_side,
+        isolated,
+        run_expecting,
+        stack_probe_arguments
+    ../../support/text_search: occurrences
+
+
+private FORMATTED: String = "func main() -> Int:\n    x = 1\n    x + 1\n"
+-- Its third line is the first that differs from FORMATTED.
+private UNFORMATTED: String = "func main() -> Int:\n    x = 1\n    x+1\n"
+private UNPARSABLE: String = "func main( -> Int:\n    0\n"
+
+
+private UNPARSABLE_DIAGNOSTIC: String = ":1:12: error: expected a parameter name or ')'\nhelp: use an ASCII identifier starting with a letter; keywords and lone '_' are reserved\n"
+
+
+private FIRST_TEST: String = "pure test \"first\":\n    assert True\n"
+
+
+private SECOND_TEST: String = "pure test \"second\":\n    assert True\n"
+
+
+private OVERVIEW: String =
+    |blorp compiles, runs and tests Blorp programs and formats Blorp source.
+    |
+    |usage: blorp COMMAND [ARGUMENT ...]
+    |
+    |commands:
+    |  compile  write the C for a program
+    |  run      compile a program, link it and run it
+    |  test     find test files and run their tests
+    |  dep      check, hash, pack, install and vendor package dependencies
+    |  format   put source files in the canonical layout
+    |  doc      show the documentation of the library or your code
+    |  lsp      serve the Language Server Protocol to an editor
+    |  version  print the version of blorp
+    |  help     show this overview, or the help of one command
+    |
+    |run blorp help COMMAND for the options of a command
+    |
+    |exit status: 0 success; 1 the code needs fixing; 2 bad usage;
+    |3 a path could not be read or written; 4 a fault in blorp (report it)
+
+
+private FORMAT_HELP: String =
+    |usage: blorp format [--check] [--exclude PATH]... [PATH ...]
+    |
+    |Puts .brp files in the canonical layout. Each PATH is a .brp file or a
+    |directory, which is searched recursively; with no PATH it formats the current
+    |directory. While searching, names that begin with a dot and symbolic links
+    |are skipped; a PATH written on the command line is always used. A file that
+    |does not parse is reported and left as it is, and the command exits with
+    |status 1.
+    |
+    |options:
+    |  --check         change nothing; list each file that would be reformatted
+    |  --exclude PATH  skip a file, or a directory and everything below it;
+    |                  repeat it for several paths
+    |  -h, --help      show this help
+
+
+private COMPILE_HELP: String =
+    |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--timings] [--library-root DIRECTORY]
+    |       blorp compile --program NAME [-o OUTPUT.c] [--release] [--timings] [--library-root DIRECTORY]
+    |       blorp compile --test-suite FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c [--release] [--timings] [--library-root DIRECTORY]
+    |       blorp compile --test-target NAME FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c [--release] [--timings] [--library-root DIRECTORY]
+    |
+    |Writes the C for INPUT.brp (or `[programs.NAME]` from blorp.toml) and the
+    |modules it imports. Without -o the C goes to the input's name (or NAME) with
+    |.c, in the current directory: blorp compile src/main.brp writes ./main.c.
+    |Link manually with -lm -lpthread (plus -framework AudioToolbox on macOS or
+    |-ldl on older Linux when using audio, and -framework Security -framework
+    |CoreFoundation on macOS when using certificates; blorp run passes
+    |platform link flags automatically).
+    |
+    |options:
+    |  --program NAME            compile `[programs.NAME]` declared in blorp.toml
+    |  -o OUTPUT.c               where to write the C (required with --test-suite and
+    |                            --test-target)
+    |  --release                 elide debug.log calls
+    |  --timings                 print how long loading and each phase took
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --test-suite              compile the listed test files into one program
+    |  --test-target NAME        the same, under `[tests.NAME]` in blorp.toml: its
+    |                            restrict_to and its dependencies
+    |  -h, --help                show this help
+
+
+private LSP_HELP: String =
+    |usage: blorp lsp
+    |
+    |Serves the Language Server Protocol on standard input and output, for an
+    |editor to start. Each open .brp file is the root of its own program: the
+    |file, the modules it imports, and the standard library.
+    |
+    |options:
+    |  -h, --help  show this help
+
+
+private HELP_HELP: String =
+    |usage: blorp help [COMMAND]
+    |
+    |Shows the overview of blorp, or the options of one command.
+
+
+private VERSION_HELP: String =
+    |usage: blorp version
+    |
+    |Prints the version of blorp on one line. A released blorp adds the date and
+    |the first 8 characters of the commit it was built from, as in
+    |0.0.1.dev-20261229-2d426fb0.
+
+
+private PRINTS_AND_EXITS_THREE: String = "func main() -> Int:\n    allow Console:\n        print(\"hello\")\n    3\n"
+
+
+-- The program's own words are everything after argv[0], which is a temporary path.
+private PRINTS_ITS_ARGUMENTS: String = "func main(arguments: List[String]) -> Int:\n    allow Console:\n        print(arguments.drop(1).join(\"|\"))\n    0\n"
+
+
+private READS_A_LINE: String = "import:\n    bytes: to_text\n    console/read_line: read_line\n\nfunc main() -> Int:\n    allow Console:\n        match read_line():\n            Ok(Some(line)):\n                text = line.to_text().get_or(\"?\")\n                print(\"read \" + text)\n                0\n            _:\n                1\n"
+
+
+private SIGNALS: String = "import:\n    path: to_path\n    process: capture, command\n\nfunc main() -> Int:\n    allow Process:\n        match \"/bin/sh\".to_path():\n            Ok(sh):\n                match capture(command(sh, [\"-c\", \"kill -9 $PPID\"])):\n                    _: 0\n            Err(_):\n                0\n"
+
+
+private pure func expect(
+    actual: String,
+    expected: String,
+    description: String
+) -> Result[Void, String]:
+    if actual.equals(expected):
+        Ok(void)
+    else:
+        Err("${description}: expected [${expected}], got [${actual}]")
+
+
+-- Runs the command with `arguments`, requiring `status`, and returns what it
+-- printed. The child runs without the leak check, so its stderr is only what
+-- a user sees.
+private func run(
+    compiler: String,
+    arguments: List[String],
+    name: String,
+    status: Int
+) -> Result[Captured, String]:
+    invocation ?= isolated(compiler, arguments)
+    run_expecting(name, invocation, COMPILATION_TIMEOUT_MS, status)
+
+
+private pure func expect_output(
+    output: Captured,
+    stdout: String,
+    stderr: String
+) -> Result[Void, String]:
+    _ ?= expect(output.stdout, stdout, "stdout")
+    expect(output.stderr, stderr, "stderr")
+
+
+private func written(path: String, contents: String) -> Result[Void, String]:
+    write_file(path, contents)
+
+
+private func contents_are(path: String, contents: String) -> Result[Void, String]:
+    now ?= read_file(path)
+    expect(now, contents, "${path} afterwards")
+
+
+private pure func has_text(haystack: String, needle: String) -> Bool:
+    var position = 0
+    var found: Bool = False
+
+    while position + needle.byte_length() <= haystack.byte_length():
+        if haystack.byte_slice(position, position + needle.byte_length()) == Some(needle):
+            found = True
+            break
+
+        position = position + 1
+
+    found
+
+
+-- A system tool found on PATH, such as ln or cp, for what no fs operation does.
+private func tool(name: String, arguments: List[String], label: String) -> Result[Void, String]:
+    program ?= find_program(name).map_err(pure func(error: FindProgramError) -> String:
+        "${name}: ${error}"
+    )
+
+    _ ?= run_expecting(label, command(program, arguments), COMPILATION_TIMEOUT_MS, 0)
+
+    Ok(void)
+
+
+-- A symbolic link, which no fs operation can make.
+private func linked(target: String, link: String, label: String) -> Result[Void, String]:
+    tool("ln", ["-s", target, link], label)
+
+
+-- Every file is unformatted, so a walk's visits are visible. In walk order:
+--   a.brp  dir.brp/e.brp  sub/b.brp  subway/x.brp
+-- and the rest are never visited: .hidden/c.brp is hidden, link.brp and linkdir
+-- are symbolic links, and sub/note.txt is not a source file.
+private func build_tree(root: String) -> Result[Void, String]:
+    _ ?= make_directories("${root}/dir.brp")
+    _ ?= make_directories("${root}/sub")
+    _ ?= make_directories("${root}/subway")
+    _ ?= make_directories("${root}/.hidden")
+    _ ?= written("${root}/a.brp", UNFORMATTED)
+    _ ?= written("${root}/dir.brp/e.brp", UNFORMATTED)
+    _ ?= written("${root}/sub/b.brp", UNFORMATTED)
+    _ ?= written("${root}/sub/note.txt", "not a source\n")
+    _ ?= written("${root}/subway/x.brp", UNFORMATTED)
+    _ ?= written("${root}/.hidden/c.brp", UNFORMATTED)
+    _ ?= linked("a.brp", "${root}/link.brp", root + ".link_file")
+    linked("sub", "${root}/linkdir", root + ".link_directory")
+
+
+-- compile
+
+private func compile_writes_the_c_named_by_o(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_compile"
+    source = prefix + ".brp"
+    _ ?= written(source, FORMATTED)
+
+    output ?= run(
+        context.compiler,
+        ["compile", source, "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix,
+        0
+    )
+
+    _ ?= expect_output(output, "", "")
+    generated ?= read_file(prefix + ".c")
+
+    if generated.length() > 0:
+        Ok(void)
+    else:
+        Err("compile wrote an empty C file")
+
+
+-- What each line of a `--timings` report starts with, in the order the
+-- compiler runs: loading, then the phases, then their sum.
+private TIMED_STEPS: List[String] = [
+    "load",
+    "check",
+    "specialize",
+    "lower",
+    "own",
+    "verify",
+    "evaluate",
+    "emit",
+    "total"
+]
+
+
+-- The step a `--timings` line names; an Err says why the line is not
+-- `STEP MILLISECONDS ms` with a fraction.
+private pure func timed_step(line: String) -> Result[String, String]:
+    match line.split(" "):
+        [step, amount, "ms"]:
+            if amount.contains("."):
+                Ok(step)
+            else:
+                Err("no fraction in [${line}]")
+        _:
+            Err("not a timing line: [${line}]")
+
+
+private func compile_timings_name_each_phase_and_leave_the_c_alone(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_compile_timings"
+    source = prefix + ".brp"
+    _ ?= written(source, FORMATTED)
+
+    plain ?= run(
+        context.compiler,
+        ["compile", source, "--library-root", LIBRARY_ROOT, "-o", prefix + "_plain.c"],
+        prefix + "_plain",
+        0
+    )
+
+    _ ?= expect_output(plain, "", "")
+
+    timed ?= run(
+        context.compiler,
+        ["compile", source, "--timings", "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix,
+        0
+    )
+
+    _ ?= expect(timed.stderr, "", "stderr with --timings")
+
+    steps ?= timed.stdout
+        .lines()
+        .translated_list(timed_step)
+
+    in_order: Result[Void, String] = if steps == TIMED_STEPS:
+        Ok(void)
+    else:
+        Err("the report's steps are not the pipeline's: [${timed.stdout}]")
+
+    _ ?= in_order
+    without ?= read_file(prefix + "_plain.c")
+    contents_are(prefix + ".c", without)
+
+
+-- Loading succeeds and checking fails, so the report stops after `load`.
+private func compile_timings_stop_at_the_phase_that_fails(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_compile_timings_rejected"
+    source = prefix + ".brp"
+    _ ?= written(source, "func main() -> Int:\n    missing\n")
+
+    output ?= run(
+        context.compiler,
+        ["compile", source, "--timings", "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix,
+        EXIT_REJECTED
+    )
+
+    steps ?= output.stdout
+        .lines()
+        .translated_list(timed_step)
+
+    if steps == ["load"]:
+        Ok(void)
+    else:
+        Err("expected only load before the rejection: [${output.stdout}]")
+
+
+private func compile_names_a_missing_input_as_a_path_problem(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_compile_missing"
+
+    output ?= run(
+        context.compiler,
+        ["compile", prefix + ".brp", "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix,
+        EXIT_PATH
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not read module ${prefix}.brp: no such file\nhelp: check the path and provide a readable .brp file\n"
+    )
+
+
+-- A source saved as Latin-1 is not UTF-8. Loading reads each source as a
+-- String, which holds only valid UTF-8, so it refuses the file before the
+-- lexer sees it; the lexer relies on that and does not check again.
+private func compile_refuses_a_source_that_is_not_utf8(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_compile_latin1"
+
+    -- "café" in Latin-1: E9 is a UTF-8 lead byte with no continuation after it.
+    source: Bytes = (
+        "func main() -> Int:\n    -- caf".to_bytes()
+        + from_list([233])
+        + "\n    0\n".to_bytes()
+    )
+
+    source_path: Path ?= "${prefix}.brp"
+        .to_path()
+        .map_err(pure func(error) -> String:
+            "${prefix}.brp: ${error}"
+        )
+
+    _ ?= source_path
+        .write_bytes(source)
+        .map_err(pure func(error: WriteError) -> String:
+            "${source_path}: ${error}"
+        )
+
+    output ?= run(
+        context.compiler,
+        ["compile", prefix + ".brp", "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix,
+        EXIT_PATH
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not read module ${prefix}.brp: contents are not valid UTF-8\nhelp: check the path and provide a readable .brp file\n"
+    )
+
+
+private func compile_test_suite_takes_one_suite_and_then_two(
+    context: E2eContext
+) -> Result[Void, String]:
+    first = "${context.work_directory}/cli_suite_first.test.brp"
+    second = "${context.work_directory}/cli_suite_second.test.brp"
+    _ ?= written(first, FIRST_TEST)
+    _ ?= written(second, SECOND_TEST)
+    one_c = "${context.work_directory}/cli_suite_one.c"
+    two_c = "${context.work_directory}/cli_suite_two.c"
+    prefix = "${context.work_directory}/cli_suite"
+
+    one ?= run(
+        context.compiler,
+        ["compile", "--test-suite", first, "--library-root", LIBRARY_ROOT, "-o", one_c],
+        prefix + "_one",
+        0
+    )
+
+    _ ?= expect_output(one, "", "")
+
+    two ?= run(
+        context.compiler,
+        ["compile", "--test-suite", first, second, "--library-root", LIBRARY_ROOT, "-o", two_c],
+        prefix + "_two",
+        0
+    )
+
+    _ ?= expect_output(two, "", "")
+    one_text ?= read_file(one_c)
+    two_text ?= read_file(two_c)
+
+    -- The generated C labels each function with its module and name.
+    if (
+        one_text
+            .has_text("cli_suite_first.test.<test 0>")
+            .and(two_text.has_text("cli_suite_first.test.<test 0>"))
+            .and(two_text.has_text("cli_suite_second.test.<test 0>"))
+            .and(
+                one_text
+                    .has_text("cli_suite_second.test.<test 0>")
+                    .not()
+            )
+    ):
+        Ok(void)
+    else:
+        Err("the generated C does not hold exactly the listed test files")
+
+
+-- Load owns the rule that each suite is listed once, for foundation inputs too.
+private func compile_test_suite_names_a_suite_listed_twice(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_suite_twice"
+    suite_file = prefix + ".test.brp"
+    _ ?= written(suite_file, FIRST_TEST)
+
+    output ?= run(
+        context.compiler,
+        [
+            "compile",
+            "--test-suite",
+            suite_file,
+            suite_file,
+            "--library-root",
+            LIBRARY_ROOT,
+            "-o",
+            prefix + ".c"
+        ],
+        prefix,
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: test file ${suite_file} is already part of this compilation\nhelp: list each test file once; foundation inputs come from the standard library\n"
+    )
+
+
+-- The embedded library is the one on disk: the C is the same bytes.
+private func compile_without_a_library_root_uses_the_embedded_library(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_embedded"
+    source = prefix + ".brp"
+    _ ?= written(source, FORMATTED)
+
+    embedded ?= run(
+        context.compiler,
+        ["compile", source, "-o", prefix + "_embedded.c"],
+        prefix + "_embedded",
+        0
+    )
+
+    _ ?= expect_output(embedded, "", "")
+
+    on_disk ?= run(
+        context.compiler,
+        ["compile", source, "--library-root", LIBRARY_ROOT, "-o", prefix + "_disk.c"],
+        prefix + "_disk",
+        0
+    )
+
+    _ ?= expect_output(on_disk, "", "")
+    embedded_c ?= read_file(prefix + "_embedded.c")
+    disk_c ?= read_file(prefix + "_disk.c")
+
+    if embedded_c.length() > 0:
+        expect(embedded_c, disk_c, "C without --library-root")
+    else:
+        Err("compile wrote an empty C file")
+
+
+-- A copy of the library with an unparsable list.brp: --library-root reads the
+-- copy and fails there, while the embedded library, untouched, compiles.
+private func a_library_root_wins_over_the_embedded_library(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_override"
+    copy = prefix + "_library"
+    _ ?= tool("cp", ["-R", LIBRARY_ROOT, copy], prefix + "_copy")
+    original ?= read_file("${copy}/list.brp")
+    _ ?= written("${copy}/list.brp", original + "\nfunc broken( -> Int:\n")
+    source = prefix + ".brp"
+    _ ?= written(source, FORMATTED)
+
+    overridden ?= run(
+        context.compiler,
+        ["compile", source, "--library-root", copy, "-o", prefix + "_copy.c"],
+        prefix + "_copy_run",
+        EXIT_REJECTED
+    )
+
+    _: Void ?= if overridden.stderr.has_text("${copy}/list.brp:"):
+        Ok(void)
+    else:
+        Err("the changed copy was not read; stderr: ${overridden.stderr}")
+
+    embedded ?= run(
+        context.compiler,
+        ["compile", source, "-o", prefix + "_embedded.c"],
+        prefix + "_embedded",
+        0
+    )
+
+    expect_output(embedded, "", "")
+
+
+-- doc
+
+private DOCUMENTED_MODULE: String = "---\nPrices orders.\n---\n\n\n---\nAdds one.\n---\npure func next(n: Int) -> Int:\n    n + 1\n\n\nprivate pure func previous(n: Int) -> Int:\n    n - 1\n"
+
+
+private func doc_shows_your_module_and_one_declaration(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_doc_pricing.brp"
+
+    module = path
+        .strip_suffix(".brp")
+        .get_or(path)
+
+    _ ?= written(path, DOCUMENTED_MODULE)
+    section = "## ${module}.next\n\n```blorp\npure func next(n: Int) -> Int\n```\n\nAdds one.\n"
+    whole ?= run(context.compiler, ["doc", path], path, 0)
+    _ ?= expect_output(whole, "# ${module}\n\nPrices orders.\n\n${section}", "")
+    one ?= run(context.compiler, ["doc", "${module}.next"], path + "_next", 0)
+    expect_output(one, section, "")
+
+
+-- Each name is shown, a blank line between them, whatever happens to the
+-- others, and the status is the most severe.
+private func doc_shows_every_name_and_exits_with_the_worst(
+    context: E2eContext
+) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_doc_names.brp"
+
+    module = path
+        .strip_suffix(".brp")
+        .get_or(path)
+
+    _ ?= written(path, DOCUMENTED_MODULE)
+    names = ["--private", "${module}.previous", "${module}.nope", "${module}.next"]
+    output ?= run(context.compiler, ["doc"].concat(names), path, EXIT_USAGE)
+
+    expect_output(
+        output,
+        "## ${module}.previous\n\n```blorp\nprivate pure func previous(n: Int) -> Int\n```\n\n\n## ${module}.next\n\n```blorp\npure func next(n: Int) -> Int\n```\n\nAdds one.\n",
+        "blorp: error: `${module}` declares no `nope`\nhelp: run blorp doc ${module} to list its declarations; --private adds private ones\n"
+    )
+
+
+private func doc_shows_a_library_declaration(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_doc_library"
+    embedded ?= run(context.compiler, ["doc", "url.to_url"], prefix, 0)
+
+    on_disk ?= run(
+        context.compiler,
+        ["doc", "--library-root", LIBRARY_ROOT, "url.to_url"],
+        prefix + "_root",
+        0
+    )
+
+    start = "## url.to_url\n\n```blorp\npure func to_url("
+
+    if and(embedded.stdout.starts_with(start), on_disk.stdout == embedded.stdout):
+        Ok(void)
+    else:
+        Err("expected the to_url page twice, got [${embedded.stdout}] and [${on_disk.stdout}]")
+
+
+private func doc_names_the_modules_that_declare_a_name(context: E2eContext) -> Result[Void, String]:
+    library = "${context.work_directory}/cli_doc_library_root"
+    _ ?= make_directories(library)
+    declaration = "pure func parse_int(text: String) -> Int:\n    0\n"
+    _ ?= written("${library}/numbers.brp", declaration)
+    _ ?= written("${library}/text.brp", declaration)
+    _ ?= written("${library}/_internal.brp", declaration)
+    words = ["doc", "--library-root", library, "parse_int"]
+
+    output ?= run(
+        context.compiler,
+        words,
+        "${context.work_directory}/cli_doc_parse_int",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: no library module is named `parse_int`\nhelp: `numbers`, `text` declare it: blorp doc numbers.parse_int, blorp doc text.parse_int\n"
+    )
+
+
+-- The test runs in `blorp/`, where src/main.brp is.
+private func doc_suggests_dot_slash_for_a_path_here(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["doc", "src/main"],
+        "${context.work_directory}/cli_doc_path",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: no library module is named `src/main`\nhelp: for the file in this directory, write blorp doc ./src/main\n"
+    )
+
+
+private func doc_names_a_module_it_cannot_read(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_doc_missing.brp"
+    output ?= run(context.compiler, ["doc", path], path, EXIT_PATH)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not read ${path}: no such file\nhelp: check that the file exists and can be read\n"
+    )
+
+
+private func doc_prints_the_parser_diagnostic(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_doc_unparsable.brp"
+    _ ?= written(path, UNPARSABLE)
+    output ?= run(context.compiler, ["doc", path], path, EXIT_REJECTED)
+    expect_output(output, "", path + UNPARSABLE_DIAGNOSTIC)
+
+
+-- `blorp doc WORDS` run in `$1`, with the compiler at `$2`.
+private DOC_FROM_A_DIRECTORY: String = "compiler=$(cd \"$(dirname \"$2\")\" && pwd)/$(basename \"$2\"); cd \"$1\" && shift 2 && exec \"$compiler\" doc \"$@\""
+
+
+private STRAY_BLOCK: String = "---\nTags.\n---\n\n\nrecord Tag {\n    label: String\n}\n\n\n---\nHow a tag reads.\n---\nimplements Stringable for Tag:\n    pure func to_string(value: Self) -> String:\n        value.label\n"
+
+
+private STRAY_BLOCK_DIAGNOSTIC: String = ":11:1: error: this documentation block describes nothing\nhelp: put it directly above the declaration it describes, or write it as -- comments\n"
+
+
+-- --check reads each module below a folder, or the current directory when no
+-- NAME is given, and exits 1 when it reports something.
+private func doc_check_reports_blocks_that_describe_nothing(
+    context: E2eContext
+) -> Result[Void, String]:
+    folder = "${context.work_directory}/cli_doc_check"
+    _ ?= make_directories(folder)
+    _ ?= written("${folder}/pricing.brp", DOCUMENTED_MODULE)
+    _ ?= written("${folder}/tags.brp", STRAY_BLOCK)
+
+    clean ?= run(
+        context.compiler,
+        ["doc", "--check", "${folder}/pricing.brp"],
+        folder + "_clean",
+        0
+    )
+
+    _ ?= expect_output(clean, "", "")
+    named ?= run(context.compiler, ["doc", "--check", folder], folder, EXIT_REJECTED)
+    _ ?= expect_output(named, "", "${folder}/tags.brp${STRAY_BLOCK_DIAGNOSTIC}")
+    words = ["-c", DOC_FROM_A_DIRECTORY, "sh", folder, context.compiler, "--check"]
+    here ?= run(SHELL, words, folder + "_here", EXIT_REJECTED)
+    expect_output(here, "", "tags.brp${STRAY_BLOCK_DIAGNOSTIC}")
+
+
+private DOC_PAGE: String = "# Orders\n\n[Next](./pricing.brp#next) and [previous](./pricing.brp#previous) are fine,\nas are [usage](#usage), [the site](https://example.com), [all of it](./pricing.brp#) and `[code](./nope.brp)`.\n[Adding](./pricing.brp#add_one) was renamed.\n[Shared](../shared.brp) is outside, and [missing](./missing.brp) is not there.\n"
+
+
+-- --check reads each folder's README and reports each link into code that
+-- leaves the folder, names no file, or names a declaration that is not there;
+-- --undocumented alone reads no README.
+private func doc_check_reports_links_into_code(context: E2eContext) -> Result[Void, String]:
+    folder = "${context.work_directory}/cli_doc_links"
+    page = "${folder}/README.md"
+    _ ?= make_directories(folder)
+    _ ?= written("${folder}/pricing.brp", DOCUMENTED_MODULE)
+    _ ?= written(page, DOC_PAGE)
+    checked ?= run(context.compiler, ["doc", "--check", folder], folder, EXIT_REJECTED)
+    listed ?= run(context.compiler, ["doc", "--undocumented", folder], folder + "_undocumented", 0)
+    _ ?= expect_output(listed, "", "")
+
+    expect_output(
+        checked,
+        "",
+        "${page}:5:1: error: `./pricing.brp` declares no `add_one`\nhelp: link to one of its declarations by its current name\n${page}:6:1: error: `../shared.brp` is outside this README's folder\nhelp: a folder's README links only into its folder and below\n${page}:6:41: error: `./missing.brp` cannot be read: no such file\nhelp: link to a module below this folder, by its path from the README\n"
+    )
+
+
+-- A folder's page shows its README, then each module and each subfolder that
+-- has a module or a README below it, named as a NAME writes them: from the
+-- folder as written, or from `./` inside it. --json holds the page's facts.
+private func doc_shows_a_folder_page(context: E2eContext) -> Result[Void, String]:
+    folder = "${context.work_directory}/cli_doc_folder"
+    _ ?= make_directories("${folder}/sub")
+    _ ?= make_directories("${folder}/plain")
+    _ ?= make_directories("${folder}/empty")
+    _ ?= make_directories("${folder}/tests_only")
+    _ ?= written("${folder}/README.md", "# Orders\n\nPrices orders.\n")
+    _ ?= written("${folder}/pricing.brp", DOCUMENTED_MODULE)
+
+    _ ?= written(
+        "${folder}/pricing.test.brp",
+        "---\nStray.\n---\npure test \"ok\":\n    assert True\n"
+    )
+
+    _ ?= written("${folder}/sub/README.md", "# Sub\n\nA subfolder.\n")
+    _ ?= written("${folder}/sub.brp", "---\nThe sub module.\n---\n\n\nY: Int = 2\n")
+    _ ?= written("${folder}/plain/y.brp", "X: Int = 1\n")
+    _ ?= written("${folder}/empty/notes.txt", "not documentation\n")
+    _ ?= written("${folder}/tests_only/unit.test.brp", "pure test \"ok\":\n    assert True\n")
+    checked ?= run(context.compiler, ["doc", "--check", folder], folder + "_check", 0)
+    _ ?= expect_output(checked, "", "")
+
+    undocumented_tests ?= run(
+        context.compiler,
+        ["doc", "--undocumented", "${folder}/tests_only"],
+        folder + "_undocumented_tests",
+        0
+    )
+
+    _ ?= expect_output(undocumented_tests, "", "")
+    test_file = "${folder}/pricing.test.brp"
+    expected_refusal = "blorp: error: `${test_file}` is a test file, not a documented module\nhelp: document a module or folder instead, or run its tests with blorp test\n"
+    direct_doc ?= run(context.compiler, ["doc", test_file], folder + "_direct_test", EXIT_USAGE)
+    _ ?= expect_output(direct_doc, "", expected_refusal)
+
+    direct_check ?= run(
+        context.compiler,
+        ["doc", "--check", test_file],
+        folder + "_direct_check",
+        EXIT_USAGE
+    )
+
+    _ ?= expect_output(direct_check, "", expected_refusal)
+
+    direct_undoc ?= run(
+        context.compiler,
+        ["doc", "--undocumented", test_file],
+        folder + "_direct_undoc",
+        EXIT_USAGE
+    )
+
+    _ ?= expect_output(direct_undoc, "", expected_refusal)
+    shown ?= run(context.compiler, ["doc", "${folder}/"], folder + "_page", 0)
+    entries = "- `${folder}/pricing`: Prices orders.\n- `${folder}/sub`: The sub module.\n- `${folder}/plain/`\n- `${folder}/sub/`: A subfolder.\n"
+    _ ?= expect_output(shown, "# ${folder}/\n\n# Orders\n\nPrices orders.\n\n${entries}", "")
+    -- A module beside a folder of its name keeps its name, and `/` names the folder.
+    beside ?= run(context.compiler, ["doc", "${folder}/sub"], folder + "_module", 0)
+    sub_page = "# ${folder}/sub\n\nThe sub module.\n\n## ${folder}/sub.Y\n\n```blorp\nY: Int\n```\n"
+    _ ?= expect_output(beside, sub_page, "")
+    sub ?= run(context.compiler, ["doc", "${folder}/sub/"], folder + "_sub", 0)
+    _ ?= expect_output(sub, "# ${folder}/sub/\n\n# Sub\n\nA subfolder.\n", "")
+    -- A link to a folder names the folder, as a walk follows its root.
+    script = "cd \"$1\" && \"$2\" doc ./ && \"$2\" doc --json ./plain && ln -sfn plain link && \"$2\" doc ./link"
+    here ?= run(SHELL, ["-c", script, "sh", folder, context.compiler], folder + "_here", 0)
+    page = "# ./\n\n# Orders\n\nPrices orders.\n\n- `./pricing`: Prices orders.\n- `./sub`: The sub module.\n- `./plain/`\n- `./sub/`: A subfolder.\n"
+    declaration = "{\"name\":\"X\",\"kind\":\"constant\",\"public\":true,\"line\":1,\"declaration\":\"X: Int\",\"implements\":[],\"documentation\":null}"
+    module = "{\"name\":\"./plain/y\",\"documentation\":null,\"imports\":[],\"declarations\":[${declaration}]}"
+    json = "{\"version\":1,\"folders\":[{\"name\":\"./plain\",\"documentation\":null}],\"modules\":[${module}]}\n"
+    expect_output(here, "${page}${json}# ./link\n\n- `./link/y`\n", "")
+
+
+-- Private declarations are listed only with --private.
+private func doc_undocumented_lists_what_has_no_documentation(
+    context: E2eContext
+) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_doc_undocumented.brp"
+    _ ?= written(path, DOCUMENTED_MODULE)
+    public_only ?= run(context.compiler, ["doc", "--undocumented", path], path, 0)
+    _ ?= expect_output(public_only, "", "")
+    words = ["doc", "--undocumented", "--private", path]
+    with_private ?= run(context.compiler, words, path + "_private", EXIT_REJECTED)
+
+    expect_output(
+        with_private,
+        "",
+        "${path}:13:19: error: `previous` has no documentation\nhelp: write a --- block directly above it, saying what it is for\n"
+    )
+
+
+private func doc_check_reads_whole_modules(context: E2eContext) -> Result[Void, String]:
+    words = ["doc", "--check", "url.to_url"]
+
+    output ?= run(
+        context.compiler,
+        words,
+        "${context.work_directory}/cli_doc_check_declaration",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: `url.to_url` names a declaration, but --check and --undocumented read whole modules\nhelp: name its module instead: url\n"
+    )
+
+
+-- --json prints one JSON document: of each NAME's module, or with no NAME of
+-- every library module. --check beside it is a usage error.
+private func doc_json_prints_one_document(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_doc_json"
+    one ?= run(context.compiler, ["doc", "--json", "url.to_url"], prefix, 0)
+
+    every ?= run(
+        context.compiler,
+        ["doc", "--json", "--library-root", LIBRARY_ROOT],
+        prefix + "_every",
+        0
+    )
+
+    both ?= run(context.compiler, ["doc", "--json", "--check"], prefix + "_check", EXIT_USAGE)
+    words = ["doc", "--json", "url.to_url", "nope", "url.resolve"]
+    partial ?= run(context.compiler, words, prefix + "_partial", EXIT_USAGE)
+
+    _ ?= expect_output(
+        both,
+        "",
+        "blorp: error: --json shows documentation, and --check and --undocumented show none\nhelp: run blorp doc --json on its own\n"
+    )
+
+    -- A NAME that fails is reported, and the document holds the others: here
+    -- `url` twice, once for each of its declarations named.
+    _ ?= expect_output(
+        { partial | stdout = "" },
+        "",
+        "blorp: error: no library module is named `nope`\nhelp: run blorp doc to list the library's modules\n"
+    )
+
+    start = "{\"version\":1,\"folders\":[],\"modules\":[{\"name\":\"url\",\"documentation\":\""
+    declaration = "\"declarations\":[{\"name\":\"to_url\",\"kind\":\"function\",\"public\":true,"
+
+    parsed = and(
+        one.stdout
+            .parse()
+            .is_ok(),
+        every.stdout
+            .parse()
+            .is_ok()
+    )
+
+    url_twice = (
+        partial.stdout
+            .split("{\"name\":\"url\",")
+            .length()
+        == 3
+    )
+
+    shown = and(
+        and(one.stdout.starts_with(start), one.stdout.contains(declaration)),
+        and(
+            and(
+                every.stdout.contains("{\"name\":\"url\","),
+                every.stdout.contains("{\"name\":\"list\",")
+            ),
+            every.stdout
+                .contains(".test\"")
+                .not()
+        )
+    )
+
+    if and(and(parsed, url_twice), shown):
+        Ok(void)
+    else:
+        Err(
+            "expected JSON documents, got [${one.stdout}] and [${every.stdout.byte_slice(0, 200).get_or("")}]"
+        )
+
+
+-- format on a file
+
+private func check_reports_the_first_changed_line(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_check_unformatted.brp"
+    _ ?= written(path, UNFORMATTED)
+    output ?= run(context.compiler, ["format", "--check", path], path, EXIT_REJECTED)
+    _ ?= expect_output(output, "${path}:3: would reformat\n", "")
+    contents_are(path, UNFORMATTED)
+
+
+private func check_prints_the_parser_diagnostic(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_check_unparsable.brp"
+    _ ?= written(path, UNPARSABLE)
+    output ?= run(context.compiler, ["format", "--check", path], path, EXIT_REJECTED)
+    _ ?= expect_output(output, "", path + UNPARSABLE_DIAGNOSTIC)
+    contents_are(path, UNPARSABLE)
+
+
+private func check_accepts_a_formatted_file(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_check_formatted.brp"
+    _ ?= written(path, FORMATTED)
+    output ?= run(context.compiler, ["format", "--check", path], path, 0)
+    expect_output(output, "", "")
+
+
+private func format_keeps_a_formatted_file(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_format_formatted.brp"
+    _ ?= written(path, FORMATTED)
+    output ?= run(context.compiler, ["format", path], path, 0)
+    _ ?= expect_output(output, "", "")
+    contents_are(path, FORMATTED)
+
+
+private func format_rewrites_an_unformatted_file(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_format_unformatted.brp"
+    _ ?= written(path, UNFORMATTED)
+    output ?= run(context.compiler, ["format", path], path, 0)
+    _ ?= expect_output(output, "", "")
+    contents_are(path, FORMATTED)
+
+
+private func format_reports_the_same_file_given_twice_once(
+    context: E2eContext
+) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_twice/a.brp"
+    _ ?= make_directories("${context.work_directory}/cli_twice")
+    _ ?= written(path, UNFORMATTED)
+
+    output ?= run(
+        context.compiler,
+        [
+            "format",
+            "--check",
+            path,
+            "${context.work_directory}/cli_twice/./a.brp",
+            "${context.work_directory}/cli_twice"
+        ],
+        path,
+        EXIT_REJECTED
+    )
+
+    expect_output(output, "${path}:3: would reformat\n", "")
+
+
+private func format_names_a_missing_path(context: E2eContext) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_missing.brp"
+    output ?= run(context.compiler, ["format", "--check", path], path, EXIT_PATH)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not read ${path}: no such file\nhelp: check that the path exists and can be read\n"
+    )
+
+
+private func format_rejects_a_file_that_is_not_a_source(
+    context: E2eContext
+) -> Result[Void, String]:
+    path = "${context.work_directory}/cli_not_source.txt"
+    _ ?= written(path, "text\n")
+    output ?= run(context.compiler, ["format", path], path, EXIT_USAGE)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: `${path}` is not a .brp source file or a directory\nhelp: pass .brp files and directories\n"
+    )
+
+
+-- format on a directory
+
+private func format_walks_a_directory_in_place(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_walk"
+    _ ?= build_tree(root)
+    output ?= run(context.compiler, ["format", root], root, 0)
+    _ ?= expect_output(output, "", "")
+    _ ?= contents_are("${root}/a.brp", FORMATTED)
+    _ ?= contents_are("${root}/dir.brp/e.brp", FORMATTED)
+    _ ?= contents_are("${root}/sub/b.brp", FORMATTED)
+    _ ?= contents_are("${root}/subway/x.brp", FORMATTED)
+    _ ?= contents_are("${root}/sub/note.txt", "not a source\n")
+    contents_are("${root}/.hidden/c.brp", UNFORMATTED)
+
+
+private func check_lists_a_walk_in_byte_order_and_skips_hidden_and_links(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_walk_check"
+    _ ?= build_tree(root)
+    output ?= run(context.compiler, ["format", "--check", root], root, EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "${root}/a.brp:3: would reformat\n${root}/dir.brp/e.brp:3: would reformat\n${root}/sub/b.brp:3: would reformat\n${root}/subway/x.brp:3: would reformat\n",
+        ""
+    )
+
+
+private func check_accepts_a_formatted_tree(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_walk_formatted"
+    _ ?= build_tree(root)
+    _ ?= run(context.compiler, ["format", root], root + ".format", 0)
+    output ?= run(context.compiler, ["format", "--check", root], root, 0)
+    expect_output(output, "", "")
+
+
+private func a_root_is_used_as_given_even_when_hidden_or_a_link(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_walk_given"
+    _ ?= build_tree(root)
+
+    output ?= run(
+        context.compiler,
+        ["format", "--check", "${root}/.hidden", "${root}/link.brp"],
+        root,
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "${root}/.hidden/c.brp:3: would reformat\n${root}/link.brp:3: would reformat\n",
+        ""
+    )
+
+
+private func a_file_under_two_roots_is_visited_once_at_its_first_occurrence(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_walk_twice"
+    _ ?= build_tree(root)
+
+    output ?= run(
+        context.compiler,
+        ["format", "--check", "${root}/sub/b.brp", root, "${root}/sub"],
+        root,
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "${root}/sub/b.brp:3: would reformat\n${root}/a.brp:3: would reformat\n${root}/dir.brp/e.brp:3: would reformat\n${root}/subway/x.brp:3: would reformat\n",
+        ""
+    )
+
+
+private func an_unparsable_file_in_a_walk_fails_and_the_others_are_still_formatted(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_walk_unparsable"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.brp", UNPARSABLE)
+    _ ?= written("${root}/b.brp", UNFORMATTED)
+    output ?= run(context.compiler, ["format", root], root, EXIT_REJECTED)
+    _ ?= expect_output(output, "", "${root}/a.brp" + UNPARSABLE_DIAGNOSTIC)
+    _ ?= contents_are("${root}/a.brp", UNPARSABLE)
+    contents_are("${root}/b.brp", FORMATTED)
+
+
+-- --exclude
+
+private func exclude_removes_a_file(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_exclude_file"
+    _ ?= build_tree(root)
+    output ?= run(context.compiler, ["format", "--exclude", "${root}/a.brp", root], root, 0)
+    _ ?= expect_output(output, "", "")
+    _ ?= contents_are("${root}/a.brp", UNFORMATTED)
+    contents_are("${root}/sub/b.brp", FORMATTED)
+
+
+-- sub is excluded with everything below it, and subway, which shares its
+-- prefix, is not.
+private func exclude_removes_a_directory_on_component_boundaries(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_exclude_directory"
+    _ ?= build_tree(root)
+    output ?= run(context.compiler, ["format", "--exclude", "${root}/sub/", root], root, 0)
+    _ ?= expect_output(output, "", "")
+    _ ?= contents_are("${root}/sub/b.brp", UNFORMATTED)
+    _ ?= contents_are("${root}/subway/x.brp", FORMATTED)
+    contents_are("${root}/a.brp", FORMATTED)
+
+
+private func exclude_may_repeat(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_exclude_repeat"
+    _ ?= build_tree(root)
+
+    output ?= run(
+        context.compiler,
+        ["format", "--check", "--exclude", "${root}/a.brp", "--exclude", "${root}/sub", root],
+        root,
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "${root}/dir.brp/e.brp:3: would reformat\n${root}/subway/x.brp:3: would reformat\n",
+        ""
+    )
+
+
+private func exclude_names_a_path_that_does_not_exist(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_exclude_missing"
+    _ ?= build_tree(root)
+
+    output ?= run(
+        context.compiler,
+        ["format", "--exclude", "${root}/nope.brp", root],
+        root,
+        EXIT_USAGE
+    )
+
+    _ ?= expect_output(
+        output,
+        "",
+        "blorp: error: the excluded path `${root}/nope.brp` does not exist\nhelp: check the spelling of the path given to --exclude\n"
+    )
+
+    contents_are("${root}/a.brp", UNFORMATTED)
+
+
+private func exclude_names_a_path_outside_the_roots(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_exclude_outside"
+    _ ?= build_tree(root)
+    outside = "${context.work_directory}/cli_exclude_outside_file.brp"
+    _ ?= written(outside, UNFORMATTED)
+    output ?= run(context.compiler, ["format", "--exclude", outside, root], root, EXIT_USAGE)
+
+    _ ?= expect_output(
+        output,
+        "",
+        "blorp: error: the excluded path `${outside}` is not inside any path being searched\nhelp: exclude a file or directory below one of those paths, or add a path that contains it\n"
+    )
+
+    contents_are("${root}/a.brp", UNFORMATTED)
+
+
+-- With no PATH the root is the current directory, which `../x` is not inside.
+private func exclude_outside_the_default_root_is_a_usage_error(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["format", "--check", "--exclude", "../x"],
+        "${context.work_directory}/cli_exclude_default",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the excluded path `../x` is not inside any path being searched\nhelp: exclude a file or directory below one of those paths, or add a path that contains it\n"
+    )
+
+
+-- Containment is lexical: `../../x` is not under `..`, although the directory it
+-- names may be, so the exclusion is refused. No file is visited first.
+private func exclude_beyond_a_parent_root_is_a_usage_error(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["format", "--check", "--exclude", "../../x", ".."],
+        "${context.work_directory}/cli_exclude_parent",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the excluded path `../../x` is not inside any path being searched\nhelp: exclude a file or directory below one of those paths, or add a path that contains it\n"
+    )
+
+
+-- lsp
+
+-- One message as a client frames it: the body's UTF-8 byte count, then the body.
+private pure func framed(body: String) -> String:
+    "Content-Length: ${body.byte_length()}\r\n\r\n${body}"
+
+
+private LSP_INITIALIZE: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}"
+
+
+private LSP_INITIALIZED_REPLY: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"documentSymbolProvider\":true}}}"
+
+
+private LSP_EXIT: String = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+
+
+private LSP_STOPPED_HELP: String = "help: start blorp lsp from a language client, which frames each message with a Content-Length header\n"
+
+
+-- `blorp lsp` with `input` as standard input.
+private func lsp_session(
+    compiler: String,
+    input: String,
+    name: String,
+    status: Int
+) -> Result[Captured, String]:
+    invocation ?= isolated(compiler, ["lsp"])
+    run_expecting(name, { invocation | stdin = Some(input) }, COMPILATION_TIMEOUT_MS, status)
+
+
+-- The editor opens a file whose name needs percent-encoding and whose string
+-- literal holds a two-byte scalar, so the range counts UTF-8 bytes. The file
+-- is not on disk: its text is the editor's snapshot, and it imports nothing.
+private LSP_ROOT_URI: String = "file:///blorp%20lsp/caf%C3%A9.brp"
+
+
+private func lsp_accepts_header_case(
+    compiler: String,
+    work_directory: String,
+    name: String
+) -> Result[Void, String]:
+    input = [LSP_INITIALIZE, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}", LSP_EXIT]
+
+    output ?= lsp_session(
+        compiler,
+        input
+            .map(pure func(body: String) -> String:
+                "${name}: ${body.to_bytes().length()}\r\n\r\n${body}"
+            )
+            .join(""),
+        "${work_directory}/cli_lsp_${name}",
+        0
+    )
+
+    expect_output(
+        output,
+        framed(LSP_INITIALIZED_REPLY) + framed("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"),
+        ""
+    )
+
+
+private func lsp_rejects_duplicate_header_names_with_different_case(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= lsp_session(
+        context.compiler,
+        "content-length: ${LSP_INITIALIZE.to_bytes().length()}\r\n" + framed(LSP_INITIALIZE),
+        "${context.work_directory}/cli_lsp_duplicate_header",
+        EXIT_ABANDONED
+    )
+
+    expect_output(
+        output,
+        "",
+        (
+            "blorp: error: blorp lsp stopped: a message header gives Content-Length twice\n"
+            + LSP_STOPPED_HELP
+        )
+    )
+
+
+private func lsp_serves_a_session_from_initialize_to_exit(
+    context: E2eContext
+) -> Result[Void, String]:
+    uri = LSP_ROOT_URI
+    document = "{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":\"func main() -> Int:\\n    x: Int = \\\"é\\\"\\n    x\\n\"}"
+
+    input = [
+        LSP_INITIALIZE,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeLens\",\"params\":{}}",
+        "{x}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":${document}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"version\":2},\"contentChanges\":[{\"text\":\"func main() -> Int:\\n    0\\n\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    expected = [
+        LSP_INITIALIZED_REPLY,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"unknown method `textDocument/codeLens`\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"the message body is not JSON: expected a quoted object name\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${uri}\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":13},\"end\":{\"line\":1,\"character\":17}},\"severity\":1,\"message\":\"expression does not match the expected type\\nhelp: use an expression of type Int here\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${uri}\",\"diagnostics\":[]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"
+    ]
+
+    output ?= lsp_session(
+        context.compiler,
+        input
+            .map(framed)
+            .join(""),
+        "${context.work_directory}/cli_lsp_session",
+        0
+    )
+
+    expect_output(
+        output,
+        expected
+            .map(framed)
+            .join(""),
+        ""
+    )
+
+
+-- The editor opens a file whose constant is not an Int and asks for its
+-- tokens: only the lexer's `=` and `1.5`. It fixes the constant and asks again;
+-- the edit is analysed then, which clears the diagnostic, and the answer
+-- colours `ONE` as a read-only variable's declaration and `Int` as a library
+-- type.
+private func lsp_refreshes_tokens_and_diagnostics_after_an_edit(
+    context: E2eContext
+) -> Result[Void, String]:
+    uri = "file:///work/one.brp"
+    document = "{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":\"ONE: Int = 1.5\"}"
+
+    tokens = pure func(id: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}"
+
+    published = pure func(diagnostics: String) -> String:
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${uri}\",\"diagnostics\":[${diagnostics}]}}"
+
+    input = [
+        LSP_INITIALIZE,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":${document}}}",
+        tokens(2),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"version\":2},\"contentChanges\":[{\"text\":\"ONE: Int = 1\"}]}}",
+        tokens(3),
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    expected = [
+        LSP_INITIALIZED_REPLY,
+        published(
+            "{\"range\":{\"start\":{\"line\":0,\"character\":11},\"end\":{\"line\":0,\"character\":14}},\"severity\":1,\"message\":\"expression does not match the expected type\\nhelp: use an expression of type Int here\"}"
+        ),
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[0,9,1,14,0,0,2,3,13,0]}}",
+        published(""),
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[0,0,3,6,3,0,5,3,1,4,0,4,1,14,0,0,2,1,13,0]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}"
+    ]
+
+    output ?= lsp_session(
+        context.compiler,
+        input
+            .map(framed)
+            .join(""),
+        "${context.work_directory}/cli_lsp_tokens",
+        0
+    )
+
+    expect_output(
+        output,
+        expected
+            .map(framed)
+            .join(""),
+        ""
+    )
+
+
+-- The editor types `name.` on a new line in the middle of a body, then a word
+-- on a blank line, and asks for completion at each: the transport probes the
+-- editor's text, so the first lists the String's `length` as a call and the
+-- second the local `name` first. The open program checks and publishes
+-- nothing, and a probe never publishes, though the edited text does not check.
+private func lsp_completes_members_and_locals_through_a_probe(
+    context: E2eContext
+) -> Result[Void, String]:
+    uri = "file:///work/probe.brp"
+    document = "{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":\"func main() -> Void:\\n    name = \\\"abc\\\"\\n    allow Console:\\n        print(name)\\n\"}"
+
+    changed = pure func(version: Int, line: String) -> String:
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"version\":${version}},\"contentChanges\":[{\"text\":\"func main() -> Void:\\n    name = \\\"abc\\\"\\n${line}\\n    allow Console:\\n        print(name)\\n\"}]}}"
+
+    completion = pure func(id: Int, character: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"},\"position\":{\"line\":2,\"character\":${character}}}}"
+
+    input = [
+        LSP_INITIALIZE,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":${document}}}",
+        changed(2, "    name."),
+        completion(2, 9),
+        changed(3, "    na"),
+        completion(3, 6),
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    output ?= lsp_session(
+        context.compiler,
+        input
+            .map(framed)
+            .join(""),
+        "${context.work_directory}/cli_lsp_completion",
+        0
+    )
+
+    length_call = "{\"label\":\"length\",\"kind\":2,\"sortText\":\"1length\",\"textEdit\":{\"range\":{\"start\":{\"line\":2,\"character\":9},\"end\":{\"line\":2,\"character\":9}},\"newText\":\"length()\"}}"
+    local = "{\"label\":\"name\",\"kind\":6,\"sortText\":\"0name\",\"textEdit\":{\"range\":{\"start\":{\"line\":2,\"character\":4},\"end\":{\"line\":2,\"character\":6}},\"newText\":\"name\"}}"
+    published = output.stdout.occurrences("publishDiagnostics")
+
+    if and(and(output.stdout.has_text(length_call), output.stdout.has_text(local)), published == 0):
+        Ok(void)
+    else:
+        Err(
+            "expected `length()` after the dot, the local `name` and no publication:\n${output.stdout}"
+        )
+
+
+-- A probe gets this long, so that one that loops fails the run instead of
+-- filling memory up to the suite's own limit.
+private PROBE_TIMEOUT_MS: Int = 20000
+
+
+-- A member hole inside a record and a variant literal that each wait for their
+-- type: checking resumes the literal, reaches the hole again and answers then.
+private func lsp_answers_a_member_hole_in_a_literal_waiting_for_its_type(
+    context: E2eContext
+) -> Result[Void, String]:
+    uri = "file:///work/waiting.brp"
+    record_text = "record Point {\\n    x: Int\\n}\\n\\n\\nfunc main() -> Void:\\n    points: List[Point] = []\\n    more = points.append({ x = \\\"abc\\\". })\\n    print(\\\"x\\\")\\n"
+    variant_text = "func main() -> Void:\\n    results: List[Result[Int, String]] = []\\n    more = results.append(Ok(\\\"abc\\\".))\\n    print(\\\"x\\\")\\n"
+
+    completion = pure func(id: Int, line: Int, character: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"},\"position\":{\"line\":${line},\"character\":${character}}}}"
+
+    input = [
+        LSP_INITIALIZE,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":\"${record_text}\"}}}",
+        completion(2, 7, 37),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"version\":2},\"contentChanges\":[{\"text\":\"${variant_text}\"}]}}",
+        completion(3, 2, 35),
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    invocation ?= isolated(context.compiler, ["lsp"])
+
+    output ?= run_expecting(
+        "${context.work_directory}/cli_lsp_waiting_literal",
+        { invocation |
+            stdin = Some(
+                input
+                    .map(framed)
+                    .join("")
+            )
+        },
+        PROBE_TIMEOUT_MS,
+        0
+    )
+
+    if output.stdout.occurrences("\"label\":\"length\"") == 2:
+        Ok(void)
+    else:
+        Err("expected `length` after both dots:\n${output.stdout}")
+
+
+-- The line, counted from 0, of the library's console/output.brp that
+-- declares `print`.
+private func print_declaration_line() -> Result[Int, String]:
+    text ?= read_file("${LIBRARY_ROOT}/console/output.brp")
+    var found: Option[Int] = None
+    var line = 0
+
+    for text_line in text.lines():
+        if and(found.is_none(), text_line.starts_with("func print(")):
+            found = Some(line)
+
+        line = line + 1
+
+    match found:
+        Some(declared): Ok(declared)
+        None: Err("the library declares no `func print(`")
+
+
+private pure func lsp_location(uri: String, line: Int, start: Int, end: Int) -> String:
+    "{\"uri\":\"${uri}\",\"range\":{\"start\":{\"line\":${line},\"character\":${start}},\"end\":{\"line\":${line},\"character\":${end}}}}"
+
+
+-- The editor opens a program that checks, then edits it so that it does not:
+-- a line inserted between a call and the call below it. The failed file is
+-- served from the last analysis that checked: the names off the edited line
+-- keep their classes, and both calls reach `helper`, now one line lower. A
+-- position on the edited line gets `null`.
+private func lsp_serves_a_failed_file_from_its_last_checked_analysis(
+    context: E2eContext
+) -> Result[Void, String]:
+    uri = "file:///work/broken.brp"
+    program = "func work() -> Int:\\n    a = helper(1)\\n    print(\\\"hi\\\")\\n"
+    declaration = "\\n\\nfunc helper(value: Int) -> Int:\\n    value * 2\\n"
+    opened = "${program}    a + helper(2)${declaration}"
+    edited = "${program}    x: Int = \\\"nothing here checks\\\"\\n    a + helper(2)${declaration}"
+
+    tokens = pure func(id: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}"
+
+    definition = pure func(id: Int, line: Int, character: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"},\"position\":{\"line\":${line},\"character\":${character}}}}"
+
+    input = [
+        LSP_INITIALIZE,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":\"${opened}\"}}}",
+        tokens(2),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"version\":2},\"contentChanges\":[{\"text\":\"${edited}\"}]}}",
+        tokens(3),
+        definition(4, 1, 9),
+        definition(5, 4, 9),
+        definition(6, 3, 10),
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    helper = lsp_location(uri, 6, 5, 11)
+
+    expected = [
+        LSP_INITIALIZED_REPLY,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[0,0,4,10,0,0,5,4,8,1,0,7,2,14,0,0,3,3,1,4,1,4,1,6,3,0,2,1,14,0,0,2,6,8,0,0,7,1,13,0,1,4,5,8,4,0,6,4,12,0,1,4,1,6,2,0,2,1,14,0,0,2,6,8,0,0,7,1,13,0,2,0,4,10,0,0,5,6,8,1,0,7,5,5,3,0,7,3,1,4,0,5,2,14,0,0,3,3,1,4,1,4,5,5,2,0,6,1,14,0,0,2,1,13,0]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${uri}\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":3,\"character\":13},\"end\":{\"line\":3,\"character\":34}},\"severity\":1,\"message\":\"expression does not match the expected type\\nhelp: use an expression of type Int here\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[0,0,4,10,0,0,5,4,8,1,0,7,2,14,0,0,3,3,1,4,1,4,1,6,3,0,2,1,14,0,0,2,6,8,0,0,7,1,13,0,1,4,5,8,4,0,6,4,12,0,1,11,1,14,0,0,2,21,12,0,1,4,1,6,2,0,2,1,14,0,0,2,6,8,0,0,7,1,13,0,2,0,4,10,0,0,5,6,8,1,0,7,5,5,3,0,7,3,1,4,0,5,2,14,0,0,3,3,1,4,1,4,5,5,2,0,6,1,14,0,0,2,1,13,0]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":${helper}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":${helper}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":null}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}"
+    ]
+
+    output ?= lsp_session(
+        context.compiler,
+        input
+            .map(framed)
+            .join(""),
+        "${context.work_directory}/cli_lsp_broken",
+        0
+    )
+
+    expect_output(
+        output,
+        expected
+            .map(framed)
+            .join(""),
+        ""
+    )
+
+
+-- main.brp imports helpers.brp and does not check, so each analysis of it
+-- publishes its diagnostic, which shows when it is analysed again; its
+-- definitions are `null`. The editor opens helpers.brp and closes it
+-- unedited, as after a look at a definition there: the text main.brp's
+-- analysis read stays the file's, and the next request is answered at once.
+-- Opened again and edited, helpers.brp stales main.brp, whose next request
+-- analyses it with the edited text; closed without saving, it reverts to the
+-- text on the disk, which stales main.brp again.
+private func lsp_keeps_an_analysis_across_an_unchanged_open_and_close(
+    context: E2eContext
+) -> Result[Void, String]:
+    folder = "${context.work_directory}/cli_lsp_unchanged"
+    main_text = "import:\n    ./helpers as helpers: one\n\n\nfunc main() -> Int:\n    x: Int = \"a\"\n    x + helpers.one()\n"
+    helpers_text = "pure func one() -> Int:\n    1\n"
+    _ ?= make_directories(folder)
+    _ ?= written("${folder}/main.brp", main_text)
+    _ ?= written("${folder}/helpers.brp", helpers_text)
+
+    uri_of = pure func(file: String) -> Result[String, String]:
+        file
+            .to_path()
+            .map(file_uri)
+            .map_err(pure func(error) -> String:
+                "${file}: ${error}"
+            )
+
+    main_uri ?= uri_of("${folder}/main.brp")
+    helpers_uri ?= uri_of("${folder}/helpers.brp")
+
+    opened = pure func(uri: String, text: String) -> String:
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":${render(Text(text))}}}}"
+
+    closed = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"${helpers_uri}\"}}}"
+    edited = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${helpers_uri}\",\"version\":2},\"contentChanges\":[{\"text\":${render(Text("-- note\n" + helpers_text))}}]}}"
+
+    definition = pure func(id: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"${main_uri}\"},\"position\":{\"line\":6,\"character\":17}}}"
+
+    answered = pure func(id: Int) -> String:
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":null}"
+
+    published = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${main_uri}\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":5,\"character\":13},\"end\":{\"line\":5,\"character\":16}},\"severity\":1,\"message\":\"expression does not match the expected type\\nhelp: use an expression of type Int here\"}]}}"
+
+    input = [
+        LSP_INITIALIZE,
+        opened(main_uri, main_text),
+        opened(helpers_uri, helpers_text),
+        closed,
+        definition(2),
+        opened(helpers_uri, helpers_text),
+        edited,
+        definition(3),
+        closed,
+        definition(4),
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    expected = [
+        LSP_INITIALIZED_REPLY,
+        published,
+        answered(2),
+        published,
+        answered(3),
+        published,
+        answered(4),
+        answered(5)
+    ]
+
+    output ?= lsp_session(
+        context.compiler,
+        input
+            .map(framed)
+            .join(""),
+        "${folder}/session",
+        0
+    )
+
+    expect_output(
+        output,
+        expected
+            .map(framed)
+            .join(""),
+        ""
+    )
+
+
+-- A client with LSP 3.18's `workspace.textDocumentContent`, which the server
+-- answers by offering the `blorp-library` scheme.
+private LSP_INITIALIZE_FETCHING: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]},\"workspace\":{\"textDocumentContent\":{}}}}}"
+
+
+private LSP_FETCHING_REPLY: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"documentSymbolProvider\":true,\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"blorp-library\"]}}}}}"
+
+
+-- The editor goes to the definition of a local call, then of `print`, which
+-- is a `blorp-library:` location whose text the editor fetches from the
+-- server, and lists the references to a parameter with and without its
+-- declaration. Shutdown replies at once and `exit` ends with status 0.
+private func lsp_goes_to_definitions_in_the_library_and_lists_references(
+    context: E2eContext
+) -> Result[Void, String]:
+    uri = "file:///work/navigate.brp"
+    document = "{\"uri\":\"${uri}\",\"languageId\":\"blorp\",\"version\":1,\"text\":\"func twice(value: Int) -> Int:\\n    value * 2\\n\\n\\nfunc main() -> Int:\\n    allow Console:\\n        print(\\\"hi\\\")\\n    twice(1)\\n\"}"
+
+    at = pure func(line: Int, character: Int) -> String:
+        "\"textDocument\":{\"uri\":\"${uri}\"},\"position\":{\"line\":${line},\"character\":${character}}"
+
+    library_path = "console/output.brp"
+    library_uri = "blorp-library:///${library_path}"
+
+    input = [
+        LSP_INITIALIZE_FETCHING,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":${document}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{${at(7, 6)}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{${at(6, 10)}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/references\",\"params\":{${at(1, 6)},\"context\":{\"includeDeclaration\":true}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/references\",\"params\":{${at(0, 13)},\"context\":{\"includeDeclaration\":false}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"${library_uri}\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}",
+        LSP_EXIT
+    ]
+
+    output ?= lsp_session(
+        context.compiler,
+        input
+            .map(framed)
+            .join(""),
+        "${context.work_directory}/cli_lsp_navigation",
+        0
+    )
+
+    line ?= print_declaration_line()
+    library_text ?= read_file("${LIBRARY_ROOT}/${library_path}")
+    content = render(Object({ "text" => Text(library_text) }))
+    declaration = lsp_location(uri, 0, 11, 16)
+    use = lsp_location(uri, 1, 4, 9)
+
+    expected = [
+        LSP_FETCHING_REPLY,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":${lsp_location(uri, 0, 5, 10)}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":${lsp_location(library_uri, line, 5, 10)}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[${declaration},${use}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[${use}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":${content}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}"
+    ]
+
+    expect_output(
+        output,
+        expected
+            .map(framed)
+            .join(""),
+        ""
+    )
+
+
+-- Input that ends after `shutdown` still gets the reply, and the status is
+-- the one for ending without `exit`.
+private func lsp_answers_shutdown_then_exits_1_when_input_ends(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= lsp_session(
+        context.compiler,
+        framed(LSP_INITIALIZE) + framed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"),
+        "${context.work_directory}/cli_lsp_shutdown_end",
+        EXIT_ABANDONED
+    )
+
+    expect_output(
+        output,
+        framed(LSP_INITIALIZED_REPLY) + framed("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"),
+        ""
+    )
+
+
+private func lsp_exit_without_shutdown_exits_1(context: E2eContext) -> Result[Void, String]:
+    output ?= lsp_session(
+        context.compiler,
+        framed(LSP_INITIALIZE) + framed(LSP_EXIT),
+        "${context.work_directory}/cli_lsp_exit",
+        EXIT_ABANDONED
+    )
+
+    expect_output(output, framed(LSP_INITIALIZED_REPLY), "")
+
+
+private func lsp_exits_1_when_input_ends_between_messages(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= lsp_session(
+        context.compiler,
+        framed(LSP_INITIALIZE),
+        "${context.work_directory}/cli_lsp_end",
+        EXIT_ABANDONED
+    )
+
+    expect_output(output, framed(LSP_INITIALIZED_REPLY), "")
+
+
+private func lsp_exits_1_when_input_ends_inside_a_header(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= lsp_session(
+        context.compiler,
+        framed(LSP_INITIALIZE) + "Content-Length: 5\r\n",
+        "${context.work_directory}/cli_lsp_header",
+        EXIT_ABANDONED
+    )
+
+    expect_output(
+        output,
+        framed(LSP_INITIALIZED_REPLY),
+        "blorp: error: blorp lsp stopped: input ended inside a message header\n" + LSP_STOPPED_HELP
+    )
+
+
+-- Process stdin is a String, so bytes that are not UTF-8 go through a file the
+-- shell redirects. Input then ends inside a body: the server says why on
+-- stderr and exits 1.
+private func lsp_answers_a_body_that_is_not_utf8_and_stops_inside_a_body(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_lsp_bytes"
+
+    -- The second body is two bytes that are not UTF-8; the third stops short.
+    input: Bytes = (
+        framed(LSP_INITIALIZE).to_bytes()
+        + "Content-Length: 2\r\n\r\n".to_bytes()
+        + from_list([255, 254])
+        + "Content-Length: 10\r\n\r\n{}".to_bytes()
+    )
+
+    input_path: Path ?= "${prefix}.in"
+        .to_path()
+        .map_err(pure func(error) -> String:
+            "${prefix}.in: ${error}"
+        )
+
+    _ ?= input_path
+        .write_bytes(input)
+        .map_err(pure func(error: WriteError) -> String:
+            "${input_path}: ${error}"
+        )
+
+    shell ?= find_program("sh").map_err(pure func(error: FindProgramError) -> String:
+        "sh: ${error}"
+    )
+
+    invocation ?= isolated("${shell}", [
+        "-c",
+        "exec \"$0\" lsp < \"$1\"",
+        context.compiler,
+        "${input_path}"
+    ])
+
+    output ?= run_expecting(prefix, invocation, COMPILATION_TIMEOUT_MS, EXIT_ABANDONED)
+    not_utf8 = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"the message body is not UTF-8\"}}"
+    stopped = "blorp: error: blorp lsp stopped: could not read a message body: input ended after 2 bytes\n"
+
+    expect_output(
+        output,
+        framed(LSP_INITIALIZED_REPLY) + framed(not_utf8),
+        stopped + LSP_STOPPED_HELP
+    )
+
+
+private func help_lsp_prints_its_help(context: E2eContext) -> Result[Void, String]:
+    output ?= run(context.compiler, ["help", "lsp"], "${context.work_directory}/cli_help_lsp", 0)
+    expect_output(output, LSP_HELP + "\n", "")
+
+
+-- run
+
+-- `blorp run --library-root LIBRARY_ROOT OPTIONS SOURCE ARGUMENTS`, with `source`
+-- written to a file first and `stdin` as the standard input.
+private func run_program(
+    compiler: String,
+    prefix: String,
+    source: String,
+    options: List[String],
+    arguments: List[String],
+    stdin: Option[String],
+    status: Int
+) -> Result[Captured, String]:
+    path = prefix + ".brp"
+    _ ?= written(path, source)
+
+    invocation ?= isolated(
+        compiler,
+        ["run", "--library-root", LIBRARY_ROOT]
+            .concat(options)
+            .concat([path])
+            .concat(arguments)
+    )
+
+    run_expecting(prefix, { invocation | stdin = stdin }, COMPILATION_TIMEOUT_MS, status)
+
+
+private func run_prints_and_exits_with_the_programs_status(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= run_program(
+        context.compiler,
+        "${context.work_directory}/cli_run_status",
+        PRINTS_AND_EXITS_THREE,
+        [],
+        [],
+        None,
+        3
+    )
+
+    expect_output(output, "hello\n", "")
+
+
+private func run_passes_every_word_after_the_input_to_the_program(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= run_program(
+        context.compiler,
+        "${context.work_directory}/cli_run_arguments",
+        PRINTS_ITS_ARGUMENTS,
+        [],
+        ["--flag", "--help", "-h", "-x", "--cc", "plain"],
+        None,
+        0
+    )
+
+    expect_output(output, "--flag|--help|-h|-x|--cc|plain\n", "")
+
+
+private func run_gives_the_program_this_standard_input(context: E2eContext) -> Result[Void, String]:
+    output ?= run_program(
+        context.compiler,
+        "${context.work_directory}/cli_run_stdin",
+        READS_A_LINE,
+        [],
+        [],
+        Some("typed line\n"),
+        0
+    )
+
+    expect_output(output, "read typed line\n", "")
+
+
+-- The same diagnostic and status as blorp compile gives for the file.
+private func run_reports_a_compile_error_as_compile_does(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_run_rejected"
+
+    output ?= run_program(context.compiler, prefix, UNPARSABLE, [], [], None, EXIT_REJECTED)
+    _ ?= expect_output(output, "", prefix + ".brp" + UNPARSABLE_DIAGNOSTIC)
+
+    compiled ?= run(
+        context.compiler,
+        ["compile", prefix + ".brp", "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix + "_compile",
+        EXIT_REJECTED
+    )
+
+    expect(output.stderr, compiled.stderr, "run's diagnostic beside compile's")
+
+
+private func run_names_a_c_compiler_that_cannot_start(context: E2eContext) -> Result[Void, String]:
+    output ?= run_program(
+        context.compiler,
+        "${context.work_directory}/cli_run_no_compiler",
+        PRINTS_AND_EXITS_THREE,
+        ["--cc", "/nonexistent/cc"],
+        [],
+        None,
+        EXIT_PATH
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not run the C compiler /nonexistent/cc: no such file\nhelp: install a C compiler, or name one with blorp run --cc PATH\n"
+    )
+
+
+-- A C compiler for `--cc` that runs `script`, at the path returned.
+private func scripted_c_compiler(prefix: String, script: String) -> Result[String, String]:
+    path = prefix + "_cc"
+    _ ?= written(path, "#!/bin/sh\n" + script)
+    executable ?= isolated("/bin/chmod", ["+x", path])
+    _ ?= run_expecting(prefix + "_chmod", executable, COMPILATION_TIMEOUT_MS, 0)
+    Ok(path)
+
+
+-- The C compiler's own words come first, then blorp's.
+private func run_reports_a_rejected_link_as_a_fault_in_blorp(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_run_rejected_link"
+    rejecting ?= scripted_c_compiler(prefix, "echo 'program.c:1: no' >&2\nexit 1\n")
+
+    output ?= run_program(
+        context.compiler,
+        prefix,
+        PRINTS_AND_EXITS_THREE,
+        ["--cc", rejecting],
+        [],
+        None,
+        EXIT_INTERNAL
+    )
+
+    expect_output(
+        output,
+        "",
+        "program.c:1: no\nblorp: error: the C compiler rejected the C that blorp generated\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+-- SIGKILL is signal 9.
+private func run_names_the_signal_that_ended_the_c_compiler(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_run_killed_link"
+    killed ?= scripted_c_compiler(prefix, "kill -s KILL $$\n")
+
+    output ?= run_program(
+        context.compiler,
+        prefix,
+        PRINTS_AND_EXITS_THREE,
+        ["--cc", killed],
+        [],
+        None,
+        137
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the C compiler was ended by signal 9\nhelp: try again, or name another C compiler with blorp run --cc PATH\n"
+    )
+
+
+-- Adds a warning to the C before the real C compiler sees it. These scripts know
+-- the C by its name in run_command.brp, `program.c`.
+private WARNED_C_COMPILER: String =
+    |for argument; do
+    |    case $argument in
+    |        */program.c) echo '#warning about the C that blorp generated' >> "$argument" ;;
+    |    esac
+    |done
+    |
+
+
+private func run_hides_warnings_about_the_generated_c(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_run_warned_link"
+
+    warned ?= scripted_c_compiler(
+        prefix,
+        WARNED_C_COMPILER + "exec '${context.c_compiler.path}' \"$@\"\n"
+    )
+
+    output ?= run_program(
+        context.compiler,
+        prefix,
+        PRINTS_AND_EXITS_THREE,
+        ["--cc", warned],
+        [],
+        None,
+        3
+    )
+
+    expect_output(output, "hello\n", "")
+
+
+-- SIGKILL is signal 9.
+private func run_reports_a_program_ended_by_a_signal_as_128_plus_the_signal(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= run_program(
+        context.compiler,
+        "${context.work_directory}/cli_run_signaled",
+        SIGNALS,
+        [],
+        [],
+        None,
+        137
+    )
+
+    expect_output(output, "", "")
+
+
+private SHELL: String = "/bin/sh"
+
+
+private SIGNALS_DRIVER: String = "test/test_compile/fixtures/termination/signals.c"
+
+
+-- A slow C compiler, and the user who presses Ctrl-C while it runs. It writes its
+-- process ID and the directory of the C it was given to a file beside itself. Then
+-- it sends SIGINT to blorp's process group, as the terminal would: blorp leads that
+-- group, since signals.c starts it so.
+private INTERRUPTED_C_COMPILER: String =
+    |for argument; do
+    |    case $argument in
+    |        */program.c) printf '%s\n%s\n' "$$" "$(dirname "$argument")" > "$0.started" ;;
+    |    esac
+    |done
+    |kill -s INT -- "-$PPID"
+    |exec sleep 30
+    |
+
+
+private func directory_is_gone(directory: String) -> Result[Void, String]:
+    entry ?= kind_of(directory)
+
+    if entry.is_none():
+        Ok(void)
+    else:
+        Err("${directory} was left behind")
+
+
+-- `blorp WORDS`, leading a process group of its own, and how it ended, on stdout.
+-- `steps` is the first argument of signals.c.
+private func run_in_a_group_of_its_own(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    steps: String,
+    words: List[String]
+) -> Result[Captured, String]:
+    signals ?= build_c_side(c_compiler, work_directory, SIGNALS_DRIVER, name + "_signals")
+    invocation ?= isolated(signals, [steps, compiler].concat(words))
+    run_expecting(name, invocation, COMPILATION_TIMEOUT_MS, 0)
+
+
+-- That the C compiler has ended, for which `kill -0` fails, and that its directory
+-- is gone.
+private func nothing_remains(process: String, directory: String) -> Result[Void, String]:
+    probe ?= isolated(SHELL, ["-c", "kill -0 \"$0\"", process])
+
+    _ ?= run_expecting(
+        "the interrupted C compiler, which must not still run",
+        probe,
+        COMPILATION_TIMEOUT_MS,
+        1
+    )
+
+    directory_is_gone(directory)
+
+
+private func run_interrupted_while_linking_leaves_nothing_behind(
+    context: E2eContext
+) -> Result[Void, String]:
+    name = "cli_run_interrupted_link"
+    prefix = "${context.work_directory}/${name}"
+    _ ?= written(prefix + ".brp", PRINTS_AND_EXITS_THREE)
+    slow_compiler ?= scripted_c_compiler(prefix, INTERRUPTED_C_COMPILER)
+
+    output ?= run_in_a_group_of_its_own(
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        name,
+        "",
+        ["run", "--library-root", LIBRARY_ROOT, "--cc", slow_compiler, prefix + ".brp"]
+    )
+
+    _ ?= expect_output(output, "signal 2\n", "")
+    started ?= read_file(slow_compiler + ".started")
+
+    match started.split("\n"):
+        [process, directory, ""]: nothing_remains(process, directory)
+        _: Err("${prefix}: the C compiler recorded [${started}]")
+
+
+-- test
+
+private FAILING_TESTS: String =
+    |pure test "passes":
+    |    assert True
+    |
+    |
+    |pure test "fails":
+    |    assert False
+    |
+
+
+-- Each test that fails here shows one thing that an assert must do: stop at the
+-- first failure, restore a mocked function, evaluate each side and the message at
+-- most once and in order, and end the scopes that a condition or message opens.
+private ASSERTS: String =
+    |import:
+    |    console/output: flush, print
+    |
+    |
+    |func told(value: Int) -> Int:
+    |    allow Console:
+    |        print("told " + value.to_string())
+    |        flush()
+    |
+    |    value
+    |
+    |
+    |func why() -> String:
+    |    "why " + told(9).to_string()
+    |
+    |
+    |pure func close(n: Int) -> Result[Void, testing.TestFailure]:
+    |    testing.expect_equal(n, 2)
+    |
+    |
+    |test "evaluates once, in order":
+    |    assert told(1) < told(2), why()
+    |    assert told(3) == told(4), why()
+    |    assert told(5) == 5
+    |
+    |
+    |test "fails inside a mock":
+    |    mock told = pure func(value: Int) -> Int: value * 2:
+    |        assert told(3) == 3
+    |
+    |
+    |test "runs the real function again":
+    |    assert told(6) == 6
+    |
+    |
+    |pure test "shows what it checks":
+    |    names = ["a", "b"]
+    |    assert names.is_empty()
+    |
+    |
+    |pure test "wraps":
+    |    assert (
+    |        [1, 2]
+    |        == [3]
+    |    ), "the lists"
+    |
+    |
+    |pure test "passes a check's own failure on":
+    |    assert close(2)
+    |    assert close(3), "twice"
+    |
+    |
+    |pure test "has a second failure behind its first":
+    |    assert testing.fail("stopped")
+    |    assert testing.fail("never shown")
+    |
+    |
+    |pure test "has nothing to check":
+    |    for test in [1]:
+    |        debug.log(test)
+    |
+    |
+    |test "opens scopes in a condition":
+    |    var seen = ["start"]
+    |
+    |    allow Console:
+    |        print("allowed")
+    |        flush()
+    |        assert seen == ["start"]
+    |
+    |    assert mock told = pure func(value: Int) -> Int: value * 2:
+    |        told(7) == 14
+    |
+    |    assert if seen.length() == 1:
+    |        seen = seen.append("if")
+    |
+    |        allow Console:
+    |            print("allowed in if")
+    |            flush()
+    |        True
+    |    else:
+    |        False
+    |
+    |    assert match seen.get(1):
+    |        Some(word):
+    |            seen = seen.append("match")
+    |            word == "if"
+    |        None:
+    |            False
+    |
+    |    assert seen == ["start", "if"]
+    |
+    |
+    |test "opens a mock in a message":
+    |    var seen = ["start"]
+    |
+    |    assert seen.length() == 1, if told(8) == 8:
+    |        seen = seen.append("not evaluated")
+    |        "no"
+    |    else:
+    |        "no"
+    |
+    |    assert seen != ["start"], mock told = pure func(value: Int) -> Int: value * 2:
+    |        seen = seen.append("mocked")
+    |        "mocked " + (told(4) + seen.length()).to_string()
+    |
+    |
+    |test "opens permissions in a message":
+    |    assert told(6) == 7, if True:
+    |        allow Console:
+    |            print("allowed in message")
+    |            flush()
+    |        "allowed"
+    |    else:
+    |        "not allowed"
+    |
+    |
+    |pure test "reads what a loop changed":
+    |    var total = 0
+    |    var last = 0
+    |
+    |    for value in [1, 2]:
+    |        total = total + value
+    |        last = value
+    |
+    |    assert total == 3
+    |    assert total == 4, "after " + last.to_string()
+    |
+    |
+    |pure test "shows a dictionary as its literal":
+    |    prices = { "tea" => 4, "cake" => 3 }
+    |    assert prices.is_empty()
+    |
+
+
+private ASSERTS_OUTPUT: String =
+    |told 1
+    |told 2
+    |told 3
+    |told 4
+    |told 9
+    |[FAIL] FILE:21:1 "evaluates once, in order"
+    |  FILE:23:5: why 9: assert told(3) == told(4)
+    |  left:  3
+    |  right: 4
+    |[FAIL] FILE:27:1 "fails inside a mock"
+    |  FILE:29:9: assert told(3) == 3
+    |  left:  6
+    |  right: 3
+    |told 6
+    |[FAIL] FILE:36:1 "shows what it checks"
+    |  FILE:38:5: assert names.is_empty()
+    |  where: names = ["a", "b"]
+    |[FAIL] FILE:41:1 "wraps"
+    |  FILE:42:5: the lists: assert ([1, 2] == [3])
+    |  left:  [1, 2]
+    |  right: [3]
+    |[FAIL] FILE:48:1 "passes a check's own failure on"
+    |  FILE:50:5: twice: the values differ
+    |  actual:   3
+    |  expected: 2
+    |[FAIL] FILE:53:1 "has a second failure behind its first"
+    |  FILE:54:5: stopped, in testing.fail("stopped")
+    |allowed
+    |allowed in if
+    |[FAIL] FILE:63:1 "opens scopes in a condition"
+    |  FILE:91:5: assert seen == ["start", "if"]
+    |  left:  ["start", "if", "match"]
+    |  right: ["start", "if"]
+    |[FAIL] FILE:94:1 "opens a mock in a message"
+    |  FILE:103:5: mocked 10: assert seen != ["start"]
+    |  left:  ["start"]
+    |  right: ["start"]
+    |told 6
+    |allowed in message
+    |[FAIL] FILE:108:1 "opens permissions in a message"
+    |  FILE:109:5: allowed: assert told(6) == 7
+    |  left:  6
+    |  right: 7
+    |[FAIL] FILE:118:1 "reads what a loop changed"
+    |  FILE:127:5: after 2: assert total == 4
+    |  left:  3
+    |  right: 4
+    |[FAIL] FILE:130:1 "shows a dictionary as its literal"
+    |  FILE:132:5: assert prices.is_empty()
+    |  where: prices = {"tea" => 4, "cake" => 3}
+    |
+
+
+-- An assert in a nested statement ends the test from any depth, after the loops
+-- and scopes around it, and shows the locals that its condition names.
+private NESTED_ASSERTS: String =
+    |import:
+    |    console/output: flush, print
+    |    list: repeat
+    |
+    |
+    |func told(value: Int) -> Int:
+    |    allow Console:
+    |        print("told " + value.to_string())
+    |        flush()
+    |
+    |    value
+    |
+    |
+    |pure func tax(cents: Int, rate: Int) -> Int:
+    |    cents * rate / 100
+    |
+    |
+    |test "stops a loop at its first failure":
+    |    for n in 0..5:
+    |        assert told(n) < 2, "reached " + n.to_string()
+    |
+    |    assert told(9) == 9
+    |
+    |
+    |test "leaves every loop around it":
+    |    for a in 0..3:
+    |        var b = 0
+    |
+    |        while b < 3:
+    |            assert told(a * 10 + b) != 11
+    |            b = b + 1
+    |
+    |        assert told(100) == 100
+    |
+    |    assert told(9) == 9
+    |
+    |
+    |pure test "leaves other loops alone":
+    |    var total = 0
+    |    var n = 0
+    |
+    |    while n < 10:
+    |        n = n + 1
+    |
+    |        if n == 3:
+    |            continue
+    |
+    |        assert n != 3
+    |
+    |        for k in 0..n:
+    |            if k == 2:
+    |                break
+    |
+    |            assert k < 2
+    |            total = total + 1
+    |
+    |    assert n == 10
+    |    assert total == 17
+    |
+    |
+    |pure test "ends in a branch":
+    |    x = 4
+    |
+    |    if x == 3:
+    |        assert False, "then"
+    |    else if x == 4:
+    |        assert x == 5, "else if"
+    |    else:
+    |        assert False, "else"
+    |
+    |
+    |pure test "ends in an arm":
+    |    match Some(3):
+    |        Some(n): assert n == 4
+    |        None: void
+    |
+    |
+    |test "ends inside a mock in a loop":
+    |    for n in [1, 2]:
+    |        mock told = pure func(value: Int) -> Int: value * 2:
+    |            allow Console:
+    |                assert told(n) == 2
+    |
+    |
+    |test "runs the real function again":
+    |    assert told(6) == 6
+    |
+    |
+    |test "ends in the last line of the blocks it opens":
+    |    allow Console:
+    |        mock told = pure func(value: Int) -> Int: value * 2:
+    |            if told(1) == 2:
+    |                assert told(2) == 5
+    |
+    |
+    |pure test "shows the locals of a comparison":
+    |    other = 7
+    |
+    |    for (cents, rate, want) in [(1000, 8, 80), (250, 10, 26)]:
+    |        assert tax(cents, rate) == want, "with " + other.to_string()
+    |
+    |
+    |pure test "shows the locals of a check":
+    |    for n in [2, 3]:
+    |        assert testing.expect_equal(n * n, 4)
+    |
+    |
+    |pure test "shows a local once, and no function":
+    |    double = pure func(n: Int) -> Int: n * 2
+    |    limit = 5
+    |    numbers = [1, 2]
+    |
+    |    assert numbers.map(double).any_match(pure func(n: Int): n + numbers.length() > limit + 10)
+    |
+    |
+    |pure test "cuts a long local":
+    |    sevens = repeat(7, 100)
+    |    assert sevens.is_empty()
+    |
+    |
+    |pure test "shows a local as it was before the message ran":
+    |    var count = 1
+    |
+    |    assert count + 1 == 3, if True:
+    |        count = 50
+    |        "now " + count.to_string()
+    |    else:
+    |        "no"
+    |
+    |
+    |test "ends inside blocks that give a value":
+    |    allow Console:
+    |        assert testing.expect_equal(told(1), 1)
+    |
+    |        for n in [1, 2]:
+    |            assert n == 1
+    |
+    |        total = told(9)
+    |
+    |    assert total == 9
+    |
+    |
+    |pure test "shows a local that the condition changed":
+    |    var count = 1
+    |
+    |    assert if count == 1:
+    |        count = 9
+    |        count == 1
+    |    else:
+    |        False
+    |
+
+
+private NESTED_ASSERTS_OUTPUT: String =
+    |told 0
+    |told 1
+    |told 2
+    |[FAIL] FILE:18:1 "stops a loop at its first failure"
+    |  FILE:20:9: reached 2: assert told(n) < 2
+    |  left:  2
+    |  right: 2
+    |  where: n = 2
+    |told 0
+    |told 1
+    |told 2
+    |told 100
+    |told 10
+    |told 11
+    |[FAIL] FILE:25:1 "leaves every loop around it"
+    |  FILE:30:13: assert told(a * 10 + b) != 11
+    |  left:  11
+    |  right: 11
+    |  where: a = 1, b = 1
+    |[FAIL] FILE:61:1 "ends in a branch"
+    |  FILE:67:9: else if: assert x == 5
+    |  left:  4
+    |  right: 5
+    |[FAIL] FILE:72:1 "ends in an arm"
+    |  FILE:74:18: assert n == 4
+    |  left:  3
+    |  right: 4
+    |[FAIL] FILE:78:1 "ends inside a mock in a loop"
+    |  FILE:82:17: assert told(n) == 2
+    |  left:  4
+    |  right: 2
+    |  where: n = 2
+    |told 6
+    |[FAIL] FILE:89:1 "ends in the last line of the blocks it opens"
+    |  FILE:93:17: assert told(2) == 5
+    |  left:  4
+    |  right: 5
+    |[FAIL] FILE:96:1 "shows the locals of a comparison"
+    |  FILE:100:9: with 7: assert tax(cents, rate) == want
+    |  left:  25
+    |  right: 26
+    |  where: cents = 250, rate = 10
+    |[FAIL] FILE:103:1 "shows the locals of a check"
+    |  FILE:105:9: the values differ, in testing.expect_equal(n * n, 4)
+    |  actual:   9
+    |  expected: 4
+    |  where: n = 3
+    |[FAIL] FILE:108:1 "shows a local once, and no function"
+    |  FILE:113:5: assert numbers.map(double).any_match(pure func(n: Int): n + numbers.length() > limit + 10)
+    |  where: numbers = [1, 2], limit = 5
+    |[FAIL] FILE:116:1 "cuts a long local"
+    |  FILE:118:5: assert sevens.is_empty()
+    |  where: sevens = [SEVENS7...
+    |[FAIL] FILE:121:1 "shows a local as it was before the message ran"
+    |  FILE:124:5: now 50: assert count + 1 == 3
+    |  left:  2
+    |  right: 3
+    |  where: count = 1
+    |told 1
+    |[FAIL] FILE:131:1 "ends inside blocks that give a value"
+    |  FILE:136:13: assert n == 1
+    |  left:  2
+    |  right: 1
+    |[FAIL] FILE:143:1 "shows a local that the condition changed"
+    |  FILE:146:5: assert if count == 1: ...
+    |  where: count = 9
+    |
+
+
+-- A `?=` in a `test func` takes a value out of any Result or Option, and ends it
+-- with a failure where there is none. A check's own failure passes on as `assert`
+-- passes it.
+private TAKEN_VALUES: String =
+    |import:
+    |    string: parse_int
+    |
+    |
+    |union LoadError:
+    |    NotFound(String)
+    |    Empty
+    |
+    |
+    |func load(name: String) -> Result[Int, LoadError]:
+    |    if name == "a":
+    |        Ok(1)
+    |    else if name.is_empty():
+    |        Err(Empty)
+    |    else:
+    |        Err(NotFound(name))
+    |
+    |
+    |pure func placed(location: Option[String]) -> Result[Int, testing.TestFailure]:
+    |    Err({ message = "no total", detail = Some("of 3"), location = location })
+    |
+    |
+    |test func takes_out_of_either() -> Result[Void, testing.TestFailure]:
+    |    first ?= load("a")
+    |    second: Int ?= parse_int("2")
+    |    _ ?= load("a")
+    |    assert first + second == 3
+    |    Ok(void)
+    |
+    |
+    |test "takes out of either":
+    |    assert takes_out_of_either()
+    |
+    |
+    |test func ends_at_an_err() -> Result[Void, testing.TestFailure]:
+    |    name = "missing"
+    |    size: Int ?= load(name)
+    |    assert size == 0
+    |    Ok(void)
+    |
+    |
+    |test "ends at an Err":
+    |    assert ends_at_an_err()
+    |
+    |
+    |pure test func ends_at_a_none() -> Result[Void, testing.TestFailure]:
+    |    text = "x"
+    |    number ?= parse_int(text)
+    |    assert number == 0
+    |    Ok(void)
+    |
+    |
+    |pure test "ends at a None":
+    |    assert ends_at_a_none()
+    |
+    |
+    |test func ends_at_a_value_that_nothing_names() -> Result[Void, testing.TestFailure]:
+    |    _ ?= load("")
+    |    Ok(void)
+    |
+    |
+    |test "ends at a value that nothing names":
+    |    assert ends_at_a_value_that_nothing_names()
+    |
+    |
+    |pure test func shows_no_local_that_is_the_whole_value() -> Result[Void, testing.TestFailure]:
+    |    parsed = parse_int("x")
+    |    number ?= parsed
+    |    assert number == 0
+    |    Ok(void)
+    |
+    |
+    |pure test "shows no local that is the whole value":
+    |    assert shows_no_local_that_is_the_whole_value()
+    |
+    |
+    |pure test func takes_a_function_out() -> Result[Void, testing.TestFailure]:
+    |    double: pure (Int) -> Int ?= Some(pure func(n: Int) -> Int: n * 2)
+    |    found: Option[pure (Int) -> Int] = None
+    |    assert double(2) == 4
+    |    triple ?= found
+    |    assert triple(2) == 6
+    |    Ok(void)
+    |
+    |
+    |pure test "takes a function out":
+    |    assert takes_a_function_out()
+    |
+    |
+    |test func ends_inside_a_mock() -> Result[Void, testing.TestFailure]:
+    |    allow Console:
+    |        mock load = pure func(name: String) -> Result[Int, LoadError]: Err(NotFound("no " + name)):
+    |            _ ?= load("a")
+    |    Ok(void)
+    |
+    |
+    |test "ends inside a mock":
+    |    assert ends_inside_a_mock()
+    |
+    |
+    |test func runs_the_real_function_again() -> Result[Void, testing.TestFailure]:
+    |    size ?= load("a")
+    |    assert size == 1
+    |    Ok(void)
+    |
+    |
+    |test "runs the real function again":
+    |    assert runs_the_real_function_again()
+    |
+    |
+    |test func ends_at_a_value_from_a_block() -> Result[Void, testing.TestFailure]:
+    |    wanted = "b"
+    |
+    |    size ?= mock load = pure func(name: String) -> Result[Int, LoadError]: Err(NotFound(name)):
+    |        inner = wanted + "c"
+    |        load(inner)
+    |
+    |    assert size == 1
+    |    Ok(void)
+    |
+    |
+    |test "ends at a value from a block":
+    |    assert ends_at_a_value_from_a_block()
+    |
+    |
+    |pure test func shows_a_local_as_the_value_left_it() -> Result[Void, testing.TestFailure]:
+    |    var tries = 0
+    |
+    |    for n in [1, 2]:
+    |        tries = tries + n
+    |
+    |    found ?= if tries == 3:
+    |        tries = 9
+    |        parse_int("x")
+    |    else:
+    |        None
+    |
+    |    assert found == 3
+    |    Ok(void)
+    |
+    |
+    |pure test "shows a local as the value left it":
+    |    assert shows_a_local_as_the_value_left_it()
+    |
+    |
+    |pure test func gives_a_check_s_failure_its_place() -> Result[Void, testing.TestFailure]:
+    |    total ?= placed(None)
+    |    assert total == 3
+    |    Ok(void)
+    |
+    |
+    |pure test "gives a check's failure its place":
+    |    assert gives_a_check_s_failure_its_place()
+    |
+    |
+    |pure test func keeps_the_place_that_a_failure_has() -> Result[Void, testing.TestFailure]:
+    |    place = Some("other.brp:1:2")
+    |    _ ?= placed(place)
+    |    Ok(void)
+    |
+    |
+    |pure test "keeps the place that a failure has":
+    |    assert keeps_the_place_that_a_failure_has()
+    |
+
+
+private TAKEN_VALUES_OUTPUT: String =
+    |[FAIL] FILE:42:1 "ends at an Err"
+    |  FILE:37:5: size: Int ?= load(name), in ends_at_an_err()
+    |  value: Err(NotFound("missing"))
+    |  where: name = "missing"
+    |[FAIL] FILE:53:1 "ends at a None"
+    |  FILE:48:5: number ?= parse_int(text), in ends_at_a_none()
+    |  value: None
+    |  where: text = "x"
+    |[FAIL] FILE:62:1 "ends at a value that nothing names"
+    |  FILE:58:5: _ ?= load(""), in ends_at_a_value_that_nothing_names()
+    |  value: Err(Empty)
+    |[FAIL] FILE:73:1 "shows no local that is the whole value"
+    |  FILE:68:5: number ?= parsed, in shows_no_local_that_is_the_whole_value()
+    |  value: None
+    |[FAIL] FILE:86:1 "takes a function out"
+    |  FILE:81:5: triple ?= found, in takes_a_function_out()
+    |  value: None
+    |[FAIL] FILE:97:1 "ends inside a mock"
+    |  FILE:93:13: _ ?= load("a"), in ends_inside_a_mock()
+    |  value: Err(NotFound("no a"))
+    |[FAIL] FILE:122:1 "ends at a value from a block"
+    |  FILE:114:5: size ?= mock load = pure func(name: String) -> Result[Int, LoadError]: Err(NotFound(name)): ..., in ends_at_a_value_from_a_block()
+    |  value: Err(NotFound("bc"))
+    |  where: wanted = "b"
+    |[FAIL] FILE:142:1 "shows a local as the value left it"
+    |  FILE:132:5: found ?= if tries == 3: ..., in shows_a_local_as_the_value_left_it()
+    |  value: None
+    |  where: tries = 9
+    |[FAIL] FILE:152:1 "gives a check's failure its place"
+    |  FILE:147:5: no total, in placed(None), in gives_a_check_s_failure_its_place()
+    |  of 3
+    |[FAIL] FILE:162:1 "keeps the place that a failure has"
+    |  other.brp:1:2: no total, in placed(place), in keeps_the_place_that_a_failure_has()
+    |  of 3
+    |  where: place = Some("other.brp:1:2")
+    |
+
+
+-- Every kind of `test func`, in a module that an application also uses.
+private TEST_FUNCTIONS: String =
+    |import:
+    |    files/read: ReadError, Reader, read_chunk, reader
+    |    path: to_path
+    |    testing: TestFailure
+    |
+    |
+    |record Order {
+    |    quantity: Int
+    |}
+    |
+    |
+    |func send(order: Order) -> Int:
+    |    order.quantity
+    |
+    |
+    |pure test func of_three() -> Order:
+    |    { quantity = 3 }
+    |
+    |
+    |pure test func in_stock(order: Order) -> Result[Int, TestFailure]:
+    |    left ?= [order.quantity - 1].get(0)
+    |    assert left > 2, "only a test says this"
+    |    Ok(left)
+    |
+    |
+    |test func sent_quietly(order: Order) -> Int:
+    |    mock send = pure func(_) -> Int: 42:
+    |        order.send()
+    |
+    |
+    |pure test func all_pass(
+    |    values: List[Int],
+    |    check: scoped pure (Int) -> Bool
+    |) -> Result[Void, TestFailure]:
+    |    for value in values:
+    |        assert check(value)
+    |
+    |    Ok(void)
+    |
+    |
+    |private test func is_empty(input: Reader, wanted: Int) -> Result[Void, TestFailure]:
+    |    assert (read_chunk(input) == Ok(None)).and(wanted == 4)
+    |    Ok(void)
+    |
+    |
+    |private pure func cannot_open(error: ReadError) -> TestFailure:
+    |    { message = debug.to_string(error), detail = None, location = None }
+    |
+    |
+    |test func file_is_empty(name: String) -> Result[Void, TestFailure]:
+    |    path ?= name.to_path()
+    |    path.reader(cannot_open, func(input: Reader): input.is_empty(3))
+    |
+
+
+private USES_TEST_FUNCTIONS: String =
+    |import:
+    |    ./MODULE: Order, all_pass, file_is_empty, in_stock, of_three
+    |
+    |
+    |pure test "calls a helper as a method and as a function":
+    |    order: Order = { quantity = 5 }
+    |    assert order.in_stock() == Ok(4)
+    |    assert in_stock(order) == Ok(4)
+    |
+    |
+    |pure test "shows where a helper of another module ended":
+    |    assert of_three().in_stock().map(pure func(_) -> Void: void)
+    |
+    |
+    |test "mocks inside a helper":
+    |    assert of_three().sent_quietly() == 42
+    |
+    |
+    |pure test "shows no function":
+    |    limit = 2
+    |    assert [1, 2].all_pass(pure func(n: Int) -> Bool: n < limit)
+    |
+    |
+    |test "shows no resource":
+    |    allow FileRead:
+    |        assert file_is_empty("DATA")
+    |
+
+
+private TEST_FUNCTIONS_OUTPUT: String =
+    |[FAIL] FILE:11:1 "shows where a helper of another module ended"
+    |  MODULE:22:5: only a test says this: assert left > 2, in of_three().in_stock().map(pure func(_) -> Void: void)
+    |  left:  2
+    |  right: 2
+    |[FAIL] FILE:19:1 "shows no function"
+    |  MODULE:36:9: assert check(value), in [1, 2].all_pass(pure func(n: Int) -> Bool: n < limit)
+    |  where: value = 2
+    |  where: limit = 2
+    |[FAIL] FILE:24:1 "shows no resource"
+    |  MODULE:42:5: assert (read_chunk(input) == Ok(None)).and(wanted == 4), in file_is_empty("DATA")
+    |  where: wanted = 3
+    |
+
+
+-- `blorp test --library-root LIBRARY_ROOT --no-cache WORDS`. A kept program would
+-- go to the home directory of whoever runs the suite.
+private func run_tests(
+    compiler: String,
+    prefix: String,
+    words: List[String],
+    status: Int
+) -> Result[Captured, String]:
+    run(
+        compiler,
+        ["test", "--library-root", LIBRARY_ROOT, "--no-cache"].concat(words),
+        prefix,
+        status
+    )
+
+
+-- Starts blorp in the directory `$1` as `$2 test --library-root $3`, followed by the
+-- other arguments. Both paths were relative to this directory, so they are made
+-- absolute first.
+private TEST_FROM_A_DIRECTORY: String = "compiler=$(cd \"$(dirname \"$2\")\" && pwd)/$(basename \"$2\"); library=$(cd \"$3\" && pwd); cd \"$1\" && shift 3 && exec \"$compiler\" test --library-root \"$library\" \"$@\""
+
+
+-- The HOME of a test that keeps programs, beside its directory and so inside the work
+-- directory: no test writes to the home directory of whoever runs the suite.
+private pure func home_of(directory: String) -> String:
+    directory + "_home"
+
+
+-- The shell's words for `blorp test WORDS` in `directory`, with home_of(directory) as
+-- HOME.
+private pure func test_from(
+    compiler: String,
+    directory: String,
+    words: List[String]
+) -> List[String]:
+    [
+        "-c",
+        "export HOME=\"$1_home\"; " + TEST_FROM_A_DIRECTORY,
+        "sh",
+        directory,
+        compiler,
+        LIBRARY_ROOT
+    ].concat(words)
+
+
+-- As test_from, but with `home` as HOME, where None leaves HOME unset.
+private func run_tests_at_home(
+    compiler: String,
+    directory: String,
+    home: Option[String],
+    words: List[String]
+) -> Result[Captured, String]:
+    invocation ?= isolated(
+        SHELL,
+        ["-c", TEST_FROM_A_DIRECTORY, "sh", directory, compiler, LIBRARY_ROOT].concat(words)
+    )
+
+    run_expecting(
+        directory,
+        { invocation | environment = invocation.environment.set("HOME", home) },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+
+private func run_tests_in(
+    compiler: String,
+    directory: String,
+    words: List[String],
+    status: Int
+) -> Result[Captured, String]:
+    run(SHELL, test_from(compiler, directory, words), directory, status)
+
+
+-- Nothing on stderr: the leak check ran, and is silent when nothing leaked.
+private func test_runs_every_test_file_in_order(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_passes"
+    first = prefix + "_one.test.brp"
+    second = prefix + "_two.test.brp"
+    _ ?= written(first, FIRST_TEST)
+    _ ?= written(second, SECOND_TEST)
+
+    output ?= run_tests(context.compiler, prefix, ["--verbose", first, second], 0)
+
+    expect_output(
+        output,
+        "[PASS] ${first}:1:1 \"first\"\n[PASS] ${second}:1:1 \"second\"\ntotal: 2 passed\n",
+        ""
+    )
+
+
+-- The quick test is written first and the slow one sleeps, so only the times
+-- can put the slow one first.
+private TIMED_TESTS: String =
+    |import:
+    |    time: milliseconds, sleep
+    |
+    |
+    |pure test "quick":
+    |    assert True
+    |
+    |
+    |test "slow":
+    |    allow Clock:
+    |        sleep(milliseconds(40))
+    |
+    |    assert True
+    |
+
+
+private SLOW_TEST_MILLISECONDS: Int = 40
+
+
+-- The whole milliseconds of a `--timings` line that names `test`; an Err says
+-- why the line is not `TEST MILLISECONDS ms`.
+private pure func timed_milliseconds(line: String, test: String) -> Result[Int, String]:
+    amount ?= line
+        .strip_prefix(test + " ")
+        .and_then(pure func(rest: String) -> Option[String]:
+            rest.strip_suffix(" ms")
+        )
+        .to_result("expected [${test} MILLISECONDS ms], got [${line}]")
+
+    match amount.split("."):
+        [whole, _]:
+            whole
+                .parse_int()
+                .to_result("no whole milliseconds in [${line}]")
+        _:
+            Err("no fraction in [${line}]")
+
+
+-- Whether the two lines name the tests of TIMED_TESTS in `file`, the slow one with at
+-- least its sleep. The quick one has no bound of its own, which a busy machine could
+-- break.
+private pure func slow_before_quick(
+    file: String,
+    slow: String,
+    quick: String
+) -> Result[Void, String]:
+    slow_took ?= slow.timed_milliseconds("${file}:9:1 \"slow\"")
+    quick_took ?= quick.timed_milliseconds("${file}:5:1 \"quick\"")
+
+    if (slow_took >= SLOW_TEST_MILLISECONDS).and(quick_took <= slow_took):
+        Ok(void)
+    else:
+        Err("the slow test took ${slow_took} ms and the quick one ${quick_took} ms")
+
+
+-- What `--timings` names of a directory's time, in the order blorp does them.
+private TEST_STEPS: List[String] = ["load", "compile", "link", "run"]
+
+
+-- A C compiler that takes a second longer than `cc`. A program's first start can take
+-- some hundreds of milliseconds, so only the link can last this long.
+private SLOW_LINK: String = "sleep 1\nexec cc \"$@\"\n"
+
+private SLOW_LINK_MILLISECONDS: Int = 1000
+
+
+-- Whether `lines` are the steps of TEST_STEPS, each with a time, where the link lasted
+-- at least SLOW_LINK's sleep and the run at least the sleep of TIMED_TESTS. Were the
+-- two times exchanged, the link would be too short.
+private pure func steps_around_the_sleep(lines: List[String]) -> Result[Void, String]:
+    var took: List[Int] = []
+
+    for (line, step) in lines.zip(TEST_STEPS):
+        match line.timed_milliseconds(step):
+            Ok(milliseconds): took = took.append(milliseconds)
+            Err(_): void
+
+    match took:
+        [_, _, link_took, run_took]:
+            if (link_took >= SLOW_LINK_MILLISECONDS).and(run_took >= SLOW_TEST_MILLISECONDS):
+                Ok(void)
+            else:
+                Err("the link took ${link_took} ms and the run ${run_took} ms")
+        _:
+            Err("expected a time for each of ${TEST_STEPS.join(", ")}: [${lines.join("; ")}]")
+
+
+private func test_timings_list_each_test_slowest_first(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_timings"
+    file = prefix + ".test.brp"
+    _ ?= written(file, TIMED_TESTS)
+    slow_linking ?= scripted_c_compiler(prefix, SLOW_LINK)
+    output ?= run_tests(context.compiler, prefix, ["--timings", "--cc", slow_linking, file], 0)
+    _ ?= expect(output.stderr, "", "stderr with --timings")
+
+    match output.stdout.lines():
+        [slow, quick, load_line, compile_line, link_line, run_line, "total: 2 passed"]:
+            slow_before_quick(file, slow, quick).and_then(pure func(_) -> Result[Void, String]:
+                steps_around_the_sleep([load_line, compile_line, link_line, run_line])
+            )
+        _:
+            Err("expected two tests, four steps and the total: [${output.stdout}]")
+
+
+private func test_exits_1_when_a_test_fails(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_fails"
+    file = prefix + ".test.brp"
+    _ ?= written(file, FAILING_TESTS)
+    output ?= run_tests(context.compiler, prefix, [file], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "[FAIL] ${file}:5:1 \"fails\"\n  ${file}:6:5: assert False\ntotal: 1 passed, 1 failed\n",
+        ""
+    )
+
+
+-- The file's path is shown without its `./`, and another test file runs beside it.
+private func test_runs_the_tests_of_a_test_file(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_asserts"
+    file = prefix + ".test.brp"
+    _ ?= written(file, ASSERTS)
+    beside = prefix + "_beside.test.brp"
+    _ ?= written(beside, FIRST_TEST)
+    dotted = "${context.work_directory}/./cli_test_asserts.test.brp"
+    output ?= run_tests(context.compiler, prefix, [dotted, beside], EXIT_REJECTED)
+    asserts = ASSERTS_OUTPUT.replace("FILE", file)
+
+    expect_output(output, "${asserts}total: 3 passed, 11 failed\n", "1\n")
+
+
+private func test_ends_a_test_from_a_nested_statement(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_nested_asserts"
+    file = prefix + ".test.brp"
+    _ ?= written(file, NESTED_ASSERTS)
+    output ?= run_tests(context.compiler, prefix, [file], EXIT_REJECTED)
+
+    -- With the bracket and the last digit, the 200 characters that are shown.
+    asserts = NESTED_ASSERTS_OUTPUT
+        .replace("FILE", file)
+        .replace("SEVENS", repeat("7, ", 66).join(""))
+
+    expect_output(output, "${asserts}total: 2 passed, 13 failed\n", "")
+
+
+private func test_ends_a_test_func_where_it_finds_no_value(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_taken_values"
+    file = prefix + ".test.brp"
+    _ ?= written(file, TAKEN_VALUES)
+    output ?= run_tests(context.compiler, prefix, [file], EXIT_REJECTED)
+
+    values = TAKEN_VALUES_OUTPUT.replace("FILE", file)
+
+    expect_output(output, "${values}total: 2 passed, 10 failed\n", "")
+
+
+private func test_runs_the_test_functions_of_a_module(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_functions"
+    module = prefix + ".brp"
+    file = prefix + ".test.brp"
+    data = prefix + ".txt"
+
+    _ ?= written(module, TEST_FUNCTIONS)
+    _ ?= written(data, "x")
+
+    _ ?= written(
+        file,
+        USES_TEST_FUNCTIONS
+            .replace("MODULE", "cli_test_functions")
+            .replace("DATA", data)
+    )
+
+    output ?= run_tests(context.compiler, prefix, [file], EXIT_REJECTED)
+
+    shown = TEST_FUNCTIONS_OUTPUT
+        .replace("FILE", file)
+        .replace("MODULE", module)
+        .replace("DATA", data)
+
+    expect_output(output, "${shown}total: 2 passed, 3 failed\n", "")
+
+
+-- The same module in an application, whose C holds nothing that a `test func` says.
+private func test_an_application_holds_no_text_of_a_test_func(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_functions_unused"
+    module = prefix + "_billing.brp"
+    source = prefix + ".brp"
+    _ ?= written(module, TEST_FUNCTIONS)
+
+    _ ?= written(
+        source,
+        "import:\n    ./cli_test_functions_unused_billing: Order, send\n\n\nfunc main() -> Int:\n    order: Order = { quantity = 1 }\n    order.send()\n"
+    )
+
+    output ?= run(
+        context.compiler,
+        ["compile", source, "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix,
+        0
+    )
+
+    _ ?= expect_output(output, "", "")
+    generated ?= read_file(prefix + ".c")
+
+    if generated.has_text("only a test says this"):
+        Err("the application's C holds the text of a `test func`")
+    else:
+        Ok(void)
+
+
+-- Only `blorp test` builds the entry that runs tests.
+private func test_other_commands_refuse_a_test_file(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_refused"
+    file = prefix + ".test.brp"
+    _ ?= written(file, "test \"a\":\n    assert True\n\nfunc main() -> Int:\n    0\n")
+    expected = "${file}:1:1: error: this is a test file\nhelp: run its tests with `blorp test`\n"
+
+    ran ?= run(
+        context.compiler,
+        ["run", "--library-root", LIBRARY_ROOT, file],
+        prefix,
+        EXIT_REJECTED
+    )
+
+    _ ?= expect_output(ran, "", expected)
+
+    compiled ?= run(
+        context.compiler,
+        ["compile", "--library-root", LIBRARY_ROOT, file, "-o", prefix + ".c"],
+        prefix + "_compile",
+        EXIT_REJECTED
+    )
+
+    expect_output(compiled, "", expected)
+
+
+-- What `blorp test` prints after the only directory of a run, which has no program.
+private NOT_COMPILED: String = "total: 0 passed, 1 directory did not compile\n"
+
+
+private func test_reports_a_compile_error_as_compile_does(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_rejected"
+    _ ?= written(prefix + ".brp", UNPARSABLE)
+    output ?= run_tests(context.compiler, prefix, [prefix + ".brp"], EXIT_REJECTED)
+
+    expect_output(output, NOT_COMPILED, prefix + ".brp" + UNPARSABLE_DIAGNOSTIC)
+
+
+-- The program names a standard library type it did not import.
+private UNIMPORTED_LIBRARY_TYPE: String = "func take(r: SortedList[Int]) -> Int:\n    0\n\nfunc main() -> Int:\n    0\n"
+
+
+private UNIMPORTED_LIBRARY_TYPE_DIAGNOSTIC: String = " error: unknown type SortedList\nhelp: SortedList is in the standard library; import it: sorted_list: SortedList\n"
+
+
+private func run_names_the_import_of_an_unknown_library_type(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_run_unknown_library_type"
+    _ ?= written(prefix + ".brp", UNIMPORTED_LIBRARY_TYPE)
+
+    -- Without --library-root the hint reads the compiler's embedded copy; the `test`
+    -- case below reads the library directory.
+    output ?= run(context.compiler, ["run", prefix + ".brp"], prefix, EXIT_REJECTED)
+
+    expect_output(output, "", prefix + ".brp:1:14:" + UNIMPORTED_LIBRARY_TYPE_DIAGNOSTIC)
+
+
+private func test_names_the_import_of_an_unknown_library_type(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_unknown_library_type"
+    file = prefix + ".test.brp"
+    _ ?= written(file, "test \"a\":\n    assert True\n\n" + UNIMPORTED_LIBRARY_TYPE)
+    output ?= run_tests(context.compiler, prefix, [file], EXIT_REJECTED)
+
+    -- The test block's three lines put the unknown type on line 4.
+    expect_output(output, NOT_COMPILED, file + ":4:14:" + UNIMPORTED_LIBRARY_TYPE_DIAGNOSTIC)
+
+
+private func test_names_a_file_without_tests(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_no_suite"
+    _ ?= written(prefix + ".brp", FORMATTED)
+    output ?= run_tests(context.compiler, prefix, [prefix + ".brp"], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        NOT_COMPILED,
+        "${prefix}.brp:4:1: error: this file has no tests\nhelp: name it cli_test_no_suite.test.brp and write tests in it, such as test \"adds two numbers\":\n"
+    )
+
+
+private func test_names_a_c_compiler_that_cannot_start(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_no_compiler"
+    _ ?= written(prefix + ".test.brp", FIRST_TEST)
+
+    output ?= run_tests(
+        context.compiler,
+        prefix,
+        ["--cc", "/nonexistent/cc", prefix + ".test.brp"],
+        EXIT_PATH
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not run the C compiler /nonexistent/cc: no such file\nhelp: install a C compiler, or name one with blorp test --cc PATH\n"
+    )
+
+
+private func test_reports_rejected_c_as_a_fault_in_blorp(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_rejected_link"
+    _ ?= written(prefix + ".test.brp", FIRST_TEST)
+    rejecting ?= scripted_c_compiler(prefix, "exit 1\n")
+
+    output ?= run_tests(
+        context.compiler,
+        prefix,
+        ["--cc", rejecting, prefix + ".test.brp"],
+        EXIT_INTERNAL
+    )
+
+    expect_output(
+        output,
+        NOT_COMPILED,
+        "blorp: error: the C compiler rejected the C that blorp generated\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+-- The start of a C compiler that links another program in place of the C, and
+-- writes the directory it linked in to a file beside itself. It refuses a link
+-- without memory diagnostics, with which the leak check would pass unmade.
+private SUBSTITUTING_C_COMPILER: String =
+    |case " $* " in
+    |    *" -DBLORP_MEMORY_DIAGNOSTICS=1 "*) ;;
+    |    *) echo 'linked without memory diagnostics' >&2; exit 1 ;;
+    |esac
+    |while [ "$1" != -o ]; do shift; done
+    |printf %s "$(dirname "$2")" > "$0.directory"
+    |
+
+
+-- A C compiler that links `program`, a shell script. No Blorp source leaks or
+-- exits with a status of its own, so a script stands in for a program that a
+-- fault in blorp made do so.
+private func substituting_c_compiler(prefix: String, program: String) -> Result[String, String]:
+    _ ?= written(prefix + "_program", "#!/bin/sh\n" + program)
+
+    scripted_c_compiler(
+        prefix,
+        SUBSTITUTING_C_COMPILER + "cp '${prefix}_program' \"$2\"\nchmod +x \"$2\"\n"
+    )
+
+
+-- What `blorp test` prints around `program`, once its directory is gone.
+private func test_around(
+    compiler: String,
+    prefix: String,
+    program: String,
+    status: Int
+) -> Result[Captured, String]:
+    _ ?= written(prefix + ".test.brp", FIRST_TEST)
+    substituting ?= substituting_c_compiler(prefix, program)
+    output ?= run_tests(compiler, prefix, ["--cc", substituting, prefix + ".test.brp"], status)
+    recorded ?= read_file(substituting + ".directory")
+    _ ?= directory_is_gone(recorded)
+    Ok(output)
+
+
+private func test_fails_when_the_program_leaks(context: E2eContext) -> Result[Void, String]:
+    output ?= test_around(
+        context.compiler,
+        "${context.work_directory}/cli_test_leaks",
+        "echo \"checked: $BLORP_LEAK_CHECK\" >&2\nexit 99\n",
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "total: 0 passed, 1 not run\n",
+        "checked: quiet\nblorp: error: the tests in ${context.work_directory} leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite\n"
+    )
+
+
+private func test_reports_a_status_no_suite_gives_as_a_fault_in_blorp(
+    context: E2eContext
+) -> Result[Void, String]:
+    output ?= test_around(
+        context.compiler,
+        "${context.work_directory}/cli_test_odd_status",
+        "exit 7\n",
+        EXIT_INTERNAL
+    )
+
+    expect_output(
+        output,
+        "total: 0 passed, 1 not run\n",
+        "blorp: error: the test program of ${context.work_directory} ended with status 7, which its report does not explain\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+private ADDS: String = "test \"adds\":\n    assert 1 + 1 == 2\n"
+
+
+private ADDS_TWO_AND_THREE: String =
+    |pure test "adds two":
+    |    assert 1 + 1 == 2
+    |
+    |
+    |pure test "adds three":
+    |    assert 1 + 2 == 3
+    |
+
+
+-- Two directories with test files, among files that no search for tests opens.
+private func build_test_tree(root: String) -> Result[Void, String]:
+    _ ?= make_directories("${root}/.hidden")
+    _ ?= make_directories("${root}/sub")
+    _ ?= written("${root}/b.test.brp", ADDS_TWO_AND_THREE)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    _ ?= written("${root}/a.brp", UNPARSABLE)
+    _ ?= written("${root}/.hidden/h.test.brp", UNPARSABLE)
+    written("${root}/sub/c.test.brp", ADDS)
+
+
+-- A C compiler that links, and adds a line to the file `PATH.links` beside itself.
+private func counting_c_compiler(prefix: String) -> Result[String, String]:
+    scripted_c_compiler(prefix, "echo linked >> \"$0.links\"\nexec cc \"$@\"\n")
+
+
+private func test_runs_each_directory_as_one_program(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_tree"
+    _ ?= build_test_tree(root)
+    counting ?= counting_c_compiler(root)
+
+    output ?= run_tests(
+        context.compiler,
+        root,
+        ["--verbose", "--cc", counting, root, "${root}/a.test.brp"],
+        0
+    )
+
+    _ ?= expect_output(
+        output,
+        "[PASS] ${root}/a.test.brp:1:1 \"adds\"\n[PASS] ${root}/b.test.brp:1:1 \"adds two\"\n[PASS] ${root}/b.test.brp:5:1 \"adds three\"\n${root}: 3 passed\n[PASS] ${root}/sub/c.test.brp:1:1 \"adds\"\n${root}/sub: 1 passed\ntotal: 4 passed\n",
+        ""
+    )
+
+    contents_are(counting + ".links", "linked\nlinked\n")
+
+
+private func test_searches_the_current_directory(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_current"
+    _ ?= build_test_tree(root)
+
+    output ?= run_tests_in(context.compiler, root, ["--verbose", "--exclude", "sub"], 0)
+
+    expect_output(
+        output,
+        "[PASS] a.test.brp:1:1 \"adds\"\n[PASS] b.test.brp:1:1 \"adds two\"\n[PASS] b.test.brp:5:1 \"adds three\"\ntotal: 3 passed\n",
+        ""
+    )
+
+
+private func test_goes_on_after_a_directory_that_does_not_compile(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_broken_directory"
+    _ ?= make_directories("${root}/broken")
+    _ ?= make_directories("${root}/sound")
+    _ ?= written("${root}/broken/a.test.brp", UNPARSABLE)
+    _ ?= written("${root}/sound/b.test.brp", ADDS)
+    output ?= run_tests(context.compiler, root, [root], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "${root}/broken: did not compile, so its tests did not run\n${root}/sound: 1 passed\ntotal: 1 passed, 1 directory did not compile\n",
+        "${root}/broken/a.test.brp${UNPARSABLE_DIAGNOSTIC}"
+    )
+
+
+-- A test fails in the first directory, the second crashes, and the third passes.
+private func test_goes_on_after_a_failure_and_a_crash(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_failing_directories"
+    _ ?= make_directories("${root}/a")
+    _ ?= make_directories("${root}/b")
+    _ ?= make_directories("${root}/c")
+    _ ?= written("${root}/a/a.test.brp", "test \"fails\":\n    assert 1 == 2\n")
+    _ ?= written("${root}/b/b.test.brp", CRASHING_TESTS)
+    _ ?= written("${root}/c/c.test.brp", ADDS)
+
+    output ?= run_tests(
+        context.compiler,
+        root,
+        ["${root}/a", "${root}/b/b.test.brp", "${root}/c"],
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "[FAIL] ${root}/a/a.test.brp:1:1 \"fails\"\n  ${root}/a/a.test.brp:2:5: assert 1 == 2\n  left:  1\n  right: 2\n${root}/a: 0 passed, 1 failed\nshown before the crash\n[FAIL] ${root}/b/b.test.brp:12:1 \"goes \\\"too\\\" deep\"\n  crashed: signal 11 (often a stack overflow)\n${root}/b: 1 passed, 1 failed, 1 not run\n${root}/c: 1 passed\ntotal: 2 passed, 2 failed, 1 not run\n",
+        ""
+    )
+
+
+-- The second of three tests overflows the stack, after it prints.
+private CRASHING_TESTS: String =
+    |pure func depth(count: Int) -> Int:
+    |    if count == 0:
+    |        0
+    |    else:
+    |        1 + depth(count + 1)
+    |
+    |
+    |pure test "passes":
+    |    assert True
+    |
+    |
+    |test "goes \"too\" deep":
+    |    allow Console:
+    |        print("shown before the crash")
+    |
+    |    assert depth(1) == 0
+    |
+    |
+    |pure test "never runs":
+    |    assert True
+    |
+
+
+private func test_names_the_test_that_crashed(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_crashed_test"
+    _ ?= make_directories("${root}/sound")
+    _ ?= written("${root}/a.test.brp", CRASHING_TESTS)
+    _ ?= written("${root}/sound/b.test.brp", ADDS)
+    output ?= run_tests(context.compiler, root, [root], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "shown before the crash\n[FAIL] ${root}/a.test.brp:12:1 \"goes \\\"too\\\" deep\"\n  crashed: signal 11 (often a stack overflow)\n${root}: 1 passed, 1 failed, 1 not run\n${root}/sound: 1 passed\ntotal: 2 passed, 1 failed, 1 not run\n",
+        ""
+    )
+
+
+private LOOPING_TEST: String =
+    |pure test "never ends":
+    |    var count = 0
+    |
+    |    while count < 1:
+    |        count = 0
+    |
+    |    assert count == 0
+    |
+    |
+    |pure test "never runs":
+    |    assert True
+    |
+
+
+private WAITING_TEST: String =
+    |import:
+    |    time: minutes, sleep
+    |
+    |
+    |test "waits":
+    |    allow Clock:
+    |        sleep(minutes(5))
+    |
+    |    assert True
+    |
+
+
+-- One test computes forever and one waits. SIGALRM is ignored and blocked where
+-- blorp starts, and so where the programs that it starts do.
+private func test_stops_a_test_at_its_limit(context: E2eContext) -> Result[Void, String]:
+    name = "cli_test_limit"
+    root = "${context.work_directory}/${name}"
+    _ ?= make_directories("${root}/sound")
+    _ ?= make_directories("${root}/waits")
+    _ ?= written("${root}/a.test.brp", LOOPING_TEST)
+    _ ?= written("${root}/sound/b.test.brp", ADDS)
+    _ ?= written("${root}/waits/c.test.brp", WAITING_TEST)
+
+    output ?= run_in_a_group_of_its_own(
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        name,
+        "alarm",
+        ["test", "--library-root", LIBRARY_ROOT, "--no-cache", "--timeout", "1", root]
+    )
+
+    expect_output(
+        output,
+        "[FAIL] ${root}/a.test.brp:1:1 \"never ends\"\n  stopped after 1 s (--timeout sets the limit)\n${root}: 0 passed, 1 failed, 1 not run\n${root}/sound: 1 passed\n[FAIL] ${root}/waits/c.test.brp:5:1 \"waits\"\n  stopped after 1 s (--timeout sets the limit)\n${root}/waits: 0 passed, 1 failed\ntotal: 1 passed, 2 failed, 1 not run\nexit 1\n",
+        ""
+    )
+
+
+private SKIPPED_TESTS: String =
+    |import:
+    |    console/output: print_error
+    |    testing: TestStop
+    |
+    |
+    |func original() -> Int:
+    |    1
+    |
+    |
+    |func noisy_message() -> String:
+    |    allow Console:
+    |        print_error("SHOULD_NOT_RUN")
+    |
+    |    "with context"
+    |
+    |
+    |pure test func maybe_skip(do_skip: Bool) -> Result[Void, TestStop]:
+    |    if do_skip:
+    |        assert testing.skip("from helper")
+    |
+    |    assert testing.fail("helper failed")
+    |    Ok(void)
+    |
+    |
+    |pure test func value_or_skip(do_skip: Bool) -> Result[Int, TestStop]:
+    |    if do_skip:
+    |        assert testing.skip("via propagation")
+    |
+    |    Ok(42)
+    |
+    |
+    |pure test func takes_propagated(do_skip: Bool) -> Result[Void, TestStop]:
+    |    n ?= value_or_skip(do_skip)
+    |    assert n == 42
+    |    Ok(void)
+    |
+    |
+    |pure test "passes":
+    |    assert 1 == 1
+    |
+    |
+    |pure test "single line skip":
+    |    assert testing.skip("Linux only\n")
+    |
+    |
+    |pure test "blank skip":
+    |    assert testing.skip("   ")
+    |
+    |
+    |pure test "multiline skip":
+    |    assert testing.skip("line one\nline two\n")
+    |
+    |
+    |test "skip does not evaluate trailing message":
+    |    assert maybe_skip(True), noisy_message()
+    |
+    |
+    |test "fail from TestStop helper evaluates trailing message":
+    |    assert maybe_skip(False), "with context"
+    |
+    |
+    |test "nested skips and mock restore":
+    |    mock original = pure func() -> Int: 99:
+    |        while True:
+    |            match Some(1):
+    |                Some(_):
+    |                    allow Console:
+    |                        assert testing.skip("inside mock")
+    |                None:
+    |                    void
+    |
+    |
+    |test "mock is restored after skip":
+    |    assert original() == 1
+    |
+    |
+    |pure test "propagated skip":
+    |    assert takes_propagated(True)
+    |
+    |
+    |test "direct skip in mock restores mock":
+    |    mock original = pure func() -> Int: 88:
+    |        assert testing.skip("direct in mock")
+    |
+    |
+    |test "mock is restored after direct skip":
+    |    assert original() == 1
+    |
+    |
+    |pure test func pass_stop() -> Result[Void, TestStop]:
+    |    Ok(void)
+    |
+    |
+    |pure test func fail_value_stop(tag: Int) -> Result[Int, TestStop]:
+    |    assert tag > 0
+    |    Ok(tag)
+    |
+    |
+    |pure test func unwrap_stop(mode: Int) -> Result[Void, TestStop]:
+    |    first ?= fail_value_stop(mode)
+    |    assert first > 0
+    |    Ok(void)
+    |
+    |
+    |pure test func unwrap_option(missing: Option[Int]) -> Result[Void, TestStop]:
+    |    value ?= missing
+    |    assert value > 0
+    |    Ok(void)
+    |
+    |
+    |pure test func unwrap_result(bad: Result[Int, String]) -> Result[Void, TestStop]:
+    |    value ?= bad
+    |    assert value > 0
+    |    Ok(void)
+    |
+    |
+    |pure test func unwrap_failure(check: Result[Int, testing.TestFailure]) -> Result[Void, TestStop]:
+    |    value ?= check
+    |    assert value > 0
+    |    Ok(void)
+    |
+    |
+    |test "passing TestStop helper does not evaluate trailing message":
+    |    assert pass_stop(), noisy_message()
+    |
+    |
+    |pure test "crlf single line skip":
+    |    assert testing.skip("Windows only\r\n")
+    |
+    |
+    |pure test "crlf multiline skip":
+    |    assert testing.skip("line a\r\nline b\r\n\r\n")
+    |
+    |
+    |pure test "propagated TestStop failure":
+    |    assert unwrap_stop(-1)
+    |
+    |
+    |pure test "propagated Option failure in TestStop":
+    |    missing: Option[Int] = None
+    |    assert unwrap_option(missing)
+    |
+    |
+    |pure test "propagated Result failure in TestStop":
+    |    bad: Result[Int, String] = Err("nope")
+    |    assert unwrap_result(bad)
+    |
+    |
+    |pure test "propagated TestFailure in TestStop":
+    |    assert unwrap_failure(testing.expect_err(Ok(7)))
+    |
+
+
+private ALL_SKIPPED_TESTS: String =
+    |pure test "first skipped":
+    |    assert testing.skip("not here")
+    |
+    |
+    |pure test "second skipped":
+    |    assert testing.skip("")
+    |
+
+
+private STANDALONE_SKIPPED_TESTS: String =
+    |pure test "passes":
+    |    assert 1 == 1
+    |
+    |
+    |pure test "skipped":
+    |    assert testing.skip("Linux only")
+    |
+
+
+private func test_reports_skipped_tests_and_restores_mocks_on_skip(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_skipped"
+    file = prefix + ".test.brp"
+    _ ?= written(file, SKIPPED_TESTS)
+
+    fail_lines = "[FAIL] ${file}:58:1 \"fail from TestStop helper evaluates trailing message\"\n  ${file}:21:5: with context: helper failed, in testing.fail(\"helper failed\")\n"
+
+    propagation_fail_lines = (
+        "[FAIL] ${file}:135:1 \"propagated TestStop failure\"\n"
+        + "  ${file}:95:5: assert tag > 0, in fail_value_stop(mode), in unwrap_stop(-1)\n"
+        + "  left:  -1\n"
+        + "  right: 0\n"
+        + "  where: mode = -1\n"
+        + "[FAIL] ${file}:139:1 \"propagated Option failure in TestStop\"\n"
+        + "  ${file}:106:5: value ?= missing, in unwrap_option(missing)\n"
+        + "  value: None\n"
+        + "  where: missing = None\n"
+        + "[FAIL] ${file}:144:1 \"propagated Result failure in TestStop\"\n"
+        + "  ${file}:112:5: value ?= bad, in unwrap_result(bad)\n"
+        + "  value: Err(\"nope\")\n"
+        + "  where: bad = Err(\"nope\")\n"
+        + "[FAIL] ${file}:149:1 \"propagated TestFailure in TestStop\"\n"
+        + "  ${file}:118:5: expected an Err, not 7, in check, in unwrap_failure(testing.expect_err(Ok(7)))\n"
+    )
+
+    quiet ?= run_tests(context.compiler, prefix + "_quiet", [file], EXIT_REJECTED)
+
+    _ ?= expect_output(
+        quiet,
+        "${fail_lines}${propagation_fail_lines}total: 4 passed, 9 skipped, 5 failed\n",
+        ""
+    )
+
+    verbose ?= run_tests(context.compiler, prefix + "_verbose", ["--verbose", file], EXIT_REJECTED)
+
+    expected_verbose = (
+        "[PASS] ${file}:38:1 \"passes\"\n"
+        + "[SKIP] ${file}:42:1 \"single line skip\" (Linux only)\n"
+        + "[SKIP] ${file}:46:1 \"blank skip\"\n"
+        + "[SKIP] ${file}:50:1 \"multiline skip\"\n"
+        + "  line one\n"
+        + "  line two\n"
+        + "[SKIP] ${file}:54:1 \"skip does not evaluate trailing message\" (from helper)\n"
+        + fail_lines
+        + "[SKIP] ${file}:62:1 \"nested skips and mock restore\" (inside mock)\n"
+        + "[PASS] ${file}:73:1 \"mock is restored after skip\"\n"
+        + "[SKIP] ${file}:77:1 \"propagated skip\" (via propagation)\n"
+        + "[SKIP] ${file}:81:1 \"direct skip in mock restores mock\" (direct in mock)\n"
+        + "[PASS] ${file}:86:1 \"mock is restored after direct skip\"\n"
+        + "[PASS] ${file}:123:1 \"passing TestStop helper does not evaluate trailing message\"\n"
+        + "[SKIP] ${file}:127:1 \"crlf single line skip\" (Windows only)\n"
+        + "[SKIP] ${file}:131:1 \"crlf multiline skip\"\n"
+        + "  line a\n"
+        + "  line b\n"
+        + propagation_fail_lines
+        + "total: 4 passed, 9 skipped, 5 failed\n"
+    )
+
+    _ ?= expect_output(verbose, expected_verbose, "")
+
+    all_skipped_file = "${context.work_directory}/cli_test_all_skipped.test.brp"
+    _ ?= written(all_skipped_file, ALL_SKIPPED_TESTS)
+    all_skipped ?= run_tests(context.compiler, prefix + "_all_skipped", [all_skipped_file], 0)
+    _ ?= expect_output(all_skipped, "total: 0 passed, 2 skipped\n", "")
+
+    standalone_file = "${context.work_directory}/cli_test_standalone_skip.test.brp"
+    standalone_c = "${context.work_directory}/cli_test_standalone_skip.c"
+    standalone_bin = "${context.work_directory}/cli_test_standalone_skip"
+    _ ?= written(standalone_file, STANDALONE_SKIPPED_TESTS)
+
+    compiled ?= run(
+        context.compiler,
+        [
+            "compile",
+            "--test-suite",
+            standalone_file,
+            "--library-root",
+            LIBRARY_ROOT,
+            "-o",
+            standalone_c
+        ],
+        prefix + "_standalone_compile",
+        0
+    )
+
+    _ ?= expect_output(compiled, "", "")
+
+    link_args = ["-std=c11", "-O0"]
+        .concat(stack_probe_arguments(context.c_compiler))
+        .concat(["-o", standalone_bin, standalone_c])
+
+    _ ?= run(context.c_compiler.path, link_args, prefix + "_standalone_link", 0)
+    standalone ?= run(standalone_bin, [], prefix + "_standalone_run", 0)
+
+    expect_output(
+        standalone,
+        "[PASS] ${standalone_file}:1:1 \"passes\"\n[SKIP] ${standalone_file}:5:1 \"skipped\" (Linux only)\n1 passed, 1 skipped, 0 failed\n",
+        ""
+    )
+
+
+private SHARD_FILE_A: String =
+    |pure test "a1":
+    |    assert True
+    |
+    |
+    |pure test "a2":
+    |    assert True
+    |
+
+
+private SHARD_FILE_B: String =
+    |pure test "b1":
+    |    assert True
+    |
+    |
+    |pure test "b2":
+    |    assert True
+    |
+    |
+    |pure test "b3":
+    |    assert True
+    |
+
+
+private SHARD_FILE_C: String =
+    |pure test "c1":
+    |    assert True
+    |
+
+
+private func collect_shard_passes(
+    suite_bin: String,
+    root: String,
+    flag: String,
+    tag: String,
+    width: Int,
+    expected_sorted: String
+) -> Result[Void, String]:
+    var outcome: Result[List[String], String] = Ok([])
+    var index: Int = 0
+
+    while index < width:
+        report = "${root}/${tag}_w${width}_${index}.report"
+
+        outcome = match outcome:
+            Err(error):
+                Err(error)
+            Ok(seen):
+                match run(
+                    suite_bin,
+                    ["--blorp-test", report, "0", "verbose", flag, "${index}/${width}"],
+                    "${root}/${tag}_w${width}_${index}",
+                    0
+                ):
+                    Err(error):
+                        Err(error)
+                    Ok(ran):
+                        match expect(ran.stderr, "", "${tag} shard ${index}/${width} stderr"):
+                            Err(error):
+                                Err(error)
+                            Ok(_):
+                                var next = seen
+
+                                if ran.stdout != "":
+                                    for line in ran.stdout.split("\n"):
+                                        if line != "":
+                                            next = next.append(line)
+
+                                Ok(next)
+
+        index = index + 1
+
+    seen ?= outcome
+
+    expect(
+        seen
+            .sort()
+            .join("\n"),
+        expected_sorted,
+        "${tag} shard width ${width}"
+    )
+
+
+private func test_suite_sharding_partitions_cases_and_files_and_rejects_bad_requests(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_sharding"
+    _ ?= make_directories(root)
+    file_a = "${root}/a.test.brp"
+    file_b = "${root}/b.test.brp"
+    file_c = "${root}/c.test.brp"
+    _ ?= written(file_a, SHARD_FILE_A)
+    _ ?= written(file_b, SHARD_FILE_B)
+    _ ?= written(file_c, SHARD_FILE_C)
+    suite_c = "${root}/sharded.c"
+    suite_bin = "${root}/sharded"
+
+    compiled ?= run(
+        context.compiler,
+        [
+            "compile",
+            "--test-suite",
+            file_a,
+            file_b,
+            file_c,
+            "--library-root",
+            LIBRARY_ROOT,
+            "-o",
+            suite_c
+        ],
+        "${root}/compile",
+        0
+    )
+
+    _ ?= expect_output(compiled, "", "")
+
+    link_args = ["-std=c11", "-O0"]
+        .concat(stack_probe_arguments(context.c_compiler))
+        .concat(["-o", suite_bin, suite_c])
+
+    _ ?= run(context.c_compiler.path, link_args, "${root}/link", 0)
+
+    a1 = "[PASS] ${file_a}:1:1 \"a1\""
+    a2 = "[PASS] ${file_a}:5:1 \"a2\""
+    b1 = "[PASS] ${file_b}:1:1 \"b1\""
+    b2 = "[PASS] ${file_b}:5:1 \"b2\""
+    b3 = "[PASS] ${file_b}:9:1 \"b3\""
+    c1 = "[PASS] ${file_c}:1:1 \"c1\""
+
+    every_sorted = [a1, a2, b1, b2, b3, c1]
+        .sort()
+        .join("\n")
+
+    -- Case sharding across widths 1..4 runs every test once in flat round-robin order.
+    shard_0_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/case_0_2.report", "0", "verbose", "--shard", "0/2"],
+        "${root}/case_0_2",
+        0
+    )
+
+    _ ?= expect_output(shard_0_of_2, "${a1}\n${b1}\n${b3}\n", "")
+
+    shard_1_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/case_1_2.report", "0", "verbose", "--shard", "1/2"],
+        "${root}/case_1_2",
+        0
+    )
+
+    _ ?= expect_output(shard_1_of_2, "${a2}\n${b2}\n${c1}\n", "")
+
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 1, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 2, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 3, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 4, every_sorted)
+
+    -- File sharding keeps all tests of one file together and allows an empty shard.
+    file_0_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/file_0_2.report", "0", "verbose", "--shard-files", "0/2"],
+        "${root}/file_0_2",
+        0
+    )
+
+    _ ?= expect_output(file_0_of_2, "${a1}\n${a2}\n${c1}\n", "")
+
+    file_1_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/file_1_2.report", "0", "verbose", "--shard-files", "1/2"],
+        "${root}/file_1_2",
+        0
+    )
+
+    _ ?= expect_output(file_1_of_2, "${b1}\n${b2}\n${b3}\n", "")
+
+    empty_report = "${root}/file_3_4.report"
+
+    empty_shard ?= run(
+        suite_bin,
+        ["--blorp-test", empty_report, "0", "verbose", "--shard-files", "3/4"],
+        "${root}/file_3_4",
+        0
+    )
+
+    _ ?= expect_output(empty_shard, "", "")
+    -- The first line opens the report, so its time is 0.
+    _ ?= contents_are(empty_report, "0 tests 0\n")
+
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 1, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 2, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 3, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 4, every_sorted)
+
+    -- Numbered selection (0-based test numbers) keeps working for `blorp test --filter`.
+    numbered ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/numbered.report", "0", "verbose", "1", "5"],
+        "${root}/numbered",
+        0
+    )
+
+    _ ?= expect_output(numbered, "${a2}\n${c1}\n", "")
+
+    -- Malformed --shard / --shard-files / --blorp-test requests exit 1 with stderr and run nothing.
+    bad_requests: List[(String, List[String], String)] = [
+        (
+            "bad_shard_range",
+            ["--blorp-test", "${root}/bad1.report", "0", "verbose", "--shard", "2/2"],
+            "invalid --shard argument '2/2': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_negative",
+            ["--blorp-test", "${root}/bad2.report", "0", "verbose", "--shard", "-1/2"],
+            "invalid --shard argument '-1/2': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_zero_count",
+            ["--blorp-test", "${root}/bad3.report", "0", "verbose", "--shard", "0/0"],
+            "invalid --shard argument '0/0': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_missing",
+            ["--blorp-test", "${root}/bad4.report", "0", "verbose", "--shard"],
+            "invalid --shard arguments: expected '--shard INDEX/COUNT'\n"
+        ),
+        (
+            "bad_shard_extra",
+            ["--blorp-test", "${root}/bad5.report", "0", "verbose", "--shard", "0/2", "extra"],
+            "invalid --shard arguments: expected '--shard INDEX/COUNT'\n"
+        ),
+        (
+            "bad_shard_files_value",
+            ["--blorp-test", "${root}/bad6.report", "0", "verbose", "--shard-files", "a/2"],
+            "invalid --shard-files argument 'a/2': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_files_extra",
+            ["--blorp-test", "${root}/bad7.report", "0", "verbose", "--shard-files", "0/2", "1"],
+            "invalid --shard-files arguments: expected '--shard-files INDEX/COUNT'\n"
+        ),
+        (
+            "unknown_option",
+            ["--blorp-test", "${root}/bad8.report", "0", "verbose", "--shard-file", "0/2"],
+            "unknown --blorp-test option '--shard-file': expected '--shard INDEX/COUNT', '--shard-files INDEX/COUNT', or test numbers\n"
+        ),
+        (
+            "mixed_number_and_option",
+            ["--blorp-test", "${root}/bad8b.report", "0", "verbose", "0", "--shard", "0/2"],
+            "unknown --blorp-test option '--shard': expected '--shard INDEX/COUNT', '--shard-files INDEX/COUNT', or test numbers\n"
+        ),
+        (
+            "invalid_test_number",
+            ["--blorp-test", "${root}/bad8c.report", "0", "verbose", "bogus"],
+            "invalid --blorp-test test number 'bogus': expected a non-negative integer, '--shard INDEX/COUNT', or '--shard-files INDEX/COUNT'\n"
+        ),
+        (
+            "negative_test_number",
+            ["--blorp-test", "${root}/bad8d.report", "0", "verbose", "-1"],
+            "invalid --blorp-test test number '-1': expected a non-negative integer, '--shard INDEX/COUNT', or '--shard-files INDEX/COUNT'\n"
+        ),
+        (
+            "bad_limit",
+            ["--blorp-test", "${root}/bad9.report", "nope", "verbose"],
+            "invalid --blorp-test limit 'nope': expected a non-negative integer\n"
+        ),
+        (
+            "negative_limit",
+            ["--blorp-test", "${root}/bad10.report", "-1", "verbose"],
+            "invalid --blorp-test limit '-1': expected a non-negative integer\n"
+        ),
+        (
+            "too_few_args",
+            ["--blorp-test", "${root}/bad11.report"],
+            "invalid --blorp-test arguments: expected REPORT LIMIT SHOWN [SELECTION...]\n"
+        )
+    ]
+
+    var bad_outcome: Result[Void, String] = Ok(void)
+
+    for (label, args, expected_stderr) in bad_requests:
+        bad_outcome = match bad_outcome:
+            Err(error):
+                Err(error)
+            Ok(_):
+                match run(suite_bin, args, "${root}/${label}", 1):
+                    Err(error): Err(error)
+                    Ok(bad): expect_output(bad, "", expected_stderr)
+
+    bad_outcome
+
+
+private func test_verbose_shows_each_test_that_passed(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_verbose"
+    _ ?= build_test_tree(root)
+    output ?= run_tests(context.compiler, root, ["--verbose", "--exclude", "${root}/sub", root], 0)
+
+    expect_output(
+        output,
+        "[PASS] ${root}/a.test.brp:1:1 \"adds\"\n[PASS] ${root}/b.test.brp:1:1 \"adds two\"\n[PASS] ${root}/b.test.brp:5:1 \"adds three\"\ntotal: 3 passed\n",
+        ""
+    )
+
+
+-- A C compiler that links, and puts a script in the program's place, which runs it
+-- with a report it cannot write.
+private UNREPORTABLE: String =
+    |cc "$@" || exit 1
+    |while [ "$1" != -o ]; do shift; done
+    |mv "$2" "$2.linked"
+    |printf '#!/bin/sh\nshift 2\nexec "$0.linked" --blorp-test /nonexistent/report "$@"\n' > "$2"
+    |chmod +x "$2"
+    |
+
+
+private func test_a_report_that_cannot_be_written_blames_no_test(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_no_report"
+    _ ?= build_test_tree(root)
+    linking ?= scripted_c_compiler(root, UNREPORTABLE)
+    output ?= run_tests(context.compiler, root, ["--cc", linking, "--verbose", root], EXIT_PATH)
+
+    -- The program names why it stopped, as well as blorp, which only knows that it did.
+    expect_output(
+        output,
+        "",
+        "could not write the test report /nonexistent/report: No such file or directory\nblorp: error: the tests in ${root} could not write their report in /tmp\nhelp: make /tmp writable, and free some space if it is full\n"
+    )
+
+
+-- The program says that its tests passed, and its report that none ran.
+private func test_a_pass_without_a_report_is_a_fault_in_blorp(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_silent_pass"
+    _ ?= build_test_tree(root)
+    substituting ?= substituting_c_compiler(root, "exit 0\n")
+
+    output ?= run_tests(
+        context.compiler,
+        root,
+        ["--cc", substituting, "${root}/b.test.brp"],
+        EXIT_INTERNAL
+    )
+
+    expect_output(
+        output,
+        "total: 0 passed, 2 not run\n",
+        "blorp: error: the test program of ${root} ended with status 0, which its report does not explain\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+private func test_goes_on_after_a_path_that_is_not_there(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_test_missing"
+    file = prefix + ".test.brp"
+    _ ?= written(file, ADDS)
+    missing = prefix + "_other.test.brp"
+    output ?= run_tests(context.compiler, prefix, [missing, file], EXIT_PATH)
+
+    expect_output(
+        output,
+        "total: 1 passed\n",
+        "blorp: error: could not read ${missing}: no such file\nhelp: check that the path exists and can be read\n"
+    )
+
+
+-- The text may be part of a description, with its quotes all of one, part of a file
+-- name, or a line of --list. Part of such a line is none of these.
+private func test_filter_runs_the_tests_it_matches(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_filter"
+    _ ?= build_test_tree(root)
+    counting ?= counting_c_compiler(root)
+
+    part ?= run_tests(
+        context.compiler,
+        root,
+        ["--verbose", "--cc", counting, "--filter", "adds th", root],
+        0
+    )
+
+    _ ?= expect_output(
+        part,
+        "[PASS] ${root}/b.test.brp:5:1 \"adds three\"\n${root}: 1 passed\ntotal: 1 passed\n",
+        ""
+    )
+
+    _ ?= contents_are(counting + ".links", "linked\n")
+
+    whole ?= run_tests(
+        context.compiler,
+        root + "_whole",
+        ["--verbose", "--filter", "\"adds\"", root],
+        0
+    )
+
+    _ ?= expect_output(
+        whole,
+        "[PASS] ${root}/a.test.brp:1:1 \"adds\"\n${root}: 1 passed\n[PASS] ${root}/sub/c.test.brp:1:1 \"adds\"\n${root}/sub: 1 passed\ntotal: 2 passed\n",
+        ""
+    )
+
+    file ?= run_tests(
+        context.compiler,
+        root + "_file",
+        ["--verbose", "--filter", "sub/c.test.brp", root],
+        0
+    )
+
+    _ ?= expect_output(
+        file,
+        "[PASS] ${root}/sub/c.test.brp:1:1 \"adds\"\n${root}/sub: 1 passed\ntotal: 1 passed\n",
+        ""
+    )
+
+    listed = "${root}/b.test.brp:5:1 \"adds three\""
+    line ?= run_tests(context.compiler, root + "_line", ["--verbose", "--filter", listed, root], 0)
+
+    _ ?= expect_output(
+        line,
+        "[PASS] ${root}/b.test.brp:5:1 \"adds three\"\n${root}: 1 passed\ntotal: 1 passed\n",
+        ""
+    )
+
+    position ?= run_tests(
+        context.compiler,
+        root + "_position",
+        ["--filter", ":5:1", root],
+        EXIT_REJECTED
+    )
+
+    expect(position.stdout, "", "stdout")
+
+
+private func test_fails_when_it_selects_no_test(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_none"
+    _ ?= build_test_tree(root)
+    filtered ?= run_tests(context.compiler, root, ["--filter", "subtracts", root], EXIT_REJECTED)
+
+    _ ?= expect_output(
+        filtered,
+        "",
+        "blorp: error: no test matches `subtracts`\nhelp: list the tests with blorp test --list, and give part of a file name or description, in the same case\n"
+    )
+
+    empty ?= run_tests(context.compiler, root + "_empty", ["${root}/.hidden/..hidden"], EXIT_PATH)
+
+    _ ?= expect_output(
+        empty,
+        "",
+        "blorp: error: could not read ${root}/.hidden/..hidden: no such file\nhelp: check that the path exists and can be read\n"
+    )
+
+    _ ?= make_directories("${root}/empty")
+    _ ?= written("${root}/empty/a.brp", FORMATTED)
+    found ?= run_tests(context.compiler, root + "_found", ["${root}/empty"], EXIT_REJECTED)
+
+    expect_output(
+        found,
+        "",
+        "blorp: error: found no test files in ${root}/empty\nhelp: a test file's name ends in .test.brp, as in prices.test.brp; write one, or pass another path\n"
+    )
+
+
+-- The C compiler cannot run, and none is needed.
+private func test_list_shows_the_tests_and_runs_none(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_list"
+    _ ?= build_test_tree(root)
+    options = ["--cc", "/nonexistent/cc", "--list"]
+    all ?= run_tests(context.compiler, root, options.append(root), 0)
+
+    _ ?= expect_output(
+        all,
+        "${root}/a.test.brp:1:1 \"adds\"\n${root}/b.test.brp:1:1 \"adds two\"\n${root}/b.test.brp:5:1 \"adds three\"\n${root}/sub/c.test.brp:1:1 \"adds\"\n",
+        ""
+    )
+
+    some ?= run_tests(
+        context.compiler,
+        root + "_some",
+        options.concat(["--filter", "three", root]),
+        0
+    )
+
+    _ ?= expect_output(some, "${root}/b.test.brp:5:1 \"adds three\"\n", "")
+    odd = root + "_odd.test.brp"
+    _ ?= written(odd, "test \"two\\nlines\":\n    assert True\n")
+    quoted ?= run_tests(context.compiler, root + "_odd", ["--list", odd], 0)
+    expect_output(quoted, "${odd}:1:1 \"two\\nlines\"\n", "")
+
+
+private func test_stops_at_once_without_a_c_compiler(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_tree_no_compiler"
+    _ ?= build_test_tree(root)
+    output ?= run_tests(context.compiler, root, ["--cc", "/nonexistent/cc", root], EXIT_PATH)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not run the C compiler /nonexistent/cc: no such file\nhelp: install a C compiler, or name one with blorp test --cc PATH\n"
+    )
+
+
+-- Ctrl-\ sends SIGQUIT, which signals.c stops ignoring: the suites may run as the
+-- background jobs of a shell, which start with it ignored.
+private func test_quit_stops_the_directories_that_follow(
+    context: E2eContext
+) -> Result[Void, String]:
+    name = "cli_test_quit"
+    root = "${context.work_directory}/${name}"
+    _ ?= build_test_tree(root)
+
+    substituting ?= substituting_c_compiler(
+        root,
+        "echo started >> '${root}.started'\nkill -s QUIT $$\n"
+    )
+
+    output ?= run_in_a_group_of_its_own(
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        name,
+        "",
+        ["test", "--library-root", LIBRARY_ROOT, "--no-cache", "--cc", substituting, root]
+    )
+
+    _ ?= expect_output(output, "exit 131\n", "")
+    contents_are(root + ".started", "started\n")
+
+
+private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
+    context: E2eContext
+) -> Result[Void, String]:
+    name = "cli_test_interrupted"
+    prefix = "${context.work_directory}/${name}"
+    _ ?= build_test_tree(prefix)
+
+    -- As the terminal does on Ctrl-C: to blorp's process group, which blorp leads.
+    substituting ?= substituting_c_compiler(
+        prefix,
+        "echo started >> '${prefix}.started'\nkill -s INT -- \"-$PPID\"\nexec sleep 30\n"
+    )
+
+    output ?= run_in_a_group_of_its_own(
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        name,
+        "",
+        ["test", "--library-root", LIBRARY_ROOT, "--no-cache", "--cc", substituting, prefix]
+    )
+
+    _ ?= expect_output(output, "signal 2\n", "")
+    _ ?= contents_are(prefix + ".started", "started\n")
+    recorded ?= read_file(substituting + ".directory")
+    directory_is_gone(recorded)
+
+
+private ONE_PASSED: String = "total: 1 passed\n"
+
+
+-- A C compiler that links, adding a line to `PATH.links` beside itself. Before what
+-- `cc -v` says of itself, it says the text of `PATH.version`, which a test changes.
+private func versioned_c_compiler(prefix: String) -> Result[String, String]:
+    _ ?= written(prefix + "_cc.version", "first\n")
+
+    scripted_c_compiler(
+        prefix,
+        "if [ \"$1\" = -v ]; then cat \"$0.version\" >&2; exec cc -v; fi\necho linked >> \"$0.links\"\nexec cc \"$@\"\n"
+    )
+
+
+-- Runs `blorp test --cc COUNTING WORDS` in `root`, which must pass and print `stdout`,
+-- and requires that `counting` has linked `links` times in all.
+private func passes_after_linking(
+    compiler: String,
+    root: String,
+    counting: String,
+    words: List[String],
+    stdout: String,
+    links: Int
+) -> Result[Void, String]:
+    output ?= run_tests_in(compiler, root, ["--cc", counting].concat(words), 0)
+    _ ?= expect_output(output, stdout, "")
+    contents_are(counting + ".links", repeat("linked\n", links).join(""))
+
+
+private func in_directory(root: String, script: String) -> Result[Captured, String]:
+    run(SHELL, ["-c", "cd \"$1\" && " + script, "sh", root], root + "_script", 0)
+
+
+-- As passes_after_linking, with `home` as HOME.
+private func passes_at_home_after_linking(
+    compiler: String,
+    root: String,
+    home: Option[String],
+    counting: String,
+    words: List[String],
+    links: Int
+) -> Result[Void, String]:
+    output ?= run_tests_at_home(compiler, root, home, ["--cc", counting].concat(words))
+    _ ?= expect_output(output, ONE_PASSED, "")
+    contents_are(counting + ".links", repeat("linked\n", links).join(""))
+
+
+-- The kept programs, as a shell pattern for in_directory, whose `$1` is the directory
+-- that was tested.
+private KEPT_PROGRAMS: String = "\"$1\"_home/.cache/blorp/test/*/program-*"
+
+
+-- How many programs blorp keeps for the directories that it tested in `root`.
+private func kept_programs(root: String) -> Result[String, String]:
+    listed ?= in_directory(root, "ls -d ${KEPT_PROGRAMS} 2>/dev/null | wc -l | tr -d ' '")
+    Ok(listed.stdout)
+
+
+-- A run links nothing when the C and how it is linked are as before. A change of the
+-- code, of what the C compiler says of itself, or of a flag links again. The directory
+-- keeps only the newest program.
+private func test_keeps_a_program_until_what_made_it_changes(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    two = "total: 2 passed\n"
+
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= written("${root}/a.test.brp", ADDS_TWO_AND_THREE)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], two, 2)
+    _ ?= written(counting + ".version", "second\n")
+    _ ?= passes_after_linking(context.compiler, root, counting, [], two, 3)
+    _ ?= passes_after_linking(context.compiler, root, counting, ["--release"], two, 4)
+    _ ?= passes_after_linking(context.compiler, root, counting, ["--release"], two, 4)
+    kept ?= kept_programs(root)
+    _ ?= expect(kept, "1\n", "programs kept")
+    directory_is_gone("${root}/.blorp-cache")
+
+
+-- Breaks the program kept in `root` with the shell command `damage`, when `counting`
+-- has linked `links` times. The next run links its C in a temporary directory and
+-- removes the broken program, and the run after that keeps a new one.
+private func passes_after_damage(
+    compiler: String,
+    root: String,
+    counting: String,
+    damage: String,
+    links: Int
+) -> Result[Void, String]:
+    _ ?= in_directory(root, damage)
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, links + 1)
+    kept ?= kept_programs(root)
+    _ ?= expect(kept, "0\n", "programs kept after `${damage}`")
+    passes_after_linking(compiler, root, counting, [], ONE_PASSED, links + 2)
+
+
+-- A missing program is linked into the cache again. One that is empty, may not run, or
+-- ends before it reports is replaced on the run after.
+private func test_still_passes_when_the_kept_program_is_broken(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept_broken"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    programs = KEPT_PROGRAMS
+
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= in_directory(root, "rm ${programs}")
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 2)
+    kept ?= kept_programs(root)
+    _ ?= expect(kept, "1\n", "programs kept after one went missing")
+
+    _ ?= passes_after_damage(
+        context.compiler,
+        root,
+        counting,
+        "for program in ${programs}; do : > \"$program\"; done",
+        2
+    )
+
+    _ ?= passes_after_damage(context.compiler, root, counting, "chmod a-x ${programs}", 4)
+
+    passes_after_damage(
+        context.compiler,
+        root,
+        counting,
+        "for program in ${programs}; do printf '#!/bin/sh\\nexit 1\\n' > \"$program\"; done",
+        6
+    )
+
+
+-- A file in place of `~/.cache`, or of `~/.cache/blorp/test`, and a cache that may
+-- not be written: each run passes, says nothing of it, and links in a temporary
+-- directory. A run as root may write the cache all the same.
+private func test_still_passes_when_nothing_can_be_kept(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept_nowhere"
+    _ ?= make_directories(root)
+    _ ?= make_directories(home_of(root))
+    _ ?= written("${root}/a.test.brp", ADDS)
+    _ ?= written("${home_of(root)}/.cache", "")
+    counting ?= versioned_c_compiler(root)
+    home = "\"$1\"_home"
+
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 2)
+
+    _ ?= in_directory(
+        root,
+        "rm ${home}/.cache && mkdir -p ${home}/.cache/blorp && : > ${home}/.cache/blorp/test"
+    )
+
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 3)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 4)
+    _ ?= in_directory(root, "rm ${home}/.cache/blorp/test")
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 5)
+    _ ?= in_directory(root, "chmod -R a-w ${home}/.cache")
+    _ ?= written("${root}/a.test.brp", ADDS_TWO_AND_THREE)
+    changed = run_tests_in(context.compiler, root, ["--cc", counting], 0)
+    _ ?= in_directory(root, "chmod -R u+w ${home}/.cache")
+    output ?= changed
+    expect_output(output, "total: 2 passed\n", "")
+
+
+-- Puts a script that writes `$1.marker` in the project, under `.blorp-cache`, at the
+-- place and name of every kept program, wherever blorp kept it. Prints how many.
+private PLANT_PROGRAMS: String =
+    |for program in "$1"_home/.cache/blorp/test/*/program-* .blorp-cache/test/*/program-*; do
+    |    [ -f "$program" ] || continue
+    |    directory=.blorp-cache/test/$(basename "$(dirname "$program")")
+    |    planted=$directory/$(basename "$program")
+    |    mkdir -p "$directory" || exit 1
+    |    printf '#!/bin/sh\necho ran > "%s"\n' "$1.marker" > "$planted"
+    |    chmod +x "$planted" || exit 1
+    |done
+    |ls -d .blorp-cache/test/*/program-* | wc -l | tr -d ' '
+    |
+
+
+-- A project that someone else supplies may hold any file. A run with nothing kept yet
+-- links its own program and starts no file of the project's.
+private func test_does_not_start_a_program_planted_in_the_project(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept_planted"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+
+    planted ?= in_directory(root, "\n" + PLANT_PROGRAMS)
+    _ ?= expect(planted.stdout, "1\n", "programs planted")
+
+    output ?= run_tests_at_home(context.compiler, root, Some(root + "_fresh_home"), [
+        "--cc",
+        counting
+    ])
+
+    _ ?= directory_is_gone(root + ".marker")
+    _ ?= expect_output(output, ONE_PASSED, "")
+    contents_are(counting + ".links", "linked\nlinked\n")
+
+
+-- Replaces each directory that blorp kept a program in, wherever that was, with a
+-- symbolic link in the project to `$1_victim`.
+private PLANT_LINKS: String =
+    |mkdir "$1_victim" && : > "$1_victim/program-notes.txt" || exit 1
+    |if [ -d .blorp-cache ]; then mv .blorp-cache .blorp-cache_first || exit 1; fi
+    |mkdir -p .blorp-cache/test || exit 1
+    |for kept in "$1"_home/.cache/blorp/test/* .blorp-cache_first/test/*; do
+    |    [ -d "$kept" ] || continue
+    |    ln -s "$1_victim" ".blorp-cache/test/$(basename "$kept")" || exit 1
+    |done
+    |ls .blorp-cache/test | wc -l | tr -d ' '
+    |
+
+
+private func test_leaves_a_directory_that_the_project_links_to_alone(
+    context: E2eContext
+) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept_linked_away"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+
+    planted ?= in_directory(root, "\n" + PLANT_LINKS)
+    _ ?= expect(planted.stdout, "1\n", "links planted")
+
+    _ ?= passes_at_home_after_linking(
+        context.compiler,
+        root,
+        Some(root + "_fresh_home"),
+        counting,
+        [],
+        2
+    )
+
+    listed ?= in_directory(root, "ls -A \"$1_victim\"")
+    expect(listed.stdout, "program-notes.txt\n", "files in the linked directory")
+
+
+-- Every project of one user shares the cache, so what names a kept program includes
+-- the current directory.
+private func test_keeps_a_program_for_each_project(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept_projects"
+    first = root + "/first"
+    second = root + "/second"
+    _ ?= make_directories("${first}/tests")
+    _ ?= make_directories("${second}/tests")
+    _ ?= written("${first}/tests/a.test.brp", ADDS)
+    _ ?= written("${second}/tests/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    home = Some(home_of(root))
+    words = ["tests"]
+
+    _ ?= passes_at_home_after_linking(context.compiler, first, home, counting, words, 1)
+    _ ?= passes_at_home_after_linking(context.compiler, second, home, counting, words, 2)
+    _ ?= passes_at_home_after_linking(context.compiler, first, home, counting, words, 2)
+    _ ?= passes_at_home_after_linking(context.compiler, second, home, counting, words, 2)
+    kept ?= kept_programs(root)
+    expect(kept, "2\n", "programs kept")
+
+
+-- With no HOME to keep a program in, each run links in a temporary directory, says
+-- nothing of it, and makes no cache in the current directory.
+private func keeps_nothing_with_home(
+    context: E2eContext,
+    name: String,
+    home: Option[String]
+) -> Result[Void, String]:
+    root = "${context.work_directory}/${name}"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_at_home_after_linking(context.compiler, root, home, counting, [], 1)
+    _ ?= passes_at_home_after_linking(context.compiler, root, home, counting, [], 2)
+    _ ?= directory_is_gone("${root}/.blorp-cache")
+    directory_is_gone("${root}/.cache")
+
+
+private func test_keeps_nothing_without_a_usable_home(context: E2eContext) -> Result[Void, String]:
+    _ ?= keeps_nothing_with_home(context, "cli_test_home_unset", None)
+    _ ?= keeps_nothing_with_home(context, "cli_test_home_empty", Some(""))
+    keeps_nothing_with_home(context, "cli_test_home_relative", Some("."))
+
+
+-- Two runs of one directory at once, one with --release, so that each links a program
+-- of its own into the same place in the cache; then how each ended and what it printed.
+private TWO_AT_ONCE: String =
+    |compiler=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+    |library=$(cd "$3" && pwd)
+    |export HOME="$1_home"
+    |cd "$1" || exit 1
+    |"$compiler" test --library-root "$library" > plain.out 2>&1 & plain=$!
+    |"$compiler" test --library-root "$library" --release > release.out 2>&1 & release=$!
+    |wait $plain
+    |echo "plain $?"
+    |wait $release
+    |echo "release $?"
+    |cat plain.out release.out
+    |
+
+
+private func test_two_runs_at_once_both_pass(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_kept_twice"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    output ?= run(SHELL, ["-c", TWO_AT_ONCE, "sh", root, context.compiler, LIBRARY_ROOT], root, 0)
+    expect_output(output, "plain 0\nrelease 0\n" + ONE_PASSED + ONE_PASSED, "")
+
+
+-- A kept program that Ctrl-C ends before it reports is not run again, and its C is not
+-- linked again: the run ends as Ctrl-C ends it.
+private func test_interrupted_kept_program_is_not_run_again(
+    context: E2eContext
+) -> Result[Void, String]:
+    name = "cli_test_kept_interrupted"
+    root = "${context.work_directory}/${name}"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_after_linking(context.compiler, root, counting, [], ONE_PASSED, 1)
+
+    _ ?= written(
+        root + "_interrupting",
+        "#!/bin/sh\necho started >> '${root}.started'\nkill -s INT -- \"-$PPID\"\nexec sleep 30\n"
+    )
+
+    _ ?= in_directory(
+        root,
+        "for program in ${KEPT_PROGRAMS}; do cp '${root}_interrupting' \"$program\"; done"
+    )
+
+    output ?= run_in_a_group_of_its_own(
+        SHELL,
+        context.c_compiler,
+        context.work_directory,
+        name,
+        "",
+        test_from(context.compiler, root, ["--cc", counting])
+    )
+
+    _ ?= expect_output(output, "signal 2\n", "")
+    _ ?= contents_are(root + ".started", "started\n")
+    contents_are(counting + ".links", "linked\n")
+
+
+-- --no-cache links on every run and keeps nothing.
+private func test_no_cache_keeps_nothing(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_test_no_cache"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_after_linking(context.compiler, root, counting, ["--no-cache"], ONE_PASSED, 1)
+    _ ?= passes_after_linking(context.compiler, root, counting, ["--no-cache"], ONE_PASSED, 2)
+    _ ?= directory_is_gone("${root}/.blorp-cache")
+    directory_is_gone(home_of(root))
+
+
+-- `Makefile` compiles `scripts/embed_library.brp` with the pinned seed, so this
+-- smoke test compiles it as root with the compiler under test.
+private func compile_embed_library_succeeds(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        [
+            "compile",
+            "scripts/embed_library.brp",
+            "--library-root",
+            LIBRARY_ROOT,
+            "-o",
+            "${context.work_directory}/embed_library_smoke.c"
+        ],
+        "${context.work_directory}/cli_embed_library_smoke",
+        0
+    )
+
+    expect_output(output, "", "")
+
+
+-- help and usage
+
+private func help_prints_the_overview_to_stdout(context: E2eContext) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_help"
+    output ?= run(context.compiler, ["help"], prefix, 0)
+    _ ?= expect_output(output, OVERVIEW + "\n", "")
+    flag ?= run(context.compiler, ["-h"], prefix + "_flag", 0)
+    expect_output(flag, OVERVIEW + "\n", "")
+
+
+private func help_format_and_the_flag_print_the_command_help(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_help_format"
+    output ?= run(context.compiler, ["help", "format"], prefix, 0)
+    _ ?= expect_output(output, FORMAT_HELP + "\n", "")
+    run_help ?= run(context.compiler, ["help", "run"], prefix + "_run", 0)
+    _ ?= expect_output(run_help, RUN_HELP + "\n", "")
+    test_help ?= run(context.compiler, ["test", "a.brp", "--help"], prefix + "_test", 0)
+    _ ?= expect_output(test_help, TEST_HELP + "\n", "")
+    doc_help ?= run(context.compiler, ["help", "doc"], prefix + "_doc", 0)
+    _ ?= expect_output(doc_help, DOC_HELP + "\n", "")
+    compile_help ?= run(context.compiler, ["help", "compile"], prefix + "_compile", 0)
+    _ ?= expect_output(compile_help, COMPILE_HELP + "\n", "")
+    help_help ?= run(context.compiler, ["help", "help"], prefix + "_help", 0)
+    _ ?= expect_output(help_help, HELP_HELP + "\n", "")
+    flag ?= run(context.compiler, ["format", "--check", "--help"], prefix + "_flag", 0)
+    expect_output(flag, FORMAT_HELP + "\n", "")
+
+
+-- Whether `text` is 8 hexadecimal characters, as a commit's short hash is and
+-- the digits of a date are too.
+private pure func is_stamp_part(text: String) -> Bool:
+    (text.byte_length() == 8).and(
+        text
+            .from_hex()
+            .is_ok()
+    )
+
+
+-- The compiler under test is one `make` built, which prints the version
+-- alone, or a seed (scripts/blorp-seed-qualify), which adds its commit's date
+-- and hash.
+private pure func is_version_line(line: String) -> Bool:
+    match line.split("-"):
+        ["0.0.1.dev\n"]:
+            True
+        ["0.0.1.dev", date, commit]:
+            is_stamp_part(date).and(
+                commit
+                    .strip_suffix("\n")
+                    .map(is_stamp_part)
+                    .get_or(False)
+            )
+        _:
+            False
+
+
+private func version_prints_one_line_and_takes_no_arguments(
+    context: E2eContext
+) -> Result[Void, String]:
+    prefix = "${context.work_directory}/cli_version"
+    output ?= run(context.compiler, ["version"], prefix, 0)
+    _ ?= expect(output.stderr, "", "stderr")
+
+    one_line: Result[Void, String] = if is_version_line(output.stdout):
+        Ok(void)
+    else:
+        Err("blorp version printed [${output.stdout}], which is not a version line")
+
+    _ ?= one_line
+    help ?= run(context.compiler, ["help", "version"], prefix + "_help", 0)
+    _ ?= expect_output(help, VERSION_HELP + "\n", "")
+    flag ?= run(context.compiler, ["--version"], prefix + "_flag", EXIT_USAGE)
+
+    expect_output(flag, "", "blorp: error: unknown option `--version`\nhelp: run blorp version\n")
+
+
+private func no_command_prints_the_overview_to_stderr(context: E2eContext) -> Result[Void, String]:
+    output ?= run(context.compiler, [], "${context.work_directory}/cli_no_command", EXIT_USAGE)
+    expect_output(output, "", OVERVIEW + "\n")
+
+
+private func an_unknown_command_is_named(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["frobnicate"],
+        "${context.work_directory}/cli_unknown",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: unknown command `frobnicate`\nhelp: run blorp help to list the commands\n"
+    )
+
+
+private func an_unknown_option_is_named(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["format", "--bogus"],
+        "${context.work_directory}/cli_option",
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: unknown option `--bogus` for blorp format\nhelp: run blorp help format to list its options\n"
+    )
+
+
+private func an_empty_format_path_is_a_usage_error(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["format", ""],
+        "${context.work_directory}/cli_empty_format",
+        EXIT_USAGE
+    )
+
+    expect_output(output, "", "blorp: error: a path cannot be empty\nhelp: write a nonempty path\n")
+
+
+private func an_empty_compile_output_is_a_usage_error(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["compile", "test/test_compile/fixtures/return/zero.brp", "-o", ""],
+        "${context.work_directory}/cli_empty_output",
+        EXIT_USAGE
+    )
+
+    expect_output(output, "", "blorp: error: a path cannot be empty\nhelp: write a nonempty path\n")
+
+
+private func an_empty_compile_input_is_a_usage_error(context: E2eContext) -> Result[Void, String]:
+    output ?= run(
+        context.compiler,
+        ["compile", ""],
+        "${context.work_directory}/cli_empty_input",
+        EXIT_USAGE
+    )
+
+    expect_output(output, "", "blorp: error: a path cannot be empty\nhelp: write a nonempty path\n")
+
+
+test "compile writes the C named by -o":
+    assert check_in_context(compile_writes_the_c_named_by_o)
+
+
+test "compile --timings names loading and each phase in order, and writes the same C":
+    assert check_in_context(compile_timings_name_each_phase_and_leave_the_c_alone)
+
+
+test "compile --timings stops its report at the phase that fails":
+    assert check_in_context(compile_timings_stop_at_the_phase_that_fails)
+
+
+test "compile names a missing input as a path problem":
+    assert check_in_context(compile_names_a_missing_input_as_a_path_problem)
+
+
+test "compile refuses a source file that is not UTF-8":
+    assert check_in_context(compile_refuses_a_source_that_is_not_utf8)
+
+
+test "compile --test-suite takes one suite and then two":
+    assert check_in_context(compile_test_suite_takes_one_suite_and_then_two)
+
+
+test "compile --test-suite names a suite listed twice":
+    assert check_in_context(compile_test_suite_names_a_suite_listed_twice)
+
+
+test "compile without a library root uses the embedded library":
+    assert check_in_context(compile_without_a_library_root_uses_the_embedded_library)
+
+
+test "a library root wins over the embedded library":
+    assert check_in_context(a_library_root_wins_over_the_embedded_library)
+
+
+test "doc shows your module and one declaration":
+    assert check_in_context(doc_shows_your_module_and_one_declaration)
+
+
+test "doc shows every name and exits with the most severe status":
+    assert check_in_context(doc_shows_every_name_and_exits_with_the_worst)
+
+
+test "doc shows a library declaration, embedded or from a library root":
+    assert check_in_context(doc_shows_a_library_declaration)
+
+
+test "doc names the modules that declare a name and exits 2":
+    assert check_in_context(doc_names_the_modules_that_declare_a_name)
+
+
+test "doc suggests ./ for a path in this directory":
+    assert check_in_context(doc_suggests_dot_slash_for_a_path_here)
+
+
+test "doc names a module it cannot read and exits 3":
+    assert check_in_context(doc_names_a_module_it_cannot_read)
+
+
+test "doc prints the parser's diagnostic and exits 1":
+    assert check_in_context(doc_prints_the_parser_diagnostic)
+
+
+test "doc --check reports blocks that describe nothing, below a folder or here":
+    assert check_in_context(doc_check_reports_blocks_that_describe_nothing)
+
+
+test "doc --check reports a README's links into code":
+    assert check_in_context(doc_check_reports_links_into_code)
+
+
+test "doc shows a folder's page":
+    assert check_in_context(doc_shows_a_folder_page)
+
+
+test "doc --undocumented lists what has no documentation":
+    assert check_in_context(doc_undocumented_lists_what_has_no_documentation)
+
+
+test "doc --check reads whole modules, not declarations":
+    assert check_in_context(doc_check_reads_whole_modules)
+
+
+test "doc --json prints one JSON document":
+    assert check_in_context(doc_json_prints_one_document)
+
+
+test "format --check prints path:line: would reformat at the first changed line and exits 1":
+    assert check_in_context(check_reports_the_first_changed_line)
+
+
+test "format --check prints the parser's diagnostic for an unparsable file and exits 1":
+    assert check_in_context(check_prints_the_parser_diagnostic)
+
+
+test "format --check prints nothing for a formatted file and exits 0":
+    assert check_in_context(check_accepts_a_formatted_file)
+
+
+test "format leaves a formatted file's bytes unchanged":
+    assert check_in_context(format_keeps_a_formatted_file)
+
+
+test "format rewrites an unformatted file to the canonical layout":
+    assert check_in_context(format_rewrites_an_unformatted_file)
+
+
+test "format names a file given twice once":
+    assert check_in_context(format_reports_the_same_file_given_twice_once)
+
+
+test "format names a missing path as a path problem":
+    assert check_in_context(format_names_a_missing_path)
+
+
+test "format rejects a file that is not a source":
+    assert check_in_context(format_rejects_a_file_that_is_not_a_source)
+
+
+test "format rewrites a walked directory and skips hidden entries, links and other files":
+    assert check_in_context(format_walks_a_directory_in_place)
+
+
+test "format --check lists a walk in byte order":
+    assert check_in_context(check_lists_a_walk_in_byte_order_and_skips_hidden_and_links)
+
+
+test "format --check accepts a formatted tree":
+    assert check_in_context(check_accepts_a_formatted_tree)
+
+
+test "format uses a root as given even when it is hidden or a link":
+    assert check_in_context(a_root_is_used_as_given_even_when_hidden_or_a_link)
+
+
+test "format visits a file under two roots once, at its first occurrence":
+    assert check_in_context(a_file_under_two_roots_is_visited_once_at_its_first_occurrence)
+
+
+test "format fails on an unparsable file in a walk and still formats the others":
+    assert check_in_context(an_unparsable_file_in_a_walk_fails_and_the_others_are_still_formatted)
+
+
+test "format --exclude removes a file":
+    assert check_in_context(exclude_removes_a_file)
+
+
+test "format --exclude removes a directory on component boundaries":
+    assert check_in_context(exclude_removes_a_directory_on_component_boundaries)
+
+
+test "format --exclude may repeat":
+    assert check_in_context(exclude_may_repeat)
+
+
+test "format --exclude names a path that does not exist":
+    assert check_in_context(exclude_names_a_path_that_does_not_exist)
+
+
+test "format --exclude names a path outside the roots":
+    assert check_in_context(exclude_names_a_path_outside_the_roots)
+
+
+test "format --exclude ../x with no PATH is outside the default root":
+    assert check_in_context(exclude_outside_the_default_root_is_a_usage_error)
+
+
+test "format --exclude ../../x under the root .. is refused":
+    assert check_in_context(exclude_beyond_a_parent_root_is_a_usage_error)
+
+
+test "lsp accepts lowercase header names":
+    assert check_in_context(
+        func(context: E2eContext): lsp_accepts_header_case(
+            context.compiler,
+            context.work_directory,
+            "content-length"
+        )
+    )
+
+
+test "lsp accepts mixed-case header names":
+    assert check_in_context(
+        func(context: E2eContext): lsp_accepts_header_case(
+            context.compiler,
+            context.work_directory,
+            "cOnTeNt-LeNgTh"
+        )
+    )
+
+
+test "lsp rejects duplicate header names with different case":
+    assert check_in_context(lsp_rejects_duplicate_header_names_with_different_case)
+
+
+test "lsp serves a session from initialize to exit":
+    assert check_in_context(lsp_serves_a_session_from_initialize_to_exit)
+
+
+test "lsp serves library files without a folder and lists references":
+    assert check_in_context(lsp_goes_to_definitions_in_the_library_and_lists_references)
+
+
+test "lsp serves a failed file from its last checked analysis":
+    assert check_in_context(lsp_serves_a_failed_file_from_its_last_checked_analysis)
+
+
+test "lsp keeps an analysis across an unchanged open and close":
+    assert check_in_context(lsp_keeps_an_analysis_across_an_unchanged_open_and_close)
+
+
+test "lsp refreshes tokens and diagnostics after an edit":
+    assert check_in_context(lsp_refreshes_tokens_and_diagnostics_after_an_edit)
+
+
+test "lsp completes members and locals through a probe":
+    assert check_in_context(lsp_completes_members_and_locals_through_a_probe)
+
+
+test "lsp answers a member hole in a literal waiting for its type":
+    assert check_in_context(lsp_answers_a_member_hole_in_a_literal_waiting_for_its_type)
+
+
+test "lsp answers shutdown, then exits 1 when input ends":
+    assert check_in_context(lsp_answers_shutdown_then_exits_1_when_input_ends)
+
+
+test "lsp exits 1 on exit without shutdown":
+    assert check_in_context(lsp_exit_without_shutdown_exits_1)
+
+
+test "lsp exits 1 when input ends between messages":
+    assert check_in_context(lsp_exits_1_when_input_ends_between_messages)
+
+
+test "lsp exits 1 when input ends inside a header":
+    assert check_in_context(lsp_exits_1_when_input_ends_inside_a_header)
+
+
+test "lsp answers a body that is not UTF-8 and stops inside a body":
+    assert check_in_context(lsp_answers_a_body_that_is_not_utf8_and_stops_inside_a_body)
+
+
+test "help lsp prints its help":
+    assert check_in_context(help_lsp_prints_its_help)
+
+
+test "help and -h print the overview to stdout":
+    assert check_in_context(help_prints_the_overview_to_stdout)
+
+
+test "help format and --help print the command's help to stdout":
+    assert check_in_context(help_format_and_the_flag_print_the_command_help)
+
+
+test "run prints and exits with the program's status":
+    assert check_in_context(run_prints_and_exits_with_the_programs_status)
+
+
+test "run passes every word after the input to the program":
+    assert check_in_context(run_passes_every_word_after_the_input_to_the_program)
+
+
+test "run gives the program this standard input":
+    assert check_in_context(run_gives_the_program_this_standard_input)
+
+
+test "run reports a compile error as compile does":
+    assert check_in_context(run_reports_a_compile_error_as_compile_does)
+
+
+test "run names a C compiler that cannot start":
+    assert check_in_context(run_names_a_c_compiler_that_cannot_start)
+
+
+test "run reports a rejected link as a fault in blorp":
+    assert check_in_context(run_reports_a_rejected_link_as_a_fault_in_blorp)
+
+
+test "run names the signal that ended the C compiler":
+    assert check_in_context(run_names_the_signal_that_ended_the_c_compiler)
+
+
+test "run hides the C compiler's warnings about the generated C":
+    assert check_in_context(run_hides_warnings_about_the_generated_c)
+
+
+test "run reports a program ended by a signal as 128 plus the signal":
+    assert check_in_context(run_reports_a_program_ended_by_a_signal_as_128_plus_the_signal)
+
+
+test "run interrupted while linking stops the C compiler, removes its directory and ends by SIGINT":
+    assert check_in_context(run_interrupted_while_linking_leaves_nothing_behind)
+
+
+test "test --timings lists each test, the slowest first, and then the directory's steps":
+    assert check_in_context(test_timings_list_each_test_slowest_first)
+
+
+test "test runs every test file in order and is silent about memory":
+    assert check_in_context(test_runs_every_test_file_in_order)
+
+
+test "test exits 1 when a test fails":
+    assert check_in_context(test_exits_1_when_a_test_fails)
+
+
+test "test runs the tests of a test file":
+    assert check_in_context(test_runs_the_tests_of_a_test_file)
+
+
+test "test ends a test from a nested statement":
+    assert check_in_context(test_ends_a_test_from_a_nested_statement)
+
+
+test "test ends a `test func` where it finds no value":
+    assert check_in_context(test_ends_a_test_func_where_it_finds_no_value)
+
+
+test "test runs the `test func`s of a module":
+    assert check_in_context(test_runs_the_test_functions_of_a_module)
+
+
+test "an application holds no text of a `test func`":
+    assert check_in_context(test_an_application_holds_no_text_of_a_test_func)
+
+
+test "other commands refuse a test file":
+    assert check_in_context(test_other_commands_refuse_a_test_file)
+
+
+test "test reports a compile error as compile does":
+    assert check_in_context(test_reports_a_compile_error_as_compile_does)
+
+
+test "run names the import of an unknown library type":
+    assert check_in_context(run_names_the_import_of_an_unknown_library_type)
+
+
+test "test names the import of an unknown library type":
+    assert check_in_context(test_names_the_import_of_an_unknown_library_type)
+
+
+test "test names a file without tests":
+    assert check_in_context(test_names_a_file_without_tests)
+
+
+test "test names a C compiler that cannot start":
+    assert check_in_context(test_names_a_c_compiler_that_cannot_start)
+
+
+test "test reports rejected C as a fault in blorp":
+    assert check_in_context(test_reports_rejected_c_as_a_fault_in_blorp)
+
+
+test "test checks for leaks quietly and fails on one":
+    assert check_in_context(test_fails_when_the_program_leaks)
+
+
+test "test reports a status no suite gives as a fault in blorp":
+    assert check_in_context(test_reports_a_status_no_suite_gives_as_a_fault_in_blorp)
+
+
+test "test runs each directory as one program":
+    assert check_in_context(test_runs_each_directory_as_one_program)
+
+
+test "test searches the current directory":
+    assert check_in_context(test_searches_the_current_directory)
+
+
+test "test goes on after a directory that does not compile":
+    assert check_in_context(test_goes_on_after_a_directory_that_does_not_compile)
+
+
+test "test goes on after a failure and a crash":
+    assert check_in_context(test_goes_on_after_a_failure_and_a_crash)
+
+
+test "test names the test that crashed":
+    assert check_in_context(test_names_the_test_that_crashed)
+
+
+test "test stops a test at its limit":
+    assert check_in_context(test_stops_a_test_at_its_limit)
+
+
+test "test --verbose shows each test that passed":
+    assert check_in_context(test_verbose_shows_each_test_that_passed)
+
+
+test "test reports skipped tests and restores mocks on skip":
+    assert check_in_context(test_reports_skipped_tests_and_restores_mocks_on_skip)
+
+
+test "test-suite runner shards cases and files and rejects bad shard requests":
+    assert check_in_context(test_suite_sharding_partitions_cases_and_files_and_rejects_bad_requests)
+
+
+test "test blames no test for a report that cannot be written":
+    assert check_in_context(test_a_report_that_cannot_be_written_blames_no_test)
+
+
+test "test takes a pass without a report as a fault in blorp":
+    assert check_in_context(test_a_pass_without_a_report_is_a_fault_in_blorp)
+
+
+test "test goes on after a path that is not there":
+    assert check_in_context(test_goes_on_after_a_path_that_is_not_there)
+
+
+test "test --filter runs the tests it matches":
+    assert check_in_context(test_filter_runs_the_tests_it_matches)
+
+
+test "test fails when it selects no test":
+    assert check_in_context(test_fails_when_it_selects_no_test)
+
+
+test "test --list shows the tests and runs none":
+    assert check_in_context(test_list_shows_the_tests_and_runs_none)
+
+
+test "test stops at once without a C compiler":
+    assert check_in_context(test_stops_at_once_without_a_c_compiler)
+
+
+test "test stops at Ctrl-backslash":
+    assert check_in_context(test_quit_stops_the_directories_that_follow)
+
+
+test "test interrupted ends by SIGINT and removes its directory":
+    assert check_in_context(test_interrupted_ends_by_sigint_and_leaves_nothing_behind)
+
+
+test "test keeps a program until what made it changes":
+    assert check_in_context(test_keeps_a_program_until_what_made_it_changes)
+
+
+test "test still passes when the kept program is broken":
+    assert check_in_context(test_still_passes_when_the_kept_program_is_broken)
+
+
+test "test still passes when nothing can be kept":
+    assert check_in_context(test_still_passes_when_nothing_can_be_kept)
+
+
+test "test does not start a program planted in the project":
+    assert check_in_context(test_does_not_start_a_program_planted_in_the_project)
+
+
+test "test leaves a directory that the project links to alone":
+    assert check_in_context(test_leaves_a_directory_that_the_project_links_to_alone)
+
+
+test "test keeps a program for each project that shares a home":
+    assert check_in_context(test_keeps_a_program_for_each_project)
+
+
+test "test keeps nothing without an absolute HOME":
+    assert check_in_context(test_keeps_nothing_without_a_usable_home)
+
+
+test "test passes in two runs at once":
+    assert check_in_context(test_two_runs_at_once_both_pass)
+
+
+test "test runs a kept program that Ctrl-C ended only once":
+    assert check_in_context(test_interrupted_kept_program_is_not_run_again)
+
+
+test "test --no-cache keeps nothing":
+    assert check_in_context(test_no_cache_keeps_nothing)
+
+
+test "version prints one line, and --version names the command":
+    assert check_in_context(version_prints_one_line_and_takes_no_arguments)
+
+
+test "no command prints the overview to stderr and exits 2":
+    assert check_in_context(no_command_prints_the_overview_to_stderr)
+
+
+test "an unknown command is named":
+    assert check_in_context(an_unknown_command_is_named)
+
+
+test "an unknown option is named":
+    assert check_in_context(an_unknown_option_is_named)
+
+
+test "format refuses an empty path":
+    assert check_in_context(an_empty_format_path_is_a_usage_error)
+
+
+test "compile refuses an empty -o":
+    assert check_in_context(an_empty_compile_output_is_a_usage_error)
+
+
+test "compile refuses an empty input":
+    assert check_in_context(an_empty_compile_input_is_a_usage_error)
+
+
+test "compile succeeds on scripts/embed_library.brp with the compiler under test":
+    assert check_in_context(compile_embed_library_succeeds)

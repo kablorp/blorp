@@ -1,0 +1,484 @@
+---
+Native pipeline-block programs (STREAMS_AND_CHANNELS_PLAN.md, "Tests"): each
+compiles once within its ceiling, then runs with BLORP_THREADS unset, 1, 4 and
+8, the region lock's races growing with carriers, printing the same exact
+stdout after an exact count of balanced allocations. `pipelines` runs once more,
+given a directory, for its I/O cases, with standard input a FIFO held open;
+their writers read managed lines while the readers stop early, so that run
+balances at any count. Two programs' C is read for the block's shape.
+
+Every program's compile ceiling is its measured allocations plus 15%.
+---
+import:
+    testing: TestFailure
+    ../../driver/e2e: E2eContext, check_in_context, check_program, check_rejection
+    ../../driver/file_access: read_file
+    ../../driver/harness:
+        FIXTURES,
+        NativeRun,
+        Rejection,
+        Program,
+        build_program,
+        exits_with,
+        fixture_program,
+        isolated,
+        run_expecting,
+        run_program,
+        strict_leak_check,
+        verify_program,
+        with_arguments
+    ../../driver/reports: report_allocations
+    ../../support/text_search: find_text, has_text
+
+
+private PIPELINE_OUTPUT: String = (
+    "rendezvous: 1000 True\npipeline: 99990000 True\nearly stop: 15 1 306\n"
+    + "errors: 3 then disk full\nmerged: 100 clicks 50 keys\ncompeting: 500500\n"
+    + "capacities: 0 6\nchain: 545\npool: 49995000 8\naggregator: 328350\n"
+    + "commits: 8 7 15 10 8\n"
+)
+
+
+private NESTING_OUTPUT: String = (
+    "concurrent: 45 10 9900 True\nfirst: finished 6 timeout 45\n"
+    + "simulate: 190 190 190 3 3\nstream: 45 3\nworkers: 58 21 9900 1 1\n"
+    + "mixed: sent True tick 42\ncommits: 5 20 3\ndrained: 999000\n"
+    + "channel: 45 10 15 3 15 timeout\n"
+)
+
+
+-- channels.brp's output: its programs' lines, then each deadlock's report,
+-- whose sites are the fixture's path as the harness names it, relative to
+-- the repository, as diagnostics name it, then a line and a column.
+private CHANNELS_OUTPUT: String = (
+    [
+        "ring: ok 38",
+        "request and reply: 999000 True None",
+        "retry queue: 10 done in 22 attempts",
+        "abandonment: ok 9 refused",
+        "after the end: False",
+        "crawler: ok 20 pages 440 / ok 20 pages 440 ok 20 pages 440 ok 20 pages 440 ok 20 pages 440 ok 20 pages 440",
+        "deadlock in the ensemble block at " + at("389:5"),
+        "  " + at("50:26") + " in relay_twice: a task waits to send on left, which is full",
+        "  " + at("50:26") + " in relay_twice: a task waits to send on right, which is full",
+        "deadlock in the ensemble block at " + at("395:5"),
+        "  " + at("50:26") + " in relay_twice: a task waits to send on alone, which is full",
+        "deadlock in the ensemble block at " + at("400:5"),
+        "  " + at("50:26") + " in relay_twice: a task waits to send on a, which is full",
+        "  " + at("50:26") + " in relay_twice: a task waits to send on b, which is full",
+        "  " + at("50:26") + " in relay_twice: a task waits to send on c, which is full",
+        "deadlock in the ensemble block at " + at("422:5"),
+        "  " + at("78:20") + " in send_many: 2 tasks wait to send on out, which is full",
+        (
+            "  "
+            + at("417:19")
+            + " in hand_then_read: a task waits to send on back, which has capacity 0 and no task receiving"
+        ),
+        "  " + at("423:9") + " in join_knot: a task waits for the tasks it started",
+        "deadlock in the ensemble block at " + at("461:5"),
+        "  " + at("78:20") + " in send_many: a task waits to send on out, which is full",
+        (
+            "  "
+            + at("417:19")
+            + " in hand_then_read: a task waits to send on back, which has capacity 0 and no task receiving"
+        ),
+        "  " + at("462:9") + " in late_worker_knot: a task waits for the tasks it started",
+        "deadlock in the ensemble block at " + at("494:5"),
+        (
+            "  "
+            + at("474:13")
+            + " in stuck_race: a task waits to send on work, or for its branches to finish"
+        ),
+        "  " + at("483:23") + " in send_twice: a task waits to send on work, which is full",
+        (
+            "  "
+            + at("488:19")
+            + " in hand_then_drain: a task waits to send on idle, which has capacity 0 and no task receiving"
+        ),
+        "deadlock in the ensemble block at " + at("501:5"),
+        "  " + at("78:20") + " in send_many: 4 tasks wait to send on out, which is full",
+        (
+            "  "
+            + at("417:19")
+            + " in hand_then_read: a task waits to send on back, which has capacity 0 and no task receiving"
+        ),
+        "  " + at("502:9") + " in four_workers: 3 tasks wait for the tasks they started",
+        "inner: ok 323",
+        "deadlock in the ensemble block at " + at("558:5"),
+        "  " + at("78:20") + " in send_many: a task waits to send on down, which is full",
+        "  " + at("78:20") + " in send_many: a task waits to send on up, which is full",
+        "  " + at("559:9") + " in across_knot: a task waits for the tasks it started",
+        "deadlock in the ensemble block at " + at("572:5"),
+        "  " + at("50:26") + " in relay_twice: a task waits to send on left, which is full",
+        "  " + at("50:26") + " in relay_twice: a task waits to send on right, which is full",
+        "elsewhere: simulate same same same same same; 3 reports; first: Err",
+        "near misses: ok 7 / ok / ok 1 / ok 1 / ok 1",
+        "busy: ok 49995000 ok 100000 pages 4999950000"
+    ].join("\n")
+    + "\n"
+)
+
+
+-- A site in channels.brp, at `position`'s line and column.
+private pure func at(position: String) -> String:
+    FIXTURES + "channels/channels.brp:" + position
+
+
+-- blocks_without_values.brp's output; its deadlock is the block at line 89.
+private BLOCKS_WITHOUT_VALUES_OUTPUT: String = (
+    [
+        "pipeline: done",
+        "natural end: ok",
+        "deadlock in the ensemble block at " + without_values_at("89:15"),
+        (
+            "  "
+            + without_values_at("43:26")
+            + " in relay_twice: a task waits to send on left, which is full"
+        ),
+        (
+            "  "
+            + without_values_at("43:26")
+            + " in relay_twice: a task waits to send on right, which is full"
+        ),
+        "nested: ok"
+    ].join("\n")
+    + "\n"
+)
+
+
+-- A site in blocks_without_values.brp, at `position`'s line and column.
+private pure func without_values_at(position: String) -> String:
+    FIXTURES + "channels/blocks_without_values.brp:" + position
+
+
+private ENSEMBLE_VALUES_OUTPUT: String = (
+    "two values: 9900 from 100 answers\ndeadlock skipped its yield\nvalues dropped: ok\n"
+    + "yield opens a block: 90 10 5 10\nwriter value: 10 sent, 45 summed\n"
+)
+
+
+private RECEIVING_LOOPS_OUTPUT: String = "drain: 5\nempty: 0\ncarried: 10 55\nmanaged: cat 2 / x y z 5\ntail: 10\ncancelled: timeout\n"
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+-- Runs pipelines ($1) given a directory under $2, with a FIFO standard input
+-- that holds five lines and is never closed, since its holder outlives the run.
+private PIPELINE_IO_SCRIPT: String =
+    |dir=$(mktemp -d "$2/pipelines-io.XXXXXX")
+    |holder=""
+    |trap 'if [ -n "$holder" ]; then kill "$holder" 2>/dev/null || true; fi; rm -rf "$dir"' EXIT
+    |mkfifo "$dir/in"
+    |(printf 'a\nb\nc\nd\ne\n'; exec sleep 60) >"$dir/in" 2>/dev/null &
+    |holder=$!
+    |"$1" "$dir" <"$dir/in"
+    |status=$?
+    |kill "$holder" 2>/dev/null || true
+    |wait "$holder" 2>/dev/null || true
+    |holder=""
+    |exit "$status"
+
+
+-- A run at each thread count that prints `stdout` after `allocations`
+-- balanced allocations.
+private pure func thread_count_runs(stdout: String, allocations: Int) -> List[NativeRun]:
+    counts: List[(String, Option[String])] = [
+        ("threads-unset", None),
+        ("threads-1", Some("1")),
+        ("threads-4", Some("4")),
+        ("threads-8", Some("8"))
+    ]
+
+    var runs: List[NativeRun] = []
+
+    for (label, threads) in counts:
+        runs = runs.append(
+            { with_arguments(label, [], 0, stdout, allocations) |
+                environment = { "BLORP_THREADS" => threads }
+            }
+        )
+
+    runs
+
+
+-- The C of the function `label` names, from its label comment to its closing brace.
+private pure func function_text(emitted: String, label: String) -> String:
+    start = find_text(emitted, "/* ${label} */", 0).get_or(emitted.byte_length())
+    end = find_text(emitted, "\n}\n", start).get_or(emitted.byte_length())
+
+    emitted
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- Whether `first` occurs in `text` and `second` after it.
+private pure func in_order(text: String, first: String, second: String) -> Bool:
+    match find_text(text, first, 0):
+        Some(start): find_text(text, second, start).is_some()
+        None: False
+
+
+-- The first claim whose check does not hold.
+private pure func first_failure(name: String, checks: List[(Bool, String)]) -> Result[Void, String]:
+    var failure: Result[Void, String] = Ok(void)
+
+    for (holds, claim) in checks:
+        if (
+            holds
+                .not()
+                .and(failure.is_ok())
+        ):
+            failure = Err("${name}: expected ${claim}")
+
+    failure
+
+
+-- Builds and runs `program` and gives its C.
+private func verified_c(context: E2eContext, program: Program) -> Result[String, String]:
+    _ ?= verify_program(context.compiler, context.c_compiler, context.work_directory, program)
+    read_file("${context.work_directory}/${program.name}.c")
+
+
+private PIPELINE: Program = fixture_program(
+    "channels_pipelines",
+    "channels/pipelines",
+    { allocations = 273759 },
+    thread_count_runs(PIPELINE_OUTPUT, 2146)
+)
+
+
+-- The program's runs, its I/O run on the normal binary and then the strict
+-- one, then its C: a String channel's descriptor retains and releases each
+-- slot it holds.
+private func verify_pipeline(context: E2eContext) -> Result[Void, String]:
+    binaries ?= build_program(
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        PIPELINE
+    )
+
+    _ ?= run_program(binaries, PIPELINE.runs)
+    _ ?= context.run_pipeline_io(binaries.normal, False)
+    _ ?= context.run_pipeline_io(binaries.strict, True)
+    emitted ?= read_file("${context.work_directory}/${PIPELINE.name}.c")
+
+    copied = "{struct blorp_string* copy;memcpy(&copy,value,sizeof copy);"
+
+    polling = emitted.function_text("pipelines.poll_all")
+
+    "pipelines".first_failure([
+        (
+            polling.in_order("blorp_race_offer(", "blorp_race_arm("),
+            "a commit race's offer before its deadline is armed"
+        ),
+        (
+            emitted.has_text("(const void *value)${copied}blorp_string_retain(copy);}"),
+            "a String descriptor's retain of its slot"
+        ),
+        (
+            emitted.has_text("(void *value)${copied}blorp_string_release(copy);}"),
+            "a String descriptor's release of its slot"
+        )
+    ])
+
+
+-- The program's run, then its C: an Int channel's descriptor has no storage
+-- operations; its lines table names writer line 0 and reader line 1; main
+-- opens the channel before it starts the first line, starts the lines in
+-- order and closes the channel after the join; each trampoline marks its line
+-- finished.
+private func verify_one_allocation(context: E2eContext) -> Result[Void, String]:
+    program = exits_with(
+        "channels_one_allocation",
+        "channels/one_allocation",
+        { allocations = 72233 },
+        0,
+        1
+    )
+
+    emitted ?= context.verified_c(program)
+    main = emitted.function_text("one_allocation.main")
+
+    "one_allocation".first_failure([
+        (emitted.has_text("_type_0={sizeof(int64_t),NULL,NULL};"), "an uncounted descriptor"),
+        (emitted.has_text("_readers_0[]={1};"), "line 1 as the reader"),
+        (emitted.has_text("_lines_0={0,blorp_channel_block_"), "line 0 as the writer"),
+        (emitted.has_text("blorp_block_line_done(&slots->block,0);}"), "line 0's finish"),
+        (emitted.has_text("blorp_block_line_done(&slots->block,1);}"), "line 1's finish"),
+        (
+            main.in_order("blorp_channel_open(&blorp_channel_block_", ".tasks[0],"),
+            "the open before the first start"
+        ),
+        (main.in_order(".tasks[0],", ".tasks[1],"), "the lines started in order"),
+        (
+            main.in_order("blorp_scope_wait(", "blorp_channel_close(&blorp_channel_block_"),
+            "the close after the join"
+        )
+    ])
+
+
+private func run_pipeline_io(
+    context: E2eContext,
+    binary: String,
+    strict: Bool
+) -> Result[Void, String]:
+    started ?= isolated("/bin/sh", ["-c", PIPELINE_IO_SCRIPT, "sh", binary, context.work_directory])
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(binary, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+    expected = "file pipeline: 5 True\nstandard input: a b c d e\n"
+
+    _ ?= if strict:
+        report_allocations(ran.stderr).map(pure func(_) -> Void:
+            void
+        )
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${binary}: expected no stderr; got ${ran.stderr}")
+
+    if ran.stdout == expected:
+        Ok(void)
+    else:
+        Err("${binary}: expected stdout ${expected}; got ${ran.stdout}")
+
+
+-- Its I/O run is a file pipeline and a standard-input filter, each of which
+-- cancels its writer when the reader stops.
+test "pipeline blocks hand off, pipeline, stop early, carry errors, merge, compete, take any capacity, chain at run time and stop reading files and input":
+    assert check_in_context(verify_pipeline)
+
+
+-- The program's runs, then its C: a race numbers its work branch among its
+-- commits, gives a receive a zeroed slot, and offers its commits before it
+-- starts the work branch.
+private func verify_nesting(context: E2eContext) -> Result[Void, String]:
+    program = fixture_program(
+        "channels_nesting",
+        "channels/nesting",
+        { allocations = 187010 },
+        thread_count_runs(NESTING_OUTPUT, 62)
+    )
+
+    emitted ?= context.verified_c(program)
+    mixed = emitted.function_text("nesting.mixed_races")
+
+    "nesting".first_failure([
+        (mixed.has_text("_slot_0={0};struct blorp_race_commit "), "a receive's zeroed slot"),
+        (mixed.has_text(",.index=1,.direction=BLORP_CHANNEL_SEND}"), "the send at index 1"),
+        (mixed.in_order("blorp_race_offer(", "blorp_scope_start("), "the offer before the start"),
+        (
+            emitted.has_text("blorp_race_claim(&slots->task_0,2)"),
+            "the work branch's claim at index 2"
+        ),
+        (mixed.in_order("case 2:", ".result_0"), "the work branch's case reading its slot")
+    ])
+
+
+test "pipeline blocks nest in and around concurrent:, first:, simulate and each other":
+    assert check_in_context(verify_nesting)
+
+
+test "ensemble blocks end naturally, give their yield's value, and report each kind of deadlock with its sites":
+    assert check_program(
+        fixture_program(
+            "channels_channels",
+            "channels/channels",
+            { allocations = 297304 },
+            thread_count_runs(CHANNELS_OUTPUT, 250461)
+        )
+    )
+
+
+-- Each case ends its loop another way: the writer's finish after a drain, a
+-- break, a continue, and the reader's own cancel, which its writer's hour-long
+-- sleep cannot end.
+test "a for over a receiver ends at the channel's end or the task's cancel, with break, continue, a carried var, a header read and managed elements":
+    assert check_program(
+        fixture_program(
+            "channels_receiving_loops",
+            "channels/receiving_loops",
+            { allocations = 135560 },
+            thread_count_runs(RECEIVING_LOOPS_OUTPUT, 25)
+        )
+    )
+
+
+-- A receiving loop owns each received value as a `while` over `receive()` does,
+-- so a self-tail function that receives managed values is refused alike.
+private pure func tail_rejection(fixture: String, location: String) -> Rejection:
+    {
+        name = "channels_${fixture}",
+        source = FIXTURES + "channels/${fixture}.brp",
+        diagnostic = (
+            ":${location}: error: managed values in @tail_recursive functions are not supported yet\n"
+            + "help: use an unmanaged helper, or remove @tail_recursive\n"
+        )
+    }
+
+
+test "a self-tail function whose for loop receives managed values is refused":
+    assert check_rejection(tail_rejection("tail_for_managed", "11:17"))
+
+
+test "a self-tail function whose while loop receives managed values is refused alike":
+    assert check_rejection(tail_rejection("tail_while_managed", "12:21"))
+
+
+test "ten thousand values through a capacity-64 channel make one allocation, and the block's C has its shape":
+    assert check_in_context(verify_one_allocation)
+
+
+test "ten thousand selections over two channels allocate nothing":
+    assert check_program(
+        fixture_program(
+            "channels_selections",
+            "channels/selections",
+            { allocations = 98816 },
+            thread_count_runs("", 0)
+        )
+    )
+
+
+-- The blocks whose lines bind nothing and which have no yield: the program a
+-- change to the value rule must leave with the same C.
+test "pipeline and ensemble blocks that give no value run and report as they did":
+    assert check_program(
+        fixture_program(
+            "channels_blocks_without_values",
+            "channels/blocks_without_values",
+            { allocations = 86400 },
+            thread_count_runs(BLOCKS_WITHOUT_VALUES_OUTPUT, 11)
+        )
+    )
+
+
+test "a pipeline block is headed by its word":
+    assert check_program(
+        fixture_program(
+            "channels_words",
+            "channels/words",
+            -- The compile's measured cost, 65642, plus 15%.
+            { allocations = 75488 },
+            thread_count_runs("1\n", 2)
+        )
+    )
+
+
+-- Two lines' values reach the yield; a deadlock drops them and runs no yield;
+-- a yield opens its own block; a block with no cycle gives a writer's value.
+test "an ensemble block's yield reads its lines' values, never runs for a deadlock, may open a block and gives a writer's value":
+    assert check_program(
+        fixture_program(
+            "channels_ensemble_values",
+            "channels/ensemble_values",
+            { allocations = 98900 },
+            thread_count_runs(ENSEMBLE_VALUES_OUTPUT, 11)
+        )
+    )

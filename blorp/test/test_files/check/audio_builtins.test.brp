@@ -1,0 +1,606 @@
+---
+Tests for AudioOutput/AudioInput permissions, all 15 audio.* builtin
+restrictions (UserModule rejected; standard_library/ admitted), signature
+validation, permission propagation, and conditional C emission /
+LinkRequirements.
+---
+import:
+    bool: and, not
+    files/create_directory: create_directories
+    files/temporary_directory: TemporaryDirectoryError, temporary_directory
+    files/write: write_text
+    path: Path, join, parent, to_path
+    testing: TestFailure
+    ../../../src/common/analysis/check/check: check
+    ../../../src/common/analysis/check/render: render_failure
+    ../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory), load_program
+    ../../../src/common/codegen/generate_c: generate_program_with_release
+    ../../../src/common/codegen/runtime/audio:
+        AUDIO_BACKEND_RUNTIME,
+        AUDIO_LINK_HEADER,
+        AUDIO_RING_RUNTIME
+    ../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../src/format/format: format_source
+    ../../support/text_search: find_text, has_text
+
+
+private record AudioBuiltinCase {
+    label: String,
+    declaration: String
+}
+
+
+private AUDIO_CASES: List[AudioBuiltinCase] = [
+    {
+        label = "audio.open_output",
+        declaration = "func op(rate: Int, ch: Int, buf: Int) -> Result[Int, Int]:\n    builtin(\"audio.open_output\")\n"
+    },
+    {
+        label = "audio.close_output",
+        declaration = "func op(handle: Int) -> Void:\n    builtin(\"audio.close_output\")\n"
+    },
+    {
+        label = "audio.output_sample_rate",
+        declaration = "func op(handle: Int) -> Int:\n    builtin(\"audio.output_sample_rate\")\n"
+    },
+    {
+        label = "audio.output_channels",
+        declaration = "func op(handle: Int) -> Int:\n    builtin(\"audio.output_channels\")\n"
+    },
+    {
+        label = "audio.output_buffer_frames",
+        declaration = "func op(handle: Int) -> Int:\n    builtin(\"audio.output_buffer_frames\")\n"
+    },
+    {
+        label = "audio.writable_frames",
+        declaration = "func op(handle: Int) -> Int:\n    builtin(\"audio.writable_frames\")\n"
+    },
+    {
+        label = "audio.queued_frames",
+        declaration = "func op(handle: Int) -> Int:\n    builtin(\"audio.queued_frames\")\n"
+    },
+    {
+        label = "audio.underruns",
+        declaration = "func op(handle: Int) -> Int:\n    builtin(\"audio.underruns\")\n"
+    },
+    {
+        label = "audio.is_connected",
+        declaration = "func op(handle: Int) -> Bool:\n    builtin(\"audio.is_connected\")\n"
+    },
+    {
+        label = "audio.push_frames",
+        declaration = "func op(handle: Int, samples: List[Float32], offset: Int) -> Int:\n    builtin(\"audio.push_frames\")\n"
+    },
+    {
+        label = "audio.wait_output",
+        declaration = "func op(handle: Int) -> Bool:\n    builtin(\"audio.wait_output\")\n"
+    },
+    {
+        label = "audio.drain_output",
+        declaration = "func op(handle: Int) -> Void:\n    builtin(\"audio.drain_output\")\n"
+    },
+    {
+        label = "audio.pause_output",
+        declaration = "func op(handle: Int) -> Void:\n    builtin(\"audio.pause_output\")\n"
+    },
+    {
+        label = "audio.resume_output",
+        declaration = "func op(handle: Int) -> Void:\n    builtin(\"audio.resume_output\")\n"
+    },
+    {
+        label = "audio.clear_output",
+        declaration = "func op(handle: Int) -> Void:\n    builtin(\"audio.clear_output\")\n"
+    }
+]
+
+
+private ALL_AUDIO_DECLARATIONS: String =
+    |func open_output(rate: Int, ch: Int, buf: Int) -> Result[Int, Int]:
+    |    builtin("audio.open_output")
+    |
+    |func close_output(handle: Int) -> Void:
+    |    builtin("audio.close_output")
+    |
+    |func output_sample_rate(handle: Int) -> Int:
+    |    builtin("audio.output_sample_rate")
+    |
+    |func output_channels(handle: Int) -> Int:
+    |    builtin("audio.output_channels")
+    |
+    |func output_buffer_frames(handle: Int) -> Int:
+    |    builtin("audio.output_buffer_frames")
+    |
+    |func writable_frames(handle: Int) -> Int:
+    |    builtin("audio.writable_frames")
+    |
+    |func queued_frames(handle: Int) -> Int:
+    |    builtin("audio.queued_frames")
+    |
+    |func underruns(handle: Int) -> Int:
+    |    builtin("audio.underruns")
+    |
+    |func is_connected(handle: Int) -> Bool:
+    |    builtin("audio.is_connected")
+    |
+    |func push_frames(handle: Int, samples: List[Float32], offset: Int) -> Int:
+    |    builtin("audio.push_frames")
+    |
+    |func wait_output(handle: Int) -> Bool:
+    |    builtin("audio.wait_output")
+    |
+    |func drain_output(handle: Int) -> Void:
+    |    builtin("audio.drain_output")
+    |
+    |func pause_output(handle: Int) -> Void:
+    |    builtin("audio.pause_output")
+    |
+    |func resume_output(handle: Int) -> Void:
+    |    builtin("audio.resume_output")
+    |
+    |func clear_output(handle: Int) -> Void:
+    |    builtin("audio.clear_output")
+    |
+
+
+private MINIMAL_BASE: String =
+    |type Int = builtin
+    |type UInt8 = builtin
+    |type Int32 = builtin
+    |type UInt32 = builtin
+    |type Float = builtin
+    |type Float32 = builtin
+    |type String = builtin
+    |type Void = builtin
+    |type List[t] = builtin
+    |
+    |fixed union Bool:
+    |    True
+    |    False
+    |
+    |union Option[a]:
+    |    Some(a)
+    |    None
+    |
+    |union Result[a, e]:
+    |    Ok(a)
+    |    Err(e)
+    |
+
+
+private MINIMAL_PRELUDE: String =
+    |import:
+    |    _base: Int, UInt8, Int32, Float, Float32, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    |
+
+
+private pure func path_under(base: Path, relative: String) -> Path:
+    match relative.to_path():
+        Ok(rel): base.join(rel)
+        Err(_): base
+
+
+private func write_tree_file(
+    base: Path,
+    relative: String,
+    contents: String
+) -> Result[Path, String]:
+    full = base.path_under(relative)
+
+    _ ?= create_directories(full.parent()).map_err(pure func(_) -> String:
+        "mkdir failed"
+    )
+
+    _ ?= write_text(full, contents).map_err(pure func(_) -> String:
+        "write failed"
+    )
+
+    Ok(full)
+
+
+private func in_temp_dir(prefix: String, body: (Path) -> Result[Bool, String]) -> Bool:
+    allow Console, FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(tmp):
+                match temporary_directory(
+                    tmp,
+                    prefix,
+                    pure func(_: TemporaryDirectoryError) -> String:
+                        "tmp failed"
+                    ,
+                    body
+                ):
+                    Ok(passed):
+                        passed
+                    Err(message):
+                        print_error(message)
+                        False
+
+
+private func check_error_matches(
+    entry: Path,
+    lib_root: String,
+    expected_message: String,
+    expected_help: String
+) -> Result[Bool, String]:
+    match "${entry}".load_program(LibraryDirectory(lib_root)):
+        Err(failure):
+            Err("unexpected load error: ${failure.diagnostic.message}")
+        Ok(loaded):
+            match loaded.program.check():
+                Ok(_):
+                    Err("expected check rejection [${expected_message}], but succeeded")
+                Err(failure):
+                    diagnostics = failure.render_failure()
+                    first = diagnostics.first
+
+                    if and(first.message == expected_message, first.help == expected_help):
+                        Ok(True)
+                    else:
+                        Err(
+                            "expected [${expected_message}] / [${expected_help}], got [${first.message}] / [${first.help}]"
+                        )
+
+
+-- The same natives as a public standard-library module declares them, where
+-- the one that reaches a domain needs a clause.
+private GUARDED_AUDIO_DECLARATIONS: String = ALL_AUDIO_DECLARATIONS.replace(
+    "    builtin(\"audio.open_output\"",
+    "    guarded by AudioOutput\n\n    builtin(\"audio.open_output\""
+)
+
+
+private func check_succeeds(entry: Path, lib_root: String) -> Result[Bool, String]:
+    match "${entry}".load_program(LibraryDirectory(lib_root)):
+        Err(failure):
+            Err("unexpected load error: ${failure.diagnostic.message}")
+        Ok(loaded):
+            match loaded.program.check():
+                Ok(_):
+                    Ok(True)
+                Err(failure):
+                    diagnostics = failure.render_failure()
+                    Err("expected check success, got [${diagnostics.first.message}]")
+
+
+pure test func audio_permissions_format_roundtrip() -> Result[Void, TestFailure]:
+    source: String =
+        |func main() -> Int:
+        |    allow AudioOutput, AudioInput:
+        |        disallow AudioInput:
+        |            0
+        |
+
+    formatted ?= source.format_source()
+    assert formatted == source
+    Ok(void)
+
+
+private AUDIO_LIB_HEADER: String =
+    |import:
+    |    _base: Int, Float32, List, Bool(True, False), Result(Ok, Err), Void
+    |
+    |
+
+
+private func write_minimal_lib(lib_dir: Path) -> Result[Void, String]:
+    _ ?= write_tree_file(lib_dir, "_base.brp", MINIMAL_BASE)
+    _ ?= write_tree_file(lib_dir, "prelude.brp", MINIMAL_PRELUDE)
+    _ ?= write_tree_file(lib_dir, "_library_prelude.brp", "")
+    Ok(void)
+
+
+private func check_restricted_case(
+    dir: Path,
+    lib_dir: Path,
+    entry: AudioBuiltinCase,
+    expected_help: String
+) -> Result[Void, String]:
+    expected_msg = "audio builtin \"${entry.label}\" is private to the standard library"
+
+    user_main ?= write_tree_file(
+        dir,
+        "user_main.brp",
+        entry.declaration + "\nfunc main() -> Int:\n    0\n"
+    )
+
+    _ ?= check_error_matches(user_main, "${lib_dir}", expected_msg, expected_help)
+    Ok(void)
+
+
+private func run_restrict_in(dir: Path) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_minimal_lib(lib_dir)
+    expected_help = "import `audio` instead of declaring this builtin directly"
+    var failure: Option[String] = None
+
+    for entry in AUDIO_CASES:
+        match check_restricted_case(dir, lib_dir, entry, expected_help):
+            Ok(_):
+                void
+            Err(message):
+                failure = Some(message)
+                break
+
+    match failure:
+        Some(message): Err(message)
+        None: Ok(AUDIO_CASES.length() == 15)
+
+
+private func run_admit_in(dir: Path) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_minimal_lib(lib_dir)
+    _ ?= write_tree_file(lib_dir, "_audio_native.brp", AUDIO_LIB_HEADER + ALL_AUDIO_DECLARATIONS)
+
+    _ ?= write_tree_file(
+        lib_dir,
+        "audio.brp",
+        (
+            AUDIO_LIB_HEADER
+            + "import:\n    ./_audio_native: open_output, close_output, output_sample_rate, output_channels, output_buffer_frames, writable_frames, queued_frames, underruns, is_connected, push_frames, wait_output, drain_output, pause_output, resume_output, clear_output\n\n"
+            + "func exercise(samples: List[Float32]) -> Int:\n"
+            + "    guarded by AudioOutput\n\n"
+            + "    match open_output(48000, 2, 2048):\n"
+            + "        Err(code): code\n"
+            + "        Ok(h):\n"
+            + "            r1: Int = output_sample_rate(h)\n"
+            + "            r2: Int = output_channels(h)\n"
+            + "            r3: Int = output_buffer_frames(h)\n"
+            + "            r4: Int = writable_frames(h)\n"
+            + "            r5: Int = queued_frames(h)\n"
+            + "            r6: Int = underruns(h)\n"
+            + "            r7: Bool = is_connected(h)\n"
+            + "            r8: Int = push_frames(h, samples, 0)\n"
+            + "            r9: Bool = wait_output(h)\n"
+            + "            pause_output(h)\n"
+            + "            resume_output(h)\n"
+            + "            clear_output(h)\n"
+            + "            drain_output(h)\n"
+            + "            close_output(h)\n"
+            + "            r8\n"
+        )
+    )
+
+    entry ?= write_tree_file(
+        dir,
+        "main.brp",
+        "import:\n    audio: exercise\n\nfunc main() -> Int:\n    allow AudioOutput:\n        exercise([])\n"
+    )
+
+    check_succeeds(entry, "${lib_dir}")
+
+
+private func run_sig_in(dir: Path) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_minimal_lib(lib_dir)
+
+    -- Wrong signature for audio.open_output
+    _ ?= write_tree_file(
+        lib_dir,
+        "audio.brp",
+        (
+            AUDIO_LIB_HEADER
+            + "func bad_open(rate: Int, ch: Int) -> Result[Int, Int]:\n    builtin(\"audio.open_output\")\n"
+        )
+    )
+
+    entry ?= write_tree_file(
+        dir,
+        "main.brp",
+        "import:\n    audio: bad_open\n\nfunc main() -> Int:\n    0\n"
+    )
+
+    check_error_matches(
+        entry,
+        "${lib_dir}",
+        "builtin declaration does not match its runtime contract",
+        "declare an impure nongeneric function with Int, Int, Int parameters returning Result[Int, Int]"
+    )
+
+
+private func check_requires_permission(
+    entry: Path,
+    lib_root: String,
+    permission: String
+) -> Result[Void, String]:
+    match "${entry}".load_program(LibraryDirectory(lib_root)):
+        Err(failure):
+            Err("load failed: ${failure.diagnostic.message}")
+        Ok(loaded):
+            match loaded.program.check():
+                Ok(_):
+                    Err("expected missing ${permission} rejection")
+                Err(failure):
+                    msg = failure.render_failure().first.message
+
+                    if has_text(msg, permission):
+                        Ok(void)
+                    else:
+                        Err("expected ${permission} in error, got [${msg}]")
+
+
+private pure func ensure(condition: Bool, message: String) -> Result[Void, String]:
+    if condition:
+        Ok(void)
+    else:
+        Err(message)
+
+
+private func run_perms_in(dir: Path) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_minimal_lib(lib_dir)
+    _ ?= write_tree_file(lib_dir, "audio.brp", AUDIO_LIB_HEADER + GUARDED_AUDIO_DECLARATIONS)
+
+    -- No allow -> rejected
+    no_allow ?= write_tree_file(
+        dir,
+        "no_allow.brp",
+        "import:\n    audio: open_output\n\nfunc main() -> Int:\n    saved = open_output(48000, 2, 2048)\n    0\n"
+    )
+
+    _ ?= check_requires_permission(no_allow, "${lib_dir}", "AudioOutput")
+
+    -- allow AudioInput does NOT satisfy AudioOutput!
+    wrong_perm ?= write_tree_file(
+        dir,
+        "wrong_perm.brp",
+        "import:\n    audio: open_output\n\nfunc main() -> Int:\n    allow AudioInput:\n        saved = open_output(48000, 2, 2048)\n    0\n"
+    )
+
+    _ ?= check_requires_permission(wrong_perm, "${lib_dir}", "AudioOutput")
+
+    -- disallow AudioOutput inside allow AudioOutput -> rejected
+    disallowed ?= write_tree_file(
+        dir,
+        "disallowed.brp",
+        "import:\n    audio: open_output\n\nfunc main() -> Int:\n    allow AudioOutput:\n        disallow AudioOutput:\n            saved = open_output(48000, 2, 2048)\n    0\n"
+    )
+
+    _ ?= check_requires_permission(disallowed, "${lib_dir}", "AudioOutput")
+
+    -- allow AudioOutput -> succeeds (even across helper call)
+    allowed ?= write_tree_file(
+        dir,
+        "allowed.brp",
+        "import:\n    audio: open_output, is_connected, wait_output, close_output\n\nfunc run_open() -> Int:\n    match open_output(48000, 2, 2048):\n        Err(code): code\n        Ok(h):\n            c = is_connected(h)\n            w = wait_output(h)\n            close_output(h)\n            0\n\nfunc main() -> Int:\n    allow AudioOutput:\n        run_open()\n"
+    )
+
+    check_succeeds(allowed, "${lib_dir}")
+
+
+private func run_emit_in(dir: Path) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_minimal_lib(lib_dir)
+    _ ?= write_tree_file(lib_dir, "audio.brp", AUDIO_LIB_HEADER + GUARDED_AUDIO_DECLARATIONS)
+
+    -- 1. Unused audio declarations emit no audio runtime and links.audio == False.
+    unused ?= write_tree_file(
+        dir,
+        "unused.brp",
+        "import:\n    audio: open_output\n\nfunc main() -> Int:\n    0\n"
+    )
+
+    loaded_unused ?= "${unused}"
+        .load_program(LibraryDirectory("${lib_dir}"))
+        .map_err(pure func(f) -> String:
+            f.diagnostic.message
+        )
+
+    gen_unused ?= loaded_unused.program
+        .generate_program_with_release(loaded_unused.sources, False)
+        .map_err(pure func(d) -> String:
+            d.first.message
+        )
+
+    _ ?= ensure(not(gen_unused.links.audio), "unused audio import should not set links.audio")
+
+    _ ?= ensure(
+        not(
+            gen_unused.c_source
+                .starts_with(AUDIO_LINK_HEADER)
+                .or(has_text(gen_unused.c_source, AUDIO_RING_RUNTIME))
+                .or(has_text(gen_unused.c_source, AUDIO_BACKEND_RUNTIME))
+                .or(has_text(gen_unused.c_source, "blorp_audio_push_frames"))
+        ),
+        "unused audio import emitted audio runtime fragments"
+    )
+
+    -- 2. open_output alone emits header + POSIX + ring + backend, NO blorp_audio_push_frames or blorp_l_0_f32.
+    open_only ?= write_tree_file(
+        dir,
+        "open_only.brp",
+        "import:\n    audio: open_output, is_connected, wait_output, close_output\n\nfunc main() -> Int:\n    allow AudioOutput:\n        match open_output(0, 2, 2048):\n            Err(code): code\n            Ok(h):\n                c = is_connected(h)\n                w = wait_output(h)\n                close_output(h)\n                0\n"
+    )
+
+    loaded_open ?= "${open_only}"
+        .load_program(LibraryDirectory("${lib_dir}"))
+        .map_err(pure func(f) -> String:
+            f.diagnostic.message
+        )
+
+    gen_open ?= loaded_open.program
+        .generate_program_with_release(loaded_open.sources, False)
+        .map_err(pure func(d) -> String:
+            d.first.message
+        )
+
+    _ ?= ensure(gen_open.links.audio, "open_output must set links.audio")
+
+    _ ?= ensure(
+        gen_open.c_source
+            .starts_with(AUDIO_LINK_HEADER)
+            .and(has_text(gen_open.c_source, PROCESS_POSIX_PRELUDE))
+            .and(has_text(gen_open.c_source, AUDIO_RING_RUNTIME))
+            .and(has_text(gen_open.c_source, AUDIO_BACKEND_RUNTIME))
+            .and(has_text(gen_open.c_source, "blorp_audio_open_output("))
+            .and(has_text(gen_open.c_source, "blorp_audio_is_connected("))
+            .and(has_text(gen_open.c_source, "blorp_audio_wait_output(")),
+        "open_output program missing expected audio runtime fragments"
+    )
+
+    _ ?= ensure(
+        not(
+            has_text(gen_open.c_source, "blorp_audio_push_frames(").or(
+                has_text(gen_open.c_source, "blorp_l_0_f32")
+            )
+        ),
+        "open_output alone must not emit blorp_audio_push_frames or blorp_l_0_f32"
+    )
+
+    -- 3. push_frames emits blorp_audio_push_frames AFTER struct blorp_l_0_f32 definition.
+    with_push ?= write_tree_file(
+        dir,
+        "with_push.brp",
+        "import:\n    audio: open_output, push_frames, close_output\n\nfunc main() -> Int:\n    allow AudioOutput:\n        match open_output(0, 2, 2048):\n            Err(code): code\n            Ok(h):\n                pushed = push_frames(h, [], 0)\n                close_output(h)\n                pushed\n"
+    )
+
+    loaded_push ?= "${with_push}"
+        .load_program(LibraryDirectory("${lib_dir}"))
+        .map_err(pure func(f) -> String:
+            f.diagnostic.message
+        )
+
+    gen_push ?= loaded_push.program
+        .generate_program_with_release(loaded_push.sources, False)
+        .map_err(pure func(d) -> String:
+            d.first.message
+        )
+
+    _ ?= ensure(gen_push.links.audio, "push_frames program must set links.audio")
+
+    match (
+        find_text(gen_push.c_source, "struct blorp_l_0_f32{", 0),
+        find_text(gen_push.c_source, "int64_t blorp_audio_push_frames(", 0)
+    ):
+        (Some(struct_pos), Some(push_pos)):
+            if push_pos > struct_pos:
+                Ok(True)
+            else:
+                Err("blorp_audio_push_frames must follow struct blorp_l_0_f32 definition")
+        _:
+            Err("push_frames program missing struct blorp_l_0_f32 or blorp_audio_push_frames")
+
+
+pure test "AudioOutput and AudioInput permissions format canonically":
+    assert audio_permissions_format_roundtrip()
+
+
+test "all 15 audio.* builtins are rejected in UserModule":
+    assert in_temp_dir("blorp-audio-restrict-", run_restrict_in)
+
+
+test "all 15 audio.* builtins are admitted in standard_library modules":
+    assert in_temp_dir("blorp-audio-admit-", run_admit_in)
+
+
+test "audio builtins reject wrong signatures":
+    assert in_temp_dir("blorp-audio-sig-", run_sig_in)
+
+
+test "AudioOutput and AudioInput permissions propagate and never satisfy each other":
+    assert in_temp_dir("blorp-audio-perms-", run_perms_in)
+
+
+test "audio runtime fragments, post-aggregates push_frames, and LinkRequirements emit strictly on demand":
+    assert in_temp_dir("blorp-audio-emit-", run_emit_in)

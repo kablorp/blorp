@@ -1,0 +1,651 @@
+---
+Native end-to-end compile-and-run test for C1 erased `allow`/`disallow` blocks
+and C4 `?=` inside top-level permission blocks. Writes its source into the test
+work directory so the pinned bootstrap seed never compiles `allow`/`disallow`
+fixtures during fixpoint verification.
+---
+import:
+    environment/current_directory: get_current_directory
+    path: Path, to_path
+    ../../../src/common/analysis/load/package_archive: collect_error_message, collect_local_package
+    ../../../src/common/analysis/load/package_cache: PACKAGE_CACHE_ENV, install_archive_to_cache
+    ../../driver/e2e: E2eContext, check_in_context
+    ../../driver/file_access: make_directories, read_file, write_file
+    ../../driver/harness:
+        COMPILATION_TIMEOUT_MS,
+        isolated,
+        run_expecting,
+        strict_leak_check,
+        without_diagnostics
+    ../../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private PERMISSION_PROGRAM: String =
+    |import:
+    |    int64: to_string
+    |
+    |
+    |func step_ok(label: String, value: Int) -> Result[String, String]:
+    |    Ok(label + ":" + value.to_string())
+    |
+    |
+    |func step_err(tag: String) -> Result[String, String]:
+    |    Err("failed:" + tag)
+    |
+    |
+    |func flow_ok() -> Result[String, String]:
+    |    outer = "head"
+    |    var total = 0
+    |
+    |    allow Console, FileRead:
+    |        first ?= step_ok(outer, 1)
+    |
+    |        disallow Console:
+    |            second ?= step_ok(first, 2)
+    |            total = total + second.length()
+    |
+    |        total = total + first.length()
+    |
+    |    allow FileRead:
+    |        third ?= step_ok("mid", 3)
+    |        bound = third + "!"
+    |
+    |    allow Console:
+    |        fourth ?= step_ok("pair", 4)
+    |        (left, right) = (fourth, total)
+    |
+    |    allow FileRead:
+    |        fifth ?= step_ok(left, right)
+    |        propagated: String ?= Ok(bound + "|" + fifth)
+    |
+    |    allow FileRead:
+    |        tail ?= step_ok(propagated, 9)
+    |        Ok(tail)
+    |
+    |
+    |func flow_err() -> Result[String, String]:
+    |    owned = "keep-" + "alive"
+    |
+    |    allow Console, FileRead:
+    |        _ ?= step_ok(owned, 1)
+    |        _ ?= step_err(owned)
+    |        print("unreachable")
+    |
+    |    Ok(owned)
+    |
+    |
+    |func loop_and_lambda() -> String:
+    |    var sum = 0
+    |    var i = 0
+    |
+    |    while i < 6:
+    |        i = i + 1
+    |
+    |        allow Console:
+    |            if i == 2:
+    |                continue
+    |            if i == 5:
+    |                break
+    |            sum = sum + i
+    |
+    |    apply = func(n: Int) -> Int:
+    |        allow FileRead:
+    |            n * 2
+    |
+    |    "sum=" + sum.to_string() + " lam=" + apply(sum).to_string()
+    |
+    |
+    |func main() -> Int:
+    |    ok_line = match flow_ok():
+    |        Ok(text): text
+    |        Err(msg): msg
+    |
+    |    err_line = match flow_err():
+    |        Ok(text): text
+    |        Err(msg): msg
+    |
+    |    loop_line = loop_and_lambda()
+    |
+    |    allow Console:
+    |        print(ok_line)
+    |        print(err_line)
+    |        print(loop_line)
+    |
+    |    0
+    |
+
+
+private EXPECTED_STDOUT: String = "mid:3!|pair:4:14:9\n" + "failed:keep-alive\n" + "sum=8 lam=16\n"
+
+
+private pure func expect_equal(
+    actual: String,
+    expected: String,
+    label: String
+) -> Result[Void, String]:
+    if actual == expected:
+        Ok(void)
+    else:
+        Err("${label}: expected [${expected}], got [${actual}]")
+
+
+private func verify_permissions_e2e(context: E2eContext) -> Result[Void, String]:
+    directory = "${context.work_directory}/permissions_e2e"
+    _ ?= make_directories(directory)
+    source_path = "${directory}/main.brp"
+    c_path = "${directory}/main.c"
+    binary_path = "${directory}/main"
+    _ ?= write_file(source_path, PERMISSION_PROGRAM)
+
+    compile_cmd ?= isolated(context.compiler, ["compile", source_path, "-o", c_path])
+    compiled ?= run_expecting("permissions compile", compile_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_equal(compiled.stderr, "", "permissions compile stderr")
+
+    link_cmd ?= isolated(context.c_compiler.path, [
+        "-std=c11",
+        "-O0",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        context.c_compiler.stack_probe,
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-DBLORP_MEMORY_DIAGNOSTICS=1",
+        c_path,
+        "-o",
+        binary_path,
+        "-lm",
+        "-lpthread"
+    ])
+
+    linked ?= run_expecting("permissions link", link_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_equal(linked.stderr, "", "permissions link stderr")
+
+    run_cmd ?= isolated(binary_path, [])
+
+    ran ?= run_expecting(
+        "permissions run",
+        { run_cmd | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= expect_equal(ran.stdout, EXPECTED_STDOUT, "permissions stdout")
+
+    verify_accounting(ran.stderr, False).map_err(pure func(message: String) -> String:
+        "permissions: ${message}: ${ran.stderr}"
+    )
+
+
+private func verify_manifest_e2e(context: E2eContext) -> Result[Void, String]:
+    project = "${context.work_directory}/manifest_e2e"
+    _ ?= make_directories("${project}/src")
+    _ ?= make_directories("${project}/tests/unit")
+    _ ?= make_directories("${project}/tests/extra")
+    _ ?= make_directories("${project}/vendor/sdk-1/src")
+    _ ?= make_directories("${project}/vendor/sdk-2/src")
+    _ ?= make_directories("${project}/vendor/sneaky/src")
+
+    _ ?= write_file("${project}/vendor/sdk-1/src/sdk.brp", "pure func version() -> Int:\n    1\n")
+
+    _ ?= write_file("${project}/vendor/sdk-2/src/sdk.brp", "pure func version() -> Int:\n    2\n")
+
+    _ ?= write_file(
+        "${project}/vendor/sneaky/src/sneaky.brp",
+        "import:\n    console/output: print\nfunc leak() -> Void:\n    print(\"smuggled\")\n"
+    )
+
+    _ ?= write_file(
+        "${project}/src/app.brp",
+        "import:\n    console/output: print\n    int64: to_string\n    sdk_v1 as v1\n    sdk_v2 as v2\nfunc main(args: List[String]) -> Int:\n    total = v1.version() + v2.version()\n    allow Console:\n        print(\"sum=\" + total.to_string() + \" args=\" + args.drop(1).join(\",\"))\n    0\n"
+    )
+
+    _ ?= write_file(
+        "${project}/src/sneaky_app.brp",
+        "import:\n    sneaky: leak\nfunc main() -> Int:\n    allow Console:\n        leak()\n    0\n"
+    )
+
+    _ ?= write_file(
+        "${project}/tests/unit/math.test.brp",
+        "import:\n    sdk_v1 as v1\n\npure test \"unit uses dep under empty restrict_to\":\n    assert v1.version() == 1\n"
+    )
+
+    _ ?= write_file(
+        "${project}/tests/extra/check.test.brp",
+        "import:\n    sdk_v2 as v2\n\npure test \"extra target uses v2\":\n    assert v2.version() == 2\n"
+    )
+
+    v1_path ?= "${project}/vendor/sdk-1"
+        .to_path()
+        .map_err(pure func(e) -> String:
+            "v1 path: ${e}"
+        )
+
+    cache_dir_text = "${project}/.blorp-pkg-cache"
+
+    cache_path ?= cache_dir_text
+        .to_path()
+        .map_err(pure func(e) -> String:
+            "cache path: ${e}"
+        )
+
+    v1_archive ?= collect_local_package(v1_path).map_err(collect_error_message)
+    _ ?= install_archive_to_cache(cache_path, v1_archive)
+    v1_hash = v1_archive.sha256_hex
+
+    manifest_text =
+        |[dependencies]
+        |sdk_v1 = { from = "dist/sdk-1.0.0.blorpkg", hash = "sha256:${v1_hash}" }
+        |sdk_v2 = { path = "vendor/sdk-2", entry = "sdk" }
+        |sneaky = { path = "vendor/sneaky" }
+        |
+        |[programs.app]
+        |main = "src/app.brp"
+        |restrict_to = ["Console"]
+        |dependencies = ["sdk_v1", "sdk_v2"]
+        |
+        |[programs.sneaky]
+        |main = "src/sneaky_app.brp"
+        |restrict_to = ["Console"]
+        |dependencies = ["sneaky"]
+        |
+        |[tests.unit]
+        |paths = ["tests/unit"]
+        |dependencies = ["sdk_v1"]
+        |
+        |[tests.extra]
+        |paths = ["tests/extra"]
+        |dependencies = ["sdk_v2"]
+        |
+
+    _ ?= write_file("${project}/blorp.toml", manifest_text)
+
+    cwd ?= get_current_directory().map_err(pure func(e) -> String:
+        "cwd: ${e}"
+    )
+
+    abs_compiler = if context.compiler.starts_with("/"):
+        context.compiler
+    else:
+        "${cwd}/${context.compiler}"
+
+    project_path ?= project
+        .to_path()
+        .map_err(pure func(e) -> String:
+            "project path: ${e}"
+        )
+
+    compiler_env = without_diagnostics().set(PACKAGE_CACHE_ENV, Some(cache_dir_text))
+
+    -- 1. blorp compile --program app -o app.c + link + run
+    app_c = "${project}/app.c"
+    app_bin = "${project}/app"
+
+    compile_app_cmd ?= isolated(abs_compiler, ["compile", "--program", "app", "-o", "app.c"])
+
+    compiled_app ?= run_expecting(
+        "manifest compile --program app",
+        { compile_app_cmd | directory = Some(project_path), environment = compiler_env },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= expect_equal(compiled_app.stderr, "", "manifest compile app stderr")
+
+    link_app_cmd ?= isolated(context.c_compiler.path, [
+        "-std=c11",
+        "-O0",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        context.c_compiler.stack_probe,
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-DBLORP_MEMORY_DIAGNOSTICS=1",
+        app_c,
+        "-o",
+        app_bin,
+        "-lm",
+        "-lpthread"
+    ])
+
+    linked_app ?= run_expecting("manifest app link", link_app_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_equal(linked_app.stderr, "", "manifest app link stderr")
+
+    run_app_cmd ?= isolated(app_bin, ["a", "b"])
+
+    ran_app ?= run_expecting(
+        "manifest app run",
+        { run_app_cmd | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= expect_equal(ran_app.stdout, "sum=3 args=a,b\n", "manifest app stdout")
+
+    _ ?= verify_accounting(ran_app.stderr, False).map_err(pure func(message: String) -> String:
+        "manifest app: ${message}: ${ran_app.stderr}"
+    )
+
+    -- 2. blorp run --program app forwards arguments verbatim
+    run_prog_cmd ?= isolated(abs_compiler, [
+        "run",
+        "--cc",
+        context.c_compiler.path,
+        "--program",
+        "app",
+        "--help",
+        "ok"
+    ])
+
+    ran_prog ?= run_expecting(
+        "manifest run --program app",
+        { run_prog_cmd | directory = Some(project_path), environment = compiler_env },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    _ ?= expect_equal(ran_prog.stdout, "sum=3 args=--help,ok\n", "manifest run --program stdout")
+
+    -- 3. blorp test --target unit runs [tests.unit] under restrict_to = []
+    run_target_cmd ?= isolated(abs_compiler, [
+        "test",
+        "--cc",
+        context.c_compiler.path,
+        "--no-cache",
+        "--target",
+        "unit"
+    ])
+
+    ran_target ?= run_expecting(
+        "manifest test --target unit",
+        { run_target_cmd | directory = Some(project_path), environment = compiler_env },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    _: Void ?= if ran_target.stdout.contains("total: 1 passed"):
+        Ok(void)
+    else:
+        Err("manifest test --target unit stdout unexpected: [${ran_target.stdout}]")
+
+    -- 4. plain `blorp test` discovers and runs all [tests.*] targets in ./blorp.toml
+    run_all_cmd ?= isolated(abs_compiler, ["test", "--cc", context.c_compiler.path, "--no-cache"])
+
+    ran_all ?= run_expecting(
+        "manifest plain blorp test",
+        { run_all_cmd | directory = Some(project_path), environment = compiler_env },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    _: Void ?= if (
+        ran_all.stdout
+            .contains("[unit]")
+            .and(ran_all.stdout.contains("[extra]"))
+            .and(ran_all.stdout.contains("total: 2 passed"))
+    ):
+        Ok(void)
+    else:
+        Err("manifest plain blorp test stdout unexpected: [${ran_all.stdout}]")
+
+    -- 5. blorp compile --program sneaky rejects dependency smuggling Console outside restrict_to
+    compile_sneaky_cmd ?= isolated(abs_compiler, [
+        "compile",
+        "--program",
+        "sneaky",
+        "-o",
+        "sneaky.c"
+    ])
+
+    sneaky_out ?= run_expecting(
+        "manifest compile --program sneaky",
+        { compile_sneaky_cmd | directory = Some(project_path), environment = compiler_env },
+        COMPILATION_TIMEOUT_MS,
+        1
+    )
+
+    _: Void ?= if (
+        sneaky_out.stderr
+            .contains("<dep:sneaky>/src/sneaky.brp:")
+            .and(
+                sneaky_out.stderr.contains(
+                    "dependency `sneaky` requires permission `Console(console/output.print)`, which is not allowed in `blorp.toml`"
+                )
+            )
+            .and(sneaky_out.stderr.contains("blorp.toml:"))
+    ):
+        Ok(void)
+    else:
+        Err("manifest sneaky rejection stderr unexpected: [${sneaky_out.stderr}]")
+
+    -- 6. plain `blorp test` fails loudly on malformed ./blorp.toml
+    bad_project = "${context.work_directory}/manifest_bad_e2e"
+    _ ?= make_directories(bad_project)
+    _ ?= write_file("${bad_project}/blorp.toml", "extra = 1\n")
+
+    bad_path ?= bad_project
+        .to_path()
+        .map_err(pure func(e) -> String:
+            "bad_project path: ${e}"
+        )
+
+    bad_test_cmd ?= isolated(abs_compiler, ["test", "--cc", context.c_compiler.path, "--no-cache"])
+
+    bad_out ?= run_expecting(
+        "manifest malformed plain blorp test",
+        { bad_test_cmd | directory = Some(bad_path) },
+        COMPILATION_TIMEOUT_MS,
+        1
+    )
+
+    _: Void ?= if bad_out.stderr.contains(
+        "blorp.toml:1:1: error: unknown key `extra` in blorp.toml"
+    ):
+        Ok(void)
+    else:
+        Err("malformed plain blorp test stderr unexpected: [${bad_out.stderr}]")
+
+    -- 7. plain `blorp test` falls back to `.` walk when ./blorp.toml has no [tests.*]
+    fallback_project = "${context.work_directory}/manifest_fallback_e2e"
+    _ ?= make_directories("${fallback_project}/src")
+    _ ?= write_file("${fallback_project}/src/main.brp", "func main() -> Int:\n    0\n")
+
+    _ ?= write_file("${fallback_project}/blorp.toml", "[programs.app]\nmain = \"src/main.brp\"\n")
+
+    _ ?= write_file(
+        "${fallback_project}/sample.test.brp",
+        "pure test \"fallback walk\":\n    assert 2 + 2 == 4\n"
+    )
+
+    fallback_path ?= fallback_project
+        .to_path()
+        .map_err(pure func(e) -> String:
+            "fallback_project path: ${e}"
+        )
+
+    fallback_cmd ?= isolated(abs_compiler, ["test", "--cc", context.c_compiler.path, "--no-cache"])
+
+    fallback_out ?= run_expecting(
+        "manifest fallback plain blorp test",
+        { fallback_cmd | directory = Some(fallback_path) },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    _: Void ?= if fallback_out.stdout.contains("total: 1 passed"):
+        Ok(void)
+    else:
+        Err("fallback plain blorp test stdout unexpected: [${fallback_out.stdout}]")
+
+    -- 8. multi-target plain `blorp test --exclude <missing>` fails up front (before running target 1)
+    bad_ex_cmd ?= isolated(abs_compiler, [
+        "test",
+        "--cc",
+        context.c_compiler.path,
+        "--no-cache",
+        "--exclude",
+        "tests/extra/does_not_exist.test.brp"
+    ])
+
+    bad_ex_out ?= run_expecting(
+        "manifest multi-target missing exclude",
+        { bad_ex_cmd | directory = Some(project_path), environment = compiler_env },
+        COMPILATION_TIMEOUT_MS,
+        2
+    )
+
+    if (
+        bad_ex_out.stderr
+            .contains("does not exist")
+            .and(
+                bad_ex_out.stdout
+                    .contains("[unit]")
+                    .not()
+            )
+    ):
+        Ok(void)
+    else:
+        Err(
+            "missing exclude unexpected stdout=[${bad_ex_out.stdout}] stderr=[${bad_ex_out.stderr}]"
+        )
+
+
+private TARGET_MANIFEST: String =
+    |[dependencies]
+    |sdk = { path = "vendor/sdk", entry = "sdk" }
+    |
+    |[tests.unit]
+    |paths = ["tests"]
+    |restrict_to = []
+    |dependencies = ["sdk"]
+    |
+
+
+-- `blorp compile` with `arguments` in the project at `project`, which must exit
+-- `status`: what it wrote to standard error.
+private func compile_in_project(
+    context: E2eContext,
+    project: String,
+    arguments: List[String],
+    status: Int
+) -> Result[String, String]:
+    cwd ?= get_current_directory().map_err(pure func(e) -> String:
+        "cwd: ${e}"
+    )
+
+    compiler = if context.compiler.starts_with("/"):
+        context.compiler
+    else:
+        "${cwd}/${context.compiler}"
+
+    directory ?= project
+        .to_path()
+        .map_err(pure func(e) -> String:
+            "project path: ${e}"
+        )
+
+    command ?= isolated(compiler, ["compile"].concat(arguments))
+
+    ran ?= run_expecting(
+        "compile ${arguments.join(" ")}",
+        { command | directory = Some(directory), environment = without_diagnostics() },
+        COMPILATION_TIMEOUT_MS,
+        status
+    )
+
+    Ok(ran.stderr)
+
+
+-- A test program under a target takes the target's dependencies and its
+-- `restrict_to`, and is otherwise the program `--test-suite` compiles.
+private func verify_test_target(context: E2eContext) -> Result[Void, String]:
+    project = "${context.work_directory}/test_target_e2e"
+    _ ?= make_directories("${project}/tests")
+    _ ?= make_directories("${project}/vendor/sdk/src")
+    _ ?= write_file("${project}/blorp.toml", TARGET_MANIFEST)
+    _ ?= write_file("${project}/vendor/sdk/src/sdk.brp", "pure func version() -> Int:\n    1\n")
+
+    _ ?= write_file(
+        "${project}/tests/version.test.brp",
+        "import:\n    sdk: version\n\npure test \"a target's dependency\":\n    assert version() == 1\n"
+    )
+
+    _ ?= write_file(
+        "${project}/tests/plain.test.brp",
+        "pure test \"plain\":\n    assert 1 + 1 == 2\n"
+    )
+
+    _ ?= write_file(
+        "${project}/tests/loud.test.brp",
+        "test \"loud\":\n    allow Console:\n        print(\"heard\")\n"
+    )
+
+    depends ?= context.compile_in_project(
+        project,
+        ["--test-target", "unit", "tests/version.test.brp", "tests/plain.test.brp", "-o", "both.c"],
+        0
+    )
+
+    _ ?= expect_equal(depends, "", "test target with a dependency")
+
+    _ ?= context.compile_in_project(
+        project,
+        ["--test-target", "unit", "tests/plain.test.brp", "-o", "target.c"],
+        0
+    )
+
+    _ ?= context.compile_in_project(
+        project,
+        ["--test-suite", "tests/plain.test.brp", "-o", "suite.c"],
+        0
+    )
+
+    target_c ?= read_file("${project}/target.c")
+    suite_c ?= read_file("${project}/suite.c")
+
+    _: Void ?= if target_c == suite_c:
+        Ok(void)
+    else:
+        Err("--test-target and --test-suite wrote different C for one file")
+
+    loud ?= context.compile_in_project(
+        project,
+        ["--test-target", "unit", "tests/loud.test.brp", "-o", "loud.c"],
+        1
+    )
+
+    _ ?= expect_equal(
+        loud,
+        "tests/loud.test.brp:2:5: error: `allow` requests permission `Console`, which exceeds `restrict_to` for `unit` in blorp.toml\nhelp: add `Console` to `restrict_to` for `unit` in blorp.toml, or remove it from `allow`\nblorp.toml:4:1: note: `unit` is restricted to no permissions ([])\n",
+        "a test outside its target's restrict_to"
+    )
+
+    unknown ?= context.compile_in_project(
+        project,
+        ["--test-target", "nope", "tests/plain.test.brp", "-o", "nope.c"],
+        1
+    )
+
+    expect_equal(
+        unknown,
+        "blorp.toml:1:1: error: unknown test target `nope` in blorp.toml\nhelp: declare `[tests.nope]` in blorp.toml\n",
+        "an unknown test target"
+    )
+
+
+test "erased allow/disallow, C4 ?=, loops, managed values, and lambdas compile and run cleanly":
+    assert check_in_context(verify_permissions_e2e)
+
+
+test "manifest --program, blorp test --target, plain blorp test, multi-version aliases, and rejection work e2e":
+    assert check_in_context(verify_manifest_e2e)
+
+
+test "compile --test-target takes its target's ceiling and dependencies, and otherwise matches --test-suite":
+    assert check_in_context(verify_test_target)

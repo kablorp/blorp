@@ -1,0 +1,194 @@
+-- blorp/scripts/compile-report, run as a developer runs it on a small program:
+-- its size line is the size of the C it kept, the program's functions are
+-- charged to the program's module, and its failures explain themselves.
+import:
+    testing: TestFailure
+    ../../driver/e2e: E2eContext, check_in_context
+    ../../driver/file_access: read_file, write_file
+    ../../driver/harness: COMPILATION_TIMEOUT_MS, LIBRARY_ROOT, isolated, run_expecting
+
+
+private REPORT: String = "scripts/compile-report"
+private REPORT_ERROR: String = "error: compile-report: "
+
+
+-- Three functions in the module `sized`, each called, so each is emitted once,
+-- and one record compared with `==`, whose equality the compiler derives.
+private SIZED_PROGRAM: String =
+    |import:
+    |    console/output: print
+    |
+    |
+    |func greet(name: String) -> Void:
+    |    print("hello " + name)
+    |
+    |
+    |func part(name: String) -> Void:
+    |    print("goodbye " + name)
+    |
+    |
+    |record Point {
+    |    x: Int,
+    |    y: Int
+    |}
+    |
+    |
+    |func main() -> Int:
+    |    first: Point = { x = 1, y = 2 }
+    |    second: Point = { x = 1, y = 3 }
+    |
+    |    allow Console:
+    |        greet("report")
+    |        part("report")
+    |
+    |    if first == second:
+    |        1
+    |    else:
+    |        0
+    |
+
+
+private DERIVED_ROW: String = "(derived equality and debug formats)"
+
+
+private REJECTED_PROGRAM: String =
+    |func main() -> Int:
+    |    missing
+    |
+
+
+-- The functions the report charges to the row named `row`: the field before
+-- the name on the line that ends with it. None when no line does.
+private pure func functions_charged(report: String, row: String) -> Option[String]:
+    ending = "  " + row
+
+    report
+        .lines()
+        .find(pure func(line: String) -> Bool:
+            line.ends_with(ending)
+        )
+        .and_then(pure func(line: String) -> Option[String]:
+            line
+                .split(" ")
+                .filter(pure func(field: String) -> Bool:
+                    field != ""
+                )
+                .reverse()
+                .drop(
+                    row
+                        .split(" ")
+                        .length()
+                )
+                .get(0)
+        )
+
+
+private func expect(holds: Bool, problem: String) -> Result[Void, String]:
+    if holds:
+        Ok(void)
+    else:
+        Err(problem)
+
+
+private func report_measures_the_kept_c(context: E2eContext) -> Result[Void, String]:
+    directory = context.work_directory + "/compile_report_sized"
+    source = context.work_directory + "/sized.brp"
+    _ ?= write_file(source, SIZED_PROGRAM)
+
+    command ?= isolated(REPORT, [
+        source,
+        "--compiler",
+        context.compiler,
+        "--library-root",
+        LIBRARY_ROOT,
+        "--cc",
+        context.c_compiler.path,
+        "--rounds",
+        "1",
+        "--output",
+        directory
+    ])
+
+    ran ?= run_expecting("compile-report", command, COMPILATION_TIMEOUT_MS, 0)
+    kept ?= read_file(directory + "/program.c")
+    plain = ran.stdout.replace(",", "")
+    _ ?= expect(ran.stdout.starts_with("blorp compile "), "no compile line first: [${ran.stdout}]")
+
+    _ ?= expect(
+        ran.stdout
+            .contains("\ncc -O0 ")
+            .and(ran.stdout.contains("\ncc -O2 ")),
+        "no line for each optimization level: [${ran.stdout}]"
+    )
+
+    _ ?= expect(
+        plain.contains("\nemitted C: ${kept.byte_length()} bytes\n"),
+        "the size line is not the kept C's ${kept.byte_length()} bytes: [${ran.stdout}]"
+    )
+
+    _ ?= expect(
+        ran.stdout.functions_charged("sized") == Some("3"),
+        "the program's three functions are not charged to sized: [${ran.stdout}]"
+    )
+
+    expect(
+        ran.stdout.functions_charged(DERIVED_ROW) == Some("1"),
+        "the derived equality is not charged to its own row: [${ran.stdout}]"
+    )
+
+
+private func report_explains_a_failure(
+    context: E2eContext,
+    name: String,
+    text: Option[String],
+    stderr_start: String
+) -> Result[Void, String]:
+    source = "${context.work_directory}/${name}.brp"
+
+    written: Result[Void, String] = match text:
+        None: Ok(void)
+        Some(program): write_file(source, program)
+
+    _ ?= written
+
+    command ?= isolated(REPORT, [
+        source,
+        "--compiler",
+        context.compiler,
+        "--library-root",
+        LIBRARY_ROOT,
+        "--rounds",
+        "1"
+    ])
+
+    ran ?= run_expecting("compile-report on ${name}", command, COMPILATION_TIMEOUT_MS, 1)
+    _ ?= expect(ran.stdout == "", "a failure printed a report: [${ran.stdout}]")
+
+    expect(
+        ran.stderr.starts_with(stderr_start),
+        "expected stderr to start [${stderr_start}]; got [${ran.stderr}]"
+    )
+
+
+test "the report's size is the kept C's; declared functions go to their module, derived ones to their own row":
+    assert check_in_context(report_measures_the_kept_c)
+
+
+test "a missing input is named":
+    assert check_in_context(
+        func(context: E2eContext): context.report_explains_a_failure(
+            "compile_report_missing",
+            None,
+            "${REPORT_ERROR}no such file: ${context.work_directory}/compile_report_missing.brp\n"
+        )
+    )
+
+
+test "a program blorp rejects ends the report with blorp's status and its diagnostic":
+    assert check_in_context(
+        func(context: E2eContext): context.report_explains_a_failure(
+            "compile_report_rejected",
+            Some(REJECTED_PROGRAM),
+            "${REPORT_ERROR}blorp compile failed (1):\n"
+        )
+    )

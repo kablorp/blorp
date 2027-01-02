@@ -1,0 +1,796 @@
+---
+The parser bounds what may stand on one path through a module: 4096 units, of
+which a link of an operator chain costs one, and a nested construct (256
+levels) or a `.` or `[index]` link 16. Source past the budget gets a diagnostic from `blorp compile`
+and `blorp format`, never a crash, and programs at it get through every phase on
+a reduced stack. The parser's component suite holds the chain arithmetic.
+---
+import:
+    bool: and
+    list: repeat
+    path: to_path
+    process: Captured, command
+    testing: TestFailure
+    ../../../src/common/cli/usage: EXIT_REJECTED
+    ../../driver/e2e: E2eContext, check_in_context
+    ../../driver/file_access: read_file, write_file
+    ../../driver/harness:
+        COMPILATION_TIMEOUT_MS,
+        LIBRARY_ROOT,
+        build_c_side,
+        compile_arguments,
+        isolated,
+        run_expecting
+
+
+private LEVELS: Int = 256
+
+
+private LINKS: Int = 4096
+
+
+private DIAGNOSTIC: String = "error: this is nested too deeply\nhelp: bind an inner part to a name, or move it into a function; at most 256 levels may nest, each `.` or `[index]` in a chain is a level, and every 16 operators in a chain count as one level\n"
+
+
+-- Half of the smallest default stack among supported hosts. Every form at the
+-- limit keeps within it. Not a quarter: on Linux with GCC, the link-time
+-- optimized test build needs 2,171 KB for 256 nested matches.
+private REDUCED_STACK_KB: Int = 4096
+
+
+-- A method call on an argument's receiver is a link on the path to the argument,
+-- so each level of this form costs two.
+private METHOD_ARGUMENT_LEVELS: Int = 128
+
+
+-- Each arm's comparison is one link under the arm's level.
+private ELSE_IF_ARMS: Int = 255
+
+
+-- For nested patterns, nested Dict types and lambdas that return lambdas, the
+-- phases after parsing take time that grows far faster than the depth (patterns:
+-- under a second at 64 levels, about two minutes at 256), a separate fault.
+-- These compile at this depth; the rejections below hold their limit.
+private SLOW_TO_COMPILE_DEPTH: Int = 64
+
+
+-- Deeper than the limit, and small: indented blocks are quadratic in size.
+private REFUSED_BLOCK_DEPTH: Int = 1000
+
+
+private pure func times(text: String, count: Int) -> String:
+    repeat(text, count).join("")
+
+
+private pure func program(declarations: String, value: String) -> String:
+    "${declarations}func value() -> Int:\n    ${value}\n\n\nfunc main() -> Int:\n    value()\n"
+
+
+private pure func parens(depth: Int) -> String:
+    program("", times("(", depth) + "1" + times(")", depth))
+
+
+private pure func calls(depth: Int) -> String:
+    program("func f(x: Int) -> Int:\n    x\n\n\n", times("f(", depth) + "1" + times(")", depth))
+
+
+private pure func receiver_calls(depth: Int) -> String:
+    program(
+        "func g(x: Int, y: Int) -> Int:\n    x + y\n\n\n",
+        "x = 1\n    " + times("x.g(", depth) + "1" + times(")", depth)
+    )
+
+
+private pure func lists(depth: Int) -> String:
+    program("", "x = " + times("[", depth) + "1" + times("]", depth) + "\n    0")
+
+
+private pure func dicts(depth: Int) -> String:
+    program("", "x = " + times("{1 => ", depth) + "1" + times("}", depth) + "\n    0")
+
+
+private pure func record_updates(depth: Int) -> String:
+    program(
+        "record R {\n    a: Int\n}\n\n\n",
+        (
+            "r: R = { a = 0 }\n    x = "
+            + times("{", depth)
+            + "r"
+            + times(" | a = 1}", depth)
+            + "\n    x.a"
+        )
+    )
+
+
+private pure func tuples(depth: Int) -> String:
+    program("", "x = " + times("(", depth) + "1" + times(", 2)", depth) + "\n    0")
+
+
+private pure func tuple_indexes(depth: Int) -> String:
+    program(
+        "",
+        "x = " + times("(", depth) + "1" + times(", 2)", depth) + "\n    x" + times("[0]", depth)
+    )
+
+
+private pure func types(depth: Int) -> String:
+    program(
+        "func f(x: " + times("List[", depth) + "Int" + times("]", depth) + ") -> Int:\n    1\n\n\n",
+        "0"
+    )
+
+
+-- The scrutinee is flat, so that only the pattern nests. Matching an Int so is
+-- a type error: these forms are parsed and formatted, not compiled.
+private pure func patterns(open: String, close: String, depth: Int) -> String:
+    program("", "match 1:\n        ${times(open, depth)}y${times(close, depth)}: 1\n        _: 0")
+
+
+-- A well-typed match, whose scrutinee nests as deep as its pattern.
+private pure func typed_patterns(depth: Int) -> String:
+    nest = times("Some(", depth)
+    close = times(")", depth)
+    program("", "match ${nest}1${close}:\n        ${nest}y${close}: y\n        _: 0")
+
+
+private pure func callable_types(depth: Int) -> String:
+    program("func f(x: ${times("pure () -> ", depth)}Int) -> Int:\n    1\n\n\n", "0")
+
+
+private pure func tuple_types(depth: Int) -> String:
+    program("func f(x: ${times("(", depth)}Int${times(", Int)", depth)}) -> Int:\n    1\n\n\n", "0")
+
+
+private pure func record_literals(depth: Int) -> String:
+    program("", "x = ${times("{ a = ", depth)}1${times(" }", depth)}\n    0")
+
+
+-- The arm is a level itself, over the `depth` calls in its body.
+private pure func inline_arms(depth: Int) -> String:
+    program(
+        "func f(x: Int) -> Int:\n    x\n\n\n",
+        "match 1:\n        _: ${times("f(", depth)}1${times(")", depth)}"
+    )
+
+
+private pure func lambdas(depth: Int) -> String:
+    program("", "f = " + times("pure func(): ", depth) + "1\n    0")
+
+
+-- Each lambda returns the next, so its written type shrinks as they nest.
+private pure func typed_lambdas(depth: Int) -> String:
+    var chain: String = ""
+
+    for level in 0..depth:
+        chain = chain + "pure func() -> " + times("pure () -> ", depth - 1 - level) + "Int: "
+
+    program("", "f = ${chain}1\n    0")
+
+
+private pure func negations(depth: Int) -> String:
+    program("", "x = 1\n    " + times("- ", depth) + "x")
+
+
+private pure func interpolation(depth: Int) -> String:
+    program(
+        "func f(x: Int) -> Int:\n    x\n\n\n",
+        "s = \"$\{" + times("f(", depth - 1) + "1" + times(")", depth - 1) + "}\"\n    0"
+    )
+
+
+private pure func indented(level: Int, text: String) -> String:
+    times("    ", level) + text + "\n"
+
+
+private pure func blocks(depth: Int) -> String:
+    var lines: List[String] = ["func value() -> Int:\n"]
+
+    for level in 0..depth:
+        lines = lines.append(indented(level + 1, "if True:"))
+
+    lines = lines.append(indented(depth + 1, "1"))
+
+    for level in 0..depth:
+        lines = lines.append(indented(depth - level, "else:") + indented(depth - level + 1, "0"))
+
+    lines.join("") + "\n\nfunc main() -> Int:\n    value()\n"
+
+
+private pure func matches(depth: Int) -> String:
+    var lines: List[String] = ["func value() -> Int:\n"]
+
+    for level in 0..depth:
+        lines = lines.append(
+            indented(2 * level + 1, "match True:") + indented(2 * level + 2, "True:")
+        )
+
+    lines = lines.append(indented(2 * depth + 1, "1"))
+
+    for level in 0..depth:
+        outer = depth - 1 - level
+
+        lines = lines.append(indented(2 * outer + 2, "False:") + indented(2 * outer + 3, "0"))
+
+    lines.join("") + "\n\nfunc main() -> Int:\n    value()\n"
+
+
+private pure func else_if_ladder(arms: Int) -> String:
+    var lines: List[String] = ["func value() -> Int:\n    x = 1\n    if x == 0:\n        0\n"]
+
+    for arm in 1..arms:
+        lines = lines.append("    else if x == ${arm}:\n        ${arm}\n")
+
+    lines.join("") + "    else:\n        7\n\n\nfunc main() -> Int:\n    value()\n"
+
+
+private pure func sums(links: Int) -> String:
+    program("", "1" + times(" + 1", links))
+
+
+private pure func concatenations(links: Int) -> String:
+    program("", "s = \"a\"" + times(" + \"a\"", links) + "\n    s.byte_length()")
+
+
+private pure func powers(links: Int) -> String:
+    program("", "1" + times(" ^ 1", links))
+
+
+private pure func method_chains(links: Int) -> String:
+    program("", "1" + times(".abs()", links))
+
+
+-- Each link is indented past the one before, the chain that takes the most
+-- stack for its links.
+private pure func stepped_method_chains(links: Int) -> String:
+    var lines: List[String] = ["1"]
+
+    for link in 0..links:
+        lines = lines.append("\n${times(" ", 8 + 4 * link)}.abs()")
+
+    program("", lines.join(""))
+
+
+-- Reads of fields that no record has.
+private pure func field_chains(links: Int) -> String:
+    program("", "x = 1\n    x" + times(".a", links))
+
+
+-- The index of a pair, which is a type error but a well-formed chain.
+private pure func index_chains(links: Int) -> String:
+    program("", "x = (1, 2)\n    x" + times("[0]", links))
+
+
+-- `levels` calls around a chain of `links` method calls.
+private pure func mixes(levels: Int, links: Int) -> String:
+    program(
+        "func f(x: Int) -> Int:\n    x\n\n\n",
+        times("f(", levels) + "1" + times(".abs()", links) + times(")", levels)
+    )
+
+
+private pure func one_link_at_full_depth() -> String:
+    program("", times("(", LEVELS) + "1" + times(")", LEVELS) + " + 1")
+
+
+private record Form {
+    name: String,
+    source: String
+}
+
+
+private pure func forms_past_the_limit() -> List[Form]:
+    deep = 10000
+    long = 100000
+    over = LEVELS + 1
+
+    [
+        { name = "parens", source = parens(over) },
+        { name = "calls", source = calls(over) },
+        { name = "receiver_calls", source = receiver_calls(METHOD_ARGUMENT_LEVELS + 1) },
+        { name = "lists", source = lists(over) },
+        { name = "dicts", source = dicts(over) },
+        { name = "record_updates", source = record_updates(over) },
+        { name = "tuples", source = tuples(over) },
+        { name = "types", source = types(over) },
+        { name = "patterns", source = patterns("Some(", ")", over) },
+        { name = "list_patterns", source = patterns("[", "]", over) },
+        { name = "tuple_patterns", source = patterns("(", ", z)", over) },
+        { name = "callable_types", source = callable_types(over) },
+        { name = "tuple_types", source = tuple_types(over) },
+        { name = "record_literals", source = record_literals(over) },
+        { name = "inline_arms", source = inline_arms(LEVELS) },
+        { name = "lambdas", source = lambdas(over) },
+        { name = "negations", source = negations(over) },
+        { name = "interpolation", source = interpolation(over) },
+        { name = "blocks", source = blocks(over) },
+        { name = "matches", source = matches(over) },
+        { name = "else_if_ladder", source = else_if_ladder(ELSE_IF_ARMS + 1) },
+        { name = "powers", source = powers(over) },
+        { name = "sums", source = sums(LINKS + 1) },
+        { name = "concatenations", source = concatenations(LINKS + 1) },
+        { name = "method_chains", source = method_chains(over) },
+        { name = "stepped_method_chains", source = stepped_method_chains(over) },
+        { name = "field_chains", source = field_chains(over) },
+        { name = "index_chains", source = index_chains(over) },
+        { name = "mix", source = mixes(LEVELS - 16, 17) },
+        { name = "one_link_at_full_depth", source = one_link_at_full_depth() },
+        { name = "far_parens", source = parens(deep) },
+        { name = "far_calls", source = calls(deep) },
+        { name = "far_receiver_calls", source = receiver_calls(deep) },
+        { name = "far_lists", source = lists(deep) },
+        { name = "far_dicts", source = dicts(deep) },
+        { name = "far_record_updates", source = record_updates(deep) },
+        { name = "far_tuples", source = tuples(deep) },
+        { name = "far_tuple_indexes", source = tuple_indexes(deep) },
+        { name = "far_types", source = types(deep) },
+        { name = "far_patterns", source = patterns("Some(", ")", deep) },
+        { name = "far_lambdas", source = lambdas(deep) },
+        { name = "far_negations", source = negations(deep) },
+        { name = "far_interpolation", source = interpolation(deep) },
+        { name = "far_blocks", source = blocks(REFUSED_BLOCK_DEPTH) },
+        { name = "far_matches", source = matches(REFUSED_BLOCK_DEPTH) },
+        { name = "far_else_if_ladder", source = else_if_ladder(long) },
+        { name = "far_sums", source = sums(long) },
+        { name = "far_concatenations", source = concatenations(long) },
+        { name = "far_powers", source = powers(long) },
+        { name = "far_method_chains", source = method_chains(long) },
+        { name = "far_index_chains", source = index_chains(long) },
+        -- A keyword's operand can start with the same keyword, with no bracket
+        -- or block between them.
+        { name = "far_match_operands", source = program("", times("match ", long)) },
+        { name = "far_if_operands", source = program("", times("if ", long)) },
+        { name = "far_with_operands", source = program("", times("with ", long)) },
+        { name = "far_mock_operands", source = program("", times("mock a = ", long)) }
+    ]
+
+
+-- What a program at the limit is expected to get through.
+private fixed union Journey:
+    -- Compiles, its C builds, and formatting it is stable.
+    Nested
+    -- A `^` chain: the same, but `format` wraps the line in a pair of
+    -- parentheses, a level more than the budget has left.
+    NestedOnceFormatted
+    -- Compiles, builds its C and formats stably, and the formatted source, a
+    -- link to a line, compiles.
+    MethodChain
+    -- A chain of operators, which `format` wraps as it does a `^` chain.
+    OperatorChain
+    -- Well formed, but no program can have a pair this deep to index.
+    IndexChain
+    -- Parses and formats stably. It is not a well-typed program.
+    FormattedOnly
+
+
+private record Accepted {
+    name: String,
+    journey: Journey,
+    source: String
+}
+
+
+private pure func forms_at_the_limit() -> List[Accepted]:
+    [
+        { name = "parens", journey = Nested, source = parens(LEVELS) },
+        { name = "calls", journey = Nested, source = calls(LEVELS) },
+        {
+            name = "receiver_calls",
+            journey = Nested,
+            source = receiver_calls(METHOD_ARGUMENT_LEVELS)
+        },
+        { name = "lists", journey = Nested, source = lists(LEVELS) },
+        { name = "dicts", journey = Nested, source = dicts(SLOW_TO_COMPILE_DEPTH) },
+        { name = "record_updates", journey = Nested, source = record_updates(LEVELS) },
+        { name = "tuples", journey = Nested, source = tuples(LEVELS) },
+        { name = "tuple_indexes", journey = Nested, source = tuple_indexes(LEVELS) },
+        { name = "types", journey = Nested, source = types(LEVELS) },
+        { name = "patterns", journey = Nested, source = typed_patterns(SLOW_TO_COMPILE_DEPTH) },
+        { name = "typed_lambdas", journey = Nested, source = typed_lambdas(SLOW_TO_COMPILE_DEPTH) },
+        { name = "negations", journey = Nested, source = negations(LEVELS) },
+        { name = "interpolation", journey = Nested, source = interpolation(LEVELS) },
+        { name = "blocks", journey = Nested, source = blocks(LEVELS) },
+        { name = "matches", journey = Nested, source = matches(LEVELS) },
+        { name = "else_if_ladder", journey = Nested, source = else_if_ladder(ELSE_IF_ARMS) },
+        { name = "mix", journey = Nested, source = mixes(LEVELS - 16, 16) },
+        { name = "powers", journey = NestedOnceFormatted, source = powers(LEVELS) },
+        { name = "sums", journey = OperatorChain, source = sums(LINKS) },
+        { name = "concatenations", journey = OperatorChain, source = concatenations(LINKS) },
+        { name = "method_chains", journey = MethodChain, source = method_chains(LEVELS) },
+        { name = "index_chains", journey = IndexChain, source = index_chains(LEVELS) },
+        {
+            name = "stepped_method_chains",
+            journey = MethodChain,
+            source = stepped_method_chains(LEVELS)
+        },
+        {
+            name = "constructor_patterns",
+            journey = FormattedOnly,
+            source = patterns("Some(", ")", LEVELS)
+        },
+        { name = "list_patterns", journey = FormattedOnly, source = patterns("[", "]", LEVELS) },
+        {
+            name = "tuple_patterns",
+            journey = FormattedOnly,
+            source = patterns("(", ", z)", LEVELS)
+        },
+        { name = "callable_types", journey = FormattedOnly, source = callable_types(LEVELS) },
+        { name = "tuple_types", journey = FormattedOnly, source = tuple_types(LEVELS) },
+        { name = "record_literals", journey = FormattedOnly, source = record_literals(LEVELS) },
+        { name = "field_chains", journey = FormattedOnly, source = field_chains(LEVELS) },
+        { name = "inline_arms", journey = FormattedOnly, source = inline_arms(LEVELS - 1) }
+    ]
+
+
+-- `blorp`, started by a shell that first lowers its stack limit.
+private func on_a_stack_of(
+    kilobytes: Int,
+    context: E2eContext,
+    arguments: List[String],
+    name: String,
+    status: Int
+) -> Result[Captured, String]:
+    shell ?= "/bin/sh"
+        .to_path()
+        .map_err(pure func(_) -> String:
+            "no path for /bin/sh"
+        )
+
+    script = "ulimit -s ${kilobytes} && exec \"$0\" \"$@\""
+    invocation = command(shell, ["-c", script, context.compiler].concat(arguments))
+    run_expecting(name, invocation, COMPILATION_TIMEOUT_MS, status)
+
+
+private func run(
+    context: E2eContext,
+    arguments: List[String],
+    name: String,
+    status: Int
+) -> Result[Captured, String]:
+    invocation ?= isolated(context.compiler, arguments)
+    run_expecting(name, invocation, COMPILATION_TIMEOUT_MS, status)
+
+
+private func saved(context: E2eContext, name: String, source: String) -> Result[String, String]:
+    path = "${context.work_directory}/nesting_${name}.brp"
+    _ ?= write_file(path, source)
+    Ok(path)
+
+
+private pure func refused(output: Captured, label: String) -> Result[Void, String]:
+    if output.stderr.contains(DIAGNOSTIC):
+        Ok(void)
+    else:
+        Err("${label}: expected the nesting diagnostic, got [${output.stderr}]")
+
+
+private func refuses_to_compile(context: E2eContext, path: String) -> Result[Void, String]:
+    compiled ?= run(
+        context,
+        compile_arguments(LIBRARY_ROOT, path, "${path}.c"),
+        "compiling ${path}",
+        EXIT_REJECTED
+    )
+
+    refused(compiled, "compiling ${path}")
+
+
+private func refuses_to_format(context: E2eContext, path: String) -> Result[Void, String]:
+    formatted ?= run(context, ["format", path], "formatting ${path}", EXIT_REJECTED)
+    refused(formatted, "formatting ${path}")
+
+
+private func refuses(context: E2eContext, form: Form) -> Result[Void, String]:
+    path ?= saved(context, "past_${form.name}", form.source)
+    _ ?= refuses_to_compile(context, path)
+    refuses_to_format(context, path)
+
+
+private func compiles(
+    kilobytes: Int,
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= on_a_stack_of(
+        kilobytes,
+        context,
+        compile_arguments(LIBRARY_ROOT, path, "${path}.c"),
+        "compiling ${name}",
+        0
+    )
+
+    Ok(void)
+
+
+private func formats(
+    kilobytes: Int,
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= on_a_stack_of(kilobytes, context, ["format", path], "formatting ${name}", 0)
+    Ok(void)
+
+
+private func formats_stably(
+    kilobytes: Int,
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= formats(kilobytes, context, path, name)
+    once ?= read_file(path)
+    _ ?= formats(kilobytes, context, path, "${name} again")
+    twice ?= read_file(path)
+
+    if once == twice:
+        Ok(void)
+    else:
+        Err("formatting ${name} twice gave different text")
+
+
+private func builds(context: E2eContext, path: String, name: String) -> Result[Void, String]:
+    _ ?= build_c_side(
+        context.c_compiler,
+        context.work_directory,
+        "${path}.c",
+        "nesting_limit_${name}"
+    )
+
+    Ok(void)
+
+
+private func builds_nested(context: E2eContext, path: String, name: String) -> Result[Void, String]:
+    _ ?= compiles(REDUCED_STACK_KB, context, path, name)
+    builds(context, path, name)
+
+
+private func travels_nested(
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= builds_nested(context, path, name)
+    formats_stably(REDUCED_STACK_KB, context, path, name)
+
+
+private func travels_nested_once(
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= builds_nested(context, path, name)
+    formats(REDUCED_STACK_KB, context, path, name)
+
+
+-- The formatted chain has a link to a line, which takes more stack to read.
+private func travels_as_method_chain(
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= builds_nested(context, path, name)
+    _ ?= formats_stably(REDUCED_STACK_KB, context, path, name)
+    compiles(REDUCED_STACK_KB, context, path, "${name} formatted")
+
+
+private func travels_as_operator_chain(
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    _ ?= compiles(REDUCED_STACK_KB, context, path, name)
+    formats(REDUCED_STACK_KB, context, path, name)
+
+
+private pure func not_too_deep(output: Captured, label: String) -> Result[Void, String]:
+    if output.stderr.contains(DIAGNOSTIC):
+        Err("${label}: refused as too deep")
+    else:
+        Ok(void)
+
+
+private func travels_as_index_chain(
+    context: E2eContext,
+    path: String,
+    name: String
+) -> Result[Void, String]:
+    compiled ?= on_a_stack_of(
+        REDUCED_STACK_KB,
+        context,
+        compile_arguments(LIBRARY_ROOT, path, "${path}.c"),
+        "checking ${name}",
+        EXIT_REJECTED
+    )
+
+    _ ?= not_too_deep(compiled, "checking ${name}")
+    formats_stably(REDUCED_STACK_KB, context, path, name)
+
+
+private func gets_through(context: E2eContext, form: Accepted) -> Result[Void, String]:
+    path ?= saved(context, "limit_${form.name}", form.source)
+
+    match form.journey:
+        Nested: travels_nested(context, path, form.name)
+        NestedOnceFormatted: travels_nested_once(context, path, form.name)
+        MethodChain: travels_as_method_chain(context, path, form.name)
+        OperatorChain: travels_as_operator_chain(context, path, form.name)
+        IndexChain: travels_as_index_chain(context, path, form.name)
+        FormattedOnly: formats_stably(REDUCED_STACK_KB, context, path, form.name)
+
+
+-- The sign of a power is reported before what the exponent holds, which is
+-- refused on the way without a crash.
+private func refuses_signed_powers(context: E2eContext) -> Result[Void, String]:
+    path ?= saved(context, "past_signed_powers", program("", times("-1 ^ ", 100000) + "2"))
+
+    compiled ?= run(
+        context,
+        compile_arguments(LIBRARY_ROOT, path, "${path}.c"),
+        "compiling signed powers",
+        EXIT_REJECTED
+    )
+
+    if compiled.stderr.contains("write -(a ^ b) or (-a) ^ b to say which is meant"):
+        Ok(void)
+    else:
+        Err("signed powers: expected the sign diagnostic, got [${compiled.stderr}]")
+
+
+-- Every form is tried, so that one failure does not hide the others.
+private func every_form_is_refused(context: E2eContext) -> Result[Void, String]:
+    var failures: List[String] = []
+
+    for form in forms_past_the_limit():
+        match refuses(context, form):
+            Ok(_): void
+            Err(error): failures = failures.append(error)
+
+    match refuses_signed_powers(context):
+        Ok(_): void
+        Err(error): failures = failures.append(error)
+
+    all_of(failures)
+
+
+private func every_form_gets_through(context: E2eContext) -> Result[Void, String]:
+    var failures: List[String] = []
+
+    for form in forms_at_the_limit():
+        match gets_through(context, form):
+            Ok(_): void
+            Err(error): failures = failures.append(error)
+
+    all_of(failures)
+
+
+private pure func all_of(failures: List[String]) -> Result[Void, String]:
+    if failures.is_empty():
+        Ok(void)
+    else:
+        Err(failures.join("\n"))
+
+
+-- A name long enough that no line holding two of them fits, so that every chain
+-- of them breaks.
+private LONG: String = "an_operand_with_a_name_so_long_that_two_of_them_never_fit_on_one_line_of_code"
+
+
+private pure func closure_program(value: String) -> String:
+    (
+        "record R {\n    a: Int\n}\n\n\n"
+        + "func f(x: Int) -> Int:\n    x\n\n\n"
+        + "func list_size(values: List[Int]) -> Int:\n    values.length()\n\n\n"
+        + "func field(r: R) -> Int:\n    r.a + 0\n\n\n"
+        + "func dict_size(values: Dict[Int, Int]) -> Int:\n    values.length()\n\n\n"
+        + "func first(pair: (Int, Int)) -> Int:\n    pair[0] + 0\n\n\n"
+        + "func value() -> Int:\n    ${LONG} = 1\n${value}\n\n\n"
+        + "func main() -> Int:\n    value()\n"
+    )
+
+
+-- `times_over` chains of two, each holding the next between `open` and `close`.
+private pure func chain_nest(open: String, close: String, times_over: Int) -> String:
+    "    " + times("${LONG} + ${open}", times_over) + "${LONG} + ${LONG}" + times(close, times_over)
+
+
+-- A statement's value at the bottom of `depth` blocks: an `if` value, whose
+-- branches are blocks, and a `match` with its arms on their patterns' lines.
+private pure func statement_below(depth: Int) -> String:
+    var lines: List[String] = []
+
+    for level in 0..depth:
+        lines = lines.append(indented(level + 1, "if ${LONG} > 0:"))
+
+    lines = lines.append(indented(depth + 1, "y = if ${LONG} > 0:"))
+    lines = lines.append(indented(depth + 2, "${LONG} + ${LONG}"))
+    lines = lines.append(indented(depth + 1, "else:"))
+    lines = lines.append(indented(depth + 2, "${LONG} + ${LONG}"))
+    lines = lines.append(indented(depth + 1, "z = match ${LONG} > 0:"))
+    lines = lines.append(indented(depth + 2, "True: f(${LONG} + ${LONG})"))
+    lines = lines.append(indented(depth + 2, "False: f(${LONG} + ${LONG})"))
+    lines = lines.append(indented(depth + 1, "if y > z:"))
+    lines = lines.append(indented(depth + 2, "void"))
+    lines.join("") + "    ${LONG}"
+
+
+-- Each value is about 120 levels deep, under half of the budget.
+private pure func closure_forms() -> List[Form]:
+    [
+        { name = "statement_value", source = closure_program(statement_below(118)) },
+        { name = "argument", source = closure_program(chain_nest("f(", ")", 120)) },
+        { name = "list_element", source = closure_program(chain_nest("list_size([", "])", 60)) },
+        { name = "record_field", source = closure_program(chain_nest("field({ a = ", " })", 60)) },
+        {
+            name = "dict_value",
+            source = closure_program(chain_nest("dict_size({ 1 => ", " })", 60))
+        },
+        {
+            name = "tuple_member",
+            source = closure_program(chain_nest("first((", ", ${LONG} + ${LONG}))", 60))
+        }
+    ]
+
+
+private func generated_c(context: E2eContext, path: String, name: String) -> Result[String, String]:
+    _ ?= run(context, compile_arguments(LIBRARY_ROOT, path, "${path}.c"), "compiling ${name}", 0)
+    read_file("${path}.c")
+
+
+private func stays_the_same_program(context: E2eContext, form: Form) -> Result[Void, String]:
+    path ?= saved(context, "closure_${form.name}", form.source)
+    written ?= generated_c(context, path, form.name)
+    _ ?= run(context, ["format", path], "formatting ${form.name}", 0)
+    once ?= read_file(path)
+    formatted ?= generated_c(context, path, "${form.name} formatted")
+    _ ?= run(context, ["format", path], "formatting ${form.name} again", 0)
+    twice ?= read_file(path)
+
+    if once == form.source:
+        Err("${form.name}: formatting changed nothing, so nothing was tried")
+    else if once != twice:
+        Err("formatting ${form.name} twice gave different text")
+    else if written != formatted:
+        Err("${form.name}: the formatted source compiles to other C")
+    else:
+        Ok(void)
+
+
+private func formatting_keeps_every_position(context: E2eContext) -> Result[Void, String]:
+    var failures: List[String] = []
+
+    for form in closure_forms():
+        match stays_the_same_program(context, form):
+            Ok(_): void
+            Err(error): failures = failures.append(error)
+
+    all_of(failures)
+
+
+-- The known limit. `format` breaks a long chain inside a pair of parentheses,
+-- and every pair is a level, since a pair round an operand is real nesting. A
+-- program that uses more than half the budget can so be formatted into one
+-- that is refused.
+private func formatting_can_pass_the_limit(context: E2eContext) -> Result[Void, String]:
+    path ?= saved(context, "closure_edge", closure_program(chain_nest("f(", ")", 160)))
+
+    _ ?= generated_c(context, path, "the legal program")
+    _ ?= run(context, ["format", path], "formatting the legal program", 0)
+    _ ?= refuses_to_compile(context, path)
+    refuses_to_format(context, path)
+
+
+test "source past the limit is refused, not a crash":
+    assert check_in_context(every_form_is_refused)
+
+
+test "source at the limit gets through compile, C and format on a reduced stack":
+    assert check_in_context(every_form_gets_through)
+
+
+test "formatting source under half the budget keeps the program in every value position":
+    assert check_in_context(formatting_keeps_every_position)
+
+
+test "formatting source near the limit can give source that is refused":
+    assert check_in_context(formatting_can_pass_the_limit)

@@ -1,0 +1,348 @@
+---
+End-to-end cases for log: compiled programs write their lines to standard error, which this
+suite reads through process.capture, since each line's time differs from run to run. Every
+line rule of the module is checked here, through its four public functions. Each
+program compiles once within its ceiling and runs its normal and its strict binary, the strict
+one with a balanced leak report.
+---
+import:
+    dict: Dict, get, keys
+    json: Json(Array, Object, Text), get_number, get_object, get_text, number_int, parse
+    list: List methods
+    testing: TestFailure
+    time: Instant, now, to_instant
+    ../../driver/e2e: E2eContext, check_in_context
+    ../../driver/harness:
+        CompileCeiling,
+        Program,
+        ProgramBinaries,
+        build_program,
+        fixture_program,
+        isolated,
+        run_expecting,
+        strict_leak_check
+    ../../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+private FIBERS: Int = 1000
+
+-- As log/fibers has them: which fibers log a long message, its length, and the
+-- message of the rest.
+private LONG_MESSAGE_EVERY: Int = 100
+
+private LONG_MESSAGE_CHARACTERS: Int = 100000
+
+private SHORT_MESSAGE: String = "fiber"
+
+private LINE_NAMES: List[String] = ["time", "level", "message", "fields"]
+
+-- What the strict report starts with; no line of these programs holds it.
+private REPORT_START: String = "blorp: leak check: "
+
+-- Each ceiling is the compile's measured cost plus 15%.
+private RULES_CEILING: CompileCeiling = { allocations = 214584 }
+private FIBERS_CEILING: CompileCeiling = { allocations = 221094 }
+
+
+-- One line as read back. `after_time` is its text after the `time` member, which
+-- is the part that does not differ from run to run.
+private record Event {
+    time: Instant,
+    message: String,
+    fields: Dict[String, Json],
+    after_time: String
+}
+
+
+private pure func text_at(object: Dict[String, Json], name: String) -> Result[String, String]:
+    match object.get(name):
+        Some(value): get_text(value).to_result("${name} is not text")
+        None: Err("no ${name}")
+
+
+-- `time` must be RFC 3339 in UTC, spelled as an Instant writes itself.
+private pure func written_time(time: String) -> Result[Instant, String]:
+    instant ?= to_instant(time).map_err(pure func(error) -> String:
+        "time ${time}: ${error}"
+    )
+
+    if "${instant}" == time:
+        Ok(instant)
+    else:
+        Err("expected ${instant}, as an Instant writes it; got ${time}")
+
+
+private pure func event(line: String) -> Result[Event, String]:
+    value ?= parse(line).map_err(pure func(error) -> String:
+        "not JSON: ${line}: ${error}"
+    )
+
+    object ?= get_object(value).to_result("not an object: ${line}")
+
+    _: Void ?= if object.keys() == LINE_NAMES:
+        Ok(void)
+    else:
+        Err("expected the four names in order: ${line}")
+
+    time ?= object.text_at("time")
+    instant ?= written_time(time)
+    message ?= object.text_at("message")
+
+    fields ?= match object.get("fields"):
+        Some(held): get_object(held).to_result("fields is not an object: ${line}")
+        None: Err("no fields: ${line}")
+
+    before = "{\"time\":\"${time}\","
+
+    after_time ?= if line.starts_with(before):
+        line
+            .byte_slice(before.byte_length(), line.byte_length())
+            .to_result("nothing after the time: ${line}")
+    else:
+        Err("expected the line to begin ${before}: ${line}")
+
+    Ok({ time = instant, message = message, fields = fields, after_time = after_time })
+
+
+-- The events in `written`, which is nothing but whole lines.
+private pure func events(written: String) -> Result[List[Event], String]:
+    parts = written.split("\n")
+
+    _: Void ?= if written.ends_with("\n"):
+        Ok(void)
+    else:
+        Err("standard error does not end with a newline: ${written}")
+
+    var read: Result[List[Event], String] = Ok([])
+
+    for line in parts.take(parts.length() - 1):
+        match read:
+            Ok(before):
+                read = event(line).map(pure func(next: Event) -> List[Event]:
+                    before.append(next)
+                )
+            Err(_):
+                void
+
+    read
+
+
+-- What a strict run's program wrote before its leak report, which must balance.
+private pure func before_balanced_report(stderr: String) -> Result[String, String]:
+    match stderr.split(REPORT_START):
+        [written, report]:
+            verify_accounting(REPORT_START + report, True).map(pure func(_: Void) -> String:
+                written
+            )
+        _:
+            Err("expected one leak report; got ${stderr}")
+
+
+-- Every line's time was read while its program ran, between `started` and `ended`.
+private pure func written_between(
+    logged: List[Event],
+    started: Instant,
+    ended: Instant
+) -> Result[List[Event], String]:
+    var outcome: Result[List[Event], String] = Ok(logged)
+
+    for one in logged:
+        if (one.time < started).or(ended < one.time):
+            outcome = Err("time ${one.time} is not between ${started} and ${ended}")
+
+    outcome
+
+
+-- Runs `binary`, which must exit 0 and print nothing on standard output, and
+-- reads the events on its standard error. The strict run's error ends with its
+-- leak report, which must balance.
+private func run_events(binary: String, strict: Bool) -> Result[List[Event], String]:
+    started ?= isolated(binary, [])
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    before = now()
+    ran ?= run_expecting(binary, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+    after = now()
+
+    _: Void ?= if ran.stdout == "":
+        Ok(void)
+    else:
+        Err("${binary}: expected no stdout; got ${ran.stdout}")
+
+    written ?= if strict:
+        before_balanced_report(ran.stderr)
+    else:
+        Ok(ran.stderr)
+
+    events(written)
+        .and_then(pure func(logged: List[Event]) -> Result[List[Event], String]:
+            written_between(logged, before, after)
+        )
+        .map_err(pure func(error: String): "${binary}: ${error}")
+
+
+private func verify_on_both(
+    context: E2eContext,
+    program: Program,
+    check: (List[Event]) -> Result[Void, String]
+) -> Result[Void, String]:
+    binaries ?= build_program(context.compiler, context.c_compiler, context.work_directory, program)
+    normal ?= run_events(binaries.normal, False)
+    _: Void ?= check(normal)
+    strict ?= run_events(binaries.strict, True)
+    check(strict)
+
+
+private pure func number_of(logged: Event) -> Result[Int, String]:
+    match logged.fields.get("number"):
+        Some(value):
+            match get_number(value):
+                Some(number): number_int(number).to_result("number is not an Int")
+                None: Err("number is not a number")
+        None:
+            Err("a line without its number")
+
+
+-- The fiber's number, once its message is as long as the one it logged.
+private pure func whole_message_number(logged: Event) -> Result[Int, String]:
+    number ?= number_of(logged)
+
+    expected = if number % LONG_MESSAGE_EVERY == 0:
+        LONG_MESSAGE_CHARACTERS
+    else:
+        SHORT_MESSAGE.length()
+
+    if logged.message.length() == expected:
+        Ok(number)
+    else:
+        Err(
+            "fiber ${number}: expected a message of ${expected} characters; got ${logged.message.length()}"
+        )
+
+
+private pure func every_fiber_once(logged: List[Event]) -> Result[Void, String]:
+    _: Void ?= if logged.length() == FIBERS:
+        Ok(void)
+    else:
+        Err("expected ${FIBERS} lines; got ${logged.length()}")
+
+    var read: Result[List[Int], String] = Ok([])
+
+    for one in logged:
+        match read:
+            Ok(before):
+                read = whole_message_number(one).map(pure func(number: Int) -> List[Int]:
+                    before.append(number)
+                )
+            Err(_):
+                void
+
+    numbers ?= read
+    var expected: List[Int] = []
+
+    for number in 0..FIBERS:
+        expected = expected.append(number)
+
+    if numbers.sort() == expected:
+        Ok(void)
+    else:
+        Err("the numbers are not each of 0 to ${FIBERS - 1} once")
+
+
+-- What each event of log/rules must write after its time, and the rule it shows.
+private RULES: List[(String, String)] = [
+    (
+        "no fields give an empty object",
+        "\"level\":\"debug\",\"message\":\"no fields\",\"fields\":{}}"
+    ),
+    (
+        "fields keep the order given",
+        "\"level\":\"info\",\"message\":\"order kept\",\"fields\":{\"z\":\"1\",\"a\":\"2\",\"m\":\"3\"}}"
+    ),
+    (
+        "a repeated name keeps its first position and its last value",
+        "\"level\":\"warning\",\"message\":\"repeated\",\"fields\":{\"a\":\"last\",\"b\":\"between\"}}"
+    ),
+    (
+        "fields named time, level and message leave the top-level ones alone",
+        "\"level\":\"error\",\"message\":\"reserved\",\"fields\":{\"time\":\"then\",\"level\":\"loud\",\"message\":\"other\"}}"
+    ),
+    (
+        "a hostile field name and a nested value are escaped",
+        "\"level\":\"debug\",\"message\":\"hostile field\",\"fields\":{\"na\\nme \\\"quoted\\\" \\u0001\":{\"list\":[\"one\\ntwo\"]}}}"
+    ),
+    (
+        "a newline, a quote and control characters are escaped",
+        "\"level\":\"info\",\"message\":\"first\\nsecond \\\"quoted\\\" \\r\\t\\u0001 end\",\"fields\":{}}"
+    )
+]
+
+
+-- The hostile field and message of log/rules, which must read back as given.
+private HOSTILE_NAME: String = "na\nme \"quoted\" \u{1}"
+
+private HOSTILE_VALUE: Json = Object({ "list" => Array([Text("one\ntwo")]) })
+
+private ESCAPED_MESSAGE: String = "first\nsecond \"quoted\" \r\t\u{1} end"
+
+
+private pure func every_rule(logged: List[Event]) -> Result[Void, String]:
+    _: Void ?= if logged.length() == RULES.length():
+        Ok(void)
+    else:
+        Err("expected ${RULES.length()} lines; got ${logged.length()}")
+
+    var outcome: Result[Void, String] = Ok(void)
+
+    for one in logged index position:
+        match (outcome, RULES.get(position)):
+            (Ok(_), Some((rule, expected))):
+                if one.after_time != expected:
+                    outcome = Err("${rule}: expected ${expected}; got ${one.after_time}")
+            _:
+                void
+
+    _: Void ?= outcome
+
+    _: Void ?= if logged.any_match(pure func(one: Event) -> Bool:
+        one.fields.get(HOSTILE_NAME) == Some(HOSTILE_VALUE)
+    ):
+        Ok(void)
+    else:
+        Err("the hostile field did not read back unchanged")
+
+    if logged.any_match(pure func(one: Event) -> Bool:
+        one.message == ESCAPED_MESSAGE
+    ):
+        Ok(void)
+    else:
+        Err("the message did not read back unchanged")
+
+
+private func check_program_events(
+    name: String,
+    fixture: String,
+    ceiling: CompileCeiling,
+    check: (List[Event]) -> Result[Void, String]
+) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_on_both(
+            context,
+            fixture_program(name, fixture, ceiling, []),
+            check
+        )
+    )
+
+
+test "each call writes one line that keeps the line's rules, and nothing else is printed":
+    assert check_program_events("log_rules", "log/rules", RULES_CEILING, every_rule)
+
+
+test "1,000 fibers each write one whole line":
+    assert check_program_events("log_fibers", "log/fibers", FIBERS_CEILING, every_fiber_once)

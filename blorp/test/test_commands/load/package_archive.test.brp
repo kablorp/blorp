@@ -1,0 +1,625 @@
+---
+Unit tests for `BLORPKG 1` canonical archive encoding/decoding, strict
+`.brp`/`.md` content policy, 10 MiB / 256-file / depth-8 limits, ASCII
+case-folding & prefix collision checks, filename/SemVer parsing, and bounded
+filesystem collection.
+---
+import:
+    bool: and
+    bytes: Bytes, from_list, length, to_bytes
+    files/create_directory: create_directories
+    files/temporary_directory: temporary_directory
+    files/write: write_bytes, write_text
+    path: Path, join, to_path
+    process: Exit(Exited), capture, command, find_program
+    sha256: Sha256Digest, sha256
+    ../../../src/common/analysis/load/package_archive:
+        MAX_PACKAGE_ARCHIVE_BYTES,
+        MAX_PACKAGE_DEPTH,
+        MAX_PACKAGE_FILES,
+        PackageArchive,
+        PackageCollectError(PackageIoError, PackagePolicyError),
+        PackageFile,
+        collect_error_message,
+        collect_local_package,
+        collect_strict_package_dir,
+        decode_package_archive,
+        encode_package_archive,
+        package_has_entry,
+        package_root_modules,
+        parse_archive_filename,
+        parse_semver,
+        read_bounded_file,
+        source_files_only,
+        validate_package_path
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent_ok = if segments.length() <= 1:
+                True
+            else:
+                dir_rel = segments
+                    .take(segments.length() - 1)
+                    .join("/")
+
+                match dir_rel.to_path():
+                    Ok(dir_path):
+                        root
+                            .join(dir_path)
+                            .create_directories()
+                            .is_ok()
+                    Err(_):
+                        False
+
+            if parent_ok:
+                full
+                    .write_text(contents)
+                    .is_ok()
+            else:
+                False
+
+
+private func run_ln_s(target: String, link_path: Path) -> Bool:
+    match find_program("ln"):
+        Err(_):
+            False
+        Ok(ln_bin):
+            match capture(command(ln_bin, ["-s", target, "${link_path}"])):
+                Ok(out):
+                    match out.exit:
+                        Exited(code): code == 0
+                        _: False
+                Err(_):
+                    False
+
+
+private func with_temp_dir(body: (Path) -> Bool) -> Bool:
+    allow Console, FileRead, FileWrite, Environment, Process:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match temporary_directory(
+                    parent,
+                    "blorp-pkg-archive-test-",
+                    pure func(_): "temp dir failed",
+                    func(dir: Path) -> Result[Bool, String]:
+                        Ok(body(dir))
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+
+private pure func repeat_char(ch: String, count: Int) -> String:
+    var chunk = ch
+    var remaining = count
+    var parts: List[String] = []
+
+    while remaining > 0:
+        if remaining % 2 == 1:
+            parts = parts.append(chunk)
+
+        remaining = remaining / 2
+
+        if remaining > 0:
+            chunk = chunk + chunk
+
+    parts.join("")
+
+
+private pure func expect_err_contains(result: Result[t, String], needle: String) -> Bool:
+    match result:
+        Ok(_): False
+        Err(msg): msg.contains(needle)
+
+
+pure test "parse_semver and parse_archive_filename enforce strict canonical forms":
+    assert parse_semver("0.1.0") == Ok("0.1.0")
+    assert parse_semver("12.34.567") == Ok("12.34.567")
+    assert parse_semver("0.0.0") == Ok("0.0.0")
+
+    assert expect_err_contains(parse_semver(""), "MAJOR.MINOR.PATCH")
+    assert expect_err_contains(parse_semver("v0.1.0"), "MAJOR.MINOR.PATCH")
+    assert expect_err_contains(parse_semver("0.1"), "MAJOR.MINOR.PATCH")
+    assert expect_err_contains(parse_semver("0.1.0.1"), "MAJOR.MINOR.PATCH")
+    assert expect_err_contains(parse_semver("01.2.3"), "leading zero")
+    assert expect_err_contains(parse_semver("1.02.3"), "leading zero")
+    assert expect_err_contains(parse_semver("1.2.-3"), "MAJOR.MINOR.PATCH")
+    assert expect_err_contains(parse_semver("1.2.0-alpha"), "MAJOR.MINOR.PATCH")
+    assert expect_err_contains(parse_semver("99999999999999999999.0.0"), "too large")
+
+    match parse_archive_filename("postgres-0.1.0.blorpkg"):
+        Ok(parsed):
+            assert parsed.name == "postgres"
+            assert parsed.version == "0.1.0"
+        Err(msg):
+            assert False, "expected valid filename, got: ${msg}"
+
+    match parse_archive_filename("json_schema_2-10.0.3.blorpkg"):
+        Ok(parsed):
+            assert parsed.name == "json_schema_2"
+            assert parsed.version == "10.0.3"
+        Err(msg):
+            assert False, "expected valid filename, got: ${msg}"
+
+    assert expect_err_contains(parse_archive_filename("postgres-0.1.0.tar.gz"), ".blorpkg")
+
+    assert expect_err_contains(
+        parse_archive_filename("postgres.blorpkg"),
+        "<name>-<version>.blorpkg"
+    )
+
+    assert expect_err_contains(parse_archive_filename("my-pkg-0.1.0.blorpkg"), "MAJOR.MINOR.PATCH")
+
+    assert expect_err_contains(
+        parse_archive_filename("postgres-v0.1.0.blorpkg"),
+        "MAJOR.MINOR.PATCH"
+    )
+
+    assert expect_err_contains(parse_archive_filename("func-0.1.0.blorpkg"), "package name")
+    assert expect_err_contains(parse_archive_filename("BadName-0.1.0.blorpkg"), "package name")
+
+
+pure test "validate_package_path allows only safe ASCII .brp (non-test) under src/ and .md files":
+    assert validate_package_path("README.md").is_ok()
+    assert validate_package_path("LICENSE.md").is_ok()
+    assert validate_package_path("src/postgres.brp").is_ok()
+    assert validate_package_path("src/_wire.brp").is_ok()
+    assert validate_package_path("src/sub/README.md").is_ok()
+    assert validate_package_path("src/a/b/c/d/e/f/g.brp").is_ok()
+
+    -- Exceeds MAX_PACKAGE_DEPTH (8 segments -> 9 rejected).
+    assert expect_err_contains(validate_package_path("src/a/b/c/d/e/f/g/h.brp"), "depth")
+    -- Tests (case-insensitively), non-.brp/.md, root non-.md, nested non-src .md rejected.
+    assert expect_err_contains(validate_package_path("src/foo.test.brp"), "test file")
+    assert expect_err_contains(validate_package_path("src/foo.TEST.brp"), "test file")
+    assert expect_err_contains(validate_package_path("src/foo.Test.brp"), "test file")
+    assert expect_err_contains(validate_package_path("src/helper.c"), "only .brp and .md")
+    assert expect_err_contains(validate_package_path("LICENSE"), "only .brp and .md")
+    assert expect_err_contains(validate_package_path("docs/guide.md"), "under `src/`")
+    assert expect_err_contains(validate_package_path("foo.brp"), "under `src/`")
+    -- Traversal, slashes, dotfiles, non-ASCII, spaces, backslashes rejected.
+    assert expect_err_contains(validate_package_path("/src/a.brp"), "relative")
+    assert expect_err_contains(validate_package_path("src/../a.brp"), "invalid path")
+    assert expect_err_contains(validate_package_path("src/./a.brp"), "invalid path")
+    assert expect_err_contains(validate_package_path("src//a.brp"), "invalid path")
+    assert expect_err_contains(validate_package_path("src/.hidden.brp"), "hidden")
+    assert expect_err_contains(validate_package_path(".env.md"), "hidden")
+    assert expect_err_contains(validate_package_path("src\\a.brp"), "invalid path")
+    assert expect_err_contains(validate_package_path("src/a b.brp"), "ASCII")
+    assert expect_err_contains(validate_package_path("src/caf\u{00e9}.brp"), "ASCII")
+
+
+pure test "encode and decode round-trip canonically, sort deterministically, and match sha256":
+    files_a: List[PackageFile] = [
+        { relpath = "src/scram.brp", text = "pure func step() -> Int:\n    2\n" },
+        { relpath = "README.md", text = "# pkg\n" },
+        { relpath = "src/pkg.brp", text = "pure func main_val() -> Int:\n    1\n" }
+    ]
+
+    files_b: List[PackageFile] = [
+        { relpath = "README.md", text = "# pkg\n" },
+        { relpath = "src/pkg.brp", text = "pure func main_val() -> Int:\n    1\n" },
+        { relpath = "src/scram.brp", text = "pure func step() -> Int:\n    2\n" }
+    ]
+
+    match (encode_package_archive(files_a), encode_package_archive(files_b)):
+        (Ok(arch_a), Ok(arch_b)):
+            assert arch_a.encoded == arch_b.encoded
+            assert arch_a.sha256_hex == arch_b.sha256_hex
+
+            assert (
+                arch_a.sha256_hex
+                == arch_a.encoded
+                    .sha256()
+                    .to_hex()
+            )
+
+            assert (
+                arch_a.files.map(pure func(f: PackageFile): f.relpath)
+                == ["README.md", "src/pkg.brp", "src/scram.brp"]
+            )
+
+            assert package_has_entry(arch_a.files, "pkg")
+            assert package_has_entry(arch_a.files, "missing").not()
+            assert package_root_modules(arch_a.files) == ["pkg", "scram"]
+            assert source_files_only(arch_a.files).length() == 2
+
+            -- `package_root_modules` filters out invalid Blorp identifiers (uppercase, hyphens, keywords).
+            assert (
+                package_root_modules([
+                    { relpath = "src/Foo-Bar.brp", text = "" },
+                    { relpath = "src/match.brp", text = "" },
+                    { relpath = "src/_internal.brp", text = "" },
+                    { relpath = "src/valid_mod.brp", text = "" }
+                ])
+                == ["valid_mod"]
+            )
+
+            match decode_package_archive(arch_a.encoded):
+                Ok(decoded):
+                    assert decoded.sha256_hex == arch_a.sha256_hex
+                    assert decoded.encoded == arch_a.encoded
+                    assert decoded.files == arch_a.files
+                Err(msg):
+                    assert False, "decode failed: ${msg}"
+        _:
+            assert False, "expected both encodes to succeed"
+
+
+pure test "encode rejects empty src, collisions, case-folding clashes, NUL, and 10 MiB / 256-file caps":
+    -- No .brp under src/
+    assert expect_err_contains(
+        encode_package_archive([{ relpath = "README.md", text = "hi" }]),
+        "at least one .brp"
+    )
+
+    -- Exact duplicate path says "duplicate" rather than "case-insensitive".
+    assert expect_err_contains(
+        encode_package_archive([
+            { relpath = "src/foo.brp", text = "a" },
+            { relpath = "src/foo.brp", text = "b" }
+        ]),
+        "duplicate package file path"
+    )
+
+    -- Case-folded file collision (macOS APFS safety)
+    assert expect_err_contains(
+        encode_package_archive([
+            { relpath = "src/Foo.brp", text = "a" },
+            { relpath = "src/foo.brp", text = "b" }
+        ]),
+        "case-insensitive"
+    )
+
+    -- Case-folded directory prefix collision
+    assert expect_err_contains(
+        encode_package_archive([
+            { relpath = "src/Sub/a.brp", text = "a" },
+            { relpath = "src/sub/b.brp", text = "b" }
+        ]),
+        "case-insensitive"
+    )
+
+    -- File path equal to directory prefix (`src/a.brp` + `src/a.brp/b.brp`)
+    assert expect_err_contains(
+        encode_package_archive([
+            { relpath = "src/a.brp", text = "a" },
+            { relpath = "src/a.brp/b.brp", text = "b" }
+        ]),
+        "prefix"
+    )
+
+    -- Module stem beside folder (`src/foo.brp` + `src/foo/bar.brp`)
+    assert expect_err_contains(
+        encode_package_archive([
+            { relpath = "src/foo.brp", text = "a" },
+            { relpath = "src/foo/bar.brp", text = "b" }
+        ]),
+        "sits beside"
+    )
+
+    -- NUL byte inside file text
+    assert expect_err_contains(
+        encode_package_archive([{ relpath = "src/a.brp", text = "a\u{0000}b" }]),
+        "NUL"
+    )
+
+    -- > 256 files rejected
+    var too_many: List[PackageFile] = []
+
+    for i in 0..(MAX_PACKAGE_FILES + 1):
+        too_many = too_many.append({ relpath = "src/m${i}.brp", text = "" })
+
+    assert expect_err_contains(encode_package_archive(too_many), "256")
+
+    -- Exact 10 MiB boundary: header "BLORPKG 1\n1\nsrc/a.brp\n10485728\n" (31 bytes) + 10485728 + "\n" (1) = 10,485,760
+    exact_overhead = "BLORPKG 1\n1\nsrc/a.brp\n10485728\n\n".byte_length()
+    exact_payload = repeat_char("a", MAX_PACKAGE_ARCHIVE_BYTES - exact_overhead)
+
+    match encode_package_archive([{ relpath = "src/a.brp", text = exact_payload }]):
+        Ok(arch):
+            assert arch.encoded.length() == MAX_PACKAGE_ARCHIVE_BYTES
+            assert decode_package_archive(arch.encoded).is_ok()
+        Err(msg):
+            assert False, "exact 10 MiB archive should succeed, got: ${msg}"
+
+    -- 10,485,761 bytes rejected
+    assert expect_err_contains(
+        encode_package_archive([{ relpath = "src/a.brp", text = exact_payload + "a" }]),
+        "10485760"
+    )
+
+
+pure test "decode rejects malformed headers, unsorted paths, Int64 wraparound, leading zeros, invalid UTF-8, and trailing garbage":
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 2\n1\nsrc/a.brp\n0\n\n".to_bytes()),
+        "BLORPKG 1"
+    )
+
+    assert expect_err_contains(decode_package_archive("BLORPKG 1\n0\n".to_bytes()), "file count")
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n01\nsrc/a.brp\n0\n\n".to_bytes()),
+        "file count"
+    )
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n00\n\n".to_bytes()),
+        "byte length"
+    )
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n01\na\n".to_bytes()),
+        "byte length"
+    )
+
+    -- Int64 wrapping length (2^64 + 1 = 18446744073709551617)
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n18446744073709551617\na\n".to_bytes()),
+        "byte length"
+    )
+
+    -- Unsorted paths
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n2\nsrc/b.brp\n0\n\nsrc/a.brp\n0\n\n".to_bytes()),
+        "sorted"
+    )
+
+    -- Duplicate paths
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n2\nsrc/a.brp\n0\n\nsrc/a.brp\n0\n\n".to_bytes()),
+        "sorted"
+    )
+
+    -- Trailing garbage
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n0\n\nextra".to_bytes()),
+        "trailing"
+    )
+
+    -- Non-UTF-8 bytes in payload
+    bad_utf8 = "BLORPKG 1\n1\nsrc/a.brp\n2\n".to_bytes() + from_list([255, 254, 10])
+    assert expect_err_contains(decode_package_archive(bad_utf8), "UTF-8")
+
+    -- NUL byte inside decoded payload
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n3\na\u{0000}b\n".to_bytes()),
+        "NUL"
+    )
+
+    -- Truncated payload & missing trailing entry newline delimiter
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n5\nhi".to_bytes()),
+        "truncated"
+    )
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n2\nhix".to_bytes()),
+        "delimiter"
+    )
+
+    -- Mixed-case *.TEST.brp rejected in archive decode
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/foo.TEST.brp\n0\n\n".to_bytes()),
+        "test file"
+    )
+
+    -- > 256 file count, 8/9-digit oversized entry lengths, and > 10 MiB archive rejected by decode
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n257\nsrc/a.brp\n0\n\n".to_bytes()),
+        "file count"
+    )
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n10485761\na\n".to_bytes()),
+        "out of range"
+    )
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n100000000\na\n".to_bytes()),
+        "too large"
+    )
+
+    oversized_raw = (
+        "BLORPKG 1\n1\nsrc/a.brp\n10485761\n".to_bytes()
+        + repeat_char("a", MAX_PACKAGE_ARCHIVE_BYTES).to_bytes()
+    )
+
+    assert expect_err_contains(decode_package_archive(oversized_raw), "10485760")
+    -- Zero-byte file is valid with canonical "0"
+    assert decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n0\n\n".to_bytes()).is_ok()
+
+
+private pure func expect_collect_policy_contains(
+    result: Result[t, PackageCollectError],
+    needle: String
+) -> Bool:
+    match result:
+        Ok(_): False
+        Err(PackagePolicyError(msg)): msg.contains(needle)
+        Err(PackageIoError(_)): False
+
+
+test "bounded file reads and local vs strict directory collection enforce symlinks, tests, dotfiles, depth, and empty dirs":
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        -- Local collect skips *.test.brp (case-insensitively), src/.DS_Store, hidden ._README.md,
+        -- empty subdirs left after skipping tests, and non-.md root files/dirs, while keeping root *.md and src/**/*.brp.
+        w1 = write_fixture(dir, "local_ok/README.md", "# local\n")
+        w2 = write_fixture(dir, "local_ok/blorp.toml", "[packages.ok]\n")
+        w3 = write_fixture(dir, "local_ok/.git/HEAD", "ref: refs/heads/main\n")
+        w3b = write_fixture(dir, "local_ok/._README.md", "appledouble")
+        w4 = write_fixture(dir, "local_ok/src/ok.brp", "pure func v() -> Int:\n    1\n")
+        w5 = write_fixture(dir, "local_ok/src/ok.test.brp", "pure test \"t\":\n    assert True\n")
+        w5b = write_fixture(dir, "local_ok/src/ok.TEST.brp", "pure test \"t\":\n    assert True\n")
+        w6 = write_fixture(dir, "local_ok/src/.DS_Store", "junk")
+
+        w7 = write_fixture(
+            dir,
+            "local_ok/src/only_tests/x.test.brp",
+            "pure test \"t\":\n    assert True\n"
+        )
+
+        local_ok = match "local_ok".to_path():
+            Ok(rel):
+                match collect_local_package(dir.join(rel)):
+                    Ok(arch):
+                        (
+                            arch.files.map(pure func(f: PackageFile): f.relpath)
+                            == ["README.md", "src/ok.brp"]
+                        )
+                    Err(_):
+                        False
+            Err(_):
+                False
+
+        -- Strict collect rejects *.test.brp, dotfiles, empty dirs, and non-src dirs.
+        strict_rejects_local_ok = match "local_ok".to_path():
+            Ok(rel): collect_strict_package_dir(dir.join(rel)).is_err()
+            Err(_): False
+
+        -- Exact depth 8 (`src/a/b/c/d/e/f/g.brp`) accepted and depth 9 (`.../h.brp`) rejected by both collectors.
+        w_d8 = write_fixture(dir, "depth8/src/a/b/c/d/e/f/g.brp", "pure func v() -> Int:\n    1\n")
+
+        w_d9 = write_fixture(
+            dir,
+            "depth9/src/a/b/c/d/e/f/g/h.brp",
+            "pure func v() -> Int:\n    1\n"
+        )
+
+        depth_ok = match ("depth8".to_path(), "depth9".to_path()):
+            (Ok(r8), Ok(r9)):
+                and(
+                    and(
+                        collect_local_package(dir.join(r8)).is_ok(),
+                        collect_strict_package_dir(dir.join(r8)).is_ok()
+                    ),
+                    and(
+                        expect_collect_policy_contains(
+                            collect_local_package(dir.join(r9)),
+                            "depth"
+                        ),
+                        expect_collect_policy_contains(
+                            collect_strict_package_dir(dir.join(r9)),
+                            "depth"
+                        )
+                    )
+                )
+            _:
+                False
+
+        -- Local collect rejects stray .c file in src/ as PackagePolicyError.
+        w_bad_c = write_fixture(dir, "bad_c/src/a.brp", "pure func v() -> Int:\n    1\n")
+        w_bad_c2 = write_fixture(dir, "bad_c/src/evil.c", "int x;")
+
+        bad_c_rejected = match "bad_c".to_path():
+            Ok(rel):
+                expect_collect_policy_contains(
+                    collect_local_package(dir.join(rel)),
+                    "only .brp and .md"
+                )
+            Err(_):
+                False
+
+        -- Local collect rejects symlinked root *.md and symlinked src/ directory.
+        w_sym1 = write_fixture(dir, "sym_md/src/a.brp", "pure func v() -> Int:\n    1\n")
+        w_sym_t = write_fixture(dir, "outside.md", "secret")
+
+        sym_md_rejected = match ("sym_md".to_path(), "sym_md/README.md".to_path()):
+            (Ok(pkg_rel), Ok(link_rel)):
+                and(
+                    run_ln_s("../outside.md", dir.join(link_rel)),
+                    expect_collect_policy_contains(
+                        collect_local_package(dir.join(pkg_rel)),
+                        "symbolic link"
+                    )
+                )
+            _:
+                False
+
+        sym_src_rejected = match ("sym_src".to_path(), "sym_src/src".to_path()):
+            (Ok(pkg_rel), Ok(src_link)):
+                and(
+                    dir
+                        .join(pkg_rel)
+                        .create_directories()
+                        .is_ok(),
+                    and(
+                        run_ln_s("../local_ok/src", dir.join(src_link)),
+                        expect_collect_policy_contains(
+                            collect_local_package(dir.join(pkg_rel)),
+                            "symbolic link"
+                        )
+                    )
+                )
+            _:
+                False
+
+        -- Strict collect rejects empty directory inside src/.
+        w_ed1 = write_fixture(dir, "empty_sub/src/a.brp", "pure func v() -> Int:\n    1\n")
+
+        empty_dir_rejected = match ("empty_sub".to_path(), "empty_sub/src/empty".to_path()):
+            (Ok(pkg_rel), Ok(sub_rel)):
+                and(
+                    dir
+                        .join(sub_rel)
+                        .create_directories()
+                        .is_ok(),
+                    expect_collect_policy_contains(
+                        collect_strict_package_dir(dir.join(pkg_rel)),
+                        "empty directory"
+                    )
+                )
+            _:
+                False
+
+        -- Bounded reader rejects a file exceeding max_bytes without reading past budget,
+        -- and reports missing files as PackageIoError.
+        big_ok = match ("big.bin".to_path(), "missing.bin".to_path()):
+            (Ok(rel), Ok(miss_rel)):
+                big_path = dir.join(rel)
+                payload = repeat_char("x", 1024).to_bytes()
+
+                missing_is_io = match read_bounded_file(dir.join(miss_rel), 1024):
+                    Err(PackageIoError(msg)): msg.contains("does not exist")
+                    _: False
+
+                and(
+                    big_path
+                        .write_bytes(payload)
+                        .is_ok(),
+                    and(
+                        read_bounded_file(big_path, 1024).is_ok(),
+                        and(
+                            expect_collect_policy_contains(
+                                read_bounded_file(big_path, 1023),
+                                "exceeds"
+                            ),
+                            missing_is_io
+                        )
+                    )
+                )
+            _:
+                False
+
+        and(
+            and(and(w1, w2), and(and(w3, w3b), and(w4, and(and(w5, w5b), and(w6, w7))))),
+            and(
+                and(and(local_ok, strict_rejects_local_ok), and(and(w_d8, w_d9), depth_ok)),
+                and(
+                    and(w_bad_c, and(w_bad_c2, bad_c_rejected)),
+                    and(
+                        and(w_sym1, and(w_sym_t, and(sym_md_rejected, sym_src_rejected))),
+                        and(and(w_ed1, empty_dir_rejected), big_ok)
+                    )
+                )
+            )
+        )
+    )

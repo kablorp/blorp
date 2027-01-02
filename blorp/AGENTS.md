@@ -106,17 +106,21 @@ self-hosted `*.test.brp` files using `test` and `assert`
 test shell tooling: `test/test_bootstrap/test_bootstrap.sh`,
 `test/test_scripts/test_ci_status.sh`, and `test/test_scripts/test_install.sh`.
 
-- Standard library unit tests live beside their modules as sibling `*.test.brp`
-  files under [`standard_library/`](standard_library/) (compiler-assisted
-  audits remain in `test/test_standard_library/`).
+- Standard library pure unit tests live beside their modules as sibling
+  `*.test.brp` files under [`standard_library/`](standard_library/)
+  (OS-touching standard library tests live in `test/test_system/`, and
+  compiler-assisted audits remain in `test/test_standard_library/`).
 - Standalone official packages (`postgres`, `routing`, `yaml`) live under
   [`../packages/`](../packages/), each with its own `blorp.toml` and `tests/`
   directory, tested via `make -C blorp test-packages`.
-- Compiler and tooling suites live under [`test/`](test/) mirroring
-  `src/` (`test_common/...`, `test_main/`, `test_compile/`, `test_doc/`,
-  `test_format/`, `test_lsp/`, `test_test/`, `test_dep/`, `test_packages/`,
-  `test_layout/`, `test_grammar/`, `test_driver/`, `test_scripts/`,
-  `test_bootstrap/`). Non-test helpers live without a `test_` prefix
+- Compiler and tooling suites live under [`test/`](test/) organized by
+  permission tier and CI gate so [`blorp.toml`](blorp.toml) lists disjoint
+  directory roots: pure unit suites mirror `src/` (`test_common/...`,
+  `test_doc/`, `test_driver/`, `test_format/`, `test_grammar/`, `test_lsp/`,
+  `test_standard_library/`, `test_test/`), file-touching component suites live
+  in `test_files/`, `test_layout/`, `test_packages/`, and `test_scripts/`,
+  command-running component suites live in `test_commands/`, `test_dep/`, and
+  `test_main/`, and non-test helpers live without a `test_` prefix
   (`test/driver/`, `test/support/`).
 - [`test/test_layout/`](test/test_layout/) enforces layer import boundaries
   under `src/` and rejects unowned non-test `.brp` files.
@@ -125,24 +129,26 @@ test shell tooling: `test/test_bootstrap/test_bootstrap.sh`,
   [`blorp.toml`](blorp.toml) (paths relative to `blorp/`), which enforces its
   `restrict_to` permission ceiling. `TARGET_COMPONENT_SOURCES`,
   `TARGET_E2E_SUITES`, and `TARGET_TSAN_SOURCES` take `blorp/`-relative paths
-  (or `test/test_compile/` suite names).
+  (or `test/test_compile/{platform,language}/` suite names).
 - `make -C blorp test` runs `blorp/build/blorp-test` (memory diagnostics on)
   across `format-check`, component targets, standalone official packages
   (`test-packages`), and the two e2e groups (`e2e-platform` and
   `e2e-language`), sharded across `TEST_SHARDS` drivers (default 4;
-  `TEST_SHARDS=1` runs one). Language/feature e2e suites live in
-  `test/test_compile/` (fixtures in `test/test_compile/fixtures/`);
-  `e2e-platform` also includes runtime, CLI, and script suites under
-  `test/test_common/test_codegen/test_runtime/`, `test/test_main/`, and
-  `test/test_scripts/`. E2e suites use `test/driver/e2e.brp` and keep program
-  names unique per run for the shared binary cache.
+  `TEST_SHARDS=1` runs one). Compiler e2e suites live in
+  `test/test_compile/platform/` and `test/test_compile/language/` (fixtures in
+  `test/test_compile/fixtures/`); `e2e-platform` also includes runtime, CLI,
+  and script suites under `test/test_e2e/` (`runtime/`, `main/`, `scripts/`),
+  and ThreadSanitizer probes live in `test/test_tsan/`. E2e suites use
+  `test/driver/e2e.brp` and keep program names unique per run for the shared
+  binary cache.
 - Rejections assert exact message, help, and span. Use aligned multiline
   strings for embedded programs, keeping quoted escapes where exact bytes
   matter (such as CRLF or malformed indentation). Keep test artifacts under
   ignored `build/`.
 
 **The direct C exception.** Unit tests of runtime helpers under
-`test/test_common/test_codegen/test_runtime/` may be C compiled and run by a
+`test/test_e2e/runtime/` and `test/test_tsan/` (with probes in
+`test/test_common/test_codegen/test_runtime/`) may be C compiled and run by a
 `.test.brp` suite, including `String` and generated concrete aggregate helpers.
 They must include the pure production runtime/emission fragments with
 test-local allocator or syscall wrappers (to observe allocations without
