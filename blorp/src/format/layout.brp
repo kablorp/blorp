@@ -113,6 +113,7 @@ import:
         is_pipe_string,
         is_raw_block,
         joined,
+        kept_pairs,
         kept_parentheses,
         wraps_whole,
         lambda_header_text,
@@ -133,6 +134,7 @@ import:
         variant_text,
         written_gateway_text
     ./printer:
+        end_marker_lines,
         BODY_BLANK_LINES,
         FormatFault(PipeStringAfterCode),
         UnbreakableConstruct(PatternConstruct, TypeConstruct, HeaderConstruct),
@@ -292,8 +294,8 @@ pure func ends_line(source: SourceView, value: ValueExpression, placement: Place
 
     while answer.is_none():
         if or(
-            current
-                .kept_parentheses(current_placement)
+            source
+                .kept_pairs(current, current_placement)
                 .is_empty()
                 .not(),
             current.applications
@@ -352,8 +354,8 @@ pure func starts_with_pipe(
 
     while answer.is_none():
         if (
-            current
-                .kept_parentheses(current_placement)
+            source
+                .kept_pairs(current, current_placement)
                 .is_empty()
                 .not()
         ):
@@ -821,7 +823,7 @@ private pure func emit_broken(
     indent: Int,
     reserve: Int
 ) -> Printer:
-    pairs = value.kept_parentheses(placement)
+    pairs = printer.source.kept_pairs(value, placement)
 
     whole = pairs.filter(pure func(pair: Span) -> Bool:
         pair.wraps_whole(value)
@@ -1269,6 +1271,9 @@ private pure func emit_flat_pieces(
             0
         )
 
+    -- A marker-line literal ends its line, so the closing pair or operation
+    -- after it starts the next one, after any comment written before it.
+    var ends_marker_line = printer.source.is_pipe_string(value.base_span)
     var position = 0
 
     for application in value.applications:
@@ -1279,14 +1284,34 @@ private pure func emit_flat_pieces(
 
         closing = closing_count(pairs, open, application.application_end())
 
+        if ends_marker_line:
+            deeper: Int = if closing > 0:
+                0
+            else:
+                1
+
+            written_parts = written_parts.after_marker_line(value.base_span, indent + deeper)
+
         written_parts = written_parts
             .text(")".repeated(closing))
             .emit_application(application, indent, last_reserve)
 
         open = open - closing
         position = position + 1
+        ends_marker_line = False
+
+    if ends_marker_line.and(open > 0):
+        written_parts = written_parts.after_marker_line(value.base_span, indent)
 
     written_parts.text(")".repeated(open))
+
+
+private pure func after_marker_line(printer: Printer, literal: Span, indent: Int) -> Printer:
+    next = printer.source.next_code_start(literal.end)
+
+    printer
+        .flush(next)
+        .newline_without_blank(indent)
 
 
 -- A method chain: hugging the last call's final literal or block lambda when
@@ -1664,7 +1689,8 @@ private pure func emit_word_block(
             printer.source
                 .written(span)
                 .split_lines(),
-            indent + 1
+            indent + 1,
+            indent
         )
 
 
@@ -1685,12 +1711,18 @@ private pure func emit_pipe_string(printer: Printer, span: Span, indent: Int) ->
         -- A pipe String after other code on its line would not lex as one.
         printer.faulted(PipeStringAfterCode(span.start))
 
-    first_line.emit_marker_lines(lines, indent)
+    first_line.emit_marker_lines(lines, indent, indent)
 
 
 -- The lines of a block after its first, each at `indent` with everything
--- after its own indentation kept.
-private pure func emit_marker_lines(printer: Printer, lines: List[String], indent: Int) -> Printer:
+-- after its own indentation kept. The last belongs to the literal, whose own
+-- indentation is `resume`.
+private pure func emit_marker_lines(
+    printer: Printer,
+    lines: List[String],
+    indent: Int,
+    resume: Int
+) -> Printer:
     var written_lines = printer
 
     for line in lines.drop(1):
@@ -1698,7 +1730,7 @@ private pure func emit_marker_lines(printer: Printer, lines: List[String], inden
             .newline(indent)
             .text(line.without_indentation())
 
-    written_lines
+    written_lines.end_marker_lines(resume)
 
 
 private pure func without_indentation(line: String) -> String:
@@ -1860,10 +1892,47 @@ private pure func emit_value_before(
     else:
         written_value = printer.emit_value(value, placement, HeaderLine, indent, reserve)
 
-        if printer.source.ends_line(value, placement):
+        if printer.source.ends_header_line(value, placement):
             written_value.newline_without_blank(indent)
         else:
             written_value
+
+
+-- Whether what ends a header or an assert starts a line of its own after
+-- `value`: its last line ends a block, or is a method call below a marker-line
+-- literal, after which the parser takes nothing on the line.
+private pure func ends_header_line(
+    source: SourceView,
+    value: ValueExpression,
+    placement: Placement
+) -> Bool:
+    if source.ends_line(value, placement):
+        True
+    else if (
+        source
+            .kept_pairs(value, placement)
+            .is_empty()
+            .not()
+    ):
+        False
+    else if (
+        value.applications
+            .is_empty()
+            .not()
+    ):
+        source.is_pipe_string(value.base_span)
+    else:
+        match value.base:
+            ComparisonExpression(_, _, _, right) | ArithmeticExpression(_, _, _, right):
+                match placement:
+                    WholeValue: False
+                    PartValue: source.ends_header_line(right, PartValue)
+            RangeExpression(_, right):
+                source.ends_header_line(right, PartValue)
+            NegationExpression(_, operand):
+                source.ends_header_line(operand, PartValue)
+            _:
+                False
 
 
 -- A block header's value and the `:` that ends the header.
@@ -1890,14 +1959,14 @@ private pure func emit_loop_header(
         None:
             printer.emit_header_value(value, placement, indent)
         Some(clause):
-            -- After a value that ends a block, the clause starts a line of its
-            -- own (see emit_value_before), where a separating space would be
-            -- indentation the parser refuses.
+            -- Where the clause starts a line of its own (see
+            -- emit_value_before), a separating space would be indentation the
+            -- parser refuses.
             starts_line = and(
                 value
                     .breaks_outside_brackets(placement)
                     .not(),
-                printer.source.ends_line(value, placement)
+                printer.source.ends_header_line(value, placement)
             )
 
             separator = if starts_line:
