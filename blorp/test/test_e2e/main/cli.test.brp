@@ -17,7 +17,7 @@ import:
     ../../../src/lsp/server: EXIT_ABANDONED
     ../../../src/run/run_command: RUN_HELP
     ../../../src/test/test_command: TEST_HELP
-    ../../driver/e2e: E2eContext, check_in_context
+    ../../driver/e2e: E2eContext, check_in_context, current_directory_text
     ../../driver/file_access: read_file, write_file, kind_of, make_directories
     ../../driver/harness:
         CCompiler,
@@ -4963,6 +4963,262 @@ private func an_empty_compile_input_is_a_usage_error(context: E2eContext) -> Res
     expect_output(output, "", "blorp: error: a path cannot be empty\nhelp: write a nonempty path\n")
 
 
+private func run_in_dir(
+    compiler: String,
+    dir: Path,
+    args: List[String],
+    label: String,
+    status: Int
+) -> Result[Captured, String]:
+    invocation ?= isolated(compiler, args)
+    run_expecting(label, { invocation | directory = Some(dir) }, COMPILATION_TIMEOUT_MS, status)
+
+
+private func expect_absent(path: String) -> Result[Void, String]:
+    found ?= kind_of(path)
+
+    match found:
+        None: Ok(void)
+        Some(_): Err("${path} should not exist after a rejected compile")
+
+
+private func manifest_restrict_to_and_allow_cli_e2e(context: E2eContext) -> Result[Void, String]:
+    root = "${context.work_directory}/cli_restrict_to"
+    _ ?= make_directories("${root}/src")
+    _ ?= make_directories("${root}/tests_bad")
+    _ ?= make_directories("${root}/tests_ok")
+
+    _ ?= written(
+        "${root}/blorp.toml",
+        |[programs.ok_print]
+        |main = "src/ok_print.brp"
+        |restrict_to = ["Console(console/output.print)"]
+        |
+        |[programs.ok_guarded]
+        |main = "src/ok_guarded.brp"
+        |restrict_to = ["Console(console/output.print)", "FileRead(files/read.read_text)"]
+        |
+        |[programs.bad_coarse]
+        |main = "src/bad_coarse.brp"
+        |restrict_to = ["Console(console/output.print)"]
+        |
+        |[programs.bad_sibling]
+        |main = "src/bad_sibling.brp"
+        |restrict_to = ["Console(console/output.print)"]
+        |
+        |[tests.unit]
+        |paths = ["tests_bad"]
+        |restrict_to = []
+        |
+        |[tests.printing]
+        |paths = ["tests_ok"]
+        |restrict_to = ["Console(console/output.print)"]
+        |
+    )
+
+    _ ?= written("${root}/allowed.txt", "permitted")
+    _ ?= written("${root}/secret.txt", "hidden")
+
+    _ ?= written(
+        "${root}/src/ok_print.brp",
+        |import:
+        |    console/output: print
+        |func main() -> Int:
+        |    allow Console(console/output.print):
+        |        print("allowed")
+        |    0
+        |
+    )
+
+    _ ?= written(
+        "${root}/src/ok_guarded.brp",
+        |import:
+        |    console/output: print
+        |    files/read: ReadError(PermissionDenied), read_text
+        |    path: Path, to_path
+        |pure func only_allowed_txt(p: Path) -> Bool:
+        |    p.to_string() == "allowed.txt"
+        |func main() -> Int:
+        |    allow Console(console/output.print), FileRead(files/read.read_text if only_allowed_txt):
+        |        a = match "allowed.txt".to_path():
+        |            Ok(p):
+        |                match read_text(p):
+        |                    Ok(text): text
+        |                    Err(_): "err"
+        |            Err(_):
+        |                "bad"
+        |        b = match "secret.txt".to_path():
+        |            Ok(p):
+        |                match read_text(p):
+        |                    Ok(text): text
+        |                    Err(PermissionDenied): "denied"
+        |                    Err(_): "other"
+        |            Err(_):
+        |                "bad"
+        |        print(a + "|" + b)
+        |    0
+        |
+    )
+
+    _ ?= written(
+        "${root}/src/bad_coarse.brp",
+        |import:
+        |    console/output: print
+        |func main() -> Int:
+        |    allow Console:
+        |        print("too wide")
+        |    0
+        |
+    )
+
+    _ ?= written(
+        "${root}/src/bad_sibling.brp",
+        |import:
+        |    console/output: print_error
+        |func main() -> Int:
+        |    allow Console(console/output.print_error):
+        |        print_error("wrong gw")
+        |    0
+        |
+    )
+
+    _ ?= written(
+        "${root}/tests_bad/exceeds.test.brp",
+        |import:
+        |    console/output: print
+        |test "console denied under empty restrict_to":
+        |    allow Console:
+        |        print("nope")
+        |    assert True
+        |
+    )
+
+    _ ?= written(
+        "${root}/tests_ok/allowed.test.brp",
+        |import:
+        |    console/output: print
+        |test "exact console print allowed":
+        |    allow Console(console/output.print):
+        |        print("ok")
+        |    assert True
+        |
+    )
+
+    cwd ?= current_directory_text()
+    abs_library = "${cwd}/${LIBRARY_ROOT}"
+
+    root_dir ?= root
+        .to_path()
+        .map_err(pure func(err) -> String:
+            "invalid root ${root}: ${err}"
+        )
+
+    -- 1. `blorp run --library-root ... --program ok_print` succeeds under exact gateway `restrict_to`.
+    ok_run ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        ["run", "--library-root", abs_library, "--program", "ok_print"],
+        "cli_restrict_to_ok_run",
+        0
+    )
+
+    _ ?= expect_output(ok_run, "allowed\n", "")
+
+    -- 2. `blorp run --library-root ... --program ok_guarded` enforces guarded `allow ... if ...` under `restrict_to`.
+    ok_guarded ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        ["run", "--library-root", abs_library, "--program", "ok_guarded"],
+        "cli_restrict_to_ok_guarded",
+        0
+    )
+
+    _ ?= expect_output(ok_guarded, "permitted|denied\n", "")
+
+    expected_bad_coarse =
+        |src/bad_coarse.brp:4:5: error: `allow` requests permission `Console`, which exceeds `restrict_to` for `bad_coarse` in blorp.toml
+        |help: add `Console` to `restrict_to` for `bad_coarse` in blorp.toml, or remove it from `allow`
+        |blorp.toml:9:1: note: `bad_coarse` is restricted to [Console(console/output.print)]
+        |
+
+    -- 3. `blorp run --library-root ... --program bad_coarse` rejects whole-domain `allow Console:`.
+    bad_run ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        ["run", "--library-root", abs_library, "--program", "bad_coarse"],
+        "cli_restrict_to_bad_run",
+        EXIT_REJECTED
+    )
+
+    _ ?= expect_output(bad_run, "", expected_bad_coarse)
+
+    -- 4. `blorp compile --program bad_coarse` rejects whole-domain `allow Console:` and publishes no C file.
+    bad_coarse ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        ["compile", "--program", "bad_coarse", "--library-root", abs_library, "-o", "bad_coarse.c"],
+        "cli_restrict_to_bad_coarse",
+        EXIT_REJECTED
+    )
+
+    _ ?= expect_output(bad_coarse, "", expected_bad_coarse)
+    _ ?= expect_absent("${root}/bad_coarse.c")
+
+    -- 5. `blorp compile --program bad_sibling` rejects sibling gateway `allow Console(console/output.print_error):`.
+    bad_sibling ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        [
+            "compile",
+            "--program",
+            "bad_sibling",
+            "--library-root",
+            abs_library,
+            "-o",
+            "bad_sibling.c"
+        ],
+        "cli_restrict_to_bad_sibling",
+        EXIT_REJECTED
+    )
+
+    expected_bad_sibling =
+        |src/bad_sibling.brp:4:5: error: `allow` requests permission `Console(console/output.print_error)`, which exceeds `restrict_to` for `bad_sibling` in blorp.toml
+        |help: add `Console(console/output.print_error)` to `restrict_to` for `bad_sibling` in blorp.toml, or remove it from `allow`
+        |blorp.toml:13:1: note: `bad_sibling` is restricted to [Console(console/output.print)]
+        |
+
+    _ ?= expect_output(bad_sibling, "", expected_bad_sibling)
+    _ ?= expect_absent("${root}/bad_sibling.c")
+
+    -- 6. `blorp test --target unit` rejects `allow Console:` under `restrict_to = []`.
+    bad_test ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        ["test", "--target", "unit", "--no-cache", "--library-root", abs_library],
+        "cli_restrict_to_bad_test",
+        EXIT_REJECTED
+    )
+
+    expected_bad_test =
+        |tests_bad/exceeds.test.brp:4:5: error: `allow` requests permission `Console`, which exceeds `restrict_to` for `unit` in blorp.toml
+        |help: add `Console` to `restrict_to` for `unit` in blorp.toml, or remove it from `allow`
+        |blorp.toml:17:1: note: `unit` is restricted to no permissions ([])
+        |
+
+    _ ?= expect_output(bad_test, NOT_COMPILED, expected_bad_test)
+
+    -- 7. `blorp test --target printing` succeeds under exact gateway `restrict_to`.
+    ok_test ?= run_in_dir(
+        context.compiler,
+        root_dir,
+        ["test", "--target", "printing", "--no-cache", "--library-root", abs_library],
+        "cli_restrict_to_ok_test",
+        0
+    )
+
+    expect_output(ok_test, "ok\ntotal: 1 passed\n", "")
+
+
 test "compile writes the C named by -o":
     assert check_in_context(compile_writes_the_c_named_by_o)
 
@@ -5469,3 +5725,7 @@ test "compile refuses an empty input":
 
 test "compile succeeds on scripts/embed_library.brp with the compiler under test":
     assert check_in_context(compile_embed_library_succeeds)
+
+
+test "compile --program, run --program, and test --target enforce blorp.toml restrict_to against allow":
+    assert check_in_context(manifest_restrict_to_and_allow_cli_e2e)

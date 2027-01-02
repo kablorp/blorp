@@ -962,3 +962,165 @@ test "local workspace packages are bounded by target restrict_to without a per-d
             and(and(allowed_ok, allowed_capped_ok), and(blocked_by_target, sneaky_rejected))
         )
     )
+
+
+test "restrict_to rejects allow in uncalled functions, constant lambdas, concurrent tasks, and mocked helpers":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        manifest_text =
+            |[programs.uncalled_fn]
+            |main = "src/uncalled_fn.brp"
+            |restrict_to = []
+            |
+            |[programs.const_lambda]
+            |main = "src/const_lambda.brp"
+            |restrict_to = []
+            |
+            |[programs.concurrent_task]
+            |main = "src/concurrent_task.brp"
+            |restrict_to = []
+            |
+            |[tests.unit]
+            |paths = ["tests"]
+            |restrict_to = []
+            |
+
+        uncalled_fn_src =
+            |import:
+            |    console/output: print
+            |func dead_helper() -> Void:
+            |    allow Console:
+            |        print("nope")
+            |func main() -> Int:
+            |    0
+            |
+
+        const_lambda_src =
+            |import:
+            |    console/output: print
+            |HIDDEN: () -> Void = func() -> Void:
+            |    allow Console:
+            |        print("nope")
+            |func main() -> Int:
+            |    0
+            |
+
+        -- Two impure tasks force `CallTarget.StartFibers` and place `allow` in the `more` task list.
+        concurrent_task_src =
+            |import:
+            |    console/output: print
+            |func noop() -> Void:
+            |    void
+            |func main() -> Int:
+            |    concurrent:
+            |        noop()
+            |        allow Console:
+            |            print("nope")
+            |    0
+            |
+
+        mocked_callee_src =
+            |import:
+            |    console/output: print
+            |func say() -> Void:
+            |    allow Console:
+            |        print("hi")
+            |test "mock on callee does not bypass restrict_to on allow":
+            |    mock print = pure func(_: String) -> Void: void:
+            |        say()
+            |    assert True
+            |
+
+        mocked_lexical_src =
+            |import:
+            |    console/output: print
+            |test "allow lexically inside mock does not bypass restrict_to":
+            |    mock print = pure func(_: String) -> Void: void:
+            |        allow Console:
+            |            print("hi")
+            |    assert True
+            |
+
+        written = and(
+            and(
+                write_fixture(dir, "src/uncalled_fn.brp", uncalled_fn_src),
+                write_fixture(dir, "src/const_lambda.brp", const_lambda_src)
+            ),
+            and(
+                write_fixture(dir, "src/concurrent_task.brp", concurrent_task_src),
+                and(
+                    write_fixture(dir, "tests/mocked_callee.test.brp", mocked_callee_src),
+                    and(
+                        write_fixture(dir, "tests/mocked_lexical.test.brp", mocked_lexical_src),
+                        write_fixture(dir, "blorp.toml", manifest_text)
+                    )
+                )
+            )
+        )
+
+        check_exceeds = pure func(
+            outcome: Result[String, String],
+            site: String,
+            target: String,
+            manifest_line: Int
+        ) -> Bool:
+            match outcome:
+                Ok(_):
+                    False
+                Err(msg):
+                    and(
+                        msg.contains(
+                            "${site}: error: `allow` requests permission `Console`, which exceeds `restrict_to` for `${target}` in blorp.toml"
+                        ),
+                        and(
+                            msg.contains(
+                                "help: add `Console` to `restrict_to` for `${target}` in blorp.toml, or remove it from `allow`"
+                            ),
+                            msg.contains(
+                                "blorp.toml:${manifest_line}:1: note: `${target}` is restricted to no permissions ([])"
+                            )
+                        )
+                    )
+
+        uncalled_rejected = check_exceeds(
+            compile_manifest_program(dir, "uncalled_fn"),
+            "src/uncalled_fn.brp:4:5",
+            "uncalled_fn",
+            1
+        )
+
+        const_lambda_rejected = check_exceeds(
+            compile_manifest_program(dir, "const_lambda"),
+            "src/const_lambda.brp:4:5",
+            "const_lambda",
+            5
+        )
+
+        concurrent_rejected = check_exceeds(
+            compile_manifest_program(dir, "concurrent_task"),
+            "src/concurrent_task.brp:8:9",
+            "concurrent_task",
+            9
+        )
+
+        mocked_callee_rejected = check_exceeds(
+            compile_manifest_test_file(dir, "unit", "tests/mocked_callee.test.brp"),
+            "tests/mocked_callee.test.brp:4:5",
+            "unit",
+            13
+        )
+
+        mocked_lexical_rejected = check_exceeds(
+            compile_manifest_test_file(dir, "unit", "tests/mocked_lexical.test.brp"),
+            "tests/mocked_lexical.test.brp:5:9",
+            "unit",
+            13
+        )
+
+        and(
+            written,
+            and(
+                and(uncalled_rejected, const_lambda_rejected),
+                and(concurrent_rejected, and(mocked_callee_rejected, mocked_lexical_rejected))
+            )
+        )
+    )

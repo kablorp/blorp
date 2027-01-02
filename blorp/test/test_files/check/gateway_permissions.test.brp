@@ -255,6 +255,21 @@ private func check_manifest_with_packages(dir: Path, name: String) -> Result[Voi
                 Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
 
 
+private func compile_manifest_with_packages(dir: Path, name: String) -> Result[Void, String]:
+    match load_manifest_program_at_with_cache(
+        "${dir}/blorp.toml",
+        name,
+        LibraryDirectory("${dir}/stdlib"),
+        test_cache_root(dir)
+    ):
+        Err(failure):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Ok(loaded):
+            match generate_c(loaded.program):
+                Ok(_): Ok(void)
+                Err(errors): Err(loaded.sources.render_diagnostics(errors))
+
+
 private func check_manifest_test_with_packages(
     dir: Path,
     target_name: String,
@@ -1459,3 +1474,173 @@ test "NotPermissionGateway traverses service resource lambdas and on interval de
     )
 
     assert and(clock_rejected, network_rejected)
+
+
+test "guarded allow Domain(gateway if pred) respects manifest restrict_to":
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        w_pkg = and(write_stdlib_overlay(dir), write_fixture(dir, "stdlib/netgw.brp", NETGW_SOURCE))
+
+        guarded_stmt_src =
+            |import:
+            |    netgw as gw
+            |pure func only_example(host: String) -> Bool:
+            |    host == "example.com"
+            |func main() -> Void:
+            |    allow Network(netgw.connect if only_example):
+            |        ignored = gw.connect("example.com")
+            |        void
+            |    allow Network(netgw.connect if pure func(host: String) -> Bool: host == "example.com"):
+            |        ignored2 = gw.connect("example.com")
+            |        void
+            |
+
+        -- Tail-position guarded `allow` lowers to `FrameScope(GuardBindings)`.
+        guarded_tail_src =
+            |import:
+            |    netgw as gw
+            |func run() -> Result[Int, gw.GwError]:
+            |    allow Network(netgw.connect if pure func(host: String) -> Bool: host == "example.com"):
+            |        gw.connect("example.com")
+            |func main() -> Void:
+            |    ignored = run()
+            |    void
+            |
+
+        partial_excess_src =
+            |import:
+            |    netgw as gw
+            |pure func only_example(host: String) -> Bool:
+            |    host == "example.com"
+            |pure func only_8080(port: Int) -> Bool:
+            |    port == 8080
+            |func main() -> Void:
+            |    allow Network(netgw.connect if only_example, netgw.listen if only_8080):
+            |        ignored = gw.connect("example.com")
+            |        ignored2 = gw.listen(8080)
+            |        void
+            |
+
+        sibling_call_src =
+            |import:
+            |    netgw as gw
+            |pure func only_example(host: String) -> Bool:
+            |    host == "example.com"
+            |func main() -> Void:
+            |    allow Network(netgw.connect if only_example):
+            |        ignored = gw.listen(8080)
+            |        void
+            |
+
+        manifest =
+            |[programs.exact_gw]
+            |main = "src/guarded_stmt.brp"
+            |restrict_to = ["Network(netgw.connect)"]
+            |
+            |[programs.whole_domain]
+            |main = "src/guarded_stmt.brp"
+            |restrict_to = ["Network"]
+            |
+            |[programs.wrong_gw]
+            |main = "src/guarded_stmt.brp"
+            |restrict_to = ["Network(netgw.listen)"]
+            |
+            |[programs.exact_gw_tail]
+            |main = "src/guarded_tail.brp"
+            |restrict_to = ["Network(netgw.connect)"]
+            |
+            |[programs.empty_cap_tail]
+            |main = "src/guarded_tail.brp"
+            |restrict_to = []
+            |
+            |[programs.partial_excess]
+            |main = "src/partial_excess.brp"
+            |restrict_to = ["Network(netgw.connect)"]
+            |
+            |[programs.sibling_call]
+            |main = "src/sibling_call.brp"
+            |restrict_to = ["Network(netgw.connect)"]
+            |
+
+        written = and(
+            and(
+                and(w_pkg, write_fixture(dir, "src/guarded_stmt.brp", guarded_stmt_src)),
+                write_fixture(dir, "src/guarded_tail.brp", guarded_tail_src)
+            ),
+            and(
+                and(
+                    write_fixture(dir, "src/partial_excess.brp", partial_excess_src),
+                    write_fixture(dir, "src/sibling_call.brp", sibling_call_src)
+                ),
+                write_fixture(dir, "blorp.toml", manifest)
+            )
+        )
+
+        -- Full C codegen (`generate_c` + `verify_restrict_to_policy`) for accepted cases.
+        exact_ok = assert_accepted(compile_manifest_with_packages(dir, "exact_gw"), "exact_gw")
+
+        exact_tail_ok = assert_accepted(
+            compile_manifest_with_packages(dir, "exact_gw_tail"),
+            "exact_gw_tail"
+        )
+
+        whole_ok = assert_accepted(
+            compile_manifest_with_packages(dir, "whole_domain"),
+            "whole_domain"
+        )
+
+        wrong_gw_rejected = assert_rejected_with(
+            compile_manifest_with_packages(dir, "wrong_gw"),
+            "wrong_gw",
+            [
+                "src/guarded_stmt.brp:6:5: error: `allow` requests permission `Network(netgw.connect)`, which exceeds `restrict_to` for `wrong_gw` in blorp.toml",
+                "help: add `Network(netgw.connect)` to `restrict_to` for `wrong_gw` in blorp.toml, or remove it from `allow`",
+                "blorp.toml:9:1: note: `wrong_gw` is restricted to [Network(netgw.listen)]"
+            ]
+        )
+
+        empty_cap_tail_rejected = assert_rejected_with(
+            compile_manifest_with_packages(dir, "empty_cap_tail"),
+            "empty_cap_tail",
+            [
+                "src/guarded_tail.brp:4:5: error: `allow` requests permission `Network(netgw.connect)`, which exceeds `restrict_to` for `empty_cap_tail` in blorp.toml",
+                "help: add `Network(netgw.connect)` to `restrict_to` for `empty_cap_tail` in blorp.toml, or remove it from `allow`",
+                "blorp.toml:17:1: note: `empty_cap_tail` is restricted to no permissions ([])"
+            ]
+        )
+
+        partial_excess_rejected = match compile_manifest_with_packages(dir, "partial_excess"):
+            Ok(_):
+                False
+            Err(rendered):
+                and(
+                    assert_contains_all(rendered, [
+                        "src/partial_excess.brp:8:5: error: `allow` requests permission `Network(netgw.listen)`, which exceeds `restrict_to` for `partial_excess` in blorp.toml",
+                        "help: add `Network(netgw.listen)` to `restrict_to` for `partial_excess` in blorp.toml, or remove it from `allow`",
+                        "blorp.toml:21:1: note: `partial_excess` is restricted to [Network(netgw.connect)]"
+                    ]),
+                    rendered
+                        .contains("requests permission `Network(netgw.connect)")
+                        .not()
+                )
+
+        sibling_rejected = assert_rejected_with(
+            compile_manifest_with_packages(dir, "sibling_call"),
+            "sibling_call",
+            [
+                "src/sibling_call.brp:7:22: error: `listen` requires permission `Network(netgw.listen)`, which is not allowed here",
+                "help: list `netgw.listen` in the enclosing `allow Network(...)`, or move this call outside it",
+                "src/sibling_call.brp:6:5: note: enclosing `allow Network(netgw.connect)` starts here"
+            ]
+        )
+
+        and(
+            written,
+            and(
+                and(and(exact_ok, exact_tail_ok), whole_ok),
+                and(
+                    and(wrong_gw_rejected, empty_cap_tail_rejected),
+                    and(partial_excess_rejected, sibling_rejected)
+                )
+            )
+        )
+    )
