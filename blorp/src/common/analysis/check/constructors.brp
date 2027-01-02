@@ -124,11 +124,9 @@ import:
         UnionOccurrence,
         visible_variants
     ./name_uses:
-        NameUse,
-        Referent(VariantReferent),
+        Referent(TypeReferent, VariantReferent),
         WrittenUses(NoUses, OneUse, QualifiedUses),
-        name_use,
-        union_use
+        name_use
     ./resource_types: declared_lent, refuse
 
 
@@ -733,7 +731,7 @@ pure func plan_union_variant(
         .variant_owner()
         .plan_qualified_variant(
             variant,
-            written.union_name.union_use(variant),
+            written.union_name.union_qualifier(variant),
             written.variant,
             arguments,
             called,
@@ -1334,7 +1332,7 @@ private pure func pending_qualified_variant(
 pure func plan_qualified_variant(
     owner: UnionId,
     variant: VariantId,
-    qualifier: NameUse,
+    qualifier: VariantQualifier,
     name: WrittenName,
     arguments: List[ValueExpression],
     called: Bool,
@@ -1387,10 +1385,7 @@ pure func plan_qualified_variant(
                             name,
                             arguments,
                             called,
-                            QualifiedUses(
-                                qualifier,
-                                name.name_use(VariantReferent(declared.variant))
-                            )
+                            Some(qualifier)
                         )
                     else:
                         declared.plan_known_qualified_variant(
@@ -1402,32 +1397,21 @@ pure func plan_qualified_variant(
                         )
         None:
             if context.designated.is_designated_generic(variant):
-                declared.plan_inferred_variant_arguments(
-                    name,
-                    arguments,
-                    called,
-                    QualifiedUses(qualifier, name.name_use(VariantReferent(declared.variant)))
-                )
+                declared.plan_inferred_variant_arguments(name, arguments, called, Some(qualifier))
             else:
                 declared.plan_known_qualified_variant(qualifier, name, arguments, called, head)
 
 
 private pure func plan_known_qualified_variant(
     declared: DeclaredVariantContract,
-    qualifier: NameUse,
+    qualifier: VariantQualifier,
     name: WrittenName,
     arguments: List[ValueExpression],
     called: Bool,
     expected: Option[InferenceType]
 ) -> Result[PlannedBase, CheckError]:
     contract ?= declared.pending_qualified_variant(name, expected)
-
-    contract.plan_variant_arguments(
-        name,
-        arguments,
-        called,
-        QualifiedUses(qualifier, name.name_use(VariantReferent(declared.variant)))
-    )
+    contract.plan_variant_arguments(name, arguments, called, Some(qualifier))
 
 
 pure func plan_variant(
@@ -1481,12 +1465,7 @@ private pure func plan_inferred_bare_variant(
     contract ?= context.declared_variant_contract(owner, variant, name.span)
     declared ?= contract.or_checker_invariant(name.span, InvalidCheckedUnion(owner))
 
-    declared.plan_inferred_variant_arguments(
-        name,
-        arguments,
-        called,
-        OneUse(name.name_use(VariantReferent(variant)))
-    )
+    declared.plan_inferred_variant_arguments(name, arguments, called, None)
 
 
 -- A payload-free variant takes no call, and a payload variant takes one
@@ -1496,6 +1475,7 @@ private pure func validate_variant_arity(
     fields: List[TypeUse],
     argument_count: Int,
     called: Bool,
+    qualifier: Option[NameId],
     span: Span
 ) -> Result[Void, CheckError]:
     if (
@@ -1505,7 +1485,12 @@ private pure func validate_variant_arity(
     ):
         Err(constructor_error(span, PayloadFreeVariantCalled(variant)))
     else if fields.length() != argument_count:
-        Err(constructor_error(span, ConstructorFieldCountMismatch(variant, fields, argument_count)))
+        Err(
+            constructor_error(
+                span,
+                ConstructorFieldCountMismatch(variant, fields, argument_count, qualifier)
+            )
+        )
     else:
         Ok(void)
 
@@ -1515,17 +1500,25 @@ private pure func plan_inferred_variant_arguments(
     name: WrittenName,
     arguments: List[ValueExpression],
     called: Bool,
-    uses: WrittenUses
+    qualifier: Option[VariantQualifier]
 ) -> Result[PlannedBase, CheckError]:
     _: Void ?= validate_variant_arity(
         declared.variant,
         declared.fields,
         arguments.length(),
         called,
+        qualifier.map(pure func(prefix): prefix.name.id),
         name.span
     )
 
-    Ok(PlannedInferredVariant(declared, name, arguments, uses))
+    Ok(
+        PlannedInferredVariant(
+            declared,
+            name,
+            arguments,
+            qualifier.variant_uses(name, declared.variant)
+        )
+    )
 
 
 private pure func plan_known_variant(
@@ -1539,12 +1532,7 @@ private pure func plan_known_variant(
 ) -> Result[PlannedBase, CheckError]:
     contract ?= variant.pending_variant(name, Some(expected), slots, context)
 
-    contract.plan_variant_arguments(
-        name,
-        arguments,
-        called,
-        OneUse(name.name_use(VariantReferent(variant)))
-    )
+    contract.plan_variant_arguments(name, arguments, called, None)
 
 
 private pure func plan_variant_arguments(
@@ -1552,17 +1540,42 @@ private pure func plan_variant_arguments(
     name: WrittenName,
     arguments: List[ValueExpression],
     called: Bool,
-    uses: WrittenUses
+    qualifier: Option[VariantQualifier]
 ) -> Result[PlannedBase, CheckError]:
     _: Void ?= validate_variant_arity(
         contract.variant,
         contract.declared,
         arguments.length(),
         called,
+        qualifier.map(pure func(prefix): prefix.name.id),
         name.span
     )
 
-    Ok(PlannedVariant(contract, arguments, uses))
+    Ok(PlannedVariant(contract, arguments, qualifier.variant_uses(name, contract.variant)))
+
+
+-- The names `Variant`, `alias.Variant` or `Union.Variant` resolved.
+private pure func variant_uses(
+    qualifier: Option[VariantQualifier],
+    name: WrittenName,
+    variant: VariantId
+) -> WrittenUses:
+    variant_use = name.name_use(VariantReferent(variant))
+
+    match qualifier:
+        Some(prefix): QualifiedUses(prefix.name.name_use(prefix.referent), variant_use)
+        None: OneUse(variant_use)
+
+
+-- `alias` or `Union` before a variant, as written, and what it resolved to.
+fixed record VariantQualifier {
+    name: WrittenName,
+    referent: Referent
+}
+
+
+pure func union_qualifier(name: WrittenName, variant: VariantId) -> VariantQualifier:
+    { name = name, referent = TypeReferent(UnionHead(variant.variant_owner())) }
 
 
 private pure func validate_variant_field(
@@ -1804,10 +1817,10 @@ union CallPlacement:
 union SuspendedConstruction:
     SuspendedRecord(List[ParsedRecordField], Span)
     SuspendedVariant(VariantId, WrittenName, List[ValueExpression], Bool)
-    -- The qualifier's use (`alias` or `Union`) waits with the variant.
+    -- The qualifier (`alias` or `Union`) waits with the variant.
     SuspendedQualifiedVariant(
         DeclaredVariantContract,
-        NameUse,
+        VariantQualifier,
         WrittenName,
         List[ValueExpression],
         Bool
