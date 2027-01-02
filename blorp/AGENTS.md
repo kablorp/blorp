@@ -146,6 +146,19 @@ test shell tooling: `test/test_bootstrap/test_bootstrap.sh`,
   matter (such as CRLF or malformed indentation). Keep test artifacts under
   ignored `build/`.
 
+**Test time.** A CI job should take at most 8 minutes, and the goal is 5. Split or
+speed up a job that outgrows this; do not raise its `timeout-minutes` to fit.
+- Most component time is the C compiler, whose cost follows the size of a
+  program's C. Each directory of each target is one program, and a compiler
+  suite's program carries a copy of every phase it imports, so a new directory
+  or target can cost a minute under GCC. Add one only where the layout rules
+  above call for it.
+- An e2e program is compiled once and its C built twice, with sanitizers: under a
+  second for a small fixture, up to 15 for one that serves HTTP. Each of its runs
+  is a process with its own arguments and exit status, so add a case as a run of
+  a program that already imports the module. Give it its own program only when
+  the build must differ: permissions, library root, headers or allocation ceiling.
+
 **The direct C exception.** Unit tests of runtime helpers under
 `test/test_e2e/runtime/` and `test/test_tsan/` (with probes in
 `test/test_common/test_codegen/test_runtime/`) may be C compiled and run by a
