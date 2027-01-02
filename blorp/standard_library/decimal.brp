@@ -1,0 +1,713 @@
+---
+Fixed-point decimal numbers with six decimal places, for money and other
+amounts that must be exact: `0.1 + 0.2` is `0.3`.
+
+A `Decimal` is a sixteen-byte value from -9223372036854775807.999999 to
+9223372036854775807.999999 in steps of 0.000001. Nothing wraps. A result
+outside that range is the overflowed value, every later operation on it gives
+the overflowed value again, and `is_overflowed` asks for it. Dividing by zero
+gives `ZERO`, as `Int` division does.
+
+`+`, `-`, unary `-` and `times` are exact. Multiplying and dividing two
+decimals must round, so they are functions that take a `Rounding`, and there
+is no `*` or `/`.
+
+The overflowed value orders above every number. So `total > limit` is true for
+an overflowed total, but `balance >= price` is also true for an overflowed
+balance, even one that overflowed downwards, and `min(total, cap)` gives `cap`:
+a check of a lower limit must ask `is_overflowed` first.
+
+Not here: conversion to or from `Float`, another number of places, and
+formatting such as thousands separators or currency signs.
+
+Import it as `decimal: Decimal, ZERO, parse_decimal`, with the functions and
+`Rounding(HalfEven, HalfUp, TowardZero)` that the program uses.
+---
+import:
+    _base:
+        Float,
+        Int,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        MathError(Overflow),
+        Addable,
+        Subtractable,
+        Negatable,
+        Orderable,
+        Stringable,
+        Bitwise
+    float64: Float methods
+    int64: Int methods, INT_MIN, abs, add_checked, multiply_checked, subtract_checked, to_float
+    list: List methods
+    order: max, min
+    string: String methods
+
+
+---
+How an operation that must drop digits chooses the last digit it keeps.
+---
+fixed union Rounding:
+    -- To the nearer value, and from halfway to the one whose last digit is even.
+    HalfEven
+    -- To the nearer value, and from halfway away from zero: -2.5 becomes -3.
+    HalfUp
+    -- Toward zero: the extra digits are cut off.
+    TowardZero
+
+
+---
+An exact number with six decimal places. Read one from text with
+`parse_decimal`, or make one from an `Int` with `to_decimal`.
+
+A `Decimal` may instead hold the overflowed value: what an operation gives when
+its result is out of range. It equals itself, orders above every number,
+whichever way its result left the range, and prints as `overflow`.
+---
+fixed union Decimal:
+    private Underlying(Parts)
+
+
+-- The value is `whole + millionths / SCALE` with `millionths` from 0 to 999,999,
+-- the floor convention: -0.25 is a whole part of -1 and 750,000 millionths, so
+-- whole parts and then millionths order as the values do. `OVERFLOW_MARK` in
+-- `millionths` marks the overflowed value. Only `held` reads these fields.
+private fixed record Parts {
+    whole: Int,
+    millionths: Int
+}
+
+
+-- What `held` finds: a number's whole part and millionths, or none.
+private fixed union View:
+    Held(Int, Int)
+    Lost
+
+
+-- An absolute value: both parts are at least 0.
+private fixed record Magnitude {
+    whole: Int,
+    millionths: Int
+}
+
+
+private fixed record Signed {
+    negative: Bool,
+    magnitude: Magnitude
+}
+
+
+private PLACES: Int = 6
+-- Millionths in one: 10 ^ PLACES.
+private SCALE: Int = 1_000_000
+-- PLACES zeros, to fill a fraction out to a fixed length.
+private ZERO_PLACES: String = "000000"
+-- In `Parts.millionths`, which is otherwise never negative.
+private OVERFLOW_MARK: Int = -1
+private OVERFLOW: Decimal = Underlying({ whole = 0, millionths = OVERFLOW_MARK })
+private NO_MAGNITUDE: Magnitude = { whole = 0, millionths = 0 }
+private ASCII_ZERO: Int = 48
+private ASCII_NINE: Int = 57
+
+
+---
+The number 0.
+---
+ZERO: Decimal = Underlying({ whole = 0, millionths = 0 })
+
+
+private pure func held(value: Decimal) -> View:
+    match value:
+        Underlying(parts):
+            if parts.millionths == OVERFLOW_MARK:
+                Lost
+            else:
+                Held(parts.whole, parts.millionths)
+
+
+-- The only builder of a number; `millionths` is already 0 to 999,999. A whole
+-- part of -2^63 with nothing above it is refused, so that the range is the same
+-- on both sides of zero and every magnitude fits an Int.
+private pure func finite(whole: Int, millionths: Int) -> Decimal:
+    if (whole == INT_MIN).and(millionths == 0):
+        OVERFLOW
+    else:
+        Underlying({ whole = whole, millionths = millionths })
+
+
+private pure func split_sign(whole: Int, millionths: Int) -> Signed:
+    if whole >= 0:
+        { negative = False, magnitude = { whole = whole, millionths = millionths } }
+    else if millionths == 0:
+        { negative = True, magnitude = { whole = -whole, millionths = 0 } }
+    else:
+        -- `bit_not(whole)` is `-whole - 1`.
+        {
+            negative = True,
+            magnitude = { whole = whole.bit_not(), millionths = SCALE - millionths }
+        }
+
+
+-- The inverse of `split_sign`.
+private pure func with_sign(negative: Bool, magnitude: Magnitude) -> Decimal:
+    if negative.not():
+        finite(magnitude.whole, magnitude.millionths)
+    else if magnitude.millionths == 0:
+        finite(-magnitude.whole, 0)
+    else:
+        finite(magnitude.whole.bit_not(), SCALE - magnitude.millionths)
+
+
+-- The number of magnitude `whole + millionths / SCALE`, where `millionths` may
+-- be SCALE or more. An `Err` for `whole` is a whole part that already
+-- overflowed.
+private pure func carried(
+    negative: Bool,
+    whole: Result[Int, MathError],
+    millionths: Int
+) -> Decimal:
+    match plus_checked(whole, Ok(millionths / SCALE)):
+        Ok(units): with_sign(negative, { whole = units, millionths = millionths % SCALE })
+        Err(_): OVERFLOW
+
+
+-- A sum that stays an error once either term is one.
+private pure func plus_checked(
+    left: Result[Int, MathError],
+    right: Result[Int, MathError]
+) -> Result[Int, MathError]:
+    match (left, right):
+        (Ok(first), Ok(second)): first.add_checked(second)
+        _: Err(Overflow)
+
+
+private pure func is_digits(text: String) -> Bool:
+    text
+        .is_empty()
+        .not()
+        .and(
+            text
+                .codepoints()
+                .all_match(pure func(code: Int) -> Bool:
+                    (code >= ASCII_ZERO).and(code <= ASCII_NINE)
+                )
+        )
+
+
+-- `places` as the nearer end of 0 to 6 when it is outside that range.
+private pure func clamped(places: Int) -> Int:
+    min(max(places, 0), PLACES)
+
+
+-- The millionths in one step of the last digit that `places` decimal places
+-- keep: 1,000,000 for none, 1 for six.
+private pure func step_for(places: Int) -> Int:
+    10 ^ (PLACES - clamped(places))
+
+
+---
+Reads a number written as digits, with an optional `-` before them and an
+optional `.` followed by one to six digits: `12`, `-0.05`, `007.500000`.
+
+`None` for any other text, among them `.5`, `1.`, `+1`, `1,50`, `1e3`, text with
+spaces and text with more than six digits after the point, even zeros; and
+`None` for a number out of range, so what this gives is never overflowed.
+---
+pure func parse_decimal(text: String) -> Option[Decimal]:
+    unsigned = text
+        .strip_prefix("-")
+        .get_or(text)
+
+    (whole_digits, fraction_digits) = match unsigned.split_once("."):
+        Some((before, after)): (before, after)
+        None: (unsigned, "0")
+
+    if (
+        is_digits(whole_digits)
+            .and(is_digits(fraction_digits))
+            .and(fraction_digits.byte_length() <= PLACES)
+    ):
+        -- All digits, so `parse_int` refuses only a whole part over INT_MAX.
+        match whole_digits.parse_int():
+            Some(whole):
+                millionths = (
+                    fraction_digits
+                        .parse_int()
+                        .get_or(0)
+                    * step_for(fraction_digits.byte_length())
+                )
+
+                Some(with_sign(text.starts_with("-"), { whole = whole, millionths = millionths }))
+            None:
+                None
+    else:
+        None
+
+
+---
+The number equal to `whole`. Every `Int` is in range but the smallest,
+`-9223372036854775808`, which gives the overflowed value.
+---
+pure func to_decimal(whole: Int) -> Decimal:
+    finite(whole, 0)
+
+
+---
+True when `value` is the overflowed value: some operation on the way to it had a
+result out of range. Ask before storing a result or checking it against a lower
+limit: the overflowed value orders above every number, so `balance >= price` is
+true for it.
+---
+pure func is_overflowed(value: Decimal) -> Bool:
+    match value.held():
+        Held(_, _): False
+        Lost: True
+
+
+implements Addable for Decimal:
+    pure func add(left: Self, right: Self) -> Self:
+        match (left.held(), right.held()):
+            (Held(left_whole, left_millionths), Held(right_whole, right_millionths)):
+                millionths = left_millionths + right_millionths
+
+                -- `a + b + 1` is `a - bit_not(b)`, so one checked step covers
+                -- the carry without a passing overflow.
+                whole = if millionths < SCALE:
+                    left_whole.add_checked(right_whole)
+                else:
+                    left_whole.subtract_checked(right_whole.bit_not())
+
+                match whole:
+                    Ok(units): finite(units, millionths % SCALE)
+                    Err(_): OVERFLOW
+            _:
+                OVERFLOW
+
+
+implements Subtractable for Decimal:
+    pure func subtract(left: Self, right: Self) -> Self:
+        match (left.held(), right.held()):
+            (Held(left_whole, left_millionths), Held(right_whole, right_millionths)):
+                millionths = left_millionths - right_millionths
+
+                -- `a - b - 1` is `a + bit_not(b)`.
+                whole = if millionths >= 0:
+                    left_whole.subtract_checked(right_whole)
+                else:
+                    left_whole.add_checked(right_whole.bit_not())
+
+                match whole:
+                    Ok(units): finite(units, (millionths + SCALE) % SCALE)
+                    Err(_): OVERFLOW
+            _:
+                OVERFLOW
+
+
+-- The range is the same on both sides of zero, so negating a number never
+-- overflows.
+implements Negatable for Decimal:
+    pure func negate(value: Self) -> Self:
+        match value.held():
+            Held(whole, millionths):
+                parts = split_sign(whole, millionths)
+                with_sign(parts.negative.not(), parts.magnitude)
+            Lost:
+                OVERFLOW
+
+
+-- A total order, with the overflowed value above every number and equal to itself
+-- (`==` is automatic). It must be total: `sort` and `SortedList` take a value for
+-- unordered only when it is not `<=` itself, and misplace the others otherwise.
+implements Orderable for Decimal:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left.held(), right.held()):
+            (Held(left_whole, left_millionths), Held(right_whole, right_millionths)):
+                if left_whole != right_whole:
+                    left_whole < right_whole
+                else:
+                    left_millionths < right_millionths
+            (Held(_, _), Lost):
+                True
+            (Lost, _):
+                False
+
+
+---
+`amount` taken `count` times, exactly: a unit price times a quantity.
+---
+pure func times(amount: Decimal, count: Int) -> Decimal:
+    match amount.held():
+        Held(whole, millionths):
+            parts = split_sign(whole, millionths)
+            units = parts.magnitude.whole
+            fraction = parts.magnitude.millionths
+            -- `count` is split too, so that no product passes an Int.
+            count_high = (count / SCALE).abs()
+            count_low = (count % SCALE).abs()
+
+            -- INT_MIN's magnitude, 2^63, is not an Int: only a zero whole part
+            -- can be taken that many times.
+            whole_product = if count != INT_MIN:
+                units.multiply_checked(count.abs())
+            else if units == 0:
+                Ok(0)
+            else:
+                Err(Overflow)
+
+            low = fraction * count_low
+
+            carried(
+                parts.negative != (count < 0),
+                plus_checked(whole_product, Ok(fraction * count_high + low / SCALE)),
+                low % SCALE
+            )
+        Lost:
+            OVERFLOW
+
+
+-- What a truncating step dropped, against half of that step.
+private fixed union Dropped:
+    BelowHalf
+    Half
+    AboveHalf
+
+
+private pure func dropped_by(left_over: Int, step: Int) -> Dropped:
+    if left_over * 2 > step:
+        AboveHalf
+    else if left_over * 2 == step:
+        Half
+    else:
+        BelowHalf
+
+
+-- Whether a truncated magnitude moves one step away from zero; `odd` is whether
+-- the last digit kept is odd.
+private pure func rounds_up(mode: Rounding, dropped: Dropped, odd: Bool) -> Bool:
+    match mode:
+        HalfEven:
+            match dropped:
+                AboveHalf: True
+                Half: odd
+                BelowHalf: False
+        HalfUp:
+            dropped != BelowHalf
+        TowardZero:
+            False
+
+
+---
+`left` times `right`, rounded to six places by `mode`. The product is worked
+out exactly and rounded once.
+---
+pure func multiplied(left: Decimal, right: Decimal, mode: Rounding) -> Decimal:
+    match (left.held(), right.held()):
+        (Held(left_whole, left_millionths), Held(right_whole, right_millionths)):
+            first = split_sign(left_whole, left_millionths)
+            second = split_sign(right_whole, right_millionths)
+            a = first.magnitude
+            b = second.magnitude
+            crossed = a.millionths * b.millionths
+
+            -- Every cross term fits an Int: a whole part over SCALE times a
+            -- fraction is below 2^63, and the rest are products of two numbers
+            -- below SCALE.
+            whole = plus_checked(
+                a.whole.multiply_checked(b.whole),
+                plus_checked(
+                    Ok(a.whole / SCALE * b.millionths),
+                    Ok(b.whole / SCALE * a.millionths)
+                )
+            )
+
+            truncated = (
+                a.whole % SCALE * b.millionths
+                + b.whole % SCALE * a.millionths
+                + crossed / SCALE
+            )
+
+            -- The whole part adds an even number of millionths, so the parity
+            -- of the last digit kept is that of `truncated`.
+            millionths = if rounds_up(mode, dropped_by(crossed % SCALE, SCALE), truncated % 2 == 1):
+                truncated + 1
+            else:
+                truncated
+
+            carried(first.negative != second.negative, whole, millionths)
+        _:
+            OVERFLOW
+
+
+---
+`value` rounded by `mode` to `places` decimal places, from 0 to 6; `places`
+outside that range counts as the nearer end of it.
+---
+pure func rounded(value: Decimal, places: Int, mode: Rounding) -> Decimal:
+    match value.held():
+        Held(whole, millionths):
+            parts = split_sign(whole, millionths)
+            units = parts.magnitude.whole
+            fraction = parts.magnitude.millionths
+            step = step_for(places)
+            kept = fraction / step
+
+            -- At no places the last digit kept is in the whole part.
+            odd = if step == SCALE:
+                units % 2 == 1
+            else:
+                kept % 2 == 1
+
+            moved = if rounds_up(mode, dropped_by(fraction % step, step), odd):
+                kept + 1
+            else:
+                kept
+
+            carried(parts.negative, Ok(units), moved * step)
+        Lost:
+            OVERFLOW
+
+
+-- Division is long division in base 10^9. A divisor, or a remainder, is below
+-- 10^27, three of those limbs.
+private LIMB: Int = 1_000_000_000
+private LIMB_FLOAT: Float = 1_000_000_000.0
+-- A limb holds this many whole parts' worth of millionths: LIMB / SCALE.
+private LIMB_OVER_SCALE: Int = 1000
+
+
+private fixed record Limbs {
+    low: Int,
+    middle: Int,
+    high: Int
+}
+
+
+-- A number being reduced by a divisor: three limbs from 0 to LIMB - 1, and a
+-- signed fourth that shows which side of zero it is.
+private fixed record SignedLimbs {
+    low: Int,
+    middle: Int,
+    high: Int,
+    top: Int
+}
+
+
+private fixed record QuotientLimb {
+    quotient: Int,
+    left_over: Limbs
+}
+
+
+-- `column / LIMB`, rounded down rather than toward zero.
+private pure func floor_carry(column: Int) -> Int:
+    if column % LIMB < 0:
+        column / LIMB - 1
+    else:
+        column / LIMB
+
+
+-- `value + factor * divisor`, with every limb but the signed top one reduced.
+-- `factor` is at most LIMB in size, so no column passes an Int.
+private pure func plus_multiple(value: SignedLimbs, divisor: Limbs, factor: Int) -> SignedLimbs:
+    low = value.low + factor * divisor.low
+    middle = value.middle + factor * divisor.middle + floor_carry(low)
+    high = value.high + factor * divisor.high + floor_carry(middle)
+
+    {
+        low = low - floor_carry(low) * LIMB,
+        middle = middle - floor_carry(middle) * LIMB,
+        high = high - floor_carry(high) * LIMB,
+        top = value.top + floor_carry(high)
+    }
+
+
+-- The limbs of a number that is not negative.
+private pure func unsigned_limbs(value: SignedLimbs) -> Limbs:
+    { low = value.low, middle = value.middle, high = value.high }
+
+
+private pure func limbs_below(left: Limbs, right: Limbs) -> Bool:
+    if left.high != right.high:
+        left.high < right.high
+    else if left.middle != right.middle:
+        left.middle < right.middle
+    else:
+        left.low < right.low
+
+
+private pure func approximate(value: Limbs) -> Float:
+    upper = value.high.to_float() * LIMB_FLOAT + value.middle.to_float()
+    upper * LIMB_FLOAT + value.low.to_float()
+
+
+-- One limb of the quotient: `(left_over * LIMB + incoming) / divisor`, where
+-- `left_over` is below `divisor`, so the limb is below LIMB.
+--
+-- Floats only guess the limb, and cannot change the answer. The two loops move
+-- the guess until `0 <= rest < divisor` in exact integer arithmetic, which one
+-- quotient alone satisfies. How good the guess is decides only how often they
+-- run. It comes from about 11 roundings, each at most 2^-53 relative, and the
+-- limb is below 10^9, so it is off by under 1.3e-6 before truncating, and the
+-- truncated guess is within one, whatever a C compiler does with the float
+-- operations. So `plus_multiple` stays inside an Int.
+private pure func divide_limb(left_over: Limbs, incoming: Int, divisor: Limbs) -> QuotientLimb:
+    dividend = approximate(left_over) * LIMB_FLOAT + incoming.to_float()
+    var quotient = (dividend / approximate(divisor)).truncate()
+
+    shifted: SignedLimbs = {
+        low = incoming,
+        middle = left_over.low,
+        high = left_over.middle,
+        top = left_over.high
+    }
+
+    var rest = plus_multiple(shifted, divisor, -quotient)
+
+    -- The guess was too high.
+    while rest.top < 0:
+        rest = plus_multiple(rest, divisor, 1)
+        quotient = quotient - 1
+
+    -- The guess was too low.
+    while (rest.top > 0).or(limbs_below(unsigned_limbs(rest), divisor).not()):
+        rest = plus_multiple(rest, divisor, -1)
+        quotient = quotient + 1
+
+    { quotient = quotient, left_over = unsigned_limbs(rest) }
+
+
+-- `left_over` against half of `divisor`, which it is below: it is compared with
+-- `divisor - left_over`, which needs no halving.
+private pure func dropped_by_divisor(left_over: Limbs, divisor: Limbs) -> Dropped:
+    negated: SignedLimbs = {
+        low = -left_over.low,
+        middle = -left_over.middle,
+        high = -left_over.high,
+        top = 0
+    }
+
+    other = unsigned_limbs(plus_multiple(negated, divisor, 1))
+
+    if limbs_below(left_over, other):
+        BelowHalf
+    else if left_over == other:
+        Half
+    else:
+        AboveHalf
+
+
+---
+`left` divided by `right`, rounded to six places by `mode`. The quotient is
+worked out exactly and rounded once. Dividing by zero gives `ZERO`, as `Int`
+division does; an overflowed value divided by zero stays overflowed.
+---
+pure func divided(left: Decimal, right: Decimal, mode: Rounding) -> Decimal:
+    match (left.held(), right.held()):
+        (Held(left_whole, left_millionths), Held(right_whole, right_millionths)):
+            first = split_sign(left_whole, left_millionths)
+            second = split_sign(right_whole, right_millionths)
+            a = first.magnitude
+            b = second.magnitude
+
+            if b == NO_MAGNITUDE:
+                ZERO
+            else:
+                -- The quotient in millionths is `dividend * SCALE / divisor`,
+                -- both counted in millionths. The divisor is
+                -- `b.whole * 10^6 + b.millionths`.
+                divisor: Limbs = {
+                    low = b.whole % LIMB_OVER_SCALE * SCALE + b.millionths,
+                    middle = b.whole / LIMB_OVER_SCALE % LIMB,
+                    high = b.whole / LIMB_OVER_SCALE / LIMB
+                }
+
+                -- `a.whole * 10^12 + a.millionths * 10^6`, in four limbs.
+                n0 = a.millionths % LIMB_OVER_SCALE * SCALE
+                n1 = a.whole % SCALE * LIMB_OVER_SCALE + a.millionths / LIMB_OVER_SCALE
+                n2 = a.whole / SCALE % LIMB
+                n3 = a.whole / SCALE / LIMB
+
+                empty: Limbs = { low = 0, middle = 0, high = 0 }
+                q3 = divide_limb(empty, n3, divisor)
+                q2 = divide_limb(q3.left_over, n2, divisor)
+                q1 = divide_limb(q2.left_over, n1, divisor)
+                q0 = divide_limb(q1.left_over, n0, divisor)
+
+                dropped = dropped_by_divisor(q0.left_over, divisor)
+
+                millionths = if rounds_up(mode, dropped, q0.quotient % 2 == 1):
+                    q0.quotient % SCALE + 1
+                else:
+                    q0.quotient % SCALE
+
+                -- The whole part is
+                -- `q3 * 10^21 + q2 * 10^12 + q1 * 1000 + q0 / 10^6`.
+                whole: Result[Int, MathError] = if q3.quotient != 0:
+                    Err(Overflow)
+                else:
+                    plus_checked(
+                        q2.quotient.multiply_checked(LIMB * LIMB_OVER_SCALE),
+                        Ok(q1.quotient * LIMB_OVER_SCALE + q0.quotient / SCALE)
+                    )
+
+                carried(first.negative != second.negative, whole, millionths)
+        _:
+            OVERFLOW
+
+
+-- The shortest text that `parse_decimal` reads back as the same number: no zeros
+-- at the end of the fraction, and no point without one.
+implements Stringable for Decimal:
+    pure func to_string(value: Self) -> String:
+        match value.held():
+            Held(whole, millionths):
+                parts = split_sign(whole, millionths)
+
+                sign = if parts.negative:
+                    "-"
+                else:
+                    ""
+
+                units = parts.magnitude.whole.to_string()
+
+                if parts.magnitude.millionths == 0:
+                    sign + units
+                else:
+                    -- A leading 1 keeps the fraction's leading zeros.
+                    var fraction = (SCALE + parts.magnitude.millionths)
+                        .to_string()
+                        .slice(1, PLACES + 1)
+
+                    while fraction.ends_with("0"):
+                        fraction = fraction.slice(0, fraction.length() - 1)
+
+                    sign + units + "." + fraction
+            Lost:
+                "overflow"
+
+
+---
+`value` rounded by `mode` and written with exactly `places` decimal places, from
+0 to 6: `491.80` for two. A value that rounds to zero has no minus sign, and an
+overflowed value, or one that rounds out of range, is `overflow`. `places`
+outside 0 to 6 counts as the nearer end of it, as in `rounded`.
+---
+pure func to_fixed(value: Decimal, places: Int, mode: Rounding) -> String:
+    kept = clamped(places)
+    shown = value.rounded(kept, mode)
+    text = shown.to_string()
+
+    match shown.held():
+        Lost:
+            text
+        Held(_, _):
+            (whole, fraction) = match text.split_once("."):
+                Some((before, after)): (before, after)
+                None: (text, "")
+
+            if kept == 0:
+                whole
+            else:
+                whole + "." + fraction + ZERO_PLACES.slice(fraction.length(), kept)

@@ -4745,6 +4745,8 @@ checks JSON Web Tokens signed with HS256, each with an expiry (`to_jwt`,
 `to_verified_claims`).
 The explicit `log` module writes one JSON
 line to standard error for each event, with its time, level, message and the caller's fields.
+The explicit `decimal` module is an exact fixed-point number with six decimal places, for
+money: nothing wraps, and multiplying and dividing take a rounding mode.
 The explicit `metrics` module writes
 counters, gauges and histograms as a page in the Prometheus text format (`to_exposition`),
 refusing what a scraper would.
