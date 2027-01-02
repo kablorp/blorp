@@ -37,6 +37,8 @@ and `scripts/ci status` lists recorded and active containerized runs.
 After each push to `main`, `.github/workflows/after-landing.yml` runs the
 after-landing Linux jobs, builds each target's seed via `scripts/blorp-seed-build`,
 and publishes `blorp-seed-<commit12>` on GitHub when every job passes.
+`.github/workflows/retry-unstarted.yml` reruns that run once when its only
+failures are jobs GitHub found no machine for.
 `.github/workflows/blorp.yml` and `.github/workflows/benchmarks.yml` run on
 manual `workflow_dispatch`.
 

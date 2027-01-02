@@ -1,0 +1,44 @@
+name: Retry unstarted jobs
+
+# GitHub sometimes finds no machine for a job, most often the macOS seed, and
+# cancels it before it starts. The run then fails and publishes no seeds. This
+# reruns such a run once, and only when nothing else in it went wrong.
+on:
+  workflow_run:
+    workflows: [After landing]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # Only a push to this repository, never a fork's pull request. A run
+    # cancelled by hand ends as cancelled, not as a failure.
+    if: >-
+      github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Rerun the jobs that never started
+        run: |
+          set -euo pipefail
+          # A job with no machine is cancelled with no steps. One cancelled at
+          # its time limit has steps, and counts as a failure.
+          failures=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" --jq '
+            [.jobs[]
+              | select(.conclusion != "success" and .conclusion != "skipped")
+              | select((.conclusion == "cancelled" and (.steps | length) == 0) | not)
+              | .name] | join(", ")')
+          if [ -n "$failures" ]; then
+            echo "Not rerun, because these jobs failed: $failures"
+          else
+            gh run rerun "$RUN" --failed
+          fi
