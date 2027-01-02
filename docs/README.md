@@ -4734,6 +4734,8 @@ value a cookie carries, with a key checked once, so that a change to it is notic
 refuses, with a `CookieError` that says what to change, a malformed name, value or path
 and a cookie that browsers would silently ignore, and writes a positive max age under a
 second as one second.
+The `network/cookie_jar` module is a client's side: a `CookieJar` value stores a response's
+cookies and gives the `cookie` field for a request, each cookie only to the host that set it.
 The `network/forwarded` module
 reads the client's address from `x-forwarded-for`, believing only what the number of proxies
 the caller names appended. The `network/rate_limit` module is a basic limit on each client

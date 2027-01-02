@@ -1,0 +1,778 @@
+---
+The client's cookie jar: which `set-cookie` fields are stored, and which cookies each
+request gets back, with every refusal beside a case that is stored.
+
+Expected behavior comes from RFC 6265 (sections 5.1 to 5.4), the prefixes from RFC 6265bis,
+and host-only scoping and the refusals from the module's own documented rules.
+---
+import:
+    bytes: Bytes, String methods
+    list: List methods, repeat
+    network/cookie_jar: CookieJar, EMPTY_COOKIE_JAR, stored, to_cookie_field
+    network/http:
+        DEFAULT_LIMITS,
+        Field,
+        GET,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        read_response_head,
+        to_fields
+    time: Instant, from_unix_seconds, plus, seconds
+    url: to_url
+
+
+private SITE: String = "https://a.example.com/"
+private PLAIN: String = "http://a.example.com/"
+
+-- 2001-09-09T01:46:40Z.
+private NOW_SECONDS: Int = 1000000000
+private NOW: Instant = from_unix_seconds(NOW_SECONDS)
+
+
+private pure func later(count: Int) -> Instant:
+    NOW.plus(seconds(count))
+
+
+private pure func set_cookies(values: List[String]) -> List[Field]:
+    to_fields(values.map(pure func(value: String): ("set-cookie", value))).get_or([])
+
+
+private pure func after_at(
+    jar: CookieJar,
+    address: String,
+    values: List[String],
+    at: Instant
+) -> CookieJar:
+    match address.to_url():
+        Ok(url): jar.stored(url, set_cookies(values), at)
+        Err(_): jar
+
+
+private pure func after(jar: CookieJar, address: String, values: List[String]) -> CookieJar:
+    jar.after_at(address, values, NOW)
+
+
+private pure func from_site(values: List[String]) -> CookieJar:
+    EMPTY_COOKIE_JAR.after(SITE, values)
+
+
+-- The `cookie` value sent to `address`; "" when there is no field. A field of another
+-- name shows as that name, so a wrong name fails every comparison.
+private pure func sent_at(jar: CookieJar, address: String, at: Instant) -> String:
+    match address.to_url():
+        Ok(url):
+            match jar.to_cookie_field(url, at):
+                Some(field):
+                    if field.name == "cookie":
+                        field.value
+                    else:
+                        "field named ${field.name}"
+                None:
+                    ""
+        Err(_):
+            "bad url"
+
+
+private pure func sent(jar: CookieJar, address: String) -> String:
+    jar.sent_at(address, NOW)
+
+
+-- What a jar filled by one response from `SITE` sends back to `SITE`.
+private pure func kept(values: List[String]) -> String:
+    from_site(values).sent(SITE)
+
+
+-- Parsing.
+
+pure test "an empty jar sends nothing":
+    assert EMPTY_COOKIE_JAR.sent(SITE) == ""
+
+
+pure test "a stored cookie is sent back":
+    assert kept(["sid=abc"]) == "sid=abc"
+
+
+pure test "cookies are joined in creation order":
+    assert kept(["a=1", "b=2; Secure; HttpOnly"]) == "a=1; b=2"
+
+
+pure test "spaces and tabs around a name and value are dropped":
+    assert kept(["a \t= \t1 ; Secure"]) == "a=1"
+
+
+pure test "only the first = splits, and quotes stay":
+    assert kept(["a=b=c"]) == "a=b=c"
+    assert kept(["q=\"x y\""]) == "q=\"x y\""
+    assert kept(["e="]) == "e="
+
+
+pure test "a field without = is ignored":
+    assert kept(["lonely", "a=1"]) == "a=1"
+    assert kept(["lonely; Path=/x=y"]) == ""
+
+
+pure test "fields of other names are not read":
+    fields = to_fields([("x-set-cookie", "a=1"), ("Set-Cookie", "b=2")]).get_or([])
+
+    match SITE.to_url():
+        Ok(url):
+            assert (
+                EMPTY_COOKIE_JAR
+                    .stored(url, fields, NOW)
+                    .sent(SITE)
+                == "b=2"
+            )
+        Err(_):
+            assert False
+
+
+pure test "attribute names are read in any case":
+    jar = from_site(["a=1; sECURE; pATH=/x; mAX-aGE=10"])
+
+    assert jar.sent("https://a.example.com/x") == "a=1"
+    assert jar.sent("http://a.example.com/x") == ""
+    assert jar.sent(SITE) == ""
+    assert jar.sent_at("https://a.example.com/x", later(10)) == ""
+
+
+pure test "unknown attributes are ignored":
+    assert kept(["a=1; SameSite=Strict; Priority=High; ; =; Partitioned"]) == "a=1"
+
+
+pure test "a URL that is not http or https with a host stores and gets nothing":
+    assert (
+        EMPTY_COOKIE_JAR
+            .after("ftp://a.example.com/", ["a=1"])
+            .sent(SITE)
+        == ""
+    )
+
+    assert from_site(["a=1"]).sent("ftp://a.example.com/") == ""
+    assert from_site(["a=1"]).sent("mailto:a@a.example.com") == ""
+
+
+pure test "a URL with user info stores nothing and gets nothing":
+    address = "https://user@a.example.com/"
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after(address, ["a=1"])
+            .sent(SITE)
+        == ""
+    )
+
+    assert from_site(["a=1"]).sent(address) == ""
+
+
+-- Host and Domain.
+
+pure test "a cookie goes only to the host that set it":
+    jar = from_site(["a=1"])
+
+    assert jar.sent("https://b.example.com/") == ""
+    assert jar.sent("https://example.com/") == ""
+    assert jar.sent("https://x.a.example.com/") == ""
+    assert jar.sent("https://A.Example.COM/") == "a=1"
+    assert jar.sent("https://a.example.com:8443/") == "a=1"
+
+
+pure test "Domain never widens a cookie":
+    jar = from_site(["a=1; Domain=example.com"])
+
+    assert jar.sent(SITE) == "a=1"
+    assert jar.sent("https://b.example.com/") == ""
+    assert jar.sent("https://example.com/") == ""
+
+
+pure test "a Domain the host does not match is not stored":
+    assert kept(["a=1; Domain=other.example"]) == ""
+    assert kept(["a=1; Domain=x.a.example.com"]) == ""
+    assert kept(["a=1; Domain=ample.com"]) == ""
+    assert kept(["a=1; Domain=A.EXAMPLE.com"]) == "a=1"
+    assert kept(["a=1; Domain=.example.com"]) == "a=1"
+
+
+pure test "the last Domain with a value is the one checked":
+    assert kept(["a=1; Domain=other.example; Domain=example.com"]) == "a=1"
+    assert kept(["a=1; Domain=example.com; Domain=other.example"]) == ""
+    assert kept(["a=1; Domain=other.example; Domain="]) == ""
+    assert kept(["a=1; Domain="]) == "a=1"
+
+
+pure test "an IP address matches only itself as a Domain":
+    address = "http://192.168.0.1/"
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after(address, ["a=1; Domain=168.0.1"])
+            .sent(address)
+        == ""
+    )
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after(address, ["a=1; Domain=192.168.0.1"])
+            .sent(address)
+        == "a=1"
+    )
+
+
+-- Refusals.
+
+pure test "an empty name is not stored":
+    assert kept(["=1", "=", "a=3"]) == "a=3"
+
+
+pure test "a control character in a name or value is not stored":
+    assert kept(["a\tb=1", "c=d\te", "f=2"]) == "f=2"
+
+
+pure test "a name or value beyond ASCII is not stored":
+    -- `to_field` refuses such a value, so the fields are read as a response's are.
+    reply = "HTTP/1.1 200 OK\r\nSet-Cookie: a=é\r\nSet-Cookie: é=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n"
+
+    match (
+        reply
+            .to_bytes()
+            .read_response_head(0, 0, GET, DEFAULT_LIMITS)
+    ):
+        Complete(head, _):
+            match SITE.to_url():
+                Ok(url):
+                    assert (
+                        EMPTY_COOKIE_JAR
+                            .stored(url, head.fields, NOW)
+                            .sent(SITE)
+                        == "b=2"
+                    )
+                Err(_):
+                    assert False
+        Incomplete:
+            assert False
+        Rejected(_):
+            assert False
+
+
+pure test "a name and value over 4,096 bytes together are not stored":
+    longest = repeat("v", 4095).join("")
+
+    assert kept(["a=${longest}"]) == "a=${longest}"
+    assert kept(["ab=${longest}"]) == ""
+
+
+pure test "a Secure cookie from http is not stored":
+    jar = EMPTY_COOKIE_JAR.after(PLAIN, ["a=1; Secure", "b=2"])
+
+    assert jar.sent(SITE) == "b=2"
+
+
+pure test "http does not replace or remove a Secure cookie":
+    jar = from_site(["a=1; Secure"])
+
+    assert (
+        jar
+            .after(PLAIN, ["a=2"])
+            .sent(SITE)
+        == "a=1"
+    )
+
+    assert (
+        jar
+            .after(PLAIN, ["a=; Max-Age=0"])
+            .sent(SITE)
+        == "a=1"
+    )
+
+    -- Another name or path is another cookie, and https may replace it.
+    assert (
+        jar
+            .after(PLAIN, ["b=2"])
+            .sent(SITE)
+        == "a=1; b=2"
+    )
+
+    assert (
+        jar
+            .after(SITE, ["a=2"])
+            .sent(SITE)
+        == "a=2"
+    )
+
+
+pure test "http does not set a cookie beside a Secure one of its name that covers its path":
+    jar = from_site(["s=good; Secure; Path=/"]).after(PLAIN, ["s=evil; Path=/app"])
+
+    assert jar.sent("https://a.example.com/app") == "s=good"
+
+
+pure test "http may set a name where the Secure cookie's path does not reach":
+    jar = from_site(["s=good; Secure; Path=/app"]).after(PLAIN, ["s=a; Path=/", "s=b; Path=/apps"])
+
+    assert jar.sent("https://a.example.com/app") == "s=good; s=a"
+    assert jar.sent("https://a.example.com/apps") == "s=b; s=a"
+
+
+pure test "a Path over 1,024 bytes is not stored":
+    longest = "/" + repeat("p", 1023).join("")
+    longer = longest + "p"
+
+    assert from_site(["a=1; Path=${longest}"]).sent("https://a.example.com${longest}") == "a=1"
+
+    assert from_site(["a=1; Path=${longer}"]).sent("https://a.example.com${longer}") == ""
+
+
+pure test "another host's Secure cookie does not stop http":
+    jar = EMPTY_COOKIE_JAR
+        .after("https://b.example.com/", ["s=1; Secure"])
+        .after(PLAIN, ["s=2"])
+
+    assert jar.sent(SITE) == "s=2"
+
+
+pure test "a default path over 1,024 bytes is not stored":
+    longest = "https://a.example.com/" + repeat("p", 1023).join("")
+    longer = longest + "p"
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after("${longest}/x", ["a=1"])
+            .sent(longest)
+        == "a=1"
+    )
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after("${longer}/x", ["a=1"])
+            .sent(longer)
+        == ""
+    )
+
+
+pure test "an expired Secure cookie does not block http":
+    jar = from_site(["a=1; Secure; Max-Age=10"])
+
+    assert (
+        jar
+            .after_at(PLAIN, ["a=2"], later(10))
+            .sent(SITE)
+        == "a=2"
+    )
+
+
+pure test "a __Secure- name needs Secure from https":
+    assert kept(["__Secure-a=1; Secure"]) == "__Secure-a=1"
+    assert kept(["__Secure-a=1"]) == ""
+    assert kept(["__SECURE-a=1"]) == ""
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after(PLAIN, ["__Secure-a=1; Secure"])
+            .sent(SITE)
+        == ""
+    )
+
+
+pure test "a __Host- name needs Secure, https, Path=/ and no Domain":
+    assert kept(["__Host-a=1; Secure; Path=/"]) == "__Host-a=1"
+    assert kept(["__Host-a=1; Path=/"]) == ""
+    assert kept(["__host-a=1; Path=/"]) == ""
+    -- The default path of SITE is `/`, but the attribute is what counts.
+    assert kept(["__Host-a=1; Secure"]) == ""
+
+    assert from_site(["__Host-a=1; Secure; Path=/x"]).sent("https://a.example.com/x") == ""
+
+    assert kept(["__Host-a=1; Secure; Path="]) == ""
+    assert kept(["__Host-a=1; Secure; Path=/; Domain=a.example.com"]) == ""
+    assert kept(["__Host-a=1; Secure; Path=/; Domain="]) == ""
+
+    assert (
+        EMPTY_COOKIE_JAR
+            .after(PLAIN, ["__Host-a=1; Secure; Path=/"])
+            .sent(SITE)
+        == ""
+    )
+
+
+pure test "an unreadable Expires refuses the cookie":
+    assert kept(["a=1; Expires=tomorrow"]) == ""
+    assert kept(["a=1; Expires="]) == ""
+    assert kept(["a=1; Expires"]) == ""
+    assert kept(["a=1; Expires=tomorrow; Max-Age=60"]) == ""
+    assert kept(["a=1; Expires=tomorrow; Expires=Fri, 01 Jan 2100 00:00:00 GMT"]) == ""
+
+
+-- Paths.
+
+pure test "without Path a cookie takes the request's directory":
+    jar = EMPTY_COOKIE_JAR.after("https://a.example.com/docs/web/page", ["a=1"])
+
+    assert jar.sent("https://a.example.com/docs/web") == "a=1"
+    assert jar.sent("https://a.example.com/docs/web/") == "a=1"
+    assert jar.sent("https://a.example.com/docs/web/other") == "a=1"
+    assert jar.sent("https://a.example.com/docs/website") == ""
+    assert jar.sent("https://a.example.com/docs") == ""
+
+
+pure test "a request without a directory gives the path /":
+    for address in ["https://a.example.com", "https://a.example.com/page"]:
+        jar = EMPTY_COOKIE_JAR.after(address, ["a=1"])
+
+        assert jar.sent("https://a.example.com") == "a=1"
+        assert jar.sent("https://a.example.com/x/y") == "a=1"
+
+
+pure test "a Path without a leading / gives the default path":
+    jar = EMPTY_COOKIE_JAR.after("https://a.example.com/d/page", ["a=1; Path=x", "b=2; Path="])
+
+    assert jar.sent("https://a.example.com/d") == "a=1; b=2"
+    assert jar.sent(SITE) == ""
+
+
+pure test "a cookie goes only where its path matches":
+    jar = from_site(["a=1; Path=/x", "b=2; Path=/y/"])
+
+    assert jar.sent("https://a.example.com/x") == "a=1"
+    assert jar.sent("https://a.example.com/x/z") == "a=1"
+    assert jar.sent("https://a.example.com/xz") == ""
+    assert jar.sent("https://a.example.com/y/z") == "b=2"
+    assert jar.sent("https://a.example.com/y") == ""
+
+
+pure test "the last Path counts":
+    assert from_site(["a=1; Path=/x; Path=/y"]).sent("https://a.example.com/y") == "a=1"
+
+
+-- Expiry.
+
+pure test "Max-Age ends a cookie":
+    jar = from_site(["a=1; Max-Age=60"])
+
+    assert jar.sent_at(SITE, later(59)) == "a=1"
+    assert jar.sent_at(SITE, later(60)) == ""
+
+
+pure test "a cookie with neither Max-Age nor Expires does not end":
+    assert from_site(["a=1"]).sent_at(SITE, later(1000000000)) == "a=1"
+
+
+pure test "Max-Age of zero or less removes the cookie":
+    jar = from_site(["a=1", "b=2"])
+
+    assert (
+        jar
+            .after(SITE, ["a=x; Max-Age=0"])
+            .sent(SITE)
+        == "b=2"
+    )
+
+    assert (
+        jar
+            .after(SITE, ["b=x; Max-Age=-1"])
+            .sent(SITE)
+        == "a=1"
+    )
+
+    assert (
+        jar
+            .after(SITE, ["c=x; Max-Age=0"])
+            .sent(SITE)
+        == "a=1; b=2"
+    )
+
+
+pure test "a very large Max-Age does not overflow":
+    jar = from_site(["a=1; Max-Age=99999999999999999999999999"])
+
+    assert jar.sent_at(SITE, later(1000000000)) == "a=1"
+
+
+pure test "a Max-Age that is not a number is ignored":
+    for age in ["", "-", "1s", "+1", "0x10"]:
+        assert from_site(["a=1; Max-Age=${age}"]).sent_at(SITE, later(100)) == "a=1"
+
+
+pure test "the last Max-Age and the last Expires count":
+    past = "Thu, 01 Jan 1970 00:00:00 GMT"
+    future = "Fri, 01 Jan 2100 00:00:00 GMT"
+
+    assert kept(["a=1; Max-Age=0; Max-Age=60"]) == "a=1"
+    assert kept(["a=1; Max-Age=60; Max-Age=0"]) == ""
+    assert kept(["a=1; Expires=${past}; Expires=${future}"]) == "a=1"
+    assert kept(["a=1; Expires=${future}; Expires=${past}"]) == ""
+
+
+pure test "Max-Age wins over Expires":
+    past = "Thu, 01 Jan 1970 00:00:00 GMT"
+    future = "Fri, 01 Jan 2100 00:00:00 GMT"
+
+    assert kept(["a=1; Max-Age=60; Expires=${past}"]) == "a=1"
+    assert kept(["a=1; Expires=${future}; Max-Age=0"]) == ""
+
+
+pure test "Expires in the past removes the cookie":
+    jar = from_site(["a=1", "b=2"]).after(SITE, ["a=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+
+    assert jar.sent(SITE) == "b=2"
+
+
+-- Whether a cookie with this `Expires` is sent one second before the Unix time `end`,
+-- and not at it.
+private pure func ends_at(written: String, end: Int) -> Bool:
+    jar = EMPTY_COOKIE_JAR.after_at(SITE, ["a=1; Expires=${written}"], from_unix_seconds(0))
+
+    (jar.sent_at(SITE, from_unix_seconds(end - 1)) == "a=1").and(
+        jar.sent_at(SITE, from_unix_seconds(end)) == ""
+    )
+
+
+pure test "the usual date forms are read":
+    assert ends_at("Sun, 06 Nov 1994 08:49:37 GMT", 784111777)
+    assert ends_at("Sunday, 06-Nov-94 08:49:37 GMT", 784111777)
+    assert ends_at("Sun Nov  6 08:49:37 1994", 784111777)
+    assert ends_at("6 november 1994 8:49:37", 784111777)
+    assert ends_at("08:49:37th 06th NOVEMBER 1994x", 784111777)
+
+
+pure test "two-digit years split at 70":
+    assert ends_at("01 Jan 70 00:00:01", 1)
+    -- 2069-01-01T00:00:00Z.
+    assert ends_at("01 Jan 69 00:00:00", 3124224000)
+
+    -- 1999-01-01T00:00:00Z.
+    assert ends_at("01 Jan 99 00:00:00", 915148800)
+
+
+pure test "the years start at 1601":
+    jar = from_site(["a=1"])
+
+    -- Long past, so reading it removes the cookie; unreadable, it changes nothing.
+    assert (
+        jar
+            .after(SITE, ["a=2; Expires=01 Jan 1601 00:00:00"])
+            .sent(SITE)
+        == ""
+    )
+
+    assert (
+        jar
+            .after(SITE, ["a=2; Expires=01 Jan 1600 00:00:00"])
+            .sent(SITE)
+        == "a=1"
+    )
+
+
+pure test "a date's parts are split at each range of delimiters":
+    -- Both ends of each range; 59 is `;`, which ends the attribute instead.
+    for mark in ["\t", " ", "/", "<", "@", "[", "`", "{", "~"]:
+        assert kept(["a=1; Expires=x${mark}01${mark}Jan${mark}2100${mark}00:00:00"]) == "a=1"
+
+
+pure test "a date that does not exist or is incomplete refuses the cookie":
+    unreadable = [
+        "30 Feb 2100 00:00:00",
+        "00 Jan 2100 00:00:00",
+        "32 Jan 2100 00:00:00",
+        "01 Jan 1600 00:00:00",
+        "01 Jan 2100 24:00:00",
+        "01 Jan 2100 00:60:00",
+        "01 Jan 2100 00:00:60",
+        "01 Jan 2100 00:00",
+        "01 Jan 2100 000:00:00",
+        "001 Jan 2100 00:00:00",
+        "01 Jan 1 00:00:00",
+        "01 Jan 21000 00:00:00",
+        "01 2100 00:00:00",
+        "Jan 2100 00:00:00",
+        "01 Jan 00:00:00"
+    ]
+
+    for written in unreadable:
+        assert kept(["a=1; Expires=${written}"]) == ""
+
+    assert kept(["a=1; Expires=28 Feb 2100 23:59:59"]) == "a=1"
+
+
+pure test "stored drops expired cookies":
+    jar = from_site(["a=1; Max-Age=10"]).after_at(SITE, [], later(20))
+
+    assert jar.sent(SITE) == ""
+
+
+-- Replacement.
+
+pure test "replacing a cookie keeps its place":
+    jar = from_site(["a=1", "b=2"]).after(SITE, ["a=3"])
+
+    assert jar.sent(SITE) == "a=3; b=2"
+
+
+pure test "a removed cookie set again is new":
+    jar = from_site(["a=1", "b=2"]).after(SITE, ["a=; Max-Age=0", "a=3"])
+
+    assert jar.sent(SITE) == "b=2; a=3"
+
+
+pure test "name, host and path each tell cookies apart":
+    jar = from_site(["a=1", "A=2", "a=3; Path=/x"]).after("https://b.example.com/", ["a=4"])
+
+    assert jar.sent("https://a.example.com/x") == "a=3; a=1; A=2"
+    assert jar.sent("https://b.example.com/") == "a=4"
+
+
+-- Limits.
+
+-- "c${first}=1" up to "c${end - 1}=1".
+private pure func numbered(first: Int, end: Int) -> List[String]:
+    var values: List[String] = []
+
+    for number in first..end:
+        values = values.append("c${number}=1")
+
+    values
+
+
+private pure func joined(first: Int, end: Int) -> String:
+    numbered(first, end).join("; ")
+
+
+pure test "a host keeps 50 cookies, dropping the oldest":
+    assert from_site(numbered(0, 50)).sent(SITE) == joined(0, 50)
+    assert from_site(numbered(0, 51)).sent(SITE) == joined(1, 51)
+
+
+pure test "a host at its limit drops its own oldest cookie":
+    jar = EMPTY_COOKIE_JAR
+        .after("https://b.example.com/", ["old=1"])
+        .after(SITE, numbered(0, 51))
+
+    assert jar.sent(SITE) == joined(1, 51)
+    assert jar.sent("https://b.example.com/") == "old=1"
+
+
+pure test "expired cookies are dropped before the oldest":
+    first = from_site(numbered(0, 49)).after(SITE, ["brief=1; Max-Age=10"])
+    jar = first.after_at(SITE, ["c49=1"], later(10))
+
+    assert jar.sent(SITE) == joined(0, 50)
+
+
+pure test "a cookie that expires within the limit frees its place":
+    jar = from_site(numbered(0, 50)).after(SITE, ["c10=; Max-Age=0", "c50=1"])
+
+    assert jar.sent(SITE) == (joined(0, 10) + "; " + joined(11, 51))
+
+
+pure test "a jar keeps 3,000 cookies, dropping the oldest":
+    var jar: CookieJar = EMPTY_COOKIE_JAR
+
+    for host in 0..60:
+        jar = jar.after("https://h${host}.example/", numbered(0, 50))
+
+    assert jar.sent("https://h0.example/") == joined(0, 50)
+
+    full = jar.after("https://last.example/", ["z=1"])
+
+    assert full.sent("https://h0.example/") == joined(1, 50)
+    assert full.sent("https://h1.example/") == joined(0, 50)
+    assert full.sent("https://last.example/") == "z=1"
+
+
+private pure func numbered_secure(first: Int, end: Int) -> List[String]:
+    numbered(first, end).map(pure func(value: String) -> String:
+        "${value}; Secure"
+    )
+
+
+pure test "http never evicts a host's Secure cookie":
+    jar = from_site(["s=1; Secure"]).after(PLAIN, numbered(0, 50))
+
+    assert jar.sent(SITE) == "s=1; " + joined(1, 50)
+
+    assert (
+        jar
+            .after(PLAIN, ["s=2"])
+            .sent(SITE)
+        == "s=1; " + joined(1, 50)
+    )
+
+
+pure test "a cookie from http is not stored when a host holds only Secure ones":
+    jar = from_site(numbered_secure(0, 50))
+
+    assert (
+        jar
+            .after(PLAIN, ["z=1"])
+            .sent(SITE)
+        == joined(0, 50)
+    )
+
+    assert (
+        jar
+            .after(SITE, ["z=1"])
+            .sent(SITE)
+        == joined(1, 50) + "; z=1"
+    )
+
+
+pure test "http never evicts a Secure cookie from a full jar":
+    var jar: CookieJar = from_site(["s=1; Secure"]).after("https://h0.example/", numbered(0, 49))
+
+    for host in 1..60:
+        jar = jar.after("https://h${host}.example/", numbered(0, 50))
+
+    full = jar.after("http://last.example/", ["z=1"])
+
+    assert full.sent(SITE) == "s=1"
+    assert full.sent("https://h0.example/") == joined(1, 49)
+    assert full.sent("https://last.example/") == "z=1"
+
+
+pure test "a cookie from http is not stored when a jar holds only Secure ones":
+    var jar: CookieJar = EMPTY_COOKIE_JAR
+
+    for host in 0..60:
+        jar = jar.after("https://h${host}.example/", numbered_secure(0, 50))
+
+    refused = jar.after("http://last.example/", ["z=1"])
+
+    assert refused.sent("https://h0.example/") == joined(0, 50)
+    assert refused.sent("https://last.example/") == ""
+
+    taken = jar.after("https://last.example/", ["z=1"])
+
+    assert taken.sent("https://h0.example/") == joined(1, 50)
+    assert taken.sent("https://last.example/") == "z=1"
+
+
+pure test "cookies from http do not make a later https cookie drop a Secure one":
+    jar = from_site(["s=1; Secure"])
+        .after(PLAIN, numbered(0, 49))
+        .after(SITE, ["theme=dark"])
+
+    assert jar.sent(SITE) == "s=1; " + joined(1, 49) + "; theme=dark"
+
+
+pure test "a jar filled over http keeps another host's Secure cookie":
+    var jar: CookieJar = from_site(["s=1; Secure"])
+
+    for host in 0..60:
+        jar = jar.after("http://h${host}.example/", numbered(0, 50))
+
+    full = jar.after("https://last.example/", ["z=1"])
+
+    assert full.sent(SITE) == "s=1"
+    assert full.sent("https://last.example/") == "z=1"
+
+
+-- Sending.
+
+pure test "a Secure cookie is not sent to http":
+    jar = from_site(["a=1; Secure", "b=2"])
+
+    assert jar.sent(PLAIN) == "b=2"
+    assert jar.sent(SITE) == "a=1; b=2"
+
+
+pure test "longer paths are sent first, then older cookies":
+    jar = from_site(["a=1", "b=2; Path=/x/y", "c=3; Path=/x", "d=4; Path=/x/y"])
+
+    assert jar.sent("https://a.example.com/x/y") == "b=2; d=4; c=3; a=1"

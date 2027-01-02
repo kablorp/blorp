@@ -38,6 +38,7 @@ state required OS permissions.
 | `network/tls` | nonce-safe TLS 1.3 client sessions over TCP | mixed | `Network`, `Clock`, `Random` |
 | `network/http` | RFC 9112 HTTP/1.1 request/response codecs | pure | none |
 | `network/cookie`, `network/cors`, `network/forwarded` | RFC 6265 cookies/signed cookies, Fetch CORS, trusted `x-forwarded-for` | pure | none |
+| `network/cookie_jar` | RFC 6265 client cookie jar, host-only (`stored`, `to_cookie_field`) | pure | none |
 | `network/rate_limit` | basic per-process token bucket for each client address (`basic_ip_rate_limiter`, `admit`); not authoritative | pure | none |
 | `network/websocket` | RFC 6455 upgrade answer with required allowed origins (`upgrade_response`) and frame codec (`read_frame`, `to_frame_bytes`); no connection loop | pure | none |
 | `network/http_server` | HTTP/1.1 servers (`serve_http`, `serve_http_at`, `serve_http_streamed`) | impure | `Clock`, `Network` (`*_at`) |

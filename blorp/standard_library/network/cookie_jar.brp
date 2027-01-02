@@ -1,0 +1,686 @@
+---
+A client's cookie jar (RFC 6265, section 5). A `CookieJar` is a value: the caller keeps it
+and passes the time.
+
+Every cookie is host-only: it goes back to the exact host that set it. A `Domain` that
+the host does not domain-match refuses the cookie, and one that matches never widens it,
+since without a public suffix list a `Domain` can widen a cookie to every site under a
+suffix such as `co.uk`.
+
+Strict: not stored are a cookie with an empty name, a byte outside printable ASCII in its
+name or value, over 4,096 bytes of the two, a path (written or default) over 1,024 bytes,
+an unreadable `Expires` or a broken `__Secure-` or `__Host-` promise. From `http`, neither
+is a `Secure` cookie, nor one (or a removal) whose path path-matches that of a `Secure`
+cookie of the same name and host; one stored before it at another path stays, which a
+`__Host-` name avoids. A refused `set-cookie` is dropped silently.
+
+A host keeps 50 cookies and a jar 3,000. The oldest without `Secure` go first, and only a
+cookie from `https` may drop a `Secure` one. Only `http` and `https` URLs with a host and
+no user info store or get cookies, and ports are ignored: `h.example:8443` reads and
+replaces the cookies of `h.example`.
+
+Not here: `SameSite`, `HttpOnly` (ignored) and saving a jar.
+
+Import it as `network/cookie_jar: CookieJar, EMPTY_COOKIE_JAR, stored, to_cookie_field`;
+`Url` comes from `url`, `Field` from `network/http` and `Instant` from `time`.
+---
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None)
+    bytes: Bytes, String methods
+    int64: INT_MAX
+    list: List methods
+    network/http: Field, find_field_values, has_http_host, to_field
+    network/ip_address: to_ip_address
+    option: Option methods
+    string: String methods
+    time: Instant, UTC, date, instant_at, plus, seconds, time_of_day
+    uint8: UInt8 methods
+    url: Url
+
+
+private record Cookie {
+    -- Name and value are printable ASCII, trimmed, so `to_field` takes them.
+    name: String,
+    value: String,
+    host: String,
+    path: String,
+    secure: Bool,
+    -- None: lasts as long as the jar.
+    expiry: Option[Instant]
+}
+
+
+---
+The cookies a client holds, oldest first. Start from `EMPTY_COOKIE_JAR`.
+---
+union CookieJar:
+    private Underlying(List[Cookie])
+
+
+---
+A jar with no cookies.
+---
+EMPTY_COOKIE_JAR: CookieJar = Underlying([])
+
+
+private MAXIMUM_COOKIES_PER_HOST: Int = 50
+private MAXIMUM_COOKIES: Int = 3000
+private MAXIMUM_PAIR_BYTES: Int = 4096
+private MAXIMUM_PATH_BYTES: Int = 1024
+private FIRST_PRINTABLE: UInt8 = 32
+private LAST_PRINTABLE: UInt8 = 126
+private TAB: UInt8 = 9
+private SLASH: UInt8 = 47
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+-- In lowercase, since the prefixes match in any case (RFC 6265bis).
+private SECURE_PREFIX: String = "__secure-"
+private HOST_PREFIX: String = "__host-"
+
+
+private MONTHS: List[String] = [
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "may",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "oct",
+    "nov",
+    "dec"
+]
+
+
+-- What cookies need to know of a URL that may have them.
+private record Origin {
+    host: String,
+    -- Never empty.
+    path: String,
+    https: Bool
+}
+
+
+private union ExpiresAttribute:
+    NoExpires
+    ExpiresAt(Instant)
+    UnreadableExpires
+
+
+private union DomainAttribute:
+    NoDomain
+    -- Ignored by section 5.2.3, but still a `Domain`, which `__Host-` forbids.
+    EmptyDomain
+    DomainNamed(String)
+
+
+private record Attributes {
+    expires: ExpiresAttribute,
+    -- Seconds, 0 for a negative `Max-Age`.
+    max_age: Option[Int],
+    domain: DomainAttribute,
+    -- As written by the last `Path`.
+    path: Option[String],
+    secure: Bool
+}
+
+
+private record DateFields {
+    time: Option[(Int, Int, Int)],
+    day: Option[Int],
+    month: Option[Int],
+    year: Option[Int]
+}
+
+
+private pure func origin_of(url: Url) -> Option[Origin]:
+    if has_http_host(url):
+        path = if url.path == "":
+            "/"
+        else:
+            url.path
+
+        match url.authority:
+            Some(authority):
+                Some({ host = authority.host, path = path, https = url.scheme == "https" })
+            None:
+                None
+    else:
+        None
+
+
+private pure func is_digit(byte: UInt8) -> Bool:
+    (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE)
+
+
+private pure func leading_digits(text: String) -> Int:
+    var count = 0
+
+    while (
+        text
+            .byte_at(count)
+            .map(is_digit)
+            .get_or(False)
+    ):
+        count = count + 1
+
+    count
+
+
+-- The number that starts `text`, when it has from `least` to `most` digits.
+private pure func leading_number(text: String, least: Int, most: Int) -> Option[Int]:
+    count = text.leading_digits()
+
+    if (count >= least).and(count <= most):
+        text
+            .byte_slice(0, count)
+            .and_then(pure func(digits: String) -> Option[Int]:
+                digits.parse_int()
+            )
+    else:
+        None
+
+
+-- Section 5.1.1: `hms-time`, then anything that does not start with a digit.
+private pure func time_token(token: String) -> Option[(Int, Int, Int)]:
+    parts = token.split(":")
+    hours = parts.get_or(0, "")
+    minutes = parts.get_or(1, "")
+
+    entire = (parts.length() >= 3)
+        .and(hours.leading_digits() == hours.byte_length())
+        .and(minutes.leading_digits() == minutes.byte_length())
+
+    match (
+        hours.leading_number(1, 2),
+        minutes.leading_number(1, 2),
+        parts
+            .get_or(2, "")
+            .leading_number(1, 2)
+    ):
+        (Some(hour), Some(minute), Some(second)):
+            if entire:
+                Some((hour, minute, second))
+            else:
+                None
+        _:
+            None
+
+
+private pure func month_token(token: String) -> Option[Int]:
+    start ?= token.byte_slice(0, 3)
+
+    MONTHS
+        .index_of(start.to_ascii_lowercase())
+        .map(pure func(index: Int) -> Int:
+            index + 1
+        )
+
+
+-- Each token fills the first field, in the section's order, that is empty and that
+-- it matches.
+private pure func with_token(fields: DateFields, token: String) -> DateFields:
+    time = token.time_token()
+    day = token.leading_number(1, 2)
+    month = token.month_token()
+
+    year = token.leading_number(2, 4)
+
+    if (
+        fields.time
+            .is_none()
+            .and(time.is_some())
+    ):
+        { fields | time = time }
+    else if (
+        fields.day
+            .is_none()
+            .and(day.is_some())
+    ):
+        { fields | day = day }
+    else if (
+        fields.month
+            .is_none()
+            .and(month.is_some())
+    ):
+        { fields | month = month }
+    else if (
+        fields.year
+            .is_none()
+            .and(year.is_some())
+    ):
+        { fields | year = year }
+    else:
+        fields
+
+
+-- Section 5.1.1's `delimiter` ranges.
+private pure func is_date_delimiter(byte: UInt8) -> Bool:
+    (byte == TAB)
+        .or((byte >= 32).and(byte <= 47))
+        .or((byte >= 59).and(byte <= 64))
+        .or((byte >= 91).and(byte <= 96))
+        .or((byte >= 123).and(byte <= 126))
+
+
+private pure func date_fields(text: String) -> DateFields:
+    var fields: DateFields = { time = None, day = None, month = None, year = None }
+    var start = 0
+
+    -- One past the end stands for a last delimiter.
+    for position in 0..(text.byte_length() + 1):
+        if (
+            text
+                .byte_at(position)
+                .map(is_date_delimiter)
+                .get_or(True)
+        ):
+            if position > start:
+                fields = fields.with_token(
+                    text
+                        .byte_slice(start, position)
+                        .get_or("")
+                )
+
+            start = position + 1
+
+    fields
+
+
+-- Section 5.1.1's two-digit years.
+private pure func full_year(year: Int) -> Int:
+    if (year >= 70).and(year <= 99):
+        year + 1900
+    else if (year >= 0).and(year <= 69):
+        year + 2000
+    else:
+        year
+
+
+private pure func cookie_date(text: String) -> Option[Instant]:
+    fields = text.date_fields()
+    time ?= fields.time
+    day ?= fields.day
+    month ?= fields.month
+    written_year ?= fields.year
+    year = full_year(written_year)
+    (hour, minute, second) = time
+    on ?= date(year, month, day)
+    at ?= time_of_day(hour, minute, second, 0)
+
+    -- Section 5.1.1: no year before 1601.
+    if year < 1601:
+        None
+    else:
+        Some(instant_at(on, at, UTC))
+
+
+-- Section 5.2.2. None: not a number, so the attribute is ignored.
+private pure func max_age_seconds(text: String) -> Option[Int]:
+    digits = text
+        .strip_prefix("-")
+        .get_or(text)
+
+    if (digits == "").or(digits.leading_digits() != digits.byte_length()):
+        None
+    else if text.starts_with("-"):
+        Some(0)
+    else:
+        -- Only a number too large for an Int does not parse.
+        Some(
+            digits
+                .parse_int()
+                .get_or(INT_MAX)
+        )
+
+
+private pure func with_attribute(attributes: Attributes, written: String) -> Attributes:
+    (name, value) = written
+        .split_once("=")
+        .get_or((written, ""))
+
+    text = value.trim()
+
+    match (
+        name
+            .trim()
+            .to_ascii_lowercase()
+    ):
+        "expires":
+            match (attributes.expires, cookie_date(text)):
+                (UnreadableExpires, _): attributes
+                (_, Some(moment)): { attributes | expires = ExpiresAt(moment) }
+                (_, None): { attributes | expires = UnreadableExpires }
+        "max-age":
+            match max_age_seconds(text):
+                Some(count): { attributes | max_age = Some(count) }
+                None: attributes
+        "domain":
+            if text != "":
+                { attributes | domain = DomainNamed(text) }
+            else:
+                match attributes.domain:
+                    NoDomain: { attributes | domain = EmptyDomain }
+                    EmptyDomain | DomainNamed(_): attributes
+        "path":
+            { attributes | path = Some(text) }
+        "secure":
+            { attributes | secure = True }
+        _:
+            attributes
+
+
+-- Section 5.1.3: an IP address matches only itself.
+private pure func domain_matches(host: String, written: String) -> Bool:
+    domain = written
+        .strip_prefix(".")
+        .get_or(written)
+        .to_ascii_lowercase()
+
+    (host == domain).or(
+        host
+            .ends_with("." + domain)
+            .and(
+                host
+                    .starts_with("[")
+                    .not()
+            )
+            .and(
+                host
+                    .to_ip_address()
+                    .is_none()
+            )
+    )
+
+
+-- Section 5.1.4.
+private pure func default_path(request_path: String) -> String:
+    segments = request_path.split("/")
+
+    if segments.length() <= 2:
+        "/"
+    else:
+        segments
+            .take(segments.length() - 1)
+            .join("/")
+
+
+private pure func path_matches(request_path: String, cookie_path: String) -> Bool:
+    (request_path == cookie_path).or(
+        request_path
+            .starts_with(cookie_path)
+            .and(
+                cookie_path
+                    .ends_with("/")
+                    .or(request_path.byte_at(cookie_path.byte_length()) == Some(SLASH))
+            )
+    )
+
+
+private pure func is_printable_ascii(text: String) -> Bool:
+    text
+        .to_bytes()
+        .to_list()
+        .all_match(pure func(byte: UInt8) -> Bool:
+            (byte >= FIRST_PRINTABLE).and(byte <= LAST_PRINTABLE)
+        )
+
+
+-- `may_store` lets `Secure` through only from `https`.
+private pure func keeps_prefix(name: String, attributes: Attributes) -> Bool:
+    lowered = name.to_ascii_lowercase()
+
+    if lowered.starts_with(HOST_PREFIX):
+        match (attributes.domain, attributes.path):
+            (NoDomain, Some(path)): attributes.secure.and(path == "/")
+            _: False
+    else if lowered.starts_with(SECURE_PREFIX):
+        attributes.secure
+    else:
+        True
+
+
+private pure func may_store(
+    name: String,
+    value: String,
+    path: String,
+    attributes: Attributes,
+    origin: Origin
+) -> Bool:
+    domain_allows = match attributes.domain:
+        NoDomain | EmptyDomain: True
+        DomainNamed(domain): domain_matches(origin.host, domain)
+
+    readable = match attributes.expires:
+        UnreadableExpires: False
+        NoExpires | ExpiresAt(_): True
+
+    (name != "")
+        .and(is_printable_ascii(name))
+        .and(is_printable_ascii(value))
+        .and(name.byte_length() + value.byte_length() <= MAXIMUM_PAIR_BYTES)
+        .and(
+            attributes.secure
+                .not()
+                .or(origin.https)
+        )
+        .and(readable)
+        .and(domain_allows)
+        .and(path.byte_length() <= MAXIMUM_PATH_BYTES)
+        .and(keeps_prefix(name, attributes))
+
+
+-- The cookie one `set-cookie` value sets at `at`, which may already have expired; None
+-- when it is ignored or refused.
+private pure func to_cookie(written: String, origin: Origin, at: Instant) -> Option[Cookie]:
+    parts = written.split(";")
+
+    pair ?= parts
+        .get_or(0, "")
+        .split_once("=")
+
+    (raw_name, raw_value) = pair
+    name = raw_name.trim()
+    value = raw_value.trim()
+
+    attributes = parts
+        .drop(1)
+        .fold(
+            { expires = NoExpires, max_age = None, domain = NoDomain, path = None, secure = False },
+            with_attribute
+        )
+
+    written_path = attributes.path.get_or("")
+
+    path = if written_path.starts_with("/"):
+        written_path
+    else:
+        default_path(origin.path)
+
+    expiry = match (attributes.max_age, attributes.expires):
+        (Some(count), _): Some(at.plus(seconds(count)))
+        (None, ExpiresAt(moment)): Some(moment)
+        (None, NoExpires | UnreadableExpires): None
+
+    if may_store(name, value, path, attributes, origin):
+        Some({
+            name = name,
+            value = value,
+            host = origin.host,
+            path = path,
+            secure = attributes.secure,
+            expiry = expiry
+        })
+    else:
+        None
+
+
+private pure func is_live(cookie: Cookie, at: Instant) -> Bool:
+    match cookie.expiry:
+        Some(moment): at < moment
+        None: True
+
+
+private pure func first_position(
+    cookies: List[Cookie],
+    matches: pure (Cookie) -> Bool
+) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for held in cookies index position:
+        if matches(held):
+            found = Some(position)
+            break
+
+    found
+
+
+private pure func without(cookies: List[Cookie], position: Int) -> List[Cookie]:
+    -- Every caller's position is in range.
+    cookies
+        .remove(position)
+        .get_or(cookies)
+
+
+-- `cookies`, none expired, after one more. At a limit, of its host or of the jar, the
+-- oldest counted without `Secure` makes room, and only for a cookie from `https` the
+-- oldest otherwise; without one, `cookie` is not stored.
+private pure func appended(cookies: List[Cookie], cookie: Cookie, from_https: Bool) -> List[Cookie]:
+    of_host = cookies.filter(pure func(held: Cookie) -> Bool:
+        held.host == cookie.host
+    )
+
+    host_full = of_host.length() >= MAXIMUM_COOKIES_PER_HOST
+
+    if host_full.or(cookies.length() >= MAXIMUM_COOKIES):
+        counted = pure func(held: Cookie) -> Bool:
+            host_full
+                .not()
+                .or(held.host == cookie.host)
+
+        plain = cookies.first_position(pure func(held: Cookie) -> Bool:
+            counted(held).and(held.secure.not())
+        )
+
+        dropped = if (
+            plain
+                .is_none()
+                .and(from_https)
+        ):
+            cookies.first_position(counted)
+        else:
+            plain
+
+        match dropped:
+            Some(position):
+                cookies
+                    .without(position)
+                    .append(cookie)
+            None:
+                cookies
+    else:
+        cookies.append(cookie)
+
+
+-- Section 5.3, step 11: a replacement keeps the old cookie's place, and so its age.
+private pure func with_cookie(
+    cookies: List[Cookie],
+    cookie: Cookie,
+    from_https: Bool,
+    at: Instant
+) -> List[Cookie]:
+    live = cookie.is_live(at)
+
+    -- RFC 6265bis: `http` may not set a cookie that a server would read beside, or in
+    -- place of, a `Secure` one.
+    guarded = from_https
+        .not()
+        .and(
+            cookies.any_match(pure func(held: Cookie) -> Bool:
+                held.secure
+                    .and(held.name == cookie.name)
+                    .and(held.host == cookie.host)
+                    .and(path_matches(cookie.path, held.path))
+            )
+        )
+
+    same = cookies.first_position(pure func(held: Cookie) -> Bool:
+        (held.name == cookie.name)
+            .and(held.host == cookie.host)
+            .and(held.path == cookie.path)
+    )
+
+    if guarded:
+        cookies
+    else:
+        match same:
+            Some(position):
+                if live:
+                    cookies.set(position, cookie)
+                else:
+                    cookies.without(position)
+            None:
+                if live:
+                    cookies.appended(cookie, from_https)
+                else:
+                    cookies
+
+
+---
+The jar after a response from `url` with these `fields`, received at `at`: each
+`set-cookie` field adds, replaces or, when already expired, removes a cookie, unless the
+rules above refuse it. Cookies that have expired by `at` are dropped.
+---
+pure func stored(jar: CookieJar, url: Url, fields: List[Field], at: Instant) -> CookieJar:
+    match jar:
+        Underlying(cookies):
+            var next = cookies.filter(pure func(cookie: Cookie) -> Bool:
+                cookie.is_live(at)
+            )
+
+            match origin_of(url):
+                Some(origin):
+                    for written in find_field_values(fields, "set-cookie"):
+                        match to_cookie(written, origin, at):
+                            Some(cookie): next = next.with_cookie(cookie, origin.https, at)
+                            None: void
+                None:
+                    void
+
+            Underlying(next)
+
+
+---
+The `cookie` field to send to `url` at `at`: each cookie of its host whose path matches,
+that has not expired and, if `Secure`, only over `https`; longer paths first, then older
+cookies. None when no cookie applies.
+---
+pure func to_cookie_field(jar: CookieJar, url: Url, at: Instant) -> Option[Field]:
+    origin ?= origin_of(url)
+
+    match jar:
+        Underlying(cookies):
+            pairs = cookies
+                .filter(pure func(cookie: Cookie) -> Bool:
+                    (cookie.host == origin.host)
+                        .and(path_matches(origin.path, cookie.path))
+                        .and(cookie.is_live(at))
+                        .and(
+                            cookie.secure
+                                .not()
+                                .or(origin.https)
+                        )
+                )
+                .sort_by(pure func(cookie: Cookie) -> Int:
+                    0 - cookie.path.byte_length()
+                )
+                .map(pure func(cookie: Cookie) -> String:
+                    "${cookie.name}=${cookie.value}"
+                )
+
+            if pairs.is_empty():
+                None
+            else:
+                to_field("cookie", pairs.join("; "))
