@@ -1022,8 +1022,9 @@ type parameter needs the trait as its bound ("t has no ShoutPart bound"). A
 quoted String in a hole stays a hole, and a hole cannot hold a template
 literal: bind it to a name first.
 
-The declaration holds exactly a `text` line and then a `holes` line, and
-each of these rules is its own error:
+The declaration holds exactly a `text` line and then a `holes` line, unless
+it is a [checked template](#checked-templates), and each of these rules is its
+own error:
 
 - `text` names a public pure function of the template's module from one
   String to a type `T`.
@@ -1052,6 +1053,41 @@ to a String keeps its meaning, as in `for c in"ab"`. A test's description
 needs its space: `test"x":` is rejected ("test needs a space before its
 description"). A constant may hold a template literal, which constant
 evaluation computes.
+
+##### Checked templates
+
+A template whose `text` function returns `Result[T, String]` checks each
+literal's whole text while compiling. It has no `holes` line:
+
+```blorp
+private_create record Route {
+    parts: List[String]
+}
+
+
+pure func route_text(text: String) -> Result[Route, String]:
+    match text.strip_prefix("/"):
+        None: Err("a route starts with a slash")
+        Some(rest): Ok({ parts = rest.split("/") })
+
+
+template route:
+    text = route_text
+```
+
+`route"/users/new"` is a `Route`, not a `Result`: an `Ok` is the literal's
+value and an `Err` is a compile error at the literal (`` route"users" is not
+valid: a route starts with a slash ``). The literal is a constant wherever it
+is written, so no function that holds one runs `route_text`, a `mock` of
+`route_text` does not change it, and a malformed one is an error even in a
+function that nothing calls. An editor does not evaluate constants, so only
+compiling reports it.
+
+- `text` names a public pure function of the template's module from one
+  String to `Result[T, String]`. For text known only at run time, call it.
+- `T` is declared in the template's module and created only there, as above,
+  but a union's variants may also be `private`, and `T` need not be `Addable`.
+- A `holes` line, and a `${...}` in a literal, are errors.
 
 The standard library's [`html` module](../blorp/standard_library/README.md)
 declares `html"..."`, whose holes `render` escapes for the place in the markup

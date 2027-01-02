@@ -33,7 +33,8 @@ Current behavior belongs in [`docs/README.md`](README.md) and module docstrings
 - **Template literals (`html"..."`, `sql"..."`, `pgsql"..."`):** Dedicated
   `template` declarations let libraries parse literal pieces statically at each
   hole site (context-aware HTML escaping, parameterized SQL/Postgres queries)
-  without string-concatenation injection risks.
+  without string-concatenation injection risks. A template whose function
+  returns a `Result` checks each literal's text while compiling.
 - **First-class tests and mocks (`test`, `test func`, `mock`):** Tests live in
   `*.test.brp` files (siblings for stdlib, mirrored under `blorp/test/` for the
   compiler). `assert` reports `TestFailure`; `?=` is allowed in `test func`

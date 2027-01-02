@@ -9,13 +9,14 @@ system, which serves the copy compiled into the test binary.
 ---
 import:
     bool: and
+    list: repeat
     testing: TestFailure
     ../../../../src/common/analysis/assemble: ParsedProgram
     ../../../../src/common/analysis/check/check: check, checked_names
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory)
     ../../../../src/common/codegen/evaluate/evaluate:
-        ConstantValue(Int64Constant),
+        ConstantValue(Int64Constant, RecordConstant),
         EvaluationLimits,
         LANGUAGE_LIMITS,
         constant_values,
@@ -45,7 +46,8 @@ private SMALL: EvaluationLimits = { operations = 1000, elements = 10, depth = 50
 
 
 -- `source`'s first evaluation failure under `limits`, rendered as the
--- pipeline renders it, or why there is none.
+-- pipeline renders it, or the cycle that leaves no order to evaluate in, or why
+-- there is none.
 private test func evaluation_failure(
     source: String,
     limits: EvaluationLimits
@@ -70,8 +72,8 @@ private pure func failure_under(
             Err("check: ${render_failure(failure).first.message}")
         Ok(checked):
             match specialize(checked):
-                Err(error):
-                    Err("specialize: ${error.message}")
+                Err(cycle):
+                    Ok(cycle)
                 Ok(specialized):
                     match (
                         lower(specialized)
@@ -119,9 +121,9 @@ private test func rejects(
                 testing.fail("got: ${failure.span.start} ${failure.message} / ${failure.help}")
 
 
--- Whether `source` computes, under the language's limits, a constant whose
--- value is `expected`.
-private test func computes(source: String, expected: Int) -> Bool:
+-- Every constant that `source` computes under the language's limits, or none when
+-- it fails.
+private test func computed_values(source: String) -> List[ConstantValue]:
     match load_program_with_sources_in_fs(
         empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
@@ -130,11 +132,11 @@ private test func computes(source: String, expected: Int) -> Bool:
         None
     ):
         Err(_):
-            False
+            []
         Ok(loaded):
             match check(loaded.program):
                 Err(_):
-                    False
+                    []
                 Ok(checked):
                     match (
                         specialize(checked)
@@ -143,19 +145,20 @@ private test func computes(source: String, expected: Int) -> Bool:
                             .and_then(verify)
                     ):
                         Err(_):
-                            False
+                            []
                         Ok(verified):
                             match verified.evaluate(LANGUAGE_LIMITS):
-                                Ok(table):
-                                    table
-                                        .constant_values()
-                                        .any_match(pure func(value) -> Bool:
-                                            match value:
-                                                Int64Constant(found): found == expected
-                                                _: False
-                                        )
-                                Err(_):
-                                    False
+                                Ok(table): table.constant_values()
+                                Err(_): []
+
+
+-- Whether `source` computes a constant whose value is `expected`.
+private test func computes(source: String, expected: Int) -> Bool:
+    computed_values(source).any_match(pure func(value) -> Bool:
+        match value:
+            Int64Constant(found): found == expected
+            _: False
+    )
 
 
 private TOO_LONG_HELP: String = "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, build the table in `main` with `table = build_table()` and pass it where it is needed"
@@ -252,6 +255,51 @@ test func a_library_constant_failure_is_the_library_fault() -> Result[Void, Test
     assert (
         failure.help
         == "this is a fault in the standard library, not in your program; report it with the program that reads `BROKEN`"
+    )
+
+    assert failure.kind == CompilerFault
+    Ok(void)
+
+
+-- A malformed literal in a library module is the library's fault, as its
+-- constant is.
+test func a_library_literal_failure_is_the_library_fault() -> Result[Void, TestFailure]:
+    library: String =
+        |import:
+        |    _base: Int, String, Result(Ok, Err)
+        |private_create record Count { value: Int }
+        |pure func count_text(text: String) -> Result[Count, String]:
+        |    Err("write digits")
+        |template count:
+        |    text = count_text
+        |pure func broken() -> Int:
+        |    count"x".value
+        |
+
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [
+            {
+                path = ROOT,
+                contents = "import:\n    broken: broken\nfunc main() -> Int:\n    broken()\n"
+            },
+            { path = "${LIBRARY_ROOT}/broken.brp", contents = library }
+        ],
+        None
+    ).map_err(load_failure_explanation)
+
+    failure ?= loaded.program.failure_under(SMALL)
+
+    assert (
+        failure.message
+        == "the standard library's constant `count\"x\"` cannot be computed: it is not valid: write digits"
+    )
+
+    assert (
+        failure.help
+        == "this is a fault in the standard library, not in your program; report it with the program that reads `count\"x\"`"
     )
 
     assert failure.kind == CompilerFault
@@ -453,7 +501,7 @@ test "a capturing closure is rejected at its capture":
         LANGUAGE_LIMITS,
         "n]",
         "`ADDERS` would hold a function that captures `n`",
-        "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time",
+        "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the value inside a function at run time",
         ProgramProblem
     )
 
@@ -577,3 +625,208 @@ test "a constant that calls workers is refused before evaluation":
 
 test "a library constant's failure is the library's fault":
     assert a_library_constant_failure_is_the_library_fault()
+
+
+test "a library literal's failure is the library's fault":
+    assert a_library_literal_failure_is_the_library_fault()
+
+
+-- A checked template over whole numbers, with a case that never finishes.
+private COUNTED: String =
+    |private_create record Count { value: Int }
+    |pure func count_text(text: String) -> Result[Count, String]:
+    |    match text.parse_int():
+    |        Some(0): Ok({ value = forever(0) })
+    |        Some(value): Ok({ value = value })
+    |        None: Err("write digits, as in count\"12\"")
+    |pure func forever(n: Int) -> Int:
+    |    forever(n + 1)
+    |template count:
+    |    text = count_text
+    |
+
+
+private REFUSED_COUNT_HELP: String = "correct the text, which is checked while compiling; for text known only at run time, call `count_text`, which returns a Result"
+
+
+-- The text is shown as a literal spells it.
+test "a literal its template refuses fails at the literal":
+    assert rejects(
+        COUNTED + "func main() -> Int:\n    count\"1\\t2\".value\n",
+        LANGUAGE_LIMITS,
+        "count\"1\\t2\"",
+        "count\"1\\t2\" is not valid: write digits, as in count\"12\"",
+        REFUSED_COUNT_HELP,
+        ProgramProblem
+    )
+
+
+test "a refused literal in a function nothing calls is an error":
+    assert rejects(
+        (
+            COUNTED
+            + "private pure func unused() -> Count:\n    count\"x\"\nfunc main() -> Int:\n    0\n"
+        ),
+        LANGUAGE_LIMITS,
+        "count\"x\"",
+        "count\"x\" is not valid: write digits, as in count\"12\"",
+        REFUSED_COUNT_HELP,
+        ProgramProblem
+    )
+
+
+test "a literal whose template never finishes names the literal":
+    assert rejects(
+        COUNTED + "func main() -> Int:\n    count\"0\".value\n",
+        SMALL,
+        "forever(n + 1)",
+        "computing `count\"0\"` nested more than 50 calls: `forever` calls itself here without stopping",
+        "check that `forever` reaches a case that returns; every constant has the same limit of 50 nested calls",
+        ProgramProblem
+    )
+
+
+-- Three occurrences of two texts: a literal is its template's accepted value.
+test "each text of a template's literals is one constant":
+    values = computed_values(
+        (
+            COUNTED
+            + "pure func total() -> Int:\n    count\"7\".value + count\"7\".value + count\"8\".value\nfunc main() -> Int:\n    total()\n"
+        )
+    )
+
+    counts: List[Int] = values.map(pure func(value) -> Int:
+        match value:
+            RecordConstant([Int64Constant(found)]): found
+            _: 0
+    )
+
+    assert counts == [7, 8]
+
+
+test "a refused literal's long text is cut":
+    digits = repeat("9", 59).join("")
+
+    assert rejects(
+        COUNTED + "func main() -> Int:\n    count\"${digits}xyz\".value\n",
+        LANGUAGE_LIMITS,
+        "count\"999",
+        "count\"${digits}x…\" is not valid: write digits, as in count\"12\"",
+        REFUSED_COUNT_HELP,
+        ProgramProblem
+    )
+
+
+-- The message may repeat the text, whose control characters would break the
+-- line; its quotes stay as they are.
+test "a template's message shows control characters as escapes":
+    source: String =
+        |private_create record Name { text: String }
+        |pure func name_text(text: String) -> Result[Name, String]:
+        |    Err("'" + text + "' is not a \"name\"")
+        |template name:
+        |    text = name_text
+        |func main() -> Int:
+        |    name"a\nb\\\"c".text.length()
+        |
+
+    assert rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "name\"a",
+        "name\"a\\nb\\\\\\\"c\" is not valid: 'a\\nb\\\"c' is not a \"name\"",
+        "correct the text, which is checked while compiling; for text known only at run time, call `name_text`, which returns a Result",
+        ProgramProblem
+    )
+
+
+test "a template's long message is cut":
+    source: String =
+        |private_create record Name { text: String }
+        |pure func name_text(text: String) -> Result[Name, String]:
+        |    Err("no".replace("o", text))
+        |template name:
+        |    text = name_text
+        |func main() -> Int:
+        |    name"TEXT".text.length()
+        |
+
+    assert rejects(
+        source.replace("TEXT", repeat("x", 301).join("")),
+        LANGUAGE_LIMITS,
+        "name\"x",
+        "name\"${repeat("x", 60).join("")}…\" is not valid: n${repeat("x", 299).join("")}…",
+        "correct the text, which is checked while compiling; for text known only at run time, call `name_text`, which returns a Result",
+        ProgramProblem
+    )
+
+
+test "a literal whose template loops too long is told to call the template's function":
+    source: String =
+        |private_create record Count { value: Int }
+        |pure func count_text(text: String) -> Result[Count, String]:
+        |    var total = 0
+        |    for index in 0..1000000:
+        |        total = total + index
+        |    Ok({ value = total })
+        |template count:
+        |    text = count_text
+        |func main() -> Int:
+        |    count"1".value
+        |
+
+    assert rejects(
+        source,
+        SMALL,
+        "for index",
+        "computing `count\"1\"` took too long: this loop ran 124 times before the limit of 1,000 operations",
+        "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, call `count_text` with the text at run time",
+        ProgramProblem
+    )
+
+
+test "a literal its own template's function holds is a cycle":
+    source: String =
+        |private_create record Count { value: Int }
+        |pure func count_text(text: String) -> Result[Count, String]:
+        |    if text == "0":
+        |        Ok({ value = 0 })
+        |    else:
+        |        Ok(count"0")
+        |template count:
+        |    text = count_text
+        |func main() -> Int:
+        |    count"5".value
+        |
+
+    assert rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "count\"0\"",
+        "constant `count\"0\"` depends on itself: `count\"0\"` reads `count\"0\"` here",
+        "`count_text` runs while compiling to make `count\"0\"`, so nothing it reads or calls may need `count\"0\"` in turn, even a function it never calls; build the value there without that literal",
+        ProgramProblem
+    )
+
+
+test "a cycle between two texts names the literal that needs itself":
+    source: String =
+        |private_create record Count { value: Int }
+        |pure func count_text(text: String) -> Result[Count, String]:
+        |    Ok({ value = helper() })
+        |pure func helper() -> Int:
+        |    count"zero".value
+        |template count:
+        |    text = count_text
+        |func main() -> Int:
+        |    count"5".value
+        |
+
+    assert rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "count\"zero\"",
+        "constant `count\"zero\"` depends on itself: `count\"zero\"` calls `helper`, which reads `count\"zero\"` here",
+        "`count_text` runs while compiling to make `count\"zero\"`, so nothing it reads or calls may need `count\"zero\"` in turn, even a function it never calls; build the value there without that literal",
+        ProgramProblem
+    )

@@ -32,7 +32,8 @@ import:
         FunctionId,
         RecordId,
         UnionId,
-        VariantId
+        VariantId,
+        variant_owner
     ../namespace/builtins:
         integer_primitive,
         float_primitive,
@@ -51,6 +52,7 @@ import:
         DesignatedDeadlock,
         DesignatedOption,
         DesignatedRace,
+        DesignatedResult,
         DesignatedUnions
     ../namespace/namespace:
         TypeHead(ListHead, ChannelEndHead, ChannelHead, PrimitiveHead, RecordHead, UnionHead)
@@ -1217,12 +1219,18 @@ pure func canonical_operation_member(contract: CanonicalOperation) -> TraitMetho
         CanonicalOperation.Underlying(contents): contents
 
 
--- A template whose declaration checking accepted. A literal's text goes
+-- A template whose declaration checking accepted, in one of two forms.
+union AcceptedTemplate:
+    JoinsParts(JoinedTemplate)
+    ChecksText(CheckedTemplate)
+
+
+-- A template whose literals are calls. A literal's text goes
 -- through `text`, a pure function (String) -> result, and each hole through
 -- `hole`, the one method of its hole trait, pure (Self) -> result. `result` is
 -- a type its module declares and only that module creates, and `add`, its
 -- Addable implementation's method, joins the parts.
-record AcceptedTemplate {
+record JoinedTemplate {
     id: TemplateId,
     text: FunctionId,
     hole: TraitMethodId,
@@ -1231,11 +1239,22 @@ record AcceptedTemplate {
 }
 
 
+-- A template whose literals are constants. `text` is a pure function
+-- (String) -> Result[result, String] that evaluation runs on a literal's whole
+-- text: an `Ok` is the literal's value and an `Err` a compile error. Only the
+-- template's module creates a `result`.
+record CheckedTemplate {
+    id: TemplateId,
+    text: FunctionId,
+    result: TypeRef
+}
+
+
 -- What a literal with holes builds: a String, whose text and String holes are
 -- used as they are and whose other holes call Stringable, or a template's type.
 union InterpolationTarget:
     StringTarget
-    TemplateTarget(AcceptedTemplate)
+    TemplateTarget(JoinedTemplate)
 
 
 -- The prelude's Dict, and what the compiler calls on it: `empty`, `dict` and
@@ -2073,6 +2092,32 @@ record CheckedFrameStatements {
 }
 
 
+-- A checked template's literal: `check` is the template's text function, whose
+-- `Ok` payload for `text` is the value. No body calls it: specialization makes
+-- each function and text one constant.
+record EvaluatedLiteral {
+    template: WrittenName,
+    check: FunctionId,
+    text: String,
+    span: Span
+}
+
+
+-- The call that evaluation makes for a literal.
+pure func literal_call(literal: EvaluatedLiteral) -> CheckedCall:
+    text: CheckedExpr = {
+        form = LiteralString(literal.text),
+        value_type = StringType,
+        span = literal.span
+    }
+
+    {
+        target = UserFunction(literal.check, []),
+        operands = [ValueOperand(text)],
+        span = literal.span
+    }
+
+
 -- What an expression computes. A payload-free variant has no arguments.
 union CheckedForm:
     MakeCallable(CallableChoice)
@@ -2084,6 +2129,8 @@ union CheckedForm:
     ReadCapture(CaptureId)
     -- A read of a module constant's value, which its CheckedConstant row holds.
     ReadConstant(ConstantId)
+    -- A checked template's literal, which evaluation computes wherever it is.
+    EvaluateLiteral(EvaluatedLiteral)
     ConstructVariant(VariantId, List[CheckedExpr])
     ConstructRecord(RecordId, List[CheckedRecordField])
     ConstructList(List[CheckedExpr])
@@ -2418,7 +2465,9 @@ record CheckedFunctions {
     -- Empty in `ApplicationBuild`.
     mocked_targets: List[CheckedMockTarget],
     -- Every gateway a guarded `allow` in a checked body names, once each.
-    guarded_gateways: List[GuardedGateway]
+    guarded_gateways: List[GuardedGateway],
+    -- Every checked template's literal in a checked body, reached or not.
+    literals: List[EvaluatedLiteral]
 }
 
 
@@ -2508,6 +2557,44 @@ pure func union_occurrence(value: TypeRef) -> Option[UnionOccurrence]:
         _: None
 
 
+pure func option_payload(value: TypeRef, option: DesignatedOption[VariantId]) -> Option[TypeRef]:
+    match value.union_occurrence():
+        Some(occurrence):
+            if occurrence.owner == option.some.variant_owner():
+                occurrence.arguments.get(0)
+            else:
+                None
+        None:
+            None
+
+
+-- Canonical Result's checked parameter order is Value, Error.
+record ResultPayloads {
+    value: TypeRef,
+    error: TypeRef
+}
+
+
+pure func result_payloads(
+    value: TypeRef,
+    result: DesignatedResult[VariantId]
+) -> Option[ResultPayloads]:
+    match value.union_occurrence():
+        Some(occurrence):
+            if occurrence.owner == result.ok.variant_owner():
+                match occurrence.arguments.get(0):
+                    Some(success_type):
+                        match occurrence.arguments.get(1):
+                            Some(error): Some({ value = success_type, error = error })
+                            None: None
+                    None:
+                        None
+            else:
+                None
+        None:
+            None
+
+
 -- The expressions a callable choice evaluates when it is created or passed: a
 -- stored value, or a lambda's capture reads. Its body is a separate request.
 private pure func choice_expressions(choice: CallableChoice) -> List[CheckedExpr]:
@@ -2584,7 +2671,7 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
                 RaceTasks(race): children.concat(race.race_operands())
                 StartChannelBlock(block): children.concat(block.lines.block_captures())
                 _: children
-        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | ReadCapture(_) | ReadConstant(_):
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | ReadCapture(_) | ReadConstant(_) | EvaluateLiteral(_):
             []
 
 
@@ -2797,7 +2884,8 @@ pure func has_callable_parameters(signature: FunctionSignature) -> Bool:
 -- What a body calls and creates, from one walk of its expression tree. Calls
 -- come in evaluation order: a node's children left to right, then the node.
 -- Requests are the values that request an instance without running it: a
--- created callable requests its body's, and a constant read its constant's.
+-- created callable requests its body's, a constant read its constant's, and a
+-- checked template's literal its own, which also counts as a call.
 -- They come in pre-order. The walk follows only evaluated operands; each
 -- lambda's body is a separate request.
 --
@@ -2821,8 +2909,10 @@ private pure func append_uses(found: BodyUses, values: List[CheckedExpr]) -> Bod
 
     for value in values:
         match value.form:
-            MakeCallable(_) | ReadConstant(_): requests = requests.append(value)
-            _: void
+            MakeCallable(_) | ReadConstant(_) | EvaluateLiteral(_):
+                requests = requests.append(value)
+            _:
+                void
 
         inner = { calls = calls, requests = requests }.append_uses(value.form.child_expressions())
 
@@ -2831,6 +2921,7 @@ private pure func append_uses(found: BodyUses, values: List[CheckedExpr]) -> Bod
 
         match value.form:
             InvokeFunction(call): calls = calls.append(call)
+            EvaluateLiteral(literal): calls = calls.append(literal.literal_call())
             _: void
 
     { calls = calls, requests = requests }
@@ -2846,8 +2937,10 @@ private pure func append_uses_excluding(
 
     for value in values:
         match value.form:
-            MakeCallable(_) | ReadConstant(_): requests = requests.append(value)
-            _: void
+            MakeCallable(_) | ReadConstant(_) | EvaluateLiteral(_):
+                requests = requests.append(value)
+            _:
+                void
 
         inner = { calls = calls, requests = requests }.append_uses_excluding(
             value.form.child_expressions_excluding(skip_discard),
@@ -2859,6 +2952,7 @@ private pure func append_uses_excluding(
 
         match value.form:
             InvokeFunction(call): calls = calls.append(call)
+            EvaluateLiteral(literal): calls = calls.append(literal.literal_call())
             _: void
 
     { calls = calls, requests = requests }

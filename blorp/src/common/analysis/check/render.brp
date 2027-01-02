@@ -3713,7 +3713,9 @@ private pure func render_predicate_type_mismatch(
 private record TemplateWords {
     name: String,
     text: String,
-    holes: String
+    -- The signature its form needs of its text function: only a joined template
+    -- has holes.
+    text_signature: String
 }
 
 
@@ -3730,8 +3732,34 @@ private pure func template_words(
     names = context.parsed.names
     name ?= row.declaration.name.id.parsed_spelling(names, span)
     text ?= row.declaration.text.id.parsed_spelling(names, span)
-    holes ?= row.declaration.holes.id.parsed_spelling(names, span)
-    Ok({ name = name, text = text, holes = holes })
+
+    returned = if row.declaration.holes.is_some():
+        "T"
+    else:
+        "Result[T, String]"
+
+    Ok({
+        name = name,
+        text = text,
+        text_signature = "pure func ${text}(text: String) -> ${returned}"
+    })
+
+
+-- The hole trait's name, for an error that only a template with one has.
+private pure func holes_word(
+    context: RenderContext,
+    id: TemplateId,
+    span: Span
+) -> Result[String, Diagnostic]:
+    holes ?= context.parsed.declarations
+        .inventory_templates()
+        .get(id.template_number())
+        .and_then(pure func(row) -> Option[WrittenName]:
+            row.declaration.holes
+        )
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    holes.id.parsed_spelling(context.parsed.names, span)
 
 
 private pure func template_wording(
@@ -3750,6 +3778,15 @@ private pure func template_wording(
                 )
         errors.HoleWithoutTrait(id, actual):
             context.hole_wording(id, actual, span)
+        errors.HoleInCheckedLiteral(id):
+            context
+                .template_words(id, span)
+                .map(pure func(words) -> (String, String):
+                    (
+                        "a `${words.name}\"...\"` literal has no holes, because its text is checked while compiling",
+                        "write the whole text in the literal, or call `${words.text}` with text known only at run time"
+                    )
+                )
 
 
 private pure func misuse_wording(
@@ -3783,7 +3820,7 @@ private pure func rule_wording(
     result: String ?= match rule:
         errors.TextNotPublicFunction | errors.TextSignature:
             Ok("T")
-        errors.HolesNotTrait(value) | errors.HolesMethodCount(value) | errors.HolesSignature(_, value) | errors.ResultCreatedElsewhere(value) | errors.ResultNotAddable(value):
+        errors.TextReturnsOption(value) | errors.CheckedErrorNotString(value) | errors.HolesOnCheckedTemplate(value) | errors.HolesMissing(value) | errors.HolesNotTrait(value) | errors.HolesMethodCount(value) | errors.HolesSignature(_, value) | errors.ResultCreatedElsewhere(value) | errors.CheckedResultCreatedElsewhere(value) | errors.ResultNotAddable(value):
             value.type_spelling(context, span)
 
     words ?= context.template_words(id, span)
@@ -3794,14 +3831,42 @@ private pure func rule_wording(
             Ok(
                 (
                     "the text of template ${words.name} must be a public function declared in its module",
-                    "declare `pure func ${words.text}(text: String) -> T` there, ${builds}"
+                    "declare `${words.text_signature}` there, ${builds}"
                 )
             )
         errors.TextSignature:
             Ok(
                 (
                     "the text of template ${words.name} must be pure, take one String and have no type parameters",
-                    "declare it as `pure func ${words.text}(text: String) -> T`, ${builds}"
+                    "declare it as `${words.text_signature}`, ${builds}"
+                )
+            )
+        errors.TextReturnsOption(_):
+            Ok(
+                (
+                    "the text of template ${words.name} returns an Option, so a literal it refuses would have no message",
+                    "declare it as `pure func ${words.text}(text: String) -> Result[${result}, String]`, whose `Err` is the compile error's message"
+                )
+            )
+        errors.CheckedErrorNotString(_):
+            Ok(
+                (
+                    "the text of template ${words.name} returns a Result, so its error must be a String, not ${result}",
+                    "declare it as `pure func ${words.text}(text: String) -> Result[T, String]`, whose `Err` is the compile error's message"
+                )
+            )
+        errors.HolesOnCheckedTemplate(_):
+            Ok(
+                (
+                    "template ${words.name} has no holes, because its text returns a Result and is checked while compiling",
+                    "remove the `holes` line, or make ${words.text} return ${result}"
+                )
+            )
+        errors.HolesMissing(_):
+            Ok(
+                (
+                    "template ${words.name} needs a `holes` line below its `text` line",
+                    "name there a trait whose one method is `pure (Self) -> ${result}`, or make ${words.text} return Result[${result}, String] to check each literal's text while compiling"
                 )
             )
         errors.HolesNotTrait(_):
@@ -3812,26 +3877,39 @@ private pure func rule_wording(
                 )
             )
         errors.HolesMethodCount(_):
-            Ok(
-                (
-                    "${words.holes} must have exactly one method to fill the holes of template ${words.name}",
-                    "give ${words.holes} one method, `pure (Self) -> ${result}`"
-                )
-            )
-        errors.HolesSignature(method, _):
-            method
-                .method_spelling(context, span)
-                .map(pure func(spelling) -> (String, String):
+            context
+                .holes_word(id, span)
+                .map(pure func(holes) -> (String, String):
                     (
-                        "${words.holes}.${spelling.method_name} must be `pure (Self) -> ${result}` to fill the holes of template ${words.name}",
-                        "declare it as `pure func ${spelling.method_name}(part: Self) -> ${result}`"
+                        "${holes} must have exactly one method to fill the holes of template ${words.name}",
+                        "give ${holes} one method, `pure (Self) -> ${result}`"
                     )
+                )
+        errors.HolesSignature(method, _):
+            context
+                .holes_word(id, span)
+                .and_then(pure func(holes) -> Result[(String, String), Diagnostic]:
+                    method
+                        .method_spelling(context, span)
+                        .map(pure func(spelling) -> (String, String):
+                            (
+                                "${holes}.${spelling.method_name} must be `pure (Self) -> ${result}` to fill the holes of template ${words.name}",
+                                "declare it as `pure func ${spelling.method_name}(part: Self) -> ${result}`"
+                            )
+                        )
                 )
         errors.ResultCreatedElsewhere(_):
             Ok(
                 (
                     "${result} must be created only in the module of template ${words.name}",
                     "make ${words.text} return a type that module declares as a `private_create` record, or as a union whose variants are all `private_create`"
+                )
+            )
+        errors.CheckedResultCreatedElsewhere(_):
+            Ok(
+                (
+                    "${result} must be created only in the module of template ${words.name}",
+                    "make ${words.text} return a Result whose value is a type that module declares as a `private_create` record, or as a union with no public variant"
                 )
             )
         errors.ResultNotAddable(_):
@@ -3858,7 +3936,7 @@ private pure func hole_wording(
     spelled ?= actual.type_spelling(context, span)
     held ?= actual.resource_name(context, span)
     beside ?= actual.declared_beside(context, span)
-    trait_name = words.holes
+    trait_name ?= context.holes_word(id, span)
     message = "${spelled} does not implement ${trait_name}, so it cannot fill a hole in `${words.name}\"...\"`"
 
     wording: (String, String) = match (actual, held, beside):

@@ -13,6 +13,7 @@ import:
     ../../utils/results: translated_list
     ../ids:
         DeclarationInventory,
+        FunctionId,
         TemplateRow,
         TraitId,
         TraitMethodId,
@@ -23,6 +24,7 @@ import:
         trait_method_owner,
         trait_number,
         union_number
+    ../namespace/builtins: DesignatedUnions
     ../namespace/namespace:
         FunctionSource(DeclaredHere),
         NamedValue(NamedFunction, NamedMethod),
@@ -50,10 +52,15 @@ import:
         TemplateRule(
             TextNotPublicFunction,
             TextSignature,
+            TextReturnsOption,
+            CheckedErrorNotString,
+            HolesOnCheckedTemplate,
+            HolesMissing,
             HolesNotTrait,
             HolesMethodCount,
             HolesSignature,
             ResultCreatedElsewhere,
+            CheckedResultCreatedElsewhere,
             ResultNotAddable
         ),
         TraitError(OperatorRequiresCanonical),
@@ -62,15 +69,18 @@ import:
         template_error,
         trait_error
     ./model:
-        AcceptedTemplate,
+        AcceptedTemplate(JoinsParts, ChecksText),
         AggregateId(RecordAggregate, UnionAggregate),
         CheckedVariant,
+        ResultPayloads,
         ImplementationMatch(MatchedImplementation, NoImplementationMatch),
         RecordCreation(CreatedOnlyIn),
         TypeParameterOwner(TraitDeclaration),
         TypeRef(NominalType, ParameterType, StringType),
         canonical_operation_member,
         match_implementation,
+        option_payload,
+        result_payloads,
         type_parameter_id
     ./name_uses: NameUse, Referent(FunctionReferent, TraitReferent), name_use
     ./signatures: AcceptedFunction
@@ -84,18 +94,19 @@ pure func accept_templates(
     namespace: Namespace,
     functions: List[AcceptedFunction],
     availability: TraitAvailability,
-    declarations: CheckedDeclarations
+    declarations: CheckedDeclarations,
+    designated: DesignatedUnions
 ) -> Result[List[AcceptedTemplate], CheckError]:
     inventory
         .inventory_templates()
         .translated_list(pure func(row) -> Result[AcceptedTemplate, CheckError]:
-            row.accept_template(namespace, functions, availability, declarations)
+            row.accept_template(namespace, functions, availability, declarations, designated)
         )
 
 
--- The names each template's declaration resolved: its `text` function and
--- its `holes` trait. The accepted templates are in TemplateId order, one per
--- row, so a row's accepted rules are found by its id.
+-- The names each template's declaration resolved: its `text` function and, if
+-- it has one, its `holes` trait. The accepted templates are in TemplateId
+-- order, one per row, so a row's accepted rules are found by its id.
 pure func template_declaration_uses(
     inventory: DeclarationInventory,
     templates: List[AcceptedTemplate]
@@ -107,12 +118,16 @@ pure func template_declaration_uses(
                 .get(row.id.template_number())
                 .or_checker_invariant(row.declaration.name.span, InvalidFunctionContract)
                 .map(pure func(template) -> List[NameUse]:
-                    [
-                        row.declaration.text.name_use(FunctionReferent(template.text)),
-                        row.declaration.holes.name_use(
-                            TraitReferent(template.hole.trait_method_owner())
-                        )
-                    ]
+                    match template:
+                        ChecksText(checked):
+                            [row.declaration.text.name_use(FunctionReferent(checked.text))]
+                        JoinsParts(joined):
+                            text = row.declaration.text.name_use(FunctionReferent(joined.text))
+                            hole_trait = joined.hole.trait_method_owner()
+
+                            match row.declaration.holes:
+                                Some(holes): [text, holes.name_use(TraitReferent(hole_trait))]
+                                None: [text]
                 )
         )
         .map(pure func(groups) -> List[NameUse]:
@@ -123,21 +138,19 @@ pure func template_declaration_uses(
 
 
 -- A template's `text` is a public pure function of its module from String to
--- some T, and its `holes` trait has one method, pure from Self to T. Only
--- T's module creates a T, so a T comes from a literal, from `text`, or from
--- that module's code; and T is Addable, whose `add` joins a literal's parts.
--- T comes from `text`, so its rule is checked before the trait's, whose
--- method must return it.
+-- some T, or to Result[T, String], which makes the template a checked one.
+-- Only T's module creates a T, so a T comes from a literal, from `text`, or
+-- from that module's code.
 private pure func accept_template(
     row: TemplateRow,
     namespace: Namespace,
     functions: List[AcceptedFunction],
     availability: TraitAvailability,
-    declarations: CheckedDeclarations
+    declarations: CheckedDeclarations,
+    designated: DesignatedUnions
 ) -> Result[AcceptedTemplate, CheckError]:
     declaration = row.declaration
     module = declaration.module
-    traits = availability.accepted_traits()
 
     declared_text: Option[NamedValue] = namespace.named_value(module, declaration.text.id)
 
@@ -150,9 +163,8 @@ private pure func accept_template(
             Err(row.broken_rule(declaration.text.span, TextNotPublicFunction))
 
     signature = text.signature
-    result = signature.return_type.value_type
-
-    text_shape: MemberShape = { parameters = [StringType], result = result }
+    returned = signature.return_type.value_type
+    text_shape: MemberShape = { parameters = [StringType], result = returned }
 
     _: Void ?= match text.declaration.visibility:
         Public:
@@ -167,39 +179,74 @@ private pure func accept_template(
         Private(_):
             Err(row.broken_rule(declaration.text.span, TextNotPublicFunction))
 
-    -- Every issued id has its checked row.
-    created_only_here: Bool ?= match result:
-        NominalType(RecordAggregate(id), _):
-            declarations.records
-                .get(id.record_number())
-                .or_checker_invariant(declaration.name.span, InvalidRecordDeclaration(id))
-                .map(pure func(declared) -> Bool:
-                    declared.creation == CreatedOnlyIn(module)
-                )
-        NominalType(UnionAggregate(id), _):
-            declarations.unions
-                .get(id.union_number())
-                .or_checker_invariant(declaration.name.span, InvalidUnionDeclaration(id))
-                .map(pure func(declared) -> Bool:
-                    (declared.module == module).and(
-                        declared.variants.all_match(created_only_in_module)
-                    )
-                )
-        _:
-            Ok(False)
+    match (returned.result_payloads(designated.result), returned.option_payload(designated.option)):
+        (Some(checked), _):
+            row.accept_checked_template(text.id, checked, declarations)
+        (None, Some(value)):
+            Err(row.broken_rule(declaration.text.span, TextReturnsOption(value)))
+        (None, None):
+            row.accept_joined_template(text.id, returned, namespace, availability, declarations)
 
-    _: Void ?= if created_only_here:
+
+-- A checked template has no `holes` line, and its T need not be Addable. T may
+-- also be a union with `private` variants, whose payloads can have private types.
+private pure func accept_checked_template(
+    row: TemplateRow,
+    text: FunctionId,
+    payloads: ResultPayloads,
+    declarations: CheckedDeclarations
+) -> Result[AcceptedTemplate, CheckError]:
+    declaration = row.declaration
+    result = payloads.value
+
+    _: Void ?= if payloads.error == StringType:
+        Ok(void)
+    else:
+        Err(row.broken_rule(declaration.text.span, CheckedErrorNotString(payloads.error)))
+
+    _: Void ?= match declaration.holes:
+        Some(holes): Err(row.broken_rule(holes.span, HolesOnCheckedTemplate(result)))
+        None: Ok(void)
+
+    only_here ?= row.creation_is_restricted(result, declarations, created_or_matched_only_in_module)
+
+    if only_here:
+        Ok(ChecksText({ id = row.id, text = text, result = result }))
+    else:
+        Err(row.broken_rule(declaration.name.span, CheckedResultCreatedElsewhere(result)))
+
+
+-- A joined template's `holes` trait has one method, pure from Self to T, and T
+-- is Addable, whose `add` joins a literal's parts. T comes from `text`, so its
+-- rule is checked before the trait's, whose method must return it.
+private pure func accept_joined_template(
+    row: TemplateRow,
+    text: FunctionId,
+    result: TypeRef,
+    namespace: Namespace,
+    availability: TraitAvailability,
+    declarations: CheckedDeclarations
+) -> Result[AcceptedTemplate, CheckError]:
+    declaration = row.declaration
+    traits = availability.accepted_traits()
+    only_here ?= row.creation_is_restricted(result, declarations, created_only_in_module)
+
+    _: Void ?= if only_here:
         Ok(void)
     else:
         Err(row.broken_rule(declaration.name.span, ResultCreatedElsewhere(result)))
 
-    trait_id: TraitId ?= match namespace.named_trait(module, declaration.holes.id):
+    holes: WrittenName ?= match declaration.holes:
+        Some(written): Ok(written)
+        None: Err(row.broken_rule(declaration.name.span, HolesMissing(result)))
+
+    trait_id: TraitId ?= match namespace.named_trait(declaration.module, holes.id):
         Some(found): Ok(found)
-        None: Err(row.broken_rule(declaration.holes.span, HolesNotTrait(result)))
+        None: Err(row.broken_rule(holes.span, HolesNotTrait(result)))
 
     accepted_trait ?= traits.declarations
         .get(trait_id.trait_number())
-        .or_checker_invariant(declaration.holes.span, InvalidFunctionContract)
+        .or_checker_invariant(holes.span, InvalidFunctionContract)
 
     hole: TraitMethodId ?= match accepted_trait.methods:
         [method]:
@@ -209,9 +256,9 @@ private pure func accept_template(
             if method.signature.has_shape(hole_shape):
                 Ok(method.id)
             else:
-                Err(row.broken_rule(declaration.holes.span, HolesSignature(method.id, result)))
+                Err(row.broken_rule(holes.span, HolesSignature(method.id, result)))
         _:
-            Err(row.broken_rule(declaration.holes.span, HolesMethodCount(result)))
+            Err(row.broken_rule(holes.span, HolesMethodCount(result)))
 
     addition: TraitMethodId ?= match traits.canonical.addition:
         Some(present):
@@ -231,7 +278,39 @@ private pure func accept_template(
     -- T is closed, since `text` has no type parameters, so the call is
     -- accepted once here with no assumptions, and every literal reuses it.
     add ?= availability.accept_method_call(addition, result, [], declaration.name.span)
-    Ok({ id = row.id, text = text.id, hole = hole, result = result, add = add })
+    Ok(JoinsParts({ id = row.id, text = text, hole = hole, result = result, add = add }))
+
+
+-- Whether only the template's module creates a `result`: a record marked so, or
+-- a union declared there whose variants are all `restricted`.
+private pure func creation_is_restricted(
+    row: TemplateRow,
+    result: TypeRef,
+    declarations: CheckedDeclarations,
+    restricted: pure (CheckedVariant) -> Bool
+) -> Result[Bool, CheckError]:
+    declaration = row.declaration
+
+    -- Every issued id has its checked row.
+    match result:
+        NominalType(RecordAggregate(id), _):
+            declarations.records
+                .get(id.record_number())
+                .or_checker_invariant(declaration.name.span, InvalidRecordDeclaration(id))
+                .map(pure func(declared) -> Bool:
+                    declared.creation == CreatedOnlyIn(declaration.module)
+                )
+        NominalType(UnionAggregate(id), _):
+            declarations.unions
+                .get(id.union_number())
+                .or_checker_invariant(declaration.name.span, InvalidUnionDeclaration(id))
+                .map(pure func(declared) -> Bool:
+                    (declared.module == declaration.module).and(
+                        declared.variants.all_match(restricted)
+                    )
+                )
+        _:
+            Ok(False)
 
 
 -- The error for a rule that `row`'s declaration breaks, cited at `span`.
@@ -243,6 +322,11 @@ private pure func created_only_in_module(variant: CheckedVariant) -> Bool:
     match variant.visibility:
         PrivateCreateVariant(_): True
         PublicVariant | HiddenVariant(_): False
+
+
+-- As `created_only_in_module`, or hidden outside the module altogether.
+private pure func created_or_matched_only_in_module(variant: CheckedVariant) -> Bool:
+    variant.visibility != PublicVariant
 
 
 -- The accepted template a literal's name denotes. A name that denotes no

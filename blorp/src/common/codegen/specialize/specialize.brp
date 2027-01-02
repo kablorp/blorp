@@ -9,6 +9,8 @@ import:
         checked_names,
         checked_spelling,
         constant_declaration,
+        in_user_source,
+        literal_description,
         user_constant
     ../../analysis/check/declarations as declarations
     ../../analysis/check/equality: tuple_equality_template
@@ -116,6 +118,7 @@ import:
         Diagnostic,
         DiagnosticKind(ProgramProblem),
         DiagnosticNote(NoteLines),
+        NoteLine,
         Entrypoint(NoArguments, WithArguments),
         FunctionExecution(OrdinaryCalls, SelfTailLoop),
         LiteralPattern,
@@ -941,14 +944,23 @@ record ConcreteFunction {
 }
 
 
--- A reached constant: the initializer instance that evaluation runs to compute
--- its value, which no later phase emits, and its type.
+-- A reached constant: the instance that evaluation runs to compute its value,
+-- and its type.
 record ConcreteConstant {
-    -- For messages only.
-    constant: ConstantId,
+    source: ConstantSource,
     value_type: TypeRef,
     initializer: FunctionInstanceId
 }
+
+
+-- What a constant's instance is and how evaluation reads its result.
+union ConstantSource:
+    -- The declaration's own initializer, which no later phase emits. It takes
+    -- no argument and returns the value.
+    DeclaredConstant(ConstantId)
+    -- A checked template's function, an ordinary one, which takes the literal's
+    -- text and returns a Result. This `Ok` holds the value.
+    LiteralConstant(model.EvaluatedLiteral, VariantInstanceId)
 
 
 record SpecializedContents {
@@ -1976,6 +1988,46 @@ private record PreparedType {
 }
 
 
+-- A declared constant, or a checked template's literal. Two literals with one
+-- function and one text are one constant: the first one's span cites its error.
+private union ReachedConstant:
+    ReachedDeclaration(ConstantId)
+    ReachedLiteral(model.EvaluatedLiteral)
+
+
+-- Indexes a constant by what `find_constant` compares. A declaration's number and a
+-- literal's digest may coincide: the whole comparison then decides.
+private pure func constant_digest(constant: ReachedConstant) -> Int:
+    match constant:
+        ReachedDeclaration(id):
+            id.constant_number()
+        ReachedLiteral(literal):
+            dict_ops.combine_hash(literal.check.function_number(), literal.text.hash())
+
+
+private pure func find_constant(
+    constants: IndexedList[ReachedConstant],
+    sought: ReachedConstant,
+    span: Span
+) -> Result[Option[ConstantInstanceId], Diagnostic]:
+    constants
+        .find_position(sought.constant_digest(), pure func(known) -> Bool:
+            match (known, sought):
+                (ReachedDeclaration(left), ReachedDeclaration(right)):
+                    left == right
+                (ReachedLiteral(left), ReachedLiteral(right)):
+                    (left.check == right.check).and(left.text == right.text)
+                _:
+                    False
+        )
+        .map(pure func(found) -> Option[ConstantInstanceId]:
+            found.map(ConstantInstanceId.Underlying)
+        )
+        .map_err(pure func(_) -> Diagnostic:
+            internal_error(span, "an indexed constant is missing")
+        )
+
+
 private record PreparedInstances {
     functions: IndexedList[FunctionRequest],
     unions: IndexedList[UnionSlot],
@@ -1984,9 +2036,7 @@ private record PreparedInstances {
     converted_environments: List[RecordInstanceId],
     -- Each constant a body reads, in order of first reach: a ConstantInstanceId
     -- is a position here.
-    constants: List[ConstantId],
-    -- An index of `constants` by ConstantId number: each reached one's instance.
-    constant_instances: List[Option[ConstantInstanceId]],
+    constants: IndexedList[ReachedConstant],
     -- Each service whose `StartService` was reached during expansion.
     reached_services: List[ServiceId]
 }
@@ -2019,8 +2069,7 @@ private record SealedInstances {
     functions: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
-    constants: List[ConstantId],
-    constant_instances: List[Option[ConstantInstanceId]]
+    constants: IndexedList[ReachedConstant]
 }
 
 
@@ -4012,7 +4061,7 @@ private pure func append_node_types(
                 .concat(scope.setup.statement_types())
                 .concat(scope.statements.statement_types())
                 .append_value_types(scope.value)
-        model.LiteralVoid | model.LiteralInteger(_) | model.LiteralFloat(_) | model.LiteralString(_) | model.ReadBinding(_) | model.ReadCapture(_) | model.ReadConstant(_) | model.PermissionScope(_):
+        model.LiteralVoid | model.LiteralInteger(_) | model.LiteralFloat(_) | model.LiteralString(_) | model.ReadBinding(_) | model.ReadCapture(_) | model.ReadConstant(_) | model.EvaluateLiteral(_) | model.PermissionScope(_):
             void
 
     types
@@ -5099,38 +5148,41 @@ private pure func prepare_creation(
                 value.span
             )
         model.ReadConstant(id):
-            initial.reach_constant(id, value.span)
+            initial.reach_constant(ReachedDeclaration(id), value.span)
+        model.EvaluateLiteral(literal):
+            initial.reach_constant(ReachedLiteral(literal), value.span)
         _:
             Ok(initial)
 
 
 -- A constant's instance, at its first reach: its number, in order of first
--- reach, and a request for its initializer's instance, whose expansion
+-- reach, and a request for the instance that computes it, whose expansion
 -- prepares its layouts and the instances it reaches.
 private pure func reach_constant(
     prepared: PreparedInstances,
-    id: ConstantId,
+    constant: ReachedConstant,
     span: Span
 ) -> Result[PreparedInstances, Diagnostic]:
-    if prepared.constant_instances.get(id.constant_number()) != Some(None):
+    known ?= prepared.constants.find_constant(constant, span)
+
+    if known.is_some():
         Ok(prepared)
     else:
-        instance = ConstantInstanceId.Underlying(prepared.constants.length())
-
         reached = { prepared |
-            constants = prepared.constants.append(id),
-            constant_instances = prepared.constant_instances.set(
-                id.constant_number(),
-                Some(instance)
-            )
+            constants = prepared.constants.append_entry(constant, constant.constant_digest())
         }
 
-        reached.request_instance(id.initializer_key(), ConcreteRequest(span), span)
+        reached.request_instance(constant.initializer_key(), ConcreteRequest(span), span)
 
 
--- A constant's initializer has no type parameters and takes no callable.
-private pure func initializer_key(id: ConstantId) -> InstanceKey:
-    { body = model.InitializerBody(id), arguments = [], callables = [] }
+-- Neither an initializer nor a checked template's function has type parameters
+-- or takes a callable.
+private pure func initializer_key(constant: ReachedConstant) -> InstanceKey:
+    body: model.BodyOwner = match constant:
+        ReachedDeclaration(id): model.InitializerBody(id)
+        ReachedLiteral(literal): model.DeclaredBody(literal.check)
+
+    { body = body, arguments = [], callables = [] }
 
 
 private pure func method_callable(
@@ -5936,7 +5988,7 @@ private record TranslationContext {
     keys: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
-    constant_instances: List[Option[ConstantInstanceId]],
+    constants: IndexedList[ReachedConstant],
     release: Bool
 }
 
@@ -8254,9 +8306,9 @@ private pure func translate_expr(
                 Err(error): Err(error)
                 Ok(binding): binding.callable_binding_value(context.keys, value.span)
         model.ReadConstant(id):
-            match context.constant_instances.get(id.constant_number()):
-                Some(Some(instance)): translate_leaf(context, ReadConstant(instance), value)
-                _: Err(internal_error(value.span, "a constant read has no instance"))
+            context.translate_constant_read(ReachedDeclaration(id), value)
+        model.EvaluateLiteral(literal):
+            context.translate_constant_read(ReachedLiteral(literal), value)
         model.PermissionScope(_):
             Err(internal_error(value.span, "permission scope was not erased before specialization"))
         model.FrameScope(scope):
@@ -9726,7 +9778,7 @@ private pure func translate_function(
         keys = prepared.functions,
         unions = unions,
         records = records,
-        constant_instances = prepared.constant_instances,
+        constants = prepared.constants,
         release = release
     }
 
@@ -10199,7 +10251,15 @@ private pure func constant_description(
         .get(id.constant_instance_number())
         .or_internal_error(COMPILER_SPAN, "unknown constant instance")
 
-    names.body_description(model.InitializerBody(row.constant))
+    match row.source:
+        DeclaredConstant(constant):
+            names.body_description(model.InitializerBody(constant))
+        LiteralConstant(literal, _):
+            names
+                .literal_description(literal)
+                .map(pure func(described) -> String:
+                    "`${described}`"
+                )
 
 
 private pure func instance_description(
@@ -10212,6 +10272,40 @@ private pure func instance_description(
         .or_internal_error(COMPILER_SPAN, "unknown function instance")
 
     names.body_description(origin)
+
+
+-- The last checked template's literal that a cycle reads, if it reads one.
+private pure func cycle_literal(
+    hops: List[ConstantDependency],
+    rows: List[ConcreteConstant]
+) -> Result[Option[model.EvaluatedLiteral], Diagnostic]:
+    read ?= hops.translated_list(pure func(hop) -> Result[ConcreteConstant, Diagnostic]:
+        rows
+            .get(hop.constant.constant_instance_number())
+            .or_internal_error(hop.span, "unknown constant instance")
+    )
+
+    var found: Option[model.EvaluatedLiteral] = None
+
+    for row in read:
+        match row.source:
+            LiteralConstant(literal, _): found = Some(literal)
+            DeclaredConstant(_): void
+
+    Ok(found)
+
+
+-- A literal's function takes only its text, so no parameter can break the cycle.
+private pure func literal_cycle_help(
+    literal: model.EvaluatedLiteral,
+    names: CheckedNames
+) -> Result[String, Diagnostic]:
+    described ?= names.literal_description(literal)
+    function ?= names.body_description(model.DeclaredBody(literal.check))
+
+    Ok(
+        "${function} runs while compiling to make `${described}`, so nothing it reads or calls may need `${described}` in turn, even a function it never calls; build the value there without that literal"
+    )
 
 
 -- The cycle's message (CTFE_PLAN.md, "Dependency order"): every hop, the read
@@ -10266,20 +10360,34 @@ private pure func cycle_parts(
         .get(closing.constant.constant_instance_number())
         .or_internal_error(closing.span, "unknown constant instance")
 
-    declaration ?= names.constant_declaration(first.constant)
-    reader ?= closing.reader.instance_description(origins, names)
+    declared_at: NoteLine ?= match first.source:
+        DeclaredConstant(constant):
+            names
+                .constant_declaration(constant)
+                .map(pure func(declaration) -> NoteLine:
+                    { span = declaration.name.span, text = "${name} is declared here" }
+                )
+        LiteralConstant(literal, _):
+            Ok({ span = literal.span, text = "${name} is written here" })
 
-    help = match closing.route:
-        ReadDirectly:
-            "a constant is computed while compiling, so it cannot depend on itself; compute one of these constants without reading the other"
-        CallsFirst(_) | HoldsFirst(_):
-            "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass ${name} to ${reader} as a parameter"
+    reader ?= closing.reader.instance_description(origins, names)
+    literal_in_cycle ?= hops.cycle_literal(rows)
+
+    help: String ?= match (literal_in_cycle, closing.route):
+        (Some(literal), _):
+            literal.literal_cycle_help(names)
+        (None, ReadDirectly):
+            Ok(
+                "a constant is computed while compiling, so it cannot depend on itself; compute one of these constants without reading the other"
+            )
+        (None, CallsFirst(_) | HoldsFirst(_)):
+            Ok(
+                "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass ${name} to ${reader} as a parameter"
+            )
 
     Ok({
         span = closing.span,
-        note = Some(
-            NoteLines([{ span = declaration.name.span, text = "${name} is declared here" }])
-        ),
+        note = Some(NoteLines([declared_at])),
         message = "constant ${name} depends on itself: ${text} here",
         help = help,
         kind = ProgramProblem
@@ -10297,16 +10405,15 @@ pure func specialize_program(
     checked = program.checked_functions()
     names = program.checked_names()
 
-    -- The roots are the checked entrypoint and every user module's constant,
-    -- read or not (CTFE_PLAN.md, K6). Requests discover complete callees and
-    -- layouts before this local builder freezes into the concrete program.
+    -- The roots are the checked entrypoint and every user module's constant and
+    -- checked literal, read or not (CTFE_PLAN.md, K6). Requests discover
+    -- complete callees and layouts before this local builder freezes into the
+    -- concrete program.
     entry_key: InstanceKey = {
         body = model.DeclaredBody(checked.entrypoint.entry_function()),
         arguments = [],
         callables = []
     }
-
-    unreached: Option[ConstantInstanceId] = None
 
     var initial: Result[PreparedInstances, Diagnostic] = Ok({
         functions = empty_indexed_list().append_entry(
@@ -10316,13 +10423,15 @@ pure func specialize_program(
         unions = empty_indexed_list(),
         records = empty_indexed_list(),
         converted_environments = [],
-        constants = [],
-        constant_instances = repeat(unreached, checked.constants.length()),
+        constants = empty_indexed_list(),
         reached_services = []
     })
 
     for constant in checked.constants:
         initial = initial.reach_root_constant(constant, names)
+
+    for literal in checked.literals:
+        initial = initial.reach_root_literal(literal, names)
 
     rooted ?= initial
     expanded ?= checked.expand_instances(rooted, names, release)
@@ -10333,8 +10442,7 @@ pure func specialize_program(
         functions = expanded.functions,
         unions = sealed_unions,
         records = sealed_records,
-        constants = expanded.constants,
-        constant_instances = expanded.constant_instances
+        constants = expanded.constants
     }
 
     tested = checked.guarded_gateways.reached_guards(prepared.functions)
@@ -10374,9 +10482,9 @@ pure func specialize_program(
 
     mocked_functions ?= prepared.functions.mocked_instances(checked.mocked_targets)
 
-    constants ?= prepared.constants.translated_list(
-        pure func(id: ConstantId) -> Result[ConcreteConstant, Diagnostic]:
-            prepared.functions.constant_row(id, functions)
+    constants ?= prepared.constants.entries.translated_list(
+        pure func(constant: ReachedConstant) -> Result[ConcreteConstant, Diagnostic]:
+            prepared.functions.constant_row(constant, functions, checked.designated, sealed_unions)
     )
 
     origins = functions.map(pure func(function) -> model.BodyOwner:
@@ -10523,19 +10631,47 @@ private pure func reach_root_constant(
     user ?= names.user_constant(constant.id)
 
     if user:
-        prepared.reach_constant(constant.id, constant.annotation)
+        prepared.reach_constant(ReachedDeclaration(constant.id), constant.annotation)
     else:
         Ok(prepared)
 
 
--- A reached constant's row: its initializer's instance and that instance's
--- result type, which is the constant's.
+-- As `reach_root_constant`, so that a malformed literal is an error even in a
+-- function that nothing calls.
+private pure func reach_root_literal(
+    outcome: Result[PreparedInstances, Diagnostic],
+    literal: model.EvaluatedLiteral,
+    names: CheckedNames
+) -> Result[PreparedInstances, Diagnostic]:
+    prepared ?= outcome
+
+    if names.in_user_source(literal.span):
+        prepared.reach_constant(ReachedLiteral(literal), literal.span)
+    else:
+        Ok(prepared)
+
+
+private pure func translate_constant_read(
+    context: TranslationContext,
+    constant: ReachedConstant,
+    value: model.CheckedExpr
+) -> Result[ConcreteExpr, Diagnostic]:
+    match context.constants.find_constant(constant, value.span):
+        Ok(Some(instance)): translate_leaf(context, ReadConstant(instance), value)
+        Ok(None): Err(internal_error(value.span, "a constant read has no instance"))
+        Err(error): Err(error)
+
+
+-- A reached constant's row: the instance that computes it, and that instance's
+-- result type, which is the constant's, or for a literal its `Ok` payload's.
 private pure func constant_row(
     keys: IndexedList[FunctionRequest],
-    id: ConstantId,
-    functions: List[ConcreteFunction]
+    constant: ReachedConstant,
+    functions: List[ConcreteFunction],
+    designated: builtins.DesignatedUnions,
+    unions: SealedUnions
 ) -> Result[ConcreteConstant, Diagnostic]:
-    located ?= keys.find_instance(id.initializer_key(), COMPILER_SPAN)
+    located ?= keys.find_instance(constant.initializer_key(), COMPILER_SPAN)
 
     initializer ?= located.or_internal_error(COMPILER_SPAN, "a reached constant has no initializer")
 
@@ -10543,4 +10679,32 @@ private pure func constant_row(
         .get(initializer.function_number())
         .or_internal_error(COMPILER_SPAN, "a reached constant has no initializer")
 
-    Ok({ constant = id, value_type = function.signature.return_type, initializer = initializer })
+    returned = function.signature.return_type
+
+    match constant:
+        ReachedDeclaration(id):
+            Ok({ source = DeclaredConstant(id), value_type = returned, initializer = initializer })
+        ReachedLiteral(literal):
+            literal.literal_row(returned, initializer, designated, unions)
+
+
+private pure func literal_row(
+    literal: model.EvaluatedLiteral,
+    returned: TypeRef,
+    initializer: FunctionInstanceId,
+    designated: builtins.DesignatedUnions,
+    unions: SealedUnions
+) -> Result[ConcreteConstant, Diagnostic]:
+    owner ?= returned.concrete_union_owner(literal.span)
+    accepted ?= designated.result.ok.translate_variant(owner, unions, literal.span)
+    payloads ?= accepted.variant_payload(unions, literal.span)
+
+    match payloads:
+        [value_type]:
+            Ok({
+                source = LiteralConstant(literal, accepted),
+                value_type = value_type,
+                initializer = initializer
+            })
+        _:
+            Err(internal_error(literal.span, "an Ok holds one value"))

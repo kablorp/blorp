@@ -309,6 +309,7 @@ import:
             ResolvedInteger,
             AcceptedString,
             AcceptedConstant,
+            AcceptedLiteral,
             AcceptedVoid,
             PendingConstructRecord,
             PendingConstructVariant,
@@ -395,6 +396,7 @@ import:
             ReadBinding,
             ReadCapture,
             ReadConstant,
+            EvaluateLiteral,
             InvokeFunction,
             ReadRecordField
         ),
@@ -481,6 +483,7 @@ import:
         TypeParameterId,
         CanonicalEquality,
         CanonicalOperation,
+        AcceptedTemplate(JoinsParts, ChecksText),
         InterpolationTarget(StringTarget, TemplateTarget)
     ./name_uses:
         NameUse,
@@ -1520,12 +1523,31 @@ private pure func plan_base(
             site
                 .site_context()
                 .written_template(name)
-                .map(pure func(template) -> PlannedBase:
-                    PlannedInterpolation(
-                        TemplateTarget(template),
-                        parts,
-                        OneUse(name.name_use(TemplateReferent(template.id)))
-                    )
+                .and_then(pure func(template) -> Result[PlannedBase, CheckError]:
+                    match template:
+                        JoinsParts(joined):
+                            Ok(
+                                PlannedInterpolation(
+                                    TemplateTarget(joined),
+                                    parts,
+                                    OneUse(name.name_use(TemplateReferent(joined.id)))
+                                )
+                            )
+                        ChecksText(checked):
+                            checked
+                                .literal_text(parts)
+                                .map(pure func(text) -> PlannedBase:
+                                    PlannedLeaf(
+                                        AcceptedLiteral({
+                                            template = name,
+                                            check = checked.text,
+                                            text = text,
+                                            span = body.base_span
+                                        }),
+                                        checked.result,
+                                        OneUse(name.name_use(TemplateReferent(checked.id)))
+                                    )
+                                )
                 )
         HexExpression(bytes):
             bytes.plan_hex_literal(body, site.site_context())
@@ -5634,6 +5656,30 @@ private pure func entered_parts(
         Err(checker_invariant(span, InvalidInferenceWorklist))
 
 
+-- A checked template's literal as its whole text, which has no holes.
+private pure func literal_text(
+    template: model.CheckedTemplate,
+    parts: List[InterpolationPart[ValueExpression]]
+) -> Result[String, CheckError]:
+    var joined = ""
+    var failure: Option[CheckError] = None
+
+    for part in parts:
+        match part:
+            TextPart(text, _):
+                joined = joined + text
+            HolePart(hole):
+                failure = Some(
+                    errors.template_error(hole.span, errors.HoleInCheckedLiteral(template.id))
+                )
+
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(joined)
+
+
 -- What a literal with holes evaluates to.
 private pure func interpolation_type(target: InterpolationTarget) -> TypeRef:
     match target:
@@ -6039,6 +6085,8 @@ private pure func freeze_pending_form(
             Ok(LiteralString(text))
         AcceptedConstant(id):
             Ok(ReadConstant(id))
+        AcceptedLiteral(literal):
+            Ok(EvaluateLiteral(literal))
         AcceptedBinding(id, _):
             Ok(ReadBinding(id))
         AcceptedCapture(id):

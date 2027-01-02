@@ -38,6 +38,7 @@ import:
         internal_error,
         is_for_tests,
         or_internal_error
+    ../../utils/text: debug_quoted, shortened
     ../assemble:
         FileTest,
         ManifestGatewaySpec,
@@ -109,6 +110,8 @@ import:
         AcceptedTraits,
         BindingDefinition,
         CheckedConstant,
+        CheckedForm(EvaluateLiteral),
+        EvaluatedLiteral,
         CheckedFunction,
         CheckedFunctions,
         CheckedLambda,
@@ -148,7 +151,7 @@ import:
         coarse_permission_summary
     ./permission/solve: solve_permissions
     ./receiver_clashes: Namespace methods
-    ./recursion: validate_recursive_instantiation, finalize_trait_instances, FinalTraits
+    ./recursion: BodyCalls, validate_recursive_instantiation, finalize_trait_instances, FinalTraits
     ./resource_scopes: DesignatedFunctions
     ./services:
         designate_deadline_gateway,
@@ -261,6 +264,21 @@ pure func checked_spelling(names: CheckedNames, name: WrittenName) -> Result[Str
         .parsed_contents().names
         .name_spelling(name.id)
         .or_internal_error(name.span, "unknown name")
+
+
+-- How many characters of a literal's text a diagnostic shows.
+private SHOWN_LITERAL_LENGTH: Int = 60
+
+
+-- How a diagnostic after checking names a checked template's literal: as it is
+-- written, with its text escaped and cut to SHOWN_LITERAL_LENGTH.
+pure func literal_description(
+    names: CheckedNames,
+    literal: EvaluatedLiteral
+) -> Result[String, Diagnostic]:
+    template ?= names.checked_spelling(literal.template)
+    shown = literal.text.shortened(SHOWN_LITERAL_LENGTH)
+    Ok(template + shown.debug_quoted())
 
 
 -- How a diagnostic after checking names a body: a function or a constant by
@@ -395,7 +413,9 @@ private record AnalysisContents {
     -- Deduplicated concrete declarations targeted by `mock` in this build.
     mocked_targets: List[CheckedMockTarget],
     -- Every gateway a guarded `allow` names in this build.
-    guarded_gateways: List[GuardedGateway]
+    guarded_gateways: List[GuardedGateway],
+    -- Every checked template's literal in a checked body.
+    literals: List[EvaluatedLiteral]
 }
 
 
@@ -949,7 +969,13 @@ private pure func analyze_program(
     traits = availability.accepted_traits()
 
     templates ?= parsed.declarations
-        .accept_templates(namespace, signatures.functions, availability, type_declarations)
+        .accept_templates(
+            namespace,
+            signatures.functions,
+            availability,
+            type_declarations,
+            foundation.designated
+        )
         .map_err(fail_signed)
 
     template_uses: List[NameUse] ?= if options.collect_uses:
@@ -1147,9 +1173,23 @@ private pure func analyze_program(
             gateway_masks = permission_result.gateway_masks,
             dependency_permissions = permission_result.dependency_permissions,
             mocked_targets = erased.mocked_targets,
-            guarded_gateways = erased.guarded_gateways
+            guarded_gateways = erased.guarded_gateways,
+            literals = functions.calls.evaluated_literals()
         })
     )
+
+
+-- The literals that `bodies` create, which evaluation must accept.
+private pure func evaluated_literals(bodies: List[BodyCalls]) -> List[EvaluatedLiteral]:
+    var literals: List[EvaluatedLiteral] = []
+
+    for body in bodies:
+        for value in body.requests:
+            match value.form:
+                EvaluateLiteral(literal): literals = literals.append(literal)
+                _: void
+
+    literals
 
 
 private pure func failed(
@@ -1643,7 +1683,8 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
                                 designated = contents.designated,
                                 entrypoint = entrypoint,
                                 mocked_targets = contents.mocked_targets,
-                                guarded_gateways = contents.guarded_gateways
+                                guarded_gateways = contents.guarded_gateways,
+                                literals = contents.literals
                             },
                             parsed = program
                         })

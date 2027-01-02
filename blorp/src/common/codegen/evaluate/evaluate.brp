@@ -41,9 +41,11 @@ import:
         checked_spelling,
         constant_declaration,
         in_user_source,
+        literal_description,
         user_constant
     ../../analysis/check/model as model:
-        BodyOwner(LambdaBody),
+        BodyOwner(DeclaredBody, LambdaBody),
+        EvaluatedLiteral,
         ListLengthTest(ExactLength, MinimumLength),
         decision_node_number,
         lambda_number,
@@ -78,10 +80,13 @@ import:
         internal_error,
         parsed_runtime_operation_label
     ../../utils/stack: push_at
+    ../../utils/text: debug_quoted, debug_quoted_length, shortened, with_visible_controls
     ../lower/lower: SelectionRoot(ScrutineeValue, UnbuiltRecord), ValueId, value_number
     ../own/own as own: join_parameter, owner_number
     ../specialize/specialize as specialize:
         ConcretePatternPlace,
+        ConcreteConstant,
+        ConstantSource(DeclaredConstant, LiteralConstant),
         FunctionInstanceId,
         SpecializedProgram,
         TypeRef,
@@ -171,7 +176,9 @@ union EvaluationProblem:
 -- innermost first, let the renderer point at the nearest place in the user's
 -- own source instead.
 union EvaluationFailure:
-    ConstantFailure(ConstantId, EvaluationProblem, List[Span])
+    ConstantFailure(ConstantSource, EvaluationProblem, List[Span])
+    -- A checked template's function returned `Err` with this message.
+    LiteralRefused(EvaluatedLiteral, String)
     -- Malformed IR, which verification should have rejected.
     EvaluationFault(Diagnostic)
 
@@ -1233,104 +1240,9 @@ private pure func apply_hosted(
                     if text.debug_quoted_length() > limit:
                         AppliedProblem(ValueTooLarge(span))
                     else:
-                        AppliedValue(StringConstant(text.debug_quote_constant()))
+                        AppliedValue(StringConstant(text.debug_quoted()))
                 _:
                     mismatched(span)
-
-
-private HEX_DIGITS: String = "0123456789abcdef"
-
-
-private pure func hex_digit(nibble: Int) -> String:
-    HEX_DIGITS.slice(nibble, nibble + 1)
-
-
--- Exact quoted byte length before allocating, matching `blorp_debug_quote_string`
--- in `runtime/string.brp`.
-private pure func debug_quoted_length(text: String) -> Int:
-    var out = 2
-    var index = 0
-    total = text.byte_length()
-
-    while index < total:
-        byte = match text.byte_at(index):
-            Some(value): value.to_int()
-            None: 32
-
-        added = match byte:
-            34 | 92 | 10 | 13 | 9 | 0:
-                2
-            _:
-                if (byte < 32).or(byte == 127):
-                    6
-                else:
-                    1
-
-        out = out + added
-        index = index + 1
-
-    out
-
-
--- Matches `blorp_debug_quote_string` in `runtime/string.brp` byte-for-byte.
-private pure func debug_quote_constant(text: String) -> String:
-    var out = "\""
-    var run_start = 0
-    var index = 0
-    total = text.byte_length()
-
-    while index < total:
-        byte = match text.byte_at(index):
-            Some(value): value.to_int()
-            None: 32
-
-        escaped: Option[String] = match byte:
-            34:
-                Some("\\\"")
-            92:
-                Some("\\\\")
-            10:
-                Some("\\n")
-            13:
-                Some("\\r")
-            9:
-                Some("\\t")
-            0:
-                Some("\\0")
-            _:
-                if (byte < 32).or(byte == 127):
-                    hi = hex_digit(byte / 16)
-                    lo = hex_digit(byte % 16)
-                    Some("\\u{${hi}${lo}}")
-                else:
-                    None
-
-        match escaped:
-            Some(replacement):
-                if index > run_start:
-                    out = (
-                        out
-                        + text
-                            .byte_slice(run_start, index)
-                            .get_or("")
-                    )
-
-                out = out + replacement
-                run_start = index + 1
-            None:
-                void
-
-        index = index + 1
-
-    if total > run_start:
-        out = (
-            out
-            + text
-                .byte_slice(run_start, total)
-                .get_or("")
-        )
-
-    out + "\""
 
 
 -- How a callable value is called: a closure lends its environment first.
@@ -1997,11 +1909,11 @@ private pure func faulted(error: Diagnostic) -> Option[Result[ConstantValue, Eva
     Some(Err(EvaluationFault(error)))
 
 
--- A problem of constant `constant`, with the calls running, innermost first:
+-- A problem of the constant `source`, with the calls running, innermost first:
 -- `call`, then its callers'.
 private pure func stopped(
     problem: EvaluationProblem,
-    constant: ConstantId,
+    source: ConstantSource,
     call: Span,
     callers: List[Option[Suspended]],
     depth: Int
@@ -2016,10 +1928,10 @@ private pure func stopped(
 
         position = position - 1
 
-    Some(Err(ConstantFailure(constant, problem, calls)))
+    Some(Err(ConstantFailure(source, problem, calls)))
 
 
--- Constant `constant`'s value, computed by running its initializer. One loop
+-- What `initializer` returns for the constant `source`. One loop
 -- runs every call, and its variables are the machine: the slots, the running
 -- block and the `top` blocks below it, the suspended calls, the running call's
 -- instance, span and window, and the counts. Each step updates a stack through
@@ -2028,7 +1940,7 @@ private pure func stopped(
 -- it leaves the rest of its step with nothing to do, and the loop ends.
 private pure func run_initializer(
     evaluation: Evaluation,
-    constant: ConstantId,
+    source: ConstantSource,
     initializer: FunctionInstanceId
 ) -> Result[ConstantValue, EvaluationFailure]:
     limits = evaluation.limits
@@ -2039,14 +1951,29 @@ private pure func run_initializer(
             EvaluationFault(error)
         )
 
-    var slots: List[Slot] = []
+    arguments: List[ConstantValue] = match source:
+        DeclaredConstant(_): []
+        LiteralConstant(literal, _): [StringConstant(literal.text)]
+
+    no_slots: List[Slot] = []
+    var slots = no_slots.with_values(0, arguments)
     var callers: List[Option[Suspended]] = []
     var block = initial.block
     var controls: List[Control] = []
-    var window: Window = { first = 0, arguments = 0, end = initial.slots }
+
+    var window: Window = {
+        first = 0,
+        arguments = arguments.length(),
+        end = arguments.length() + initial.slots
+    }
+
     var outcome: Option[Result[ConstantValue, EvaluationFailure]] = None
     var instance = initializer
-    var call = COMPILER_SPAN
+
+    var call = match source:
+        DeclaredConstant(_): COMPILER_SPAN
+        LiteralConstant(literal, _): literal.span
+
     var depth = 1
     var top = 0
     var steps = 0
@@ -2055,7 +1982,7 @@ private pure func run_initializer(
         if steps >= limits.operations:
             outcome = controls
                 .too_long(top, callers, call)
-                .stopped(constant, call, callers, depth)
+                .stopped(source, call, callers, depth)
 
             break
 
@@ -2293,18 +2220,15 @@ private pure func run_initializer(
                 slots = slots.defined(window, definition, value, root)
             Some(Applying(definition, operation, operands)):
                 match operation.apply_operation(operands, limits.elements, definition.span):
-                    AppliedValue(value):
-                        slots = slots.defined(window, definition, value, None)
-                    AppliedProblem(problem):
-                        outcome = problem.stopped(constant, call, callers, depth)
-                    AppliedFault(error):
-                        outcome = faulted(error)
+                    AppliedValue(value): slots = slots.defined(window, definition, value, None)
+                    AppliedProblem(problem): outcome = problem.stopped(source, call, callers, depth)
+                    AppliedFault(error): outcome = faulted(error)
             Some(Calling(callee, written, awaiting, span)):
                 match evaluation.call_entry(callee.function):
                     Ok(entry):
                         if depth >= limits.depth:
                             problem = callers.too_deep(depth, instance, call, span, callee.function)
-                            outcome = problem.stopped(constant, call, callers, depth)
+                            outcome = problem.stopped(source, call, callers, depth)
                         else:
                             suspended: Suspended = {
                                 instance = instance,
@@ -2334,7 +2258,7 @@ private pure func run_initializer(
                     Err(error):
                         outcome = faulted(error)
             Some(Stopping(problem)):
-                outcome = problem.stopped(constant, call, callers, depth)
+                outcome = problem.stopped(source, call, callers, depth)
             None:
                 void
 
@@ -2384,6 +2308,32 @@ private pure func published_problem(value: ConstantValue, limit: Int) -> Option[
     problem
 
 
+-- A constant's value: what its initializer returns, or what its literal's
+-- template accepts.
+private pure func run_constant(
+    evaluation: Evaluation,
+    row: ConcreteConstant
+) -> Result[ConstantValue, EvaluationFailure]:
+    returned ?= evaluation.run_initializer(row.source, row.initializer)
+
+    match row.source:
+        DeclaredConstant(_):
+            Ok(returned)
+        LiteralConstant(literal, accepted):
+            match returned:
+                VariantConstant(variant, [payload]):
+                    match (variant == accepted, payload):
+                        (True, _): Ok(payload)
+                        (False, StringConstant(message)): Err(LiteralRefused(literal, message))
+                        _: Err(EvaluationFault(mismatched_literal(literal.span)))
+                _:
+                    Err(EvaluationFault(mismatched_literal(literal.span)))
+
+
+private pure func mismatched_literal(span: Span) -> Diagnostic:
+    evaluation_error(span, "a template's function returned no Result of a String error")
+
+
 -- Every reached constant's value, computed once, in dependency order
 -- (CTFE_PLAN.md, K3), then published.
 pure func evaluate(
@@ -2405,11 +2355,11 @@ pure func evaluate(
                     limits = limits
                 }
 
-                match evaluation.run_initializer(row.constant, row.initializer):
+                match evaluation.run_constant(row):
                     Ok(value):
                         match value.published_problem(limits.elements):
                             Some(problem):
-                                failure = Some(ConstantFailure(row.constant, problem, []))
+                                failure = Some(ConstantFailure(row.source, problem, []))
                             None:
                                 computed = computed.set(id.constant_instance_number(), Some(value))
                     Err(error):
@@ -2526,30 +2476,42 @@ private pure func instance_name(
     names.body_description(origin)
 
 
--- The diagnostic of a problem in constant `name`, with the limits it ran into.
+-- The diagnostic of a problem in the constant `failed`, with the limits it ran
+-- into.
 -- A user's constant is its message's subject; a library constant's message
 -- says "it", after the library's own lead.
 private pure func problem_diagnostic(
     problem: EvaluationProblem,
-    name: String,
-    user: Bool,
-    whole: Span,
+    failed: FailedSubject,
     limits: EvaluationLimits,
     names: CheckedNames,
     specialized: SpecializedProgram
 ) -> Result[Diagnostic, Diagnostic]:
-    computing = if user:
-        "computing `${name}`"
+    computing = if failed.user:
+        "computing `${failed.name}`"
     else:
         "it"
 
-    subject = if user:
-        "`${name}`"
+    subject = if failed.user:
+        "`${failed.name}`"
     else:
         "it"
 
     operations = limits.operations.grouped()
-    too_long_help = "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, build the table in `main` with `table = build_table()` and pass it where it is needed"
+
+    -- A literal has no initializer to move to `main`: its function can take the
+    -- text there.
+    (table_later, value_later) = match failed.check:
+        Some(function):
+            later = "call ${function} with the text at run time"
+            (later, later)
+        None:
+            (
+                "build the table in `main` with `table = build_table()` and pass it where it is needed",
+                "compute the value in `main` and pass it where it is needed"
+            )
+
+    too_long_help = "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, ${table_later}"
     too_large = "${subject} holds more than ${limits.elements.grouped()} list elements and string bytes"
     too_large_help = "a constant this large would also make the C very large; build it in a function at run time, or keep it in a file and read it in `main`"
 
@@ -2567,13 +2529,13 @@ private pure func problem_diagnostic(
                 rendered(
                     span,
                     "${computing} took too long: this call ran past the limit of ${operations} operations",
-                    "a constant must finish while compiling, with the same limit on every machine. If the call recurses without end, check that it reaches a case that returns; if it is just large, compute the value in `main` and pass it where it is needed"
+                    "a constant must finish while compiling, with the same limit on every machine. If the call recurses without end, check that it reaches a case that returns; if it is just large, ${value_later}"
                 )
             )
         ValueTooLarge(span):
             Ok(rendered(span, too_large, too_large_help))
         ConstantTooLarge:
-            Ok(rendered(whole, too_large, too_large_help))
+            Ok(rendered(failed.whole, too_large, too_large_help))
         CallsTooDeep(span, caller, callee):
             specialized.depth_diagnostic(
                 names,
@@ -2584,7 +2546,7 @@ private pure func problem_diagnostic(
                 limits.depth.grouped()
             )
         HoldsCapturingClosure(function):
-            specialized.closure_diagnostic(names, function, subject, whole)
+            specialized.closure_diagnostic(names, function, subject, failed.whole)
         OperationNotHostedYet(operation, span):
             match operation.unhosted_label():
                 Some(label):
@@ -2651,15 +2613,15 @@ private pure func closure_diagnostic(
         rendered(
             captured.value_type.span,
             "${subject} would hold a function that captures `${spelling}`",
-            "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time"
+            "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the value inside a function at run time"
         )
     )
 
 
 -- A failure as a diagnostic. A user constant's points at its own source: a
 -- place in library code moves to the innermost running call the user wrote.
--- A library constant's renders as a fault in the standard library, naming the
--- constant, because the user cannot fix it.
+-- A library constant's or literal's renders as a fault in the standard library,
+-- naming it, because the user cannot fix it.
 pure func render_evaluation_failure(
     failure: EvaluationFailure,
     limits: EvaluationLimits,
@@ -2669,27 +2631,115 @@ pure func render_evaluation_failure(
     match failure:
         EvaluationFault(fault):
             fault
-        ConstantFailure(constant, problem, calls):
-            match problem.constant_diagnostic(constant, calls, limits, names, specialized):
+        LiteralRefused(literal, reason):
+            match literal.refusal_diagnostic(reason, names):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
+        ConstantFailure(source, problem, calls):
+            match problem.constant_diagnostic(source, calls, limits, names, specialized):
                 Ok(diagnostic): diagnostic
                 Err(fault): fault
 
 
+-- What a failure is about: its spelling, its extent, whether a user module
+-- holds it, and, for a literal, the name of the function that computes it.
+private record FailedSubject {
+    name: String,
+    whole: Span,
+    user: Bool,
+    check: Option[String]
+}
+
+
+private pure func failed_subject(
+    source: ConstantSource,
+    names: CheckedNames
+) -> Result[FailedSubject, Diagnostic]:
+    match source:
+        DeclaredConstant(constant): constant.declared_subject(names)
+        LiteralConstant(literal, _): literal.literal_subject(names)
+
+
+private pure func declared_subject(
+    constant: ConstantId,
+    names: CheckedNames
+) -> Result[FailedSubject, Diagnostic]:
+    declaration ?= names.constant_declaration(constant)
+    name ?= names.checked_spelling(declaration.name)
+    user ?= names.user_constant(constant)
+    Ok({ name = name, whole = declaration.value.span, user = user, check = None })
+
+
+private pure func literal_subject(
+    literal: EvaluatedLiteral,
+    names: CheckedNames
+) -> Result[FailedSubject, Diagnostic]:
+    name ?= names.literal_description(literal)
+    check ?= names.body_description(DeclaredBody(literal.check))
+
+    Ok({
+        name = name,
+        whole = literal.span,
+        user = names.in_user_source(literal.span),
+        check = Some(check)
+    })
+
+
+-- How many characters of a template's own message a diagnostic shows: enough
+-- for a few sentences.
+private SHOWN_REASON_LENGTH: Int = 300
+
+
+-- The library's reason says what to write, so the help says where the rule
+-- comes from. Only evaluation can run the library's function, so this error,
+-- unlike others in a program's text, comes after checking.
+private pure func refusal_diagnostic(
+    literal: EvaluatedLiteral,
+    reason: String,
+    names: CheckedNames
+) -> Result[Diagnostic, Diagnostic]:
+    name ?= names.literal_description(literal)
+    function ?= names.body_description(DeclaredBody(literal.check))
+
+    shown_reason = reason
+        .shortened(SHOWN_REASON_LENGTH)
+        .with_visible_controls()
+
+    if names.in_user_source(literal.span):
+        Ok(
+            rendered(
+                literal.span,
+                "${name} is not valid: ${shown_reason}",
+                "correct the text, which is checked while compiling; for text known only at run time, call ${function}, which returns a Result"
+            )
+        )
+    else:
+        Ok(name.library_fault(literal.span, "it is not valid: ${shown_reason}"))
+
+
+-- A failure of the standard library's own constant or literal `name`.
+private pure func library_fault(name: String, span: Span, problem: String) -> Diagnostic:
+    {
+        span = span,
+        note = None,
+        message = "the standard library's constant `${name}` cannot be computed: ${problem}",
+        help = "this is a fault in the standard library, not in your program; report it with the program that reads `${name}`",
+        kind = CompilerFault
+    }
+
+
 private pure func constant_diagnostic(
     problem: EvaluationProblem,
-    constant: ConstantId,
+    source: ConstantSource,
     calls: List[Span],
     limits: EvaluationLimits,
     names: CheckedNames,
     specialized: SpecializedProgram
 ) -> Result[Diagnostic, Diagnostic]:
-    declaration ?= names.constant_declaration(constant)
-    name ?= names.checked_spelling(declaration.name)
-    user ?= names.user_constant(constant)
-    whole = declaration.value.span
-    diagnostic ?= problem.problem_diagnostic(name, user, whole, limits, names, specialized)
+    subject ?= source.failed_subject(names)
+    diagnostic ?= problem.problem_diagnostic(subject, limits, names, specialized)
 
-    if user:
+    if subject.user:
         place = if names.in_user_source(diagnostic.span):
             diagnostic.span
         else:
@@ -2701,10 +2751,4 @@ private pure func constant_diagnostic(
 
         Ok({ diagnostic | span = place })
     else:
-        Ok(
-            { diagnostic |
-                message = "the standard library's constant `${name}` cannot be computed: ${diagnostic.message}",
-                help = "this is a fault in the standard library, not in your program; report it with the program that reads `${name}`",
-                kind = CompilerFault
-            }
-        )
+        Ok(subject.name.library_fault(diagnostic.span, diagnostic.message))
