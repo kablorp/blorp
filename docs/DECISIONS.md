@@ -56,10 +56,9 @@ Current behavior belongs in [`docs/README.md`](README.md) and module docstrings
   source-only, content-addressed `.blorpkg` archives pinned by SHA-256 with
   per-dependency `restrict_to` permission ceilings and no build scripts.
 - **Primitive isolation:** Only `blorp/standard_library/` may declare
-  `builtin(...)` bodies; user code and packages cannot. Planned `foreign func`
-  FFI is restricted to application code (disallowed in dependencies), while
-  first-party device interfaces (such as `audio`) stay core stdlib builtins
-  with narrow permissions.
+  `builtin(...)` bodies; user code and packages cannot. First-party device
+  interfaces (such as `audio`) stay core stdlib builtins with narrow
+  permissions.
 
 ## Concurrency and Runtime
 

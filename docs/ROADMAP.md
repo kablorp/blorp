@@ -14,23 +14,18 @@ lasting architectural choices in [`DECISIONS.md`](DECISIONS.md).
   CoreAudio/ALSA capture backend, and `audio/input` API).
 - **Binary floats (`binary`):** Add IEEE 754 `Float` / `Float32` readers and
   writers alongside the existing integer codecs.
-- **Terminal UI screen buffer (`terminal/`):** Add retained screen diffing
-  (`TU-D`) once cell representation overhead is measured.
+- **Terminal UI screen buffer (`terminal/`):** Add retained screen diffing once
+  cell representation overhead is measured.
 - **Tooling dependency awareness:** Teach `blorp lsp` and `blorp doc` to read
   `[dependencies]` from `blorp.toml`, and consider `requires_blorp` compiler
   version bounds for `.blorpkg` archives.
 
-## Language and Interop
+## Language
 
-- **C FFI (`foreign func`):** Application-only C interop (`private foreign func
-  ... = "symbol"`, `foreign:` stanza, no-unwinding contract) for user programs.
 - **Pattern ergonomics:** Match guards (`Exited(code) if code != 0`),
   whole-value bindings while destructuring, and record patterns by field name.
 - **Text and binary types:** `Char` type (literals/patterns already reserved in
   grammar) and Erlang-style `Bytes` binary pattern matching.
-- **Compile-time bounds and numeric performance:** Checked range types
-  (`..#N`), `Float32` SIMD reductions (`sum`/`dot`), and hoisting copy-on-write
-  sharing checks out of tight loops.
 - **Error-collecting propagation:** Optional form of `?=` that accumulates
   multiple errors, plus deciding where `?=` may appear inside expressions.
 
@@ -40,9 +35,10 @@ lasting architectural choices in [`DECISIONS.md`](DECISIONS.md).
   until referenced; finish `label_solving` pre-checks; keep GitHub Actions
   `linux-amd64-gcc` within target runtime budget.
 - **Ownership and codegen:** Field/payload moves out of uniquely owned records
-  and unions, borrowed arm inputs on `.get` matches, optional `static` C
-  functions, and constant-stack recursive union cleanup without the
-  one-self-payload restriction.
+  and unions, borrowed arm inputs on `.get` matches, hoisting copy-on-write
+  sharing checks out of tight loops, optional `static` C functions, and
+  constant-stack recursive union cleanup without the one-self-payload
+  restriction.
 - **LSP improvements:** Document formatting, richer hover signatures,
   project-wide references, and filtering `private_create` fields from foreign
   record literal completions.

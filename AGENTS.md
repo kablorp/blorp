@@ -13,9 +13,7 @@ A compiler for a functional programming language with static purity and permissi
 
 ## Language Principles
 
-Priorities, in order: **safe, understandable, expressive, simple, fast, easy to learn, predictable for tools to generate and humans to debug.**
-
-[`docs/README.md`](docs/README.md) defines the supported language today. A few principles below also guide planned features not yet implemented (`detach`, SIMD, range types `..#N`, and `foreign func`; `detach` and `foreign` are already reserved keywords).
+Priorities, in order: **safe, understandable, expressive, simple, fast, easy to learn, predictable for tools to generate and humans to debug.** [`docs/README.md`](docs/README.md) defines the supported language.
 
 ### Safety
 1. **No runtime panics — operations succeed by design.** Division by zero yields `0`, integer overflow wraps, and there is no `null`. Reserve `Option`/`Result` for genuinely fallible operations. Infrastructure faults (OOM, fiber stack overflow) are acceptable; language operations are infallible.
@@ -38,12 +36,11 @@ Priorities, in order: **safe, understandable, expressive, simple, fast, easy to 
 
 ### Speed
 12. **Deterministic ARC + COW, no GC.** Values free deterministically at refcount zero; uniquely owned collections update in place.
-13. **Compiles to C.** Native performance via clean, UB-free C that host optimizers handle well (with SIMD and `foreign func` planned).
-14. **Static safety with graduated escape hatches.** Checked access (`get`) when static proof is unavailable, with static range bounds (`..#N`) planned.
+13. **Compiles to C.** Native performance via clean, UB-free C that host optimizers handle well.
+14. **Static safety with graduated escape hatches.** Verify statically where possible, and use checked access (`get`) when static proof is unavailable.
 
 ### Easy to Learn / Tool-Friendly
-15. **Structured concurrency.** `concurrent:`, `first:`, `pipeline:`, and `ensemble:` scope and join/cancel tasks automatically (with `detach` planned for explicit fire-and-forget).
-16. **Clean C interop (planned).** Single-declaration `foreign func` for application code.
+15. **Structured concurrency.** `concurrent:`, `first:`, `pipeline:`, and `ensemble:` scope and join/cancel tasks automatically.
 
 ### For Agents
 
@@ -57,11 +54,12 @@ Use these principles as tiebreakers:
 
 ## Documentation and Privacy Standards
 
-- **Reference-only `docs/`:** Permanent files under [`docs/`](docs/) are limited to `README.md`, `DECISIONS.md`, `ROADMAP.md`, and `CODE_STYLE.md`. Do not add new top-level files under `docs/` without maintainer approval.
-- **No permanent plans or session logs:** Do not commit long-lived `*_PLAN.md` files, review transcripts, dated status logs, or raw benchmark tables. Keep working plans in conversation/PR context and distill only lasting architectural choices into 2–5 lines in [`docs/DECISIONS.md`](docs/DECISIONS.md) or inline comments.
+- **Minimal, clear prose:** Keep all repo text — docs, comments, docstrings, and commit messages — concise without being cryptic.
+- **Reference-only `docs/`:** Permanent files under [`docs/`](docs/) are limited to `README.md`, `DECISIONS.md`, `ROADMAP.md`, and `CODE_STYLE.md`. Do not add new top-level files under `docs/` without explicit approval.
+- **No permanent plans or session logs:** Do not commit `*_PLAN.md` files, review transcripts, dated status logs, or raw benchmark tables. Keep working plans in conversation/PR context; record only lasting, non-obvious technical decisions sparingly (problem, key alternatives if relevant, and decision) in [`docs/DECISIONS.md`](docs/DECISIONS.md) or inline comments.
 - **No duplicating `blorp doc`:** Module `---` doc blocks are the API reference (`blorp doc <module>`). Keep folder `README.md`s short indexes and guides.
 - **Prune shipped roadmap items:** Remove completed entries from [`docs/ROADMAP.md`](docs/ROADMAP.md) in the commit that ships them.
-- **No personal or machine-identifying details:** Never put real names, personal emails, private hostnames, local paths (`/Users/...`, `/home/...`), or machine/OS build fingerprints in docs, comments, tests, or commit messages (`LICENSE` files excepted). Use neutral labels (such as "maintainer", `macOS arm64`).
+- **No individuals or machine details:** Do not refer to individuals (by name or role) in docs, comments, tests, or commit messages (`LICENSE` files excepted). Never include personal emails, private hostnames, local paths (`/Users/...`, `/home/...`), or machine/OS build fingerprints; use neutral platform labels (such as `macOS arm64`).
 
 ## Naming
 
@@ -98,7 +96,7 @@ Do not bend a sound design to avoid an unmeasured compiler cost; measure with `b
 ### After writing code
 9. **Prove it works.** Supply passing test evidence (asserting exact error message text on failure paths), read generated C for codegen changes, or report matched before/after measurements.
 10. **Keep docs and grammar in sync.** Update `docs/README.md`, `blorp/grammar.ebnf`, `docs/DECISIONS.md` (if lasting), and `docs/ROADMAP.md` in the same commit.
-11. **Keep commit messages short.** One-line subject plus a brief body: what changed, why, and headline numbers (no issue IDs, personal names, pasted tables, or gate lists).
+11. **Keep commit messages short.** A single-line subject is enough for most commits — skip body paragraphs unless non-obvious context or headline numbers genuinely need 1–2 brief lines. No issue IDs, references to individuals, pasted tables, or gate lists.
 12. **Get every change reviewed before commit.** Run `code-reviewer` on every change (no "trivial" exceptions) and `test-runner` whenever owning gates have not run on the final commit.
 
 ## Validation And Agent Coordination
